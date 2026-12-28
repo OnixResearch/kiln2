@@ -1,0 +1,77 @@
+[workspace]
+members = [
+  "crates/kiln-domain",
+  "crates/kiln-aspen-actors",
+  "crates/kiln-lattice-compiler",
+  "crates/kiln-projections",
+  "crates/kiln-forge-github",
+  "crates/kiln-forge-radicle",
+  "crates/kiln-cli",
+  "crates/kiln-conformance",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+# Workspace crates
+kiln-domain = { path = "crates/kiln-domain", default-features = false }
+kiln-aspen-actors = { path = "crates/kiln-aspen-actors", default-features = false }
+kiln-lattice-compiler = { path = "crates/kiln-lattice-compiler" }
+kiln-projections = { path = "crates/kiln-projections" }
+kiln-forge-github = { path = "crates/kiln-forge-github" }
+kiln-forge-radicle = { path = "crates/kiln-forge-radicle" }
+
+# Aspen pure #![no_std] runtime spine (pinned in cohort-pins.json)
+molten-preserves-core = { path = "../aspen/crates/molten-preserves-core" }
+molten-dataspace-core = { path = "../aspen/crates/molten-dataspace-core" }
+molten-raft-core = { path = "../aspen/crates/molten-raft-core" }
+molten-capability-authority-core = { path = "../aspen/crates/molten-capability-authority-core" }
+molten-wasm-policy-core = { path = "../aspen/crates/molten-wasm-policy-core" }
+
+# Lattice pure workflow & control spine (pinned in cohort-pins.json)
+lattice-workflow-contract = { path = "../lattice/crates/lattice-workflow-contract" }
+lattice-core = { path = "../lattice/crates/lattice-core" }
+
+# Shared Onix pure kernels
+bounded-http-core = { path = "../bounded-http/crates/bounded-http-core" }
+content-identity-core = { path = "../content-identity-core" }
+secret-screen-core = { path = "../secret-screen-core" }
+
+# Minimal audited crates.io dependencies (zero OpenSSL, zero SQLite, zero unsafe)
+blake3 = { version = "1.8.3", default-features = false }
+clap = { version = "4.6", features = ["derive", "env"] }
+hmac = { version = "0.12.1", default-features = false }
+serde = { version = "1.0.228", default-features = false, features = ["alloc", "derive"] }
+serde_json = "1.0.157"
+sha2 = { version = "0.10.9", default-features = false }
+subtle = { version = "2.6.1", default-features = false }
+thiserror = { version = "2.0.18", default-features = false }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+
+[workspace.metadata.octet]
+default_scope = ["--workspace"]
+cargo_check_args = ["--all-targets"]

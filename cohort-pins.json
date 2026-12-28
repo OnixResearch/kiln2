@@ -1,0 +1,51 @@
+{
+  "schema": "onix.cohort-pins.v1",
+  "repo": "OnixResearch/kiln2",
+  "vcs": {
+    "canonical": "pijul",
+    "mirror": "git-one-way"
+  },
+  "store_prefix": "/mantle/store",
+  "siblings": {
+    "aspen": {
+      "path": "../aspen",
+      "head": "48a8054daf755d768b4c7c389aeff56ede9c73e4",
+      "crates": [
+        "molten-preserves-core",
+        "molten-dataspace-core",
+        "molten-raft-core",
+        "molten-capability-authority-core",
+        "molten-wasm-policy-core"
+      ]
+    },
+    "lattice": {
+      "path": "../lattice",
+      "head": "1d844eaea3ffdba72367900e80b18e788a650cad",
+      "crates": [
+        "lattice-workflow-contract",
+        "lattice-core"
+      ]
+    },
+    "bounded-http": {
+      "path": "../bounded-http",
+      "head": "bc4fe8d81f3defc178ed702096452f73d9675c76",
+      "crates": [
+        "bounded-http-core"
+      ]
+    },
+    "content-identity-core": {
+      "path": "../content-identity-core",
+      "head": "17a083188d360e09d0eb03b170b72a27a0977d88",
+      "crates": [
+        "content-identity-core"
+      ]
+    },
+    "secret-screen-core": {
+      "path": "../secret-screen-core",
+      "head": "51a42ca3f0f5be5bf15802e2ebdbf6e941497bca",
+      "crates": [
+        "secret-screen-core"
+      ]
+    }
+  }
+}

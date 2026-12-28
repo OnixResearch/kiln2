@@ -1,0 +1,14 @@
+# Cargo-deny supply-chain advisory policy for OnixResearch/kiln2.
+#
+# Run: `cargo deny check advisories`
+# Day-0 invariant: ZERO ignored vulnerabilities, ZERO yanked crates, ZERO unmaintained direct/transitive crates.
+
+[graph]
+all-features = false
+no-default-features = false
+
+[advisories]
+version = 2
+yanked = "deny"
+unmaintained = "all"
+ignore = []

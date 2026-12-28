@@ -1,0 +1,6 @@
+.pijul/
+.mantle/
+/target/
+*.swp
+*.swo
+.DS_Store

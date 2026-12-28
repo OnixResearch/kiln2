@@ -1,0 +1,27 @@
+[package]
+name = "kiln-cli"
+description = "Thin operator CLI and read-only MCP bridge over kiln-projections, kiln-aspen-actors, and kiln-lattice-compiler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "kiln2"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+kiln-aspen-actors = { workspace = true, features = ["std"] }
+kiln-domain = { workspace = true, features = ["std"] }
+kiln-forge-github = { workspace = true }
+kiln-forge-radicle = { workspace = true }
+kiln-lattice-compiler = { workspace = true }
+kiln-projections = { workspace = true }
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true

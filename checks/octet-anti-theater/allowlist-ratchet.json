@@ -1,0 +1,19 @@
+{
+  "schema": "onix.octet-anti-theater-allowlist.v1",
+  "repo": "OnixResearch/kiln2",
+  "zero_new_suppression": true,
+  "max_allowlist_entries": 1,
+  "audited_capability_allowlist": [
+    "crates/kiln-domain/"
+  ],
+  "required_zero_ceiling_quality_ratchet_scopes": [
+    "kiln_domain",
+    "kiln_aspen_actors",
+    "kiln_lattice_compiler",
+    "kiln_projections",
+    "kiln_forge_github",
+    "kiln_forge_radicle",
+    "kiln_cli",
+    "kiln_conformance"
+  ]
+}

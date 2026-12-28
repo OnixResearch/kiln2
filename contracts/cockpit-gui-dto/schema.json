@@ -1,0 +1,141 @@
+{
+  "schema": "kamacite.cockpit-gui-dto-contract.v1",
+  "identity_scheme": "kamacite-preserves-packed-canonical-v2",
+  "producer_repo": "OnixResearch/kiln2",
+  "consumer_repo": "OnixResearch/kiln-cockpit-gui",
+  "types": [
+    {
+      "name": "VerificationClass",
+      "module": "kiln_projections::cockpit",
+      "rust_source": "crates/kiln-projections/src/cockpit.rs",
+      "kind": "string_enum",
+      "variants": [
+        { "rust": "LoopbackUnit", "wire": "loopback_unit" },
+        { "rust": "CassetteReplay", "wire": "cassette_replay" },
+        { "rust": "DeterministicChaosControlVm", "wire": "deterministic_chaoscontrol_vm" },
+        { "rust": "FreshPhysicalHost", "wire": "fresh_physical_host" },
+        { "rust": "CrossHostLive", "wire": "cross_host_live" }
+      ]
+    },
+    {
+      "name": "ReceiptVerdict",
+      "module": "kiln_projections::cockpit",
+      "rust_source": "crates/kiln-projections/src/cockpit.rs",
+      "kind": "string_enum",
+      "variants": [
+        { "rust": "Pass", "wire": "pass" },
+        { "rust": "Fail", "wire": "fail" },
+        { "rust": "NotApplicable", "wire": "not-applicable" }
+      ]
+    },
+    {
+      "name": "RisingTideReceiptSummary",
+      "module": "kiln_projections::cockpit",
+      "rust_source": "crates/kiln-projections/src/cockpit.rs",
+      "kind": "interface",
+      "fields": [
+        { "name": "receipt_blake3", "ts": "string", "optional": false },
+        { "name": "generation_blake3", "ts": "string", "optional": false },
+        { "name": "verification_class", "ts": "VerificationClass", "optional": false },
+        { "name": "verdict", "ts": "ReceiptVerdict", "optional": false },
+        { "name": "non_claims", "ts": "readonly string[]", "optional": false },
+        { "name": "host", "ts": "string", "optional": true },
+        { "name": "aspen_uri", "ts": "string", "optional": true }
+      ]
+    },
+    {
+      "name": "FleetStatusView",
+      "module": "kiln_projections::views",
+      "rust_source": "crates/kiln-projections/src/views.rs",
+      "kind": "interface",
+      "fields": [
+        { "name": "schema", "ts": "string", "optional": false },
+        { "name": "cluster_id", "ts": "string", "optional": false },
+        { "name": "actor_id", "ts": "string", "optional": false },
+        { "name": "sequence", "ts": "number", "optional": false },
+        { "name": "current_fence", "ts": "number", "optional": false },
+        { "name": "state_digest", "ts": "string", "optional": false },
+        { "name": "dataspace_snapshot_ref", "ts": "string", "optional": false },
+        { "name": "assertion_count", "ts": "number", "optional": false },
+        { "name": "active_claim_count", "ts": "number", "optional": false },
+        { "name": "active_drain_count", "ts": "number", "optional": false },
+        { "name": "merge_verdict_count", "ts": "number", "optional": false },
+        { "name": "admitted_merge_count", "ts": "number", "optional": false },
+        { "name": "rejected_merge_count", "ts": "number", "optional": false },
+        { "name": "compiled_workflow_count", "ts": "number", "optional": false },
+        { "name": "incident_count", "ts": "number", "optional": false }
+      ]
+    },
+    {
+      "name": "CockpitSnapshotEnvelope",
+      "module": "kiln_projections::cockpit",
+      "rust_source": "crates/kiln-projections/src/cockpit.rs",
+      "kind": "interface",
+      "fields": [
+        { "name": "contract_schema", "ts": "string", "optional": false },
+        { "name": "identity_scheme", "ts": "string", "optional": false },
+        { "name": "schema_blake3", "ts": "string", "optional": false },
+        { "name": "envelope_digest", "ts": "string", "optional": false },
+        { "name": "fleet", "ts": "FleetStatusView", "optional": false },
+        { "name": "workflow_identities", "ts": "readonly string[]", "optional": false },
+        { "name": "incident_fingerprints", "ts": "readonly string[]", "optional": false },
+        { "name": "rising_tide_receipts", "ts": "readonly RisingTideReceiptSummary[]", "optional": false }
+      ]
+    },
+    {
+      "name": "ClaimProjectionRow",
+      "module": "kiln_projections::views",
+      "rust_source": "crates/kiln-projections/src/views.rs",
+      "kind": "interface",
+      "fields": [
+        { "name": "claim_id", "ts": "string", "optional": false },
+        { "name": "session_id", "ts": "string", "optional": false },
+        { "name": "host", "ts": "string", "optional": false },
+        { "name": "fence", "ts": "number", "optional": false },
+        { "name": "renewals", "ts": "number", "optional": false },
+        { "name": "expires_at_ms", "ts": "number", "optional": false },
+        { "name": "scopes", "ts": "readonly string[]", "optional": false },
+        { "name": "touched_units", "ts": "readonly string[]", "optional": false },
+        { "name": "purpose", "ts": "string", "optional": false }
+      ]
+    },
+    {
+      "name": "ClaimsSummaryView",
+      "module": "kiln_projections::views",
+      "rust_source": "crates/kiln-projections/src/views.rs",
+      "kind": "interface",
+      "fields": [
+        { "name": "schema", "ts": "string", "optional": false },
+        { "name": "state_digest", "ts": "string", "optional": false },
+        { "name": "total_active", "ts": "number", "optional": false },
+        { "name": "by_host_counts", "ts": "Record<string, number>", "optional": false },
+        { "name": "claims", "ts": "readonly ClaimProjectionRow[]", "optional": false }
+      ]
+    },
+    {
+      "name": "MergeTrainRow",
+      "module": "kiln_projections::views",
+      "rust_source": "crates/kiln-projections/src/views.rs",
+      "kind": "interface",
+      "fields": [
+        { "name": "change_id", "ts": "string", "optional": false },
+        { "name": "admitted", "ts": "boolean", "optional": false },
+        { "name": "gate_digest", "ts": "string", "optional": false },
+        { "name": "reasons", "ts": "readonly string[]", "optional": false }
+      ]
+    },
+    {
+      "name": "MergeTrainStatusView",
+      "module": "kiln_projections::views",
+      "rust_source": "crates/kiln-projections/src/views.rs",
+      "kind": "interface",
+      "fields": [
+        { "name": "schema", "ts": "string", "optional": false },
+        { "name": "state_digest", "ts": "string", "optional": false },
+        { "name": "admitted_count", "ts": "number", "optional": false },
+        { "name": "rejected_count", "ts": "number", "optional": false },
+        { "name": "verdicts", "ts": "readonly MergeTrainRow[]", "optional": false }
+      ]
+    }
+  ]
+}

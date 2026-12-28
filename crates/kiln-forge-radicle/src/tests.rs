@@ -1,0 +1,320 @@
+use kiln_domain::{Blake3Hex64, MergeGateVerdict};
+
+use crate::{
+    MAX_RADICLE_PAYLOAD_BYTES, OperatorPublicationGuard, PublicationAuthorization, RadicleCobEvent,
+    RadicleEventKind, RadicleEventPayload, RadicleForgeError, RadicleMutationCommand,
+    RadiclePatchEvent, authorize_publication, translate_radicle_event, translate_radicle_json,
+};
+
+const TEST_RID: &str = "rad:z3gqcJUoA1n9HaHKufZs5FCSGgv5";
+const TEST_PATCH_ID: &str = "1111111111111111111111111111111111111111";
+const TEST_REV_ID: &str = "2222222222222222222222222222222222222222";
+const TEST_HEAD_OID: &str = "abcdef0123456789abcdef0123456789abcdef01";
+const TEST_DID: &str = "did:key:z6MksFqXN3Yhqk8pTJdUGLwATkRfQvwZXPqR2qMEhbS9wGTT";
+
+fn sample_secret_token() -> String {
+    format!("{}{}", "ghp_", "Zy98Xw76Vu54".repeat(3))
+}
+
+fn sample_patch_event(title: &str, description: Option<&str>) -> RadiclePatchEvent {
+    RadiclePatchEvent {
+        rid: TEST_RID.to_string(),
+        patch_id: TEST_PATCH_ID.to_string(),
+        revision_id: TEST_REV_ID.to_string(),
+        head_oid: TEST_HEAD_OID.to_string(),
+        action: "opened".to_string(),
+        title: title.to_string(),
+        description: description.map(ToString::to_string),
+        author_did: TEST_DID.to_string(),
+        labels: vec!["merge-train".to_string(), "pure-core".to_string()],
+    }
+}
+
+#[test]
+fn patch_ingestion_produces_merge_train_entry_and_deterministic_blake3_receipt()
+-> Result<(), RadicleForgeError> {
+    let payload = RadicleEventPayload::Patch(sample_patch_event(
+        "Add stateless Radicle translator",
+        Some("Pure patch ingestion without local DB"),
+    ));
+    let raw_json =
+        serde_json::to_vec(&payload).map_err(|err| RadicleForgeError::InvalidJsonPayload {
+            message: err.to_string(),
+        })?;
+
+    let event_a = translate_radicle_json(&raw_json)?;
+    let event_b = translate_radicle_event(&payload)?;
+
+    assert_eq!(event_a, event_b);
+    assert_eq!(event_a.kind, RadicleEventKind::Patch);
+    assert_eq!(event_a.rid, TEST_RID);
+    assert_eq!(event_a.object_id, TEST_PATCH_ID);
+    assert_eq!(event_a.revision_id.as_deref(), Some(TEST_REV_ID));
+    assert_eq!(
+        event_a.merge_train_entry.change_id,
+        format!("{TEST_RID}#patch-{TEST_PATCH_ID}")
+    );
+    assert_eq!(event_a.merge_train_entry.repo, TEST_RID);
+    assert_eq!(event_a.merge_train_entry.priority, 100);
+    assert_eq!(event_a.event_receipt.to_hex().len(), 64);
+
+    // Changing the patch title changes the deterministic event receipt.
+    let modified = RadicleEventPayload::Patch(sample_patch_event(
+        "Different patch title",
+        Some("Pure patch ingestion without local DB"),
+    ));
+    let event_c = translate_radicle_event(&modified)?;
+    assert_ne!(event_a.event_receipt, event_c.event_receipt);
+    // Same rid + head_oid still preserves the exact same head_digest.
+    assert_eq!(
+        event_a.merge_train_entry.head_digest,
+        event_c.merge_train_entry.head_digest
+    );
+    Ok(())
+}
+
+#[test]
+fn cob_ingestion_produces_merge_train_entry_and_receipt() -> Result<(), RadicleForgeError> {
+    let cob = RadicleEventPayload::Cob(RadicleCobEvent {
+        rid: TEST_RID.to_string(),
+        cob_type: "xyz.radicle.review".to_string(),
+        object_id: TEST_PATCH_ID.to_string(),
+        head_oid: TEST_HEAD_OID.to_string(),
+        action: "comment".to_string(),
+        summary: "Vein seams verified cleanly".to_string(),
+        body: Some("No weaker semantic drift found".to_string()),
+        author_did: TEST_DID.to_string(),
+    });
+
+    let event = translate_radicle_event(&cob)?;
+    assert_eq!(event.kind, RadicleEventKind::Cob);
+    assert_eq!(event.cob_type.as_deref(), Some("xyz.radicle.review"));
+    assert_eq!(event.revision_id, None);
+    assert_eq!(
+        event.merge_train_entry.change_id,
+        format!("{TEST_RID}#cob-{TEST_PATCH_ID}")
+    );
+    assert_eq!(event.merge_train_entry.priority, 50);
+    Ok(())
+}
+
+#[test]
+fn secret_screen_rejects_tokens_in_patch_and_cob_fields() {
+    let leaked_token = sample_secret_token();
+
+    let bad_title = RadicleEventPayload::Patch(sample_patch_event(
+        &format!("Debug {leaked_token}"),
+        Some("clean description"),
+    ));
+    assert_eq!(
+        translate_radicle_event(&bad_title),
+        Err(RadicleForgeError::SecretScreenViolation { field: "title" })
+    );
+
+    let bad_desc = RadicleEventPayload::Patch(sample_patch_event(
+        "Clean title",
+        Some(&format!("leaked={leaked_token}.")),
+    ));
+    assert_eq!(
+        translate_radicle_event(&bad_desc),
+        Err(RadicleForgeError::SecretScreenViolation {
+            field: "description"
+        })
+    );
+
+    let bad_cob = RadicleEventPayload::Cob(RadicleCobEvent {
+        rid: TEST_RID.to_string(),
+        cob_type: "xyz.radicle.review".to_string(),
+        object_id: TEST_PATCH_ID.to_string(),
+        head_oid: TEST_HEAD_OID.to_string(),
+        action: "comment".to_string(),
+        summary: "Clean summary".to_string(),
+        body: Some(format!("secret: {leaked_token}")),
+        author_did: TEST_DID.to_string(),
+    });
+    assert_eq!(
+        translate_radicle_event(&bad_cob),
+        Err(RadicleForgeError::SecretScreenViolation { field: "body" })
+    );
+}
+
+#[test]
+fn ingress_rejects_oversized_payload_control_chars_and_malformed_ids() {
+    let oversized = vec![b' '; MAX_RADICLE_PAYLOAD_BYTES + 1];
+    assert_eq!(
+        translate_radicle_json(&oversized),
+        Err(RadicleForgeError::PayloadTooLarge {
+            len: MAX_RADICLE_PAYLOAD_BYTES + 1,
+            max: MAX_RADICLE_PAYLOAD_BYTES,
+        })
+    );
+
+    assert_eq!(
+        translate_radicle_json(b"{\"kind\":\"patch\"}\0"),
+        Err(RadicleForgeError::ControlCharactersInPayload)
+    );
+
+    let mut bad_rid = sample_patch_event("Clean", None);
+    bad_rid.rid = "https://github.com/OnixResearch/kiln2".to_string();
+    assert!(matches!(
+        translate_radicle_event(&RadicleEventPayload::Patch(bad_rid)),
+        Err(RadicleForgeError::InvalidField { field: "rid", .. })
+    ));
+}
+
+#[test]
+fn publication_guard_fails_closed_without_explicit_operator_authority_and_attestation() {
+    let guard = OperatorPublicationGuard::new();
+    let command = RadicleMutationCommand::PublishPatch {
+        rid: TEST_RID.to_string(),
+        patch_id: TEST_PATCH_ID.to_string(),
+        revision_id: TEST_REV_ID.to_string(),
+    };
+
+    // Default authorization is fail-closed.
+    let default_auth = PublicationAuthorization::default();
+    assert_eq!(
+        guard.authorize(&default_auth, &command),
+        Err(RadicleForgeError::OperatorAuthorityRequired)
+    );
+
+    // Non-empty attestation without explicit_operator_authority == true is refused.
+    let missing_flag = PublicationAuthorization {
+        explicit_operator_authority: false,
+        operator_attestation: "operator approved seed push".to_string(),
+        operator_id: Some("britton".to_string()),
+    };
+    assert_eq!(
+        guard.authorize(&missing_flag, &command),
+        Err(RadicleForgeError::OperatorAuthorityRequired)
+    );
+
+    // explicit_operator_authority == true with empty or whitespace-only attestation is refused.
+    let empty_attestation = PublicationAuthorization {
+        explicit_operator_authority: true,
+        operator_attestation: "   \t  ".to_string(),
+        operator_id: Some("britton".to_string()),
+    };
+    assert_eq!(
+        guard.authorize(&empty_attestation, &command),
+        Err(RadicleForgeError::EmptyOperatorAttestation)
+    );
+
+    // Secret leaked inside operator attestation is refused.
+    let leaked_token = sample_secret_token();
+    let tainted_attestation = PublicationAuthorization {
+        explicit_operator_authority: true,
+        operator_attestation: format!("approved with {leaked_token}"),
+        operator_id: Some("britton".to_string()),
+    };
+    assert_eq!(
+        guard.authorize(&tainted_attestation, &command),
+        Err(RadicleForgeError::SecretScreenViolation {
+            field: "operator_attestation"
+        })
+    );
+}
+
+#[test]
+fn publication_guard_approves_explicit_operator_authority_and_mints_deterministic_receipt()
+-> Result<(), RadicleForgeError> {
+    let auth = PublicationAuthorization {
+        explicit_operator_authority: true,
+        operator_attestation: "Operator explicitly authorized verdict publication for patch"
+            .to_string(),
+        operator_id: Some("britton".to_string()),
+    };
+    let command = RadicleMutationCommand::PostPatchVerdict {
+        rid: TEST_RID.to_string(),
+        patch_id: TEST_PATCH_ID.to_string(),
+        verdict: MergeGateVerdict {
+            change_id: format!("{TEST_RID}#patch-{TEST_PATCH_ID}"),
+            admitted: true,
+            reasons: Vec::new(),
+            gate_digest: Blake3Hex64::hash_bytes(b"radicle-verdict"),
+        },
+    };
+
+    let receipt_a = authorize_publication(&auth, &command)?;
+    let receipt_b = OperatorPublicationGuard::new().authorize(&auth, &command)?;
+
+    assert_eq!(receipt_a, receipt_b);
+    assert_eq!(receipt_a.command_kind(), "post_patch_verdict");
+    assert_eq!(receipt_a.rid(), TEST_RID);
+    assert_eq!(receipt_a.operator_id(), Some("britton"));
+    assert_eq!(receipt_a.authorization_digest().to_hex().len(), 64);
+
+    // Different command yields a different deterministic authorization digest.
+    let sync_cmd = RadicleMutationCommand::SyncSeedNode {
+        rid: TEST_RID.to_string(),
+    };
+    let receipt_sync = authorize_publication(&auth, &sync_cmd)?;
+    assert_ne!(
+        receipt_a.authorization_digest(),
+        receipt_sync.authorization_digest()
+    );
+    Ok(())
+}
+
+#[test]
+fn publication_guard_validates_command_and_verdict_hygiene_even_when_authorized() {
+    let auth = PublicationAuthorization {
+        explicit_operator_authority: true,
+        operator_attestation: "Operator approved command".to_string(),
+        operator_id: Some("britton".to_string()),
+    };
+
+    let bad_merge = RadicleMutationCommand::MergePatch {
+        rid: "not-a-radicle-id".to_string(),
+        patch_id: TEST_PATCH_ID.to_string(),
+        head_oid: TEST_HEAD_OID.to_string(),
+    };
+    assert!(matches!(
+        authorize_publication(&auth, &bad_merge),
+        Err(RadicleForgeError::InvalidField {
+            field: "command.rid",
+            ..
+        })
+    ));
+
+    let leaked_token = sample_secret_token();
+    let tainted_verdict_cmd = RadicleMutationCommand::PostPatchVerdict {
+        rid: TEST_RID.to_string(),
+        patch_id: TEST_PATCH_ID.to_string(),
+        verdict: MergeGateVerdict {
+            change_id: format!("{TEST_RID}#patch-{TEST_PATCH_ID}"),
+            admitted: false,
+            reasons: vec![format!("denied because {leaked_token}")],
+            gate_digest: Blake3Hex64::hash_bytes(b"tainted-rad"),
+        },
+    };
+    assert_eq!(
+        authorize_publication(&auth, &tainted_verdict_cmd),
+        Err(RadicleForgeError::SecretScreenViolation {
+            field: "command.verdict.reasons"
+        })
+    );
+}
+
+#[test]
+fn ingress_rejects_malformed_oid_and_author_did() {
+    let mut malformed_head_oid = sample_patch_event("Clean", None);
+    malformed_head_oid.head_oid = "NOT_HEX_UPPER".to_string();
+    assert!(matches!(
+        translate_radicle_event(&RadicleEventPayload::Patch(malformed_head_oid)),
+        Err(RadicleForgeError::InvalidField {
+            field: "head_oid",
+            ..
+        })
+    ));
+
+    let mut malformed_author = sample_patch_event("Clean", None);
+    malformed_author.author_did = "mailto:nobody@example.com".to_string();
+    assert!(matches!(
+        translate_radicle_event(&RadicleEventPayload::Patch(malformed_author)),
+        Err(RadicleForgeError::InvalidField {
+            field: "author_did",
+            ..
+        })
+    ));
+}

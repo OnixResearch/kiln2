@@ -1,0 +1,6 @@
+.git
+.mantle
+target
+.DS_Store
+*.swp
+*.swo

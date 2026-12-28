@@ -1,0 +1,26 @@
+[package]
+name = "kiln-aspen-actors"
+description = "Pure no_std SDLC state machines compiled as Aspen Multi-Raft Dataspace actors with capability authority and WASM policy admission"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+std = ["kiln-domain/std", "serde/std", "thiserror/std"]
+
+[dependencies]
+blake3 = { workspace = true }
+kiln-domain = { workspace = true }
+molten-capability-authority-core = { workspace = true }
+molten-dataspace-core = { workspace = true }
+molten-preserves-core = { workspace = true }
+molten-raft-core = { workspace = true }
+molten-wasm-policy-core = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

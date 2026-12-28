@@ -1,0 +1,7 @@
+[octet]
+core_source_scopes = [
+    "crates/kiln-domain",
+    "crates/kiln-aspen-actors",
+    "crates/kiln-lattice-compiler",
+    "crates/kiln-projections",
+]

@@ -1,0 +1,21 @@
+[package]
+name = "kiln-conformance"
+description = "Day-0 architectural invariant ratchets, anti-theater verification, and shadow-parity suite for OnixResearch/kiln2"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+kiln-aspen-actors = { workspace = true, features = ["std"] }
+kiln-domain = { workspace = true, features = ["std"] }
+kiln-forge-github = { workspace = true }
+kiln-forge-radicle = { workspace = true }
+kiln-lattice-compiler = { workspace = true }
+kiln-projections = { workspace = true }
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,23 @@
+[package]
+name = "kiln-domain"
+description = "Pure no_std SDLC domain authority: capabilities, claims/leases, host transfer, FDB zero-downtime drain, merge-train Vein/Octet/Ban-5 gate, and Preserves identity"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+std = ["serde/std", "thiserror/std", "blake3/std"]
+
+[dependencies]
+blake3 = { workspace = true }
+content-identity-core = { workspace = true }
+molten-preserves-core = { workspace = true }
+secret-screen-core = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

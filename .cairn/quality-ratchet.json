@@ -1,0 +1,56 @@
+{
+  "schema": "onix.quality-ratchet.v1",
+  "repo": "OnixResearch/kiln2",
+  "max_workspace_crates": 8,
+  "max_prod_loc": 12000,
+  "scopes": {
+    "kiln_domain": {
+      "path": "crates/kiln-domain/src",
+      "bug_class_allow_max": 0,
+      "split_at_max": 0,
+      "no_std_required": true
+    },
+    "kiln_aspen_actors": {
+      "path": "crates/kiln-aspen-actors/src",
+      "bug_class_allow_max": 0,
+      "split_at_max": 0,
+      "no_std_required": true
+    },
+    "kiln_lattice_compiler": {
+      "path": "crates/kiln-lattice-compiler/src",
+      "bug_class_allow_max": 0,
+      "split_at_max": 0,
+      "no_std_required": false
+    },
+    "kiln_projections": {
+      "path": "crates/kiln-projections/src",
+      "bug_class_allow_max": 0,
+      "split_at_max": 0,
+      "no_std_required": false
+    },
+    "kiln_forge_github": {
+      "path": "crates/kiln-forge-github/src",
+      "bug_class_allow_max": 0,
+      "split_at_max": 0,
+      "no_std_required": false
+    },
+    "kiln_forge_radicle": {
+      "path": "crates/kiln-forge-radicle/src",
+      "bug_class_allow_max": 0,
+      "split_at_max": 0,
+      "no_std_required": false
+    },
+    "kiln_cli": {
+      "path": "crates/kiln-cli/src",
+      "bug_class_allow_max": 0,
+      "split_at_max": 0,
+      "no_std_required": false
+    },
+    "kiln_conformance": {
+      "path": "crates/kiln-conformance",
+      "bug_class_allow_max": 0,
+      "split_at_max": 0,
+      "no_std_required": false
+    }
+  }
+}

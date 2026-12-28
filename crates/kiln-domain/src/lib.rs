@@ -1,0 +1,41 @@
+#![cfg_attr(not(feature = "std"), no_std)]
+#![forbid(unsafe_code)]
+
+//! Pure `#![no_std]` + `alloc` SDLC Domain Authority for `OnixResearch/kiln2`.
+//!
+//! Owns the minimal, formally verified SDLC laws lifted from `OnixResearch/kiln`:
+//! - [`capabilities`]: parse-don't-validate capability newtypes (`SafeAbsPath`, `Blake3Hex64`,
+//!   `DirectLanIrohUri`, `ArgvSafe`, non-deserializable `PinnedTrustRoot`) and canonical
+//!   `/mantle/store` + `/nix/store` store-path validation.
+//! - [`claims`]: exclusive claim-lease FSM with monotonic fencing tokens, whole-repo `.` caps,
+//!   untouched-unit auto-carve, atomic `holder.host` transfer, and `secret-screen-core` hygiene.
+//! - [`drain`]: zero-downtime host-drain & `FleetDisruptionBudget` orchestrator.
+//! - [`merge_train`]: fail-closed Vein / Octet / Kamacite strict 3-axiom & Ban 5 merge-train gate.
+//! - [`preserves`]: canonical packed Preserves encoding & BLAKE3 content identities via
+//!   `molten-preserves-core` and `content-identity-core`.
+
+extern crate alloc;
+
+pub mod capabilities;
+pub mod claims;
+pub mod drain;
+pub mod merge_train;
+pub mod preserves;
+
+pub use capabilities::{
+    ArgvSafe, Blake3Hex64, CapabilityError, DirectLanIrohUri, PinnedTrustRoot, SafeAbsPath,
+    StorePath,
+};
+pub use claims::{
+    ClaimError, ClaimId, ClaimLease, ClaimRegistry, ClaimRequest, ClaimScope, ClaimTransferOutcome,
+    HolderId, MAX_CLAIMS_PER_HOLDER, MAX_WHOLE_REPO_LEASE_MS, MAX_WHOLE_REPO_RENEWALS,
+};
+pub use drain::{
+    DrainError, DrainOutcome, DrainStage, DrainStageStatus, FleetDisruptionBudget, HostDrainPlan,
+    HostDrainRequest, HostDrainState,
+};
+pub use merge_train::{
+    MergeGateVerdict, MergeTrainEntry, MergeTrainError, MergeTrainInput, NegativeDenyReceipt,
+    ProofCertReceipt, STRICT_LEAN_AXIOMS, VeinDriftFinding, evaluate_merge_gate,
+};
+pub use preserves::{DomainIdentity, encode_claim_preserves, encode_merge_verdict_preserves};

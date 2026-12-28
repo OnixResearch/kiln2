@@ -1916,6 +1916,86 @@ pub fn verify_kamacite_mneme_and_rsi_native(root: &Path) -> Result<(), Conforman
     Ok(())
 }
 
+/// Verify Cairn-Only Self-Build invariants: orchestrator script, zero-shell-glue Lattice DAG,
+/// pre-commit hook wiring, `mantle.ncl` declaration, `schema_version = 1` claim-units manifest,
+/// and seeded active Cairn backlog.
+pub fn verify_cairn_only_self_build(root: &Path) -> Result<(), ConformanceError> {
+    let script = root.join("scripts/cairn_self_build.nu");
+    if !script.is_file() {
+        return Err(ConformanceError::InvariantViolation(
+            "missing required Cairn-only self-build orchestrator: scripts/cairn_self_build.nu"
+                .to_string(),
+        ));
+    }
+
+    let wf_path = root.join("workflows/cairn-self-build.ncl");
+    if !wf_path.is_file() {
+        return Err(ConformanceError::InvariantViolation(
+            "missing required Cairn-only self-build workflow: workflows/cairn-self-build.ncl"
+                .to_string(),
+        ));
+    }
+    let wf_text = read_text(&wf_path)?;
+    if !wf_text.contains("cairn-build-gate") {
+        return Err(ConformanceError::InvariantViolation(
+            "workflows/cairn-self-build.ncl must invoke `kiln2 cairn-build-gate`".to_string(),
+        ));
+    }
+    if let Some((line, token)) = find_forbidden_shell_glue_in_workflow(&wf_text).first() {
+        return Err(ConformanceError::InvariantViolation(format!(
+            "workflows/cairn-self-build.ncl:{line} contains forbidden shell-glue `{token}`"
+        )));
+    }
+
+    let precommit = read_text(&root.join("workflows/pre-commit.ncl"))?;
+    if !precommit.contains("workflows/cairn-self-build.ncl")
+        || !precommit.contains("scripts/cairn_self_build.nu")
+    {
+        return Err(ConformanceError::InvariantViolation(
+            "workflows/pre-commit.ncl must validate workflows/cairn-self-build.ncl and run scripts/cairn_self_build.nu"
+                .to_string(),
+        ));
+    }
+
+    let mantle_text = read_text(&root.join("mantle.ncl"))?;
+    for required in [
+        "cairn_only_self_build",
+        "enforce_no_cairn_no_land = true",
+        "ouroboros/cairn-",
+    ] {
+        if !mantle_text.contains(required) {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "mantle.ncl missing required Cairn-only self-build declaration `{required}`"
+            )));
+        }
+    }
+
+    let claim_units = read_text(&root.join(".cairn/claim-units.ncl"))?;
+    if !claim_units.contains("schema_version = 1") {
+        return Err(ConformanceError::InvariantViolation(
+            ".cairn/claim-units.ncl must declare `schema_version = 1` for `cairn footprints kiln-claims`"
+                .to_string(),
+        ));
+    }
+
+    let changes_dir = root.join(".cairn/changes");
+    let has_seeded_cairn = fs::read_dir(&changes_dir)
+        .map_err(|err| ConformanceError::Io {
+            path: changes_dir.clone(),
+            message: err.to_string(),
+        })?
+        .filter_map(Result::ok)
+        .any(|entry| entry.path().join("footprint.json").is_file());
+    if !has_seeded_cairn {
+        return Err(ConformanceError::InvariantViolation(
+            ".cairn/changes/ must contain at least one seeded self-build Cairn with footprint.json"
+                .to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
 /// Verify Mantle, Pijul, 1-way Git mirror, Lattice pre-commit, and agent-doc scaffolding.
 pub fn verify_repo_scaffolding(root: &Path) -> Result<(), ConformanceError> {
     for &rel_dir in &REQUIRED_REPO_DIRS {
@@ -2042,6 +2122,7 @@ pub fn audit_workspace(root: &Path) -> Result<WorkspaceAuditReport, ConformanceE
     verify_ouroboros_workflows(root)?;
     verify_bao_cas_and_cairn_native(root)?;
     verify_kamacite_mneme_and_rsi_native(root)?;
+    verify_cairn_only_self_build(root)?;
     verify_repo_scaffolding(root)?;
 
     Ok(WorkspaceAuditReport {

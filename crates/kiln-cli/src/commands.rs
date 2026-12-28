@@ -1,15 +1,13 @@
 //! Pure command handlers for the thin `kiln2` operator CLI and MCP bridge.
 
 use clap::{Args, ValueEnum};
-use kiln_aspen_actors::SdlcDataspaceActor;
-use kiln_domain as dom;
-use kiln_domain::{BAO_CHUNK_BYTES, Blake3Hex64};
+use kiln_aspen_actors::{SdlcDataspaceActor, SdlcDataspaceSnapshot};
+use kiln_domain::{self as dom, BAO_CHUNK_BYTES, Blake3Hex64};
 use kiln_lattice_compiler as lat;
 use kiln_projections as proj;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Typed CLI execution error.
 #[derive(Debug, Error)]
 pub enum CliError {
     #[error("Aspen actor error: {0}")]
@@ -46,7 +44,6 @@ pub struct DrainPlanBundle {
     pub lattice_workflow_identity: String,
     pub lattice_workflow: lat::CompiledWorkflow,
 }
-
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MergeTrainCompileBundle {
@@ -54,7 +51,6 @@ pub struct MergeTrainCompileBundle {
     pub lattice_workflow_identity: String,
     pub lattice_workflow: lat::CompiledWorkflow,
 }
-
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpToolDescriptor {
@@ -63,28 +59,30 @@ pub struct McpToolDescriptor {
     pub backed_by: String,
     pub description: String,
 }
-
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpSurfaceDescriptor {
     pub schema: String,
     pub tools: Vec<McpToolDescriptor>,
 }
-
-pub fn baseline_actor(cluster_id: &str) -> Result<SdlcDataspaceActor, CliError> {
-    Ok(SdlcDataspaceActor::new(cluster_id, "kiln2-cli", 1)?)
+fn b3(bytes: &[u8]) -> Blake3Hex64 {
+    Blake3Hex64::hash_bytes(bytes)
 }
-
-pub fn run_status(cluster_id: &str) -> Result<proj::FleetStatusView, CliError> {
-    let s = baseline_actor(cluster_id)?.snapshot();
-    Ok(proj::project_fleet_status(&s, &[], &[]))
+fn parse_b3(raw: &str) -> Result<Blake3Hex64, dom::CapabilityError> {
+    Blake3Hex64::parse(raw.trim())
 }
-
-pub fn run_claims(cluster_id: &str) -> Result<proj::ClaimsSummaryView, CliError> {
-    let s = baseline_actor(cluster_id)?.snapshot();
-    Ok(proj::project_claims(&s))
+fn snap(c: &str) -> Result<SdlcDataspaceSnapshot, CliError> {
+    Ok(SdlcDataspaceActor::new(c, "kiln2-cli", 1)?.snapshot())
 }
-
+pub fn run_status(c: &str) -> Result<proj::FleetStatusView, CliError> {
+    Ok(proj::project_fleet_status(&snap(c)?, &[], &[]))
+}
+pub fn run_claims(c: &str) -> Result<proj::ClaimsSummaryView, CliError> {
+    Ok(proj::project_claims(&snap(c)?))
+}
+pub fn run_cockpit_envelope(c: &str) -> Result<proj::CockpitSnapshotEnvelope, CliError> {
+    Ok(proj::project_cockpit_envelope(&snap(c)?, &[], &[], &[]))
+}
 #[derive(Clone, Debug, Eq, PartialEq, Args)]
 pub struct DrainPlanArgs {
     #[arg(long)]
@@ -103,37 +101,38 @@ pub struct DrainPlanArgs {
     pub now_ms: u64,
 }
 
-pub fn run_drain_plan(args: DrainPlanArgs) -> Result<DrainPlanBundle, CliError> {
+pub fn run_drain_plan(a: DrainPlanArgs) -> Result<DrainPlanBundle, CliError> {
     let plan = dom::HostDrainPlan::plan(&dom::HostDrainRequest {
-        host: args.host,
-        destination_host: args.destination_host,
-        reason: args.reason,
+        host: a.host,
+        destination_host: a.destination_host,
+        reason: a.reason,
         budget: dom::FleetDisruptionBudget {
-            total_hosts: args.total_hosts,
+            total_hosts: a.total_hosts,
             currently_unavailable: 0,
             max_unavailable: 1,
-            min_available: args.total_hosts.saturating_sub(1),
+            min_available: a.total_hosts.saturating_sub(1),
         },
-        raft_voters_total: args.raft_voters_total,
-        raft_voters_healthy_after_drain: args.raft_voters_total.saturating_sub(1),
-        movable_guest_ids: args.movable_guest_ids,
+        raft_voters_total: a.raft_voters_total,
+        raft_voters_healthy_after_drain: a.raft_voters_total.saturating_sub(1),
+        movable_guest_ids: a.movable_guest_ids,
         pinned_workload_ids: Vec::new(),
         allow_pinned_stop: false,
-        now_ms: args.now_ms,
+        now_ms: a.now_ms,
     })?;
-    let opts = lat::HostDrainCompileOptions {
-        platform: lat::DEFAULT_WORKFLOW_PLATFORM.to_owned(),
-        policy_digest: Blake3Hex64::hash_bytes(b"kiln2.drain-policy.v1"),
-        pipeline_revision_digest: Blake3Hex64::hash_bytes(b"kiln2.drain-pipeline.v1"),
-        attempt: 1,
-    };
-    let compiled = lat::compile_host_drain_workflow(&plan, &opts)?;
-    let lattice_workflow_identity = compiled.request_identity.as_str().to_owned();
+    let wf = lat::compile_host_drain_workflow(
+        &plan,
+        &lat::HostDrainCompileOptions {
+            platform: lat::DEFAULT_WORKFLOW_PLATFORM.to_owned(),
+            policy_digest: b3(b"kiln2.drain-policy.v1"),
+            pipeline_revision_digest: b3(b"kiln2.drain-pipeline.v1"),
+            attempt: 1,
+        },
+    )?;
     Ok(DrainPlanBundle {
         schema: "kiln2.drain-plan-bundle.v1".to_owned(),
         plan,
-        lattice_workflow_identity,
-        lattice_workflow: compiled,
+        lattice_workflow_identity: wf.request_identity.as_str().to_owned(),
+        lattice_workflow: wf,
     })
 }
 
@@ -149,16 +148,11 @@ pub struct TrainCompileArgs {
     pub revision: String,
 }
 
-pub fn run_train_compile(
-    batch_id: String,
-    repo: String,
-    change_id: String,
-    revision: String,
-) -> Result<MergeTrainCompileBundle, CliError> {
+pub fn run_train_compile(a: TrainCompileArgs) -> Result<MergeTrainCompileBundle, CliError> {
     let entry = dom::MergeTrainEntry {
-        change_id,
-        repo: repo.clone(),
-        head_digest: Blake3Hex64::hash_bytes(revision.as_bytes()),
+        change_id: a.change_id,
+        repo: a.repo.clone(),
+        head_digest: b3(a.revision.as_bytes()),
         priority: 1,
     };
     let verdict = dom::evaluate_merge_gate(&dom::MergeTrainInput {
@@ -169,23 +163,22 @@ pub fn run_train_compile(
         proof_receipts: Vec::new(),
         negative_deny_receipts: Vec::new(),
     })?;
-    let compiled = lat::compile_merge_train_workflow(&lat::MergeTrainBatchSpec {
-        batch_id,
-        repo,
-        base_revision: revision,
+    let wf = lat::compile_merge_train_workflow(&lat::MergeTrainBatchSpec {
+        batch_id: a.batch_id,
+        repo: a.repo,
+        base_revision: a.revision,
         source_provider: "pijul".to_owned(),
         platform: lat::DEFAULT_WORKFLOW_PLATFORM.to_owned(),
-        policy_digest: Blake3Hex64::hash_bytes(b"kiln2.merge-policy.v1"),
-        pipeline_revision_digest: Blake3Hex64::hash_bytes(b"kiln2.merge-pipeline.v1"),
+        policy_digest: b3(b"kiln2.merge-policy.v1"),
+        pipeline_revision_digest: b3(b"kiln2.merge-pipeline.v1"),
         attempt: 1,
         entries: vec![entry],
         verdicts: vec![verdict],
     })?;
-    let lattice_workflow_identity = compiled.request_identity.as_str().to_owned();
     Ok(MergeTrainCompileBundle {
         schema: "kiln2.merge-train-compile-bundle.v1".to_owned(),
-        lattice_workflow_identity,
-        lattice_workflow: compiled,
+        lattice_workflow_identity: wf.request_identity.as_str().to_owned(),
+        lattice_workflow: wf,
     })
 }
 
@@ -212,18 +205,6 @@ pub enum StageProvenanceArg {
     CassetteReplay,
 }
 
-impl StageProvenanceArg {
-    pub const fn into_provenance_class(self) -> proj::EvidenceProvenanceClass {
-        use proj::EvidenceProvenanceClass as P;
-        match self {
-            Self::FreshPhysicalHost => P::FreshPhysicalHost,
-            Self::DeterministicChaosControlVm => P::DeterministicChaosControlVm,
-            Self::HermeticLocalVm => P::HermeticLocalVm,
-            Self::CassetteReplay => P::CassetteReplay,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq, Args)]
 pub struct RisingTideCheckArgs {
     #[arg(skip)]
@@ -243,13 +224,11 @@ pub struct RisingTideCheckArgs {
 }
 
 fn parse_host_endpoint(raw: &str) -> Result<proj::HostEndpointObservation, CliError> {
-    let err = |m: &str| CliError::InvalidRisingTideArg(format!("host `{raw}` {m}"));
-    let (id, addr) = raw
-        .split_once('=')
-        .ok_or_else(|| err("must be <ID=ADDR>"))?;
+    let e = |m| CliError::InvalidRisingTideArg(format!("host `{raw}` {m}"));
+    let (id, addr) = raw.split_once('=').ok_or_else(|| e("must be <ID=ADDR>"))?;
     let (id, addr) = (id.trim(), addr.trim());
     if id.is_empty() || addr.is_empty() {
-        return Err(err("must have non-empty ID and ADDR"));
+        return Err(e("must have non-empty ID and ADDR"));
     }
     Ok(proj::HostEndpointObservation {
         physical_host_id: id.to_owned(),
@@ -258,48 +237,42 @@ fn parse_host_endpoint(raw: &str) -> Result<proj::HostEndpointObservation, CliEr
 }
 
 pub fn run_rising_tide_check(
-    args: RisingTideCheckArgs,
+    a: RisingTideCheckArgs,
 ) -> Result<proj::RisingTideMandateProjection, CliError> {
-    use proj::RisingTidePromotionGate as Gate;
-    let gate = match args.profile {
-        RisingTideProfileArg::FleetMultiHost
-            if args.min_hosts < lat::MIN_MULTI_HOST_PHYSICAL_HOSTS =>
-        {
+    use proj::{
+        EvidenceProvenanceClass as P, RisingTidePromotionGate as Gate,
+        project_rising_tide_mandate as prtm,
+    };
+    let min = lat::MIN_MULTI_HOST_PHYSICAL_HOSTS;
+    let gate = match a.profile {
+        RisingTideProfileArg::FleetMultiHost if a.min_hosts < min => {
             return Err(CliError::InvalidRisingTideArg(format!(
-                "fleet-multi-host requires --min-hosts >= {}, got {}",
-                lat::MIN_MULTI_HOST_PHYSICAL_HOSTS,
-                args.min_hosts
+                "fleet-multi-host requires --min-hosts >= {min}, got {}",
+                a.min_hosts
             )));
         }
-        RisingTideProfileArg::FleetMultiHost => Gate::fresh_multi_host(args.min_hosts),
+        RisingTideProfileArg::FleetMultiHost => Gate::fresh_multi_host(a.min_hosts),
         RisingTideProfileArg::ChaosControlVm => Gate::chaos_control_vm(),
         RisingTideProfileArg::HermeticLocalVm => Gate::hermetic_local_vm(),
     };
-    let eps = args
-        .hosts
-        .iter()
-        .map(|h| parse_host_endpoint(h))
-        .collect::<Result<Vec<_>, _>>()?;
-    let provenance = args.stage_provenance.into_provenance_class();
-    let obs: Vec<_> = args
-        .executables
-        .into_iter()
-        .enumerate()
-        .map(|(i, executable)| proj::StageEvidenceObservation {
-            stage_id: format!("stage-{}", i.saturating_add(1)),
-            status: proj::StageExecutionStatus::Passed,
-            provenance,
-            executable,
-            host_endpoints: eps.clone(),
-            non_claims: args.non_claims.clone(),
-        })
-        .collect();
-    Ok(proj::project_rising_tide_mandate(
-        &args.subject_id,
-        &gate,
-        &obs,
-        None,
-    )?)
+    let eps: Result<Vec<_>, _> = a.hosts.iter().map(|h| parse_host_endpoint(h)).collect();
+    let eps = eps?;
+    let provenance = match a.stage_provenance {
+        StageProvenanceArg::FreshPhysicalHost => P::FreshPhysicalHost,
+        StageProvenanceArg::DeterministicChaosControlVm => P::DeterministicChaosControlVm,
+        StageProvenanceArg::HermeticLocalVm => P::HermeticLocalVm,
+        StageProvenanceArg::CassetteReplay => P::CassetteReplay,
+    };
+    let mk = |(i, executable): (usize, String)| proj::StageEvidenceObservation {
+        stage_id: format!("stage-{}", i.saturating_add(1)),
+        status: proj::StageExecutionStatus::Passed,
+        provenance,
+        executable,
+        host_endpoints: eps.clone(),
+        non_claims: a.non_claims.clone(),
+    };
+    let obs: Vec<_> = a.executables.into_iter().enumerate().map(mk).collect();
+    Ok(prtm(&a.subject_id, &gate, &obs, None)?)
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
@@ -312,20 +285,8 @@ pub enum TcbApprovalArg {
     HumanWithBan5,
 }
 
-impl TcbApprovalArg {
-    pub const fn into_attestation(self) -> dom::TcbApprovalAttestation {
-        match self {
-            Self::None => dom::TcbApprovalAttestation::None,
-            Self::HumanOnly => dom::TcbApprovalAttestation::HumanOnly,
-            Self::HumanWithBan5 => dom::TcbApprovalAttestation::HumanWithBan5NegativeDeny,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq, Args)]
-pub struct OuroborosCheckArgs {
-    #[arg(long)]
-    pub incident_fingerprint: Option<String>,
+pub struct OuroborosGateCommon {
     #[arg(long)]
     pub channel: String,
     #[arg(long)]
@@ -333,40 +294,60 @@ pub struct OuroborosCheckArgs {
     #[arg(long)]
     pub candidate_gen: String,
     #[arg(long = "changed")]
-    pub changed_files: Vec<String>,
-    #[arg(long, default_value_t = 0)]
-    pub prior_attempts: u32,
+    pub changed: Vec<String>,
     #[arg(long)]
     pub differential_parity_passed: bool,
     #[arg(long)]
     pub rising_tide_promoted: bool,
+}
+
+impl OuroborosGateCommon {
+    fn into_cand(
+        self,
+        fp: Blake3Hex64,
+        prior_attempts: u32,
+        tcb_approval: dom::TcbApprovalAttestation,
+    ) -> Result<dom::OuroborosCandidate, dom::CapabilityError> {
+        Ok(dom::OuroborosCandidate {
+            incident_fingerprint: fp,
+            channel_name: self.channel,
+            trusted_verifier_gen: parse_b3(&self.trusted_gen)?,
+            candidate_gen: parse_b3(&self.candidate_gen)?,
+            changed_files: self.changed,
+            prior_attempts,
+            differential_parity_passed: self.differential_parity_passed,
+            rising_tide_promoted: self.rising_tide_promoted,
+            tcb_approval,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Args)]
+pub struct OuroborosCheckArgs {
+    #[arg(long)]
+    pub incident_fingerprint: Option<String>,
+    #[command(flatten)]
+    pub common: OuroborosGateCommon,
+    #[arg(long, default_value_t = 0)]
+    pub prior_attempts: u32,
     #[arg(long, value_enum, default_value_t = TcbApprovalArg::None)]
     pub tcb_approval: TcbApprovalArg,
 }
 
-fn parse_ouroboros_digest(field: &str, raw: &str) -> Result<Blake3Hex64, CliError> {
-    Blake3Hex64::parse(raw.trim())
-        .map_err(|e| CliError::InvalidOuroborosArg(format!("{field} `{raw}` invalid BLAKE3: {e}")))
-}
-
-pub fn run_ouroboros_check(args: OuroborosCheckArgs) -> Result<dom::OuroborosVerdict, CliError> {
-    let incident_fingerprint = match args.incident_fingerprint.as_deref() {
-        Some(raw) => parse_ouroboros_digest("incident-fingerprint", raw)?,
-        None => Blake3Hex64::hash_bytes(b"kiln2.ouroboros.no-incident"),
+pub fn run_ouroboros_check(a: OuroborosCheckArgs) -> Result<dom::OuroborosVerdict, CliError> {
+    use dom::TcbApprovalAttestation as Att;
+    let me = |e: dom::CapabilityError| CliError::InvalidOuroborosArg(e.to_string());
+    let fp = match a.incident_fingerprint.as_deref() {
+        Some(raw) => parse_b3(raw).map_err(me)?,
+        None => b3(b"kiln2.ouroboros.no-incident"),
     };
-    Ok(dom::evaluate_ouroboros_proposal(
-        &dom::OuroborosCandidate {
-            incident_fingerprint,
-            channel_name: args.channel,
-            trusted_verifier_gen: parse_ouroboros_digest("trusted-gen", &args.trusted_gen)?,
-            candidate_gen: parse_ouroboros_digest("candidate-gen", &args.candidate_gen)?,
-            changed_files: args.changed_files,
-            prior_attempts: args.prior_attempts,
-            differential_parity_passed: args.differential_parity_passed,
-            rising_tide_promoted: args.rising_tide_promoted,
-            tcb_approval: args.tcb_approval.into_attestation(),
-        },
-    )?)
+    let att = match a.tcb_approval {
+        TcbApprovalArg::None => Att::None,
+        TcbApprovalArg::HumanOnly => Att::HumanOnly,
+        TcbApprovalArg::HumanWithBan5 => Att::HumanWithBan5NegativeDeny,
+    };
+    let cand = a.common.into_cand(fp, a.prior_attempts, att).map_err(me)?;
+    Ok(dom::evaluate_ouroboros_proposal(&cand)?)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Args)]
@@ -385,40 +366,27 @@ pub struct CasPlanArgs {
     pub allow_unsigned_pull: bool,
 }
 
-pub fn run_cas_plan(args: CasPlanArgs) -> Result<dom::BaoCasPlan, CliError> {
+pub fn run_cas_plan(a: CasPlanArgs) -> Result<dom::BaoCasPlan, CliError> {
+    let p = a
+        .store_path
+        .map(|s| dom::StorePath::parse(&s))
+        .transpose()?;
     let spec = dom::BaoCasObjectSpec {
-        bao_root: Blake3Hex64::parse(args.bao_root.trim())?,
-        total_bytes: args.total_bytes,
-        mantle_store_path: args
-            .store_path
-            .map(|p| dom::StorePath::parse(&p))
-            .transpose()?,
-        aspen_lease_ttl_secs: args.ttl_secs,
-        require_signed_pull: !args.allow_unsigned_pull,
+        bao_root: parse_b3(&a.bao_root)?,
+        total_bytes: a.total_bytes,
+        mantle_store_path: p,
+        aspen_lease_ttl_secs: a.ttl_secs,
+        require_signed_pull: !a.allow_unsigned_pull,
     };
-    Ok(dom::plan_bao_cas_object(&spec, &args.pull_source)?)
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Args)]
-pub struct RsiGateFlags {
-    #[arg(long)]
-    pub differential_parity_passed: bool,
-    #[arg(long)]
-    pub rising_tide_promoted: bool,
+    Ok(dom::plan_bao_cas_object(&spec, &a.pull_source)?)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Args)]
 pub struct RsiGateArgs {
     #[arg(long)]
     pub campaign_tag: String,
-    #[arg(long)]
-    pub channel: String,
-    #[arg(long)]
-    pub trusted_gen: String,
-    #[arg(long)]
-    pub candidate_gen: String,
-    #[arg(long = "changed")]
-    pub changed: Vec<String>,
+    #[command(flatten)]
+    pub common: OuroborosGateCommon,
     #[arg(long)]
     pub holdout_bao_root: String,
     #[arg(long)]
@@ -441,58 +409,73 @@ pub struct RsiGateArgs {
     pub octet_no_weaker_drift: bool,
     #[arg(long)]
     pub sealed_holdout_passed: bool,
-    #[command(flatten)]
-    pub flags: RsiGateFlags,
 }
 
-pub fn run_rsi_gate(args: RsiGateArgs) -> Result<dom::RsiPromotionVerdict, CliError> {
-    let vec_of = |loc, p95| dom::RsiMetricsVector {
-        shipped_prod_loc: loc,
+pub fn run_rsi_gate(a: RsiGateArgs) -> Result<dom::RsiPromotionVerdict, CliError> {
+    use dom::{PairedTrialSample as Pt, TcbApprovalAttestation as Att};
+    let mv = |shipped_prod_loc, eval_p95_micros| dom::RsiMetricsVector {
+        shipped_prod_loc,
         vein_duplicate_groups: 0,
-        eval_p95_micros: p95,
+        eval_p95_micros,
         preserves_wire_bytes: 512,
     };
-    let (baseline, candidate) = (
-        vec_of(args.baseline_loc, args.baseline_p95),
-        vec_of(args.candidate_loc, args.candidate_p95),
-    );
-    let parse = |s: &str| Blake3Hex64::parse(s.trim());
-    Ok(dom::evaluate_anti_goodhart_rsi_gate(
-        &dom::AntiGoodhartRsiInput {
-            ouroboros: dom::OuroborosCandidate {
-                incident_fingerprint: Blake3Hex64::hash_bytes(args.campaign_tag.as_bytes()),
-                channel_name: args.channel,
-                trusted_verifier_gen: parse(&args.trusted_gen)?,
-                candidate_gen: parse(&args.candidate_gen)?,
-                changed_files: args.changed,
-                prior_attempts: 0,
-                differential_parity_passed: args.flags.differential_parity_passed,
-                rising_tide_promoted: args.flags.rising_tide_promoted,
-                tcb_approval: dom::TcbApprovalAttestation::None,
-            },
-            campaign_tag: args.campaign_tag,
-            evidence: dom::RsiVerificationEvidence {
-                octet_no_weaker_drift: args.octet_no_weaker_drift,
-                mutant_kill_rate_bps: args.mutant_kill_bps,
-                sealed_holdout_bao_root: parse(&args.holdout_bao_root)?,
-                sealed_holdout_passed: args.sealed_holdout_passed,
-                stage1_bao_root: parse(&args.stage1_bao_root)?,
-                stage2_bao_root: parse(&args.stage2_bao_root)?,
-            },
-            paired_trials: (1..=args.seeds)
-                .map(|s| dom::PairedTrialSample {
-                    seed: u64::from(s),
-                    baseline,
-                    candidate,
-                })
-                .collect(),
-        },
-    )?)
+    let b = mv(a.baseline_loc, a.baseline_p95);
+    let c = mv(a.candidate_loc, a.candidate_p95);
+    let fp = b3(a.campaign_tag.as_bytes());
+    let ouroboros = a.common.into_cand(fp, 0, Att::None)?;
+    let evidence = dom::RsiVerificationEvidence {
+        octet_no_weaker_drift: a.octet_no_weaker_drift,
+        mutant_kill_rate_bps: a.mutant_kill_bps,
+        sealed_holdout_bao_root: parse_b3(&a.holdout_bao_root)?,
+        sealed_holdout_passed: a.sealed_holdout_passed,
+        stage1_bao_root: parse_b3(&a.stage1_bao_root)?,
+        stage2_bao_root: parse_b3(&a.stage2_bao_root)?,
+    };
+    let pt = |s| Pt {
+        seed: u64::from(s),
+        baseline: b,
+        candidate: c,
+    };
+    let input = dom::AntiGoodhartRsiInput {
+        ouroboros,
+        campaign_tag: a.campaign_tag,
+        evidence,
+        paired_trials: (1..=a.seeds).map(pt).collect(),
+    };
+    Ok(dom::evaluate_anti_goodhart_rsi_gate(&input)?)
 }
 
-pub fn run_cockpit_envelope(cluster_id: &str) -> Result<proj::CockpitSnapshotEnvelope, CliError> {
-    let snap = baseline_actor(cluster_id)?.snapshot();
-    Ok(proj::project_cockpit_envelope(&snap, &[], &[], &[]))
+#[derive(Clone, Debug, Eq, PartialEq, Args)]
+pub struct CairnBuildGateArgs {
+    #[arg(long)]
+    pub change_id: String,
+    #[command(flatten)]
+    pub common: OuroborosGateCommon,
+    #[arg(long)]
+    pub cairn_receipt: String,
+    #[arg(long = "footprint")]
+    pub footprint: Vec<String>,
+    #[arg(long, default_value_t = 0)]
+    pub prior_attempts: u32,
+    #[arg(long)]
+    pub merge_safety_passed: bool,
+    #[arg(long)]
+    pub contracts_verified: bool,
+}
+
+pub fn run_cairn_build_gate(a: CairnBuildGateArgs) -> Result<dom::CairnSelfBuildVerdict, CliError> {
+    let fp = b3(a.change_id.as_bytes());
+    let cand = a
+        .common
+        .into_cand(fp, a.prior_attempts, dom::TcbApprovalAttestation::None)?;
+    let auth = dom::CairnChangeAuthorization {
+        change_id: a.change_id,
+        cairn_receipt_hash: parse_b3(&a.cairn_receipt)?,
+        declared_footprint: a.footprint,
+        merge_safety_passed: a.merge_safety_passed,
+        contracts_verified: a.contracts_verified,
+    };
+    Ok(dom::evaluate_cairn_only_self_build(&cand, &auth)?)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -521,14 +504,15 @@ pub struct TriadStatusReport {
     pub dataspace_state_digest: Blake3Hex64,
 }
 
-pub fn run_triad_status(cluster_id: &str) -> Result<TriadStatusReport, CliError> {
-    let snap = baseline_actor(cluster_id)?.snapshot();
-    let wfs = "pre-commit ci-verify host-drain-evacuate ouroboros-bootstrap ouroboros-self-heal ouroboros-rollout mantle-cas-bao rsi-campaign";
+pub fn run_triad_status(c: &str) -> Result<TriadStatusReport, CliError> {
+    let s = snap(c)?;
+    let wfs = "pre-commit ci-verify host-drain-evacuate ouroboros-bootstrap ouroboros-self-heal ouroboros-rollout mantle-cas-bao rsi-campaign cairn-self-build";
     let parts = "claims host-drains merge-train cairn-changes";
+    let wf = |w| format!("workflows/{w}.ncl");
     let n = NativeLayerStatus::Native;
     Ok(TriadStatusReport {
         schema: "kiln2.triad-native-status.v1".to_owned(),
-        cluster_id: snap.cluster_id,
+        cluster_id: s.cluster_id,
         mantle: n,
         lattice: n,
         aspen_molten: n,
@@ -539,12 +523,9 @@ pub fn run_triad_status(cluster_id: &str) -> Result<TriadStatusReport, CliError>
         bao_chunk_bytes: BAO_CHUNK_BYTES,
         store_prefix: "/mantle/store".to_owned(),
         aspen_partitions: parts.split_whitespace().map(str::to_owned).collect(),
-        lattice_workflows: wfs
-            .split_whitespace()
-            .map(|w| format!("workflows/{w}.ncl"))
-            .collect(),
+        lattice_workflows: wfs.split_whitespace().map(wf).collect(),
         rising_tide_mandate_enforced: true,
-        dataspace_state_digest: snap.state_digest,
+        dataspace_state_digest: s.state_digest,
     })
 }
 
@@ -554,6 +535,7 @@ pub fn describe_mcp_surface() -> McpSurfaceDescriptor {
     let ou = dom::OUROBOROS_CONSTITUTION_SCHEMA;
     let bc = dom::BAO_CAS_PLAN_SCHEMA;
     let rs = dom::RSI_PROMOTION_SCHEMA;
+    let cs = dom::CAIRN_ONLY_SELF_BUILD_SCHEMA;
     let rows = [
         ("kiln2_status", "project_fleet_status", "Status"),
         ("kiln2_claims", "project_claims", "Claims"),
@@ -565,19 +547,17 @@ pub fn describe_mcp_surface() -> McpSurfaceDescriptor {
         ("kiln2_ouroboros_check", ou, "Ouroboros"),
         ("kiln2_cas_plan", bc, "16 KiB Bao CAS"),
         ("kiln2_rsi_gate", rs, "Anti-Goodhart RSI"),
+        ("kiln2_cairn_build_gate", cs, "Cairn self-build"),
     ];
-    let tools = rows
-        .into_iter()
-        .map(|(n, b, d)| McpToolDescriptor {
-            name: n.to_owned(),
-            read_only: true,
-            backed_by: b.to_owned(),
-            description: d.to_owned(),
-        })
-        .collect();
+    let mk = |(n, b, d): (&str, &str, &str)| McpToolDescriptor {
+        name: n.to_owned(),
+        read_only: true,
+        backed_by: b.to_owned(),
+        description: d.to_owned(),
+    };
     McpSurfaceDescriptor {
         schema: "kiln2.mcp-surface.v1".to_owned(),
-        tools,
+        tools: rows.into_iter().map(mk).collect(),
     }
 }
 
@@ -618,12 +598,12 @@ mod tests {
         assert_eq!(drain.plan.host, "aspen1");
         assert!(drain.lattice_workflow_identity.starts_with("b3:"));
 
-        let train = run_train_compile(
-            "batch-1".to_owned(),
-            "OnixResearch/kiln2".to_owned(),
-            "chg-1".to_owned(),
-            "rev-1".to_owned(),
-        )?;
+        let train = run_train_compile(TrainCompileArgs {
+            batch_id: "batch-1".to_owned(),
+            repo: "OnixResearch/kiln2".to_owned(),
+            change_id: "chg-1".to_owned(),
+            revision: "rev-1".to_owned(),
+        })?;
         assert!(train.lattice_workflow_identity.starts_with("b3:"));
 
         let cockpit = run_cockpit_envelope("onix-prod")?;
@@ -639,7 +619,7 @@ mod tests {
         assert_eq!(triad.mneme, NativeLayerStatus::Native);
         assert_eq!(triad.bao_chunk_bytes, BAO_CHUNK_BYTES);
         assert_eq!(triad.aspen_partitions.len(), 4);
-        assert_eq!(triad.lattice_workflows.len(), 8);
+        assert_eq!(triad.lattice_workflows.len(), 9);
         assert!(
             triad
                 .lattice_workflows
@@ -670,9 +650,15 @@ mod tests {
                 .iter()
                 .any(|w| w == "workflows/rsi-campaign.ncl")
         );
+        assert!(
+            triad
+                .lattice_workflows
+                .iter()
+                .any(|w| w == "workflows/cairn-self-build.ncl")
+        );
 
         let mcp = describe_mcp_surface();
-        assert_eq!(mcp.tools.len(), 10);
+        assert_eq!(mcp.tools.len(), 11);
         assert!(mcp.tools.iter().all(|t| t.read_only));
         assert!(
             mcp.tools
@@ -683,6 +669,7 @@ mod tests {
         assert!(mcp.tools.iter().any(|t| t.name == "kiln2_ouroboros_check"));
         assert!(mcp.tools.iter().any(|t| t.name == "kiln2_cas_plan"));
         assert!(mcp.tools.iter().any(|t| t.name == "kiln2_rsi_gate"));
+        assert!(mcp.tools.iter().any(|t| t.name == "kiln2_cairn_build_gate"));
         Ok(())
     }
 
@@ -788,13 +775,15 @@ mod tests {
     fn clean_ouroboros_args() -> OuroborosCheckArgs {
         OuroborosCheckArgs {
             incident_fingerprint: None,
-            channel: "ouroboros/fix-1".to_owned(),
-            trusted_gen: Blake3Hex64::hash_bytes(b"gen-1").to_wire(),
-            candidate_gen: Blake3Hex64::hash_bytes(b"gen-2").to_wire(),
-            changed_files: vec!["crates/kiln-projections/src/views.rs".to_owned()],
+            common: OuroborosGateCommon {
+                channel: "ouroboros/fix-1".to_owned(),
+                trusted_gen: Blake3Hex64::hash_bytes(b"gen-1").to_wire(),
+                candidate_gen: Blake3Hex64::hash_bytes(b"gen-2").to_wire(),
+                changed: vec!["crates/kiln-projections/src/views.rs".to_owned()],
+                differential_parity_passed: true,
+                rising_tide_promoted: true,
+            },
             prior_attempts: 0,
-            differential_parity_passed: true,
-            rising_tide_promoted: true,
             tcb_approval: TcbApprovalArg::None,
         }
     }
@@ -811,7 +800,7 @@ mod tests {
         assert!(admitted.decision.is_autonomous_admitted());
 
         let mut tcb = clean_ouroboros_args();
-        tcb.changed_files = vec![
+        tcb.common.changed = vec![
             "deny.toml".to_owned(),
             "crates/kiln-conformance/tests/repo_invariants.rs".to_owned(),
         ];
@@ -842,7 +831,7 @@ mod tests {
     fn ouroboros_check_fails_closed_on_main_self_attestation_circuit_and_bad_digest() -> TestResult
     {
         let mut on_main = clean_ouroboros_args();
-        on_main.channel = "main".to_owned();
+        on_main.common.channel = "main".to_owned();
         let main_verdict = run_ouroboros_check(on_main)?;
         assert!(matches!(
             main_verdict.decision,
@@ -851,8 +840,9 @@ mod tests {
 
         let mut self_attest = clean_ouroboros_args();
         self_attest
+            .common
             .candidate_gen
-            .clone_from(&self_attest.trusted_gen);
+            .clone_from(&self_attest.common.trusted_gen);
         let self_verdict = run_ouroboros_check(self_attest)?;
         assert!(matches!(
             self_verdict.decision,
@@ -868,7 +858,7 @@ mod tests {
         ));
 
         let mut bad_digest = clean_ouroboros_args();
-        bad_digest.candidate_gen = "not-a-blake3-digest".to_owned();
+        bad_digest.common.candidate_gen = "not-a-blake3-digest".to_owned();
         assert!(matches!(
             run_ouroboros_check(bad_digest),
             Err(CliError::InvalidOuroborosArg(_))
@@ -880,10 +870,14 @@ mod tests {
         let stage = Blake3Hex64::hash_bytes(b"stage-fixed-point").to_wire();
         RsiGateArgs {
             campaign_tag: "rsi-01".to_owned(),
-            channel: "ouroboros/rsi-01".to_owned(),
-            trusted_gen: Blake3Hex64::hash_bytes(b"gen-1").to_wire(),
-            candidate_gen: Blake3Hex64::hash_bytes(b"gen-2").to_wire(),
-            changed: vec!["crates/kiln-projections/src/views.rs".to_owned()],
+            common: OuroborosGateCommon {
+                channel: "ouroboros/rsi-01".to_owned(),
+                trusted_gen: Blake3Hex64::hash_bytes(b"gen-1").to_wire(),
+                candidate_gen: Blake3Hex64::hash_bytes(b"gen-2").to_wire(),
+                changed: vec!["crates/kiln-projections/src/views.rs".to_owned()],
+                differential_parity_passed: true,
+                rising_tide_promoted: true,
+            },
             holdout_bao_root: Blake3Hex64::hash_bytes(b"holdout-root").to_wire(),
             stage1_bao_root: stage.clone(),
             stage2_bao_root: stage,
@@ -895,10 +889,6 @@ mod tests {
             seeds: 3,
             octet_no_weaker_drift: true,
             sealed_holdout_passed: true,
-            flags: RsiGateFlags {
-                differential_parity_passed: true,
-                rising_tide_promoted: true,
-            },
         }
     }
 
@@ -925,6 +915,42 @@ mod tests {
             reg_verdict.pareto,
             kiln_domain::ParetoVerdict::Regressed { .. }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn cairn_build_gate_admits_clean_change_and_denies_out_of_footprint() -> TestResult {
+        let clean = CairnBuildGateArgs {
+            change_id: "fix-views".to_owned(),
+            common: OuroborosGateCommon {
+                channel: "ouroboros/cairn-fix-views".to_owned(),
+                trusted_gen: Blake3Hex64::hash_bytes(b"gen-1").to_wire(),
+                candidate_gen: Blake3Hex64::hash_bytes(b"gen-2").to_wire(),
+                changed: vec!["crates/kiln-projections/src/views.rs".to_owned()],
+                differential_parity_passed: true,
+                rising_tide_promoted: true,
+            },
+            cairn_receipt: Blake3Hex64::hash_bytes(b"cairn-receipt").to_wire(),
+            footprint: vec!["crates/kiln-projections/".to_owned()],
+            prior_attempts: 0,
+            merge_safety_passed: true,
+            contracts_verified: true,
+        };
+        let pass = run_cairn_build_gate(clean.clone())?;
+        assert_eq!(pass.schema, dom::CAIRN_ONLY_SELF_BUILD_SCHEMA);
+        assert!(pass.admitted);
+        assert!(pass.out_of_footprint_paths.is_empty());
+
+        let mut oos = clean;
+        oos.common
+            .changed
+            .push("crates/kiln-cli/src/main.rs".to_owned());
+        let denied = run_cairn_build_gate(oos)?;
+        assert!(!denied.admitted);
+        assert_eq!(
+            denied.out_of_footprint_paths,
+            vec!["crates/kiln-cli/src/main.rs".to_owned()]
+        );
         Ok(())
     }
 }

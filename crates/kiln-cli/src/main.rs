@@ -24,7 +24,6 @@ struct Cli {
     #[command(subcommand)]
     command: Command,
 }
-
 #[derive(Debug, Subcommand)]
 enum Command {
     Status,
@@ -36,64 +35,52 @@ enum Command {
     OuroborosCheck(cmd::OuroborosCheckArgs),
     CasPlan(cmd::CasPlanArgs),
     RsiGate(cmd::RsiGateArgs),
+    CairnBuildGate(cmd::CairnBuildGateArgs),
     TriadStatus,
     McpDescribe,
 }
-
 #[derive(Debug)]
 struct DispatchOutput {
     stdout: String,
     exit_code: ExitCode,
 }
-
-fn exit_for(ok: bool) -> ExitCode {
-    if ok {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
-}
-
-fn json_output<T: Serialize>(
-    value: &T,
-    exit_code: ExitCode,
-) -> Result<DispatchOutput, cmd::CliError> {
+fn out<T: Serialize>(value: &T, ok: bool) -> Result<DispatchOutput, cmd::CliError> {
     Ok(DispatchOutput {
         stdout: serde_json::to_string_pretty(value)?,
-        exit_code,
+        exit_code: if ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        },
     })
 }
-
 fn dispatch(cli: Cli) -> Result<DispatchOutput, cmd::CliError> {
     match cli.command {
-        Command::Status => json_output(&cmd::run_status(&cli.cluster)?, ExitCode::SUCCESS),
-        Command::Claims => json_output(&cmd::run_claims(&cli.cluster)?, ExitCode::SUCCESS),
-        Command::DrainPlan(a) => json_output(&cmd::run_drain_plan(a)?, ExitCode::SUCCESS),
-        Command::TrainCompile(a) => json_output(
-            &cmd::run_train_compile(a.batch_id, a.repo, a.change_id, a.revision)?,
-            ExitCode::SUCCESS,
-        ),
-        Command::CockpitContract => {
-            json_output(&cmd::run_cockpit_envelope(&cli.cluster)?, ExitCode::SUCCESS)
-        }
+        Command::Status => out(&cmd::run_status(&cli.cluster)?, true),
+        Command::Claims => out(&cmd::run_claims(&cli.cluster)?, true),
+        Command::DrainPlan(a) => out(&cmd::run_drain_plan(a)?, true),
+        Command::TrainCompile(a) => out(&cmd::run_train_compile(a)?, true),
+        Command::CockpitContract => out(&cmd::run_cockpit_envelope(&cli.cluster)?, true),
         Command::RisingTideCheck(mut a) => {
             a.subject_id = cli.cluster;
             let p = cmd::run_rising_tide_check(a)?;
-            json_output(&p, exit_for(p.promoted))
+            out(&p, p.promoted)
         }
         Command::OuroborosCheck(a) => {
             let v = cmd::run_ouroboros_check(a)?;
-            json_output(&v, exit_for(v.decision.is_autonomous_admitted()))
+            out(&v, v.decision.is_autonomous_admitted())
         }
-        Command::CasPlan(a) => json_output(&cmd::run_cas_plan(a)?, ExitCode::SUCCESS),
+        Command::CasPlan(a) => out(&cmd::run_cas_plan(a)?, true),
         Command::RsiGate(a) => {
             let v = cmd::run_rsi_gate(a)?;
-            json_output(&v, exit_for(v.promoted))
+            out(&v, v.promoted)
         }
-        Command::TriadStatus => {
-            json_output(&cmd::run_triad_status(&cli.cluster)?, ExitCode::SUCCESS)
+        Command::CairnBuildGate(a) => {
+            let v = cmd::run_cairn_build_gate(a)?;
+            out(&v, v.admitted)
         }
-        Command::McpDescribe => json_output(&cmd::describe_mcp_surface(), ExitCode::SUCCESS),
+        Command::TriadStatus => out(&cmd::run_triad_status(&cli.cluster)?, true),
+        Command::McpDescribe => out(&cmd::describe_mcp_surface(), true),
     }
 }
 
@@ -391,21 +378,28 @@ mod tests {
         assert_eq!(triad.kamacite, crate::commands::NativeLayerStatus::Native);
         assert_eq!(triad.mneme, crate::commands::NativeLayerStatus::Native);
         assert_eq!(triad.bao_chunk_bytes, 16_384);
-        assert_eq!(triad.lattice_workflows.len(), 8);
+        assert_eq!(triad.lattice_workflows.len(), 9);
         assert!(
             triad
                 .lattice_workflows
                 .iter()
                 .any(|w| w == "workflows/rsi-campaign.ncl")
         );
+        assert!(
+            triad
+                .lattice_workflows
+                .iter()
+                .any(|w| w == "workflows/cairn-self-build.ncl")
+        );
 
         let mcp_out = dispatch(Cli::try_parse_from(["kiln2", "mcp-describe"])?)?;
         assert_eq!(mcp_out.exit_code, ExitCode::SUCCESS);
         let mcp: crate::commands::McpSurfaceDescriptor = serde_json::from_str(&mcp_out.stdout)?;
-        assert_eq!(mcp.tools.len(), 10);
+        assert_eq!(mcp.tools.len(), 11);
         assert!(mcp.tools.iter().all(|t| t.read_only));
         assert!(mcp.tools.iter().any(|t| t.name == "kiln2_cas_plan"));
         assert!(mcp.tools.iter().any(|t| t.name == "kiln2_rsi_gate"));
+        assert!(mcp.tools.iter().any(|t| t.name == "kiln2_cairn_build_gate"));
         Ok(())
     }
 
@@ -469,6 +463,54 @@ mod tests {
 
         let reg_out = dispatch(Cli::try_parse_from(argv(stage1, "460", "10000"))?)?;
         assert_eq!(reg_out.exit_code, ExitCode::FAILURE);
+        Ok(())
+    }
+
+    #[test]
+    fn cli_cairn_build_gate_exits_zero_on_pass_and_nonzero_on_out_of_footprint() -> TestResult {
+        let argv = |changed: &'static str| {
+            [
+                "kiln2",
+                "cairn-build-gate",
+                "--change-id",
+                "fix-views",
+                "--channel",
+                "ouroboros/cairn-fix-views",
+                "--trusted-gen",
+                "b3:1111111111111111111111111111111111111111111111111111111111111111",
+                "--candidate-gen",
+                "b3:2222222222222222222222222222222222222222222222222222222222222222",
+                "--cairn-receipt",
+                "b3:3333333333333333333333333333333333333333333333333333333333333333",
+                "--changed",
+                changed,
+                "--footprint",
+                "crates/kiln-projections/",
+                "--prior-attempts",
+                "0",
+                "--merge-safety-passed",
+                "--contracts-verified",
+                "--differential-parity-passed",
+                "--rising-tide-promoted",
+            ]
+        };
+
+        let pass = dispatch(Cli::try_parse_from(argv(
+            "crates/kiln-projections/src/views.rs",
+        ))?)?;
+        assert_eq!(pass.exit_code, ExitCode::SUCCESS);
+        let parsed: kiln_domain::CairnSelfBuildVerdict = serde_json::from_str(&pass.stdout)?;
+        assert!(parsed.admitted);
+        assert!(parsed.out_of_footprint_paths.is_empty());
+
+        let deny = dispatch(Cli::try_parse_from(argv("crates/kiln-cli/src/main.rs"))?)?;
+        assert_eq!(deny.exit_code, ExitCode::FAILURE);
+        let denied: kiln_domain::CairnSelfBuildVerdict = serde_json::from_str(&deny.stdout)?;
+        assert!(!denied.admitted);
+        assert_eq!(
+            denied.out_of_footprint_paths,
+            vec!["crates/kiln-cli/src/main.rs".to_owned()]
+        );
         Ok(())
     }
 }

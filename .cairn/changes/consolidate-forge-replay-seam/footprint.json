@@ -1,0 +1,6 @@
+{
+  "units": [
+    "crates/kiln-forge-github",
+    "crates/kiln-forge-radicle"
+  ]
+}

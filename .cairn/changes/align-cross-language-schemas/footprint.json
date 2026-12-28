@@ -1,0 +1,7 @@
+{
+  "units": [
+    "contracts/cockpit-gui-dto",
+    "crates/kiln-projections",
+    "verification/vermilion"
+  ]
+}

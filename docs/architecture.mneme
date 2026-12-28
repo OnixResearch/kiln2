@@ -5,6 +5,7 @@ scope project:kiln2-architecture
 
 declare functional crate_layer
 declare functional native_pillar
+declare functional cairn_only_self_build
 declare inertial unsafe_policy
 declare inertial cve_ignore_policy
 declare inertial rsi_policy
@@ -53,6 +54,9 @@ ratify p_kamacite by architecture-owner because "Lossless Nickel/Rust/TypeScript
 
 propose p_mneme: mneme native_pillar epistemic-memory source "docs/architecture.mneme"
 ratify p_mneme by architecture-owner because "Zero-write epistemic architecture checks, lab-run ingestion, and RSI memory branches"
+
+propose p_cairn_self_build: kiln2 cairn_only_self_build ouroboros-cairn-channels-only source "workflows/cairn-self-build.ncl"
+ratify p_cairn_self_build by architecture-owner because "kiln2 builds itself exclusively via verified Cairn changes under ouroboros/cairn-* channels"
 
 event e_invariants at 2026-12-28T00:00:00Z accepted {
   sets repo unsafe_policy forbidden;

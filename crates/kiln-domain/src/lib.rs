@@ -2,20 +2,6 @@
 #![forbid(unsafe_code)]
 
 //! Pure `#![no_std]` + `alloc` SDLC Domain Authority for `OnixResearch/kiln2`.
-//!
-//! Owns the minimal, formally verified SDLC laws lifted from `OnixResearch/kiln`:
-//! - [`authority`]: pure consume-once replay ledger, revocation currentness/lookup policy, and
-//!   host-control label/topology admission over `replay-ledger-core`, `revocation-view-core`,
-//!   and `host-control-core`.
-//! - [`capabilities`]: parse-don't-validate capability newtypes (`SafeAbsPath`, `Blake3Hex64`,
-//!   `DirectLanIrohUri`, `ArgvSafe`, non-deserializable `PinnedTrustRoot`) and canonical
-//!   `/mantle/store` + `/nix/store` store-path validation.
-//! - [`claims`]: exclusive claim-lease FSM with monotonic fencing tokens, whole-repo `.` caps,
-//!   untouched-unit auto-carve, atomic `holder.host` transfer, and `secret-screen-core` hygiene.
-//! - [`drain`]: zero-downtime host-drain & `FleetDisruptionBudget` orchestrator.
-//! - [`merge_train`]: fail-closed Vein / Octet / Kamacite strict 3-axiom & Ban 5 merge-train gate.
-//! - [`preserves`]: canonical packed Preserves encoding & BLAKE3 content identities via
-//!   `molten-preserves-core` and `content-identity-core`.
 
 extern crate alloc;
 
@@ -58,10 +44,12 @@ pub use merge_train::{
     ProofCertReceipt, STRICT_LEAN_AXIOMS, VeinDriftFinding, evaluate_merge_gate,
 };
 pub use ouroboros::{
-    CONSTITUTIONAL_TCB_FILES, CONSTITUTIONAL_TCB_PREFIXES, MAX_AUTONOMOUS_ATTEMPTS_PER_FINGERPRINT,
-    OUROBOROS_CHANNEL_PREFIX, OUROBOROS_CONSTITUTION_SCHEMA, OuroborosCandidate, OuroborosDecision,
-    OuroborosError, OuroborosVerdict, TcbApprovalAttestation, evaluate_ouroboros_proposal,
-    is_constitutional_tcb_path,
+    CAIRN_CHANNEL_PREFIX, CAIRN_ONLY_SELF_BUILD_SCHEMA, CONSTITUTIONAL_TCB_FILES,
+    CONSTITUTIONAL_TCB_PREFIXES, CairnChangeAuthorization, CairnSelfBuildVerdict,
+    MAX_AUTONOMOUS_ATTEMPTS_PER_FINGERPRINT, OUROBOROS_CHANNEL_PREFIX,
+    OUROBOROS_CONSTITUTION_SCHEMA, OuroborosCandidate, OuroborosDecision, OuroborosError,
+    OuroborosVerdict, TcbApprovalAttestation, evaluate_cairn_only_self_build,
+    evaluate_ouroboros_proposal, is_constitutional_tcb_path, path_within_cairn_footprint,
 };
 pub use preserves::{DomainIdentity, encode_claim_preserves, encode_merge_verdict_preserves};
 pub use rsi::{

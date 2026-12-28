@@ -1,0 +1,6 @@
+{
+  "units": [
+    "crates/kiln-aspen-actors",
+    "crates/kiln-lattice-compiler"
+  ]
+}

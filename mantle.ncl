@@ -48,6 +48,13 @@ let MantleNativeProject = {
     changes_dir | std.contract.Equal ".cairn/changes",
     require_zero_validate_findings | std.contract.Equal true,
   },
+  cairn_only_self_build | {
+    enforce_no_cairn_no_land | std.contract.Equal true,
+    channel_prefix | std.contract.Equal "ouroboros/cairn-",
+    orchestrator | std.contract.Equal "scripts/cairn_self_build.nu",
+    workflow | std.contract.Equal "workflows/cairn-self-build.ncl",
+    footprint_authority | std.contract.Equal "cairn footprints kiln-claims",
+  },
   kamacite_interchange | {
     kamacite_native | std.contract.Equal true,
     cockpit_dto_schema | std.contract.Equal "kamacite.cockpit-gui-dto-contract.v1",
@@ -106,6 +113,13 @@ in
     specs_dir = ".cairn/specs",
     changes_dir = ".cairn/changes",
     require_zero_validate_findings = true,
+  },
+  cairn_only_self_build = {
+    enforce_no_cairn_no_land = true,
+    channel_prefix = "ouroboros/cairn-",
+    orchestrator = "scripts/cairn_self_build.nu",
+    workflow = "workflows/cairn-self-build.ncl",
+    footprint_authority = "cairn footprints kiln-claims",
   },
   kamacite_interchange = {
     kamacite_native = true,

@@ -1,0 +1,17 @@
+## Why
+
+Once `cairn-autonomous-ouroboros-daemon`, `live-mcp-and-fleet-cli-server`, and `shadow-parity-and-chaoscontrol-qualification` land, `kiln2` is ready to replace legacy `OnixResearch/kiln` (`kiln-fleet`, SQLite `.authority` writers, `kiln-adapter-github`, and `kiln-adapter-radicle`) as the sole production SDLC control plane. Performing that transition without a machine-enforced single-writer cutover gate, a rehearsed rollback drill, single-trunk `onix-deploy` NixOS rollout hygiene, and ratified Mneme architecture records risks split-brain dual-writer corruption across claims, host drains, and forge webhooks.
+
+Implementing the fail-closed cutover gate in `crates/kiln-cli`, negative-DENY conformance verification in `crates/kiln-conformance`, and ratified cutover/archival governance in `docs/architecture.mneme` and `docs/cutover-runbook.md` completes the safe single-writer production handoff and legacy `kiln` archival.
+
+## What Changes
+
+- Add a fail-closed `kiln2 cutover-gate` CLI subcommand and handler in `crates/kiln-cli/src/{commands,main}.rs` (plus read-only MCP surface registration in `describe_mcp_surface`) that verifies every cutover precondition before admitting single-writer promotion: (a) admitted Phase 2 shadow-parity receipt and dual-track Rising-Tide qualification (`fresh_physical_host >= 2` distinct hosts AND `deterministic_chaoscontrol_vm`), (b) verified pre-cutover staging rollback drill receipt in exact required order, (c) revoked legacy `kiln` claim/forge write authority with strictly higher `kiln2` fencing generation (`kiln2_epoch > legacy_epoch`), (d) single-trunk `onix-deploy <host>` rollout provenance from `onix-core` `main`, and (e) mandatory non-empty `non_claims`.
+- Add `crates/kiln-conformance/tests/single_writer_cutover.rs` enforcing positive single-writer promotion and negative-DENY rejections for dual-writer overlap, non-monotonic epoch regression, missing or out-of-order rollback drills, ad-hoc `switch-to-configuration` deployment attempts, missing `fresh_physical_host >= 2` or `chaoscontrol-explore` qualification, and legacy archival without 7-day production soak sign-off.
+- Update `docs/architecture.mneme` to ratify the single-writer cutover policy and legacy `kiln` archival transition under strict `mneme check docs/architecture.mneme --strict --json`, and author `docs/cutover-runbook.md` documenting the exact Phase 3 cutover, staging rollback drill, 7-day soak, `onix-deploy` legacy decommission, and 16 KiB Bao-verified immutable archive bundle export for `OnixResearch/kiln`.
+- Maintain all `kiln2` Day-0 ceilings (`<= 8` crates, `<= 12_000` shipped prod LOC, 0 CVEs / 0 `deny.toml` ignores, zero `unsafe`/`.split_at(`/bug-class `#[allow]`, zero forbidden shell glue).
+
+## Impact
+
+- **Files**: `docs/architecture.mneme`, `docs/cutover-runbook.md`, `crates/kiln-cli/src/commands.rs`, `crates/kiln-cli/src/main.rs`, `crates/kiln-conformance/tests/single_writer_cutover.rs`
+- **Testing**: `cargo test -p kiln-cli -p kiln-conformance --locked`, `cargo test -p kiln-conformance --test single_writer_cutover --test repo_invariants --locked`, `mneme check docs/architecture.mneme --strict --json`, `cargo clippy -p kiln-cli -p kiln-conformance --all-targets --locked -- -D warnings`, `rustfmt --edition 2024 --check crates/kiln-cli/src/*.rs crates/kiln-conformance/tests/single_writer_cutover.rs`, `nu scripts/vein_octet_precommit.nu all`

@@ -1,0 +1,14 @@
+## Why
+
+`crates/kiln-domain/src/bao_cas.rs` already validates `#![no_std]` 16 KiB Bao verified-streaming chunk geometry via `artifact-transfer-core`, `/mantle/store/` store paths, Aspen GC lease-pinning TTL bounds, and partial byte-range pulls, while explicitly disclaiming in `non_claims` that a Mantle CA store ingest plan does not substitute for Ed25519 signature verification. Meanwhile, `deny.toml` enforces `ignore = []`, `yanked = "deny"`, and `unmaintained = "all"`, which blocks vulnerable `ed25519-dalek` 2.x releases affected by `RUSTSEC-2026-0620`. Wiring real cryptographic Valence Ed25519 attestation over canonical Preserves-packed Bao plans—strictly gated on CVE-free `ed25519-dalek >= 3.0.0`, bound to non-deserializable `PinnedTrustRoot` and `RevocationPolicyGuard`, and backed by machine-checked Lean 4 proofs in `verification/vermilion/`—closes the cryptographic verification gap without compromising `kiln2`'s zero-CVE, `#![no_std]`, or Constitutional TCB invariants.
+
+## What Changes
+
+- Add `#![no_std]` + `alloc` Valence Ed25519 Bao attestation verification (`BaoAttestationEnvelope`, canonical Kamacite Preserves-v2 signing payload framing, and `verify_bao_attestation`) in `crates/kiln-domain/src/{bao_cas,preserves,lib}.rs`, strictly gated on `RUSTSEC-2026-0620`-free `ed25519-dalek >= 3.0.0` (`default-features = false`, zero `deny.toml` ignores), verifying signatures exclusively against out-of-band `PinnedTrustRoot` (Octet Anti-Theater Ban 2) and current `RevocationPolicyGuard` snapshots while preserving mandatory explicit `non_claims`.
+- Author machine-checked Lean 4 proofs in `verification/vermilion/BaoAttestation.lean` (with `0` `sorry`, `0` `admit`, `0` custom `axiom`, restricted strictly to `STRICT_LEAN_AXIOMS`: `propext`, `Classical.choice`, `Quot.sound`) proving 16 KiB Bao chunk-geometry bounds, partial byte-range containment, and fail-closed `PinnedTrustRoot` + revocation attestation admission with zero cross-language schema drift against `crates/kiln-domain/src/bao_cas.rs`.
+- Enforce Constitutional TCB governance (`TcbApprovalAttestation::HumanWithBan5NegativeDeny`) and Ban 5 production-entrypoint negative-DENY tests for `crates/kiln-domain` and `verification/vermilion`, while preserving all `kiln2` Day-0 ceilings (`<= 8` workspace crates, `<= 12_000` shipped prod LOC, 0 CVEs / 0 `deny.toml` ignores, `#![forbid(unsafe_code)]`, and 4/7 pure-core crates).
+
+## Impact
+
+- **Files**: `crates/kiln-domain/Cargo.toml`, `crates/kiln-domain/src/bao_cas.rs`, `crates/kiln-domain/src/preserves.rs`, `crates/kiln-domain/src/lib.rs`, `verification/vermilion/BaoAttestation.lean`
+- **Testing**: `cargo check -p kiln-domain --no-default-features --locked`, `cargo test -p kiln-domain -p kiln-conformance --locked`, `cargo deny check advisories`, `lean verification/vermilion/BaoAttestation.lean`, `nu scripts/vein_octet_precommit.nu all`, `vein . --include-same-repo --check-schema-drift --fail-on-schema-drift`

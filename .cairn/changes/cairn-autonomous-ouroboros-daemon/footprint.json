@@ -1,0 +1,7 @@
+{
+  "units": [
+    "crates/kiln-cli",
+    "workflows",
+    "scripts"
+  ]
+}

@@ -1,0 +1,14 @@
+## Why
+
+`kiln-forge-github` and `kiln-forge-radicle` already implement pure inbound payload translation, constant-time `X-Hub-Signature-256` HMAC verification, `secret-screen-core` text hygiene, shared consume-once replay guards (`GithubWebhookReplayGuard` and `RadicleEventReplayGuard` over `replay-ledger-core`), GitHub commit-status/check-run DTO projection, and the fail-closed `OperatorPublicationGuard`. However, outbound GitHub API requests are not yet bound into `bounded-http-core::CanonicalRequest` egress envelopes with secret bearer headers and idempotency keys, and Radicle ingress streams and receipt-gated `rad` mutation command plans are not yet wired for live single-writer dispatch. Completing live ingress/egress framing inside both thin forge translators enables end-to-end GitHub and Radicle forge execution without introducing `reqwest`, `openssl-sys`, `git2`, `libpijul`, SQLite, or shell glue.
+
+## What Changes
+
+- Bind `kiln-forge-github` outbound commit-status (`POST /repos/{owner}/{repo}/statuses/{sha}`) and check-run (`POST /repos/{owner}/{repo}/check-runs`) projections into admitted `bounded-http-core::CanonicalRequest` egress envelopes carrying `SecretHeader` authorization, `IdempotencyIdentity` keyed to `MergeGateVerdict::gate_digest`, `TlsVersion::Tls13`, `AddressPolicy::public_only()`, and `RedirectProfile::deny()`, alongside a live ingress/egress transport adapter boundary that keeps `kiln-forge-github` free of `reqwest` and `openssl-sys`.
+- Bind `kiln-forge-radicle` live patch/COB event stream framing into `translate_radicle_json_once` and add `AuthorizedPublicationReceipt`-gated non-shell `rad` egress command plan emission (`RadicleMutationCommand` -> deterministic direct argv) so no Radicle mutation or publication can execute without `explicit_operator_authority == true` and a secret-screened `operator_attestation`.
+- Preserve all `kiln2` hard invariants: `<= 8` workspace crates, `<= 12_000` shipped prod LOC, 0 CVEs and 0 `deny.toml` ignores, `#![forbid(unsafe_code)]`, zero `std::os::unix`, zero `.split_at(`, zero `.py`/`.sh` files, 4/7 pure-core crates (`kiln-domain`, `kiln-aspen-actors`, `kiln-lattice-compiler`, `kiln-projections`) untouched and I/O-free, zero Vein clone seams across `replay.rs`, and strict No-Cairn-No-Land / TCB-freeze compliance.
+
+## Impact
+
+- **Files**: `crates/kiln-forge-github/src/{lib.rs,ingress.rs,egress.rs,signature.rs,replay.rs,error.rs,tests.rs}`, `crates/kiln-forge-radicle/src/{lib.rs,ingress.rs,publication.rs,replay.rs,error.rs,tests.rs}`
+- **Testing**: `cargo test -p kiln-forge-github -p kiln-forge-radicle -p kiln-conformance --locked`, `cargo check -p kiln-domain -p kiln-aspen-actors --no-default-features --locked`, `nu scripts/vein_octet_precommit.nu all`, `cairn check wire-live-forge-ingress-egress --root . --merge-safety --strict`

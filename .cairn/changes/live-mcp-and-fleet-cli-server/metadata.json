@@ -1,0 +1,11 @@
+{
+  "depends_on": [
+    "live-cockpit-projection-stream",
+    "wire-live-aspen-raft-transport"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}

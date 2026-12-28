@@ -1,0 +1,12 @@
+{
+  "depends_on": [
+    "fast-precommit-antitheater-and-cas",
+    "live-mcp-and-fleet-cli-server",
+    "valence-ed25519-and-bao-attestation"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}

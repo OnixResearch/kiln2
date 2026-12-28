@@ -1,0 +1,7 @@
+{
+  "units": [
+    "docs",
+    "crates/kiln-conformance",
+    "crates/kiln-cli"
+  ]
+}

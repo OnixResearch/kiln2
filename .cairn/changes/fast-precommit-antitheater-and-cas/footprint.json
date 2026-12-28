@@ -1,0 +1,7 @@
+{
+  "units": [
+    "checks/octet-anti-theater",
+    "workflows",
+    "scripts"
+  ]
+}

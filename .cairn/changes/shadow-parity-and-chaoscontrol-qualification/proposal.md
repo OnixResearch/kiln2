@@ -1,0 +1,17 @@
+## Why
+
+Before `kiln2` can take over single-writer authority from legacy `kiln` (`OnixResearch/kiln`), it must pass Phase 2 dual-read shadow parity and dual-track Rising-Tide qualification with zero unexplained behavioral drift. Today, `crates/kiln-conformance/tests/differential_shadow_parity.rs` validates in-process pairwise differential observations for claims, host drains, and merge-train gates, while `crates/kiln-conformance/tests/domain_shadow_parity.rs` exercises Vermilion domain laws; however, `kiln-conformance` does not yet assemble and verify end-to-end Phase 2 shadow-parity qualification receipts covering all five parity domains (claims, host drain, merge train, Cockpit GUI DTOs, and zero-side-effect `shadow/*` isolation) alongside non-substitutable `chaoscontrol-explore` VM fault-injection campaigns (`deterministic_chaoscontrol_vm`) and `>= 2` distinct physical host evidence (`fresh_physical_host`).
+
+Codifying the shadow-parity and `chaoscontrol-explore` qualification harness in `crates/kiln-conformance` guarantees that single-writer production cutover is gated on verifiable, non-substitutable evidence rather than loopback unit tests or cassette replays.
+
+## What Changes
+
+- Add a Phase 2 shadow-parity qualification verifier in `crates/kiln-conformance` (`src/qualification.rs` and `src/lib.rs`) that validates dual-read parity across all five legacy `kiln` vs. `kiln2` domains: claim exclusivity/cap=6/atomic `holder.host` transfer, 4-stage host drain + FDB + Raft quorum + `Uncertain` fail-closed halt, Vein/Octet/strict-3-axiom/Ban-5 merge train, all 21 Cockpit GUI DTO contracts, and zero external writes in the `shadow/*` Aspen namespace.
+- Extend `crates/kiln-conformance/tests/differential_shadow_parity.rs` and `crates/kiln-conformance/tests/domain_shadow_parity.rs` with anti-theater fault-injection coverage proving injected divergence in any of the five parity domains produces a concrete `MismatchPath` fail-closed and blocks qualification receipt emission.
+- Add `crates/kiln-conformance/tests/chaoscontrol_qualification.rs` enforcing dual-track Rising-Tide qualification: (1) deterministic `chaoscontrol-explore` VM fault-injection evidence (`deterministic_chaoscontrol_vm` provenance covering network partitions, Raft leader crashes, clock skew, and mid-drain faults with replayable seeds) and (2) independent multi-host physical qualification (`fresh_physical_host` across `min_distinct_physical_hosts >= 2` distinct `physical_host_id` and `routable_address` endpoints bound via `host-control-core` and `artifact-binding-core`).
+- Preserve all Day-0 workspace ceilings (`<= 8` crates, `<= 12_000` shipped prod LOC, 0 CVEs / 0 `deny.toml` ignores, zero `unsafe`/`.split_at(`/bug-class `#[allow]`, zero forbidden shell-glue executables, mandatory non-empty `non_claims`).
+
+## Impact
+
+- **Files**: `crates/kiln-conformance/src/lib.rs`, `crates/kiln-conformance/src/qualification.rs`, `crates/kiln-conformance/tests/differential_shadow_parity.rs`, `crates/kiln-conformance/tests/domain_shadow_parity.rs`, `crates/kiln-conformance/tests/chaoscontrol_qualification.rs`
+- **Testing**: `cargo test -p kiln-conformance --test differential_shadow_parity --test domain_shadow_parity --test chaoscontrol_qualification --test repo_invariants --locked`, `cargo clippy -p kiln-conformance --all-targets --locked -- -D warnings`, `rustfmt --edition 2024 --check crates/kiln-conformance/src/*.rs crates/kiln-conformance/tests/*.rs`, `nu scripts/vein_octet_precommit.nu all`

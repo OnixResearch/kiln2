@@ -1,0 +1,12 @@
+{
+  "depends_on": [
+    "cairn-autonomous-ouroboros-daemon",
+    "live-mcp-and-fleet-cli-server",
+    "shadow-parity-and-chaoscontrol-qualification"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "depends_on": [
+    "live-mcp-and-fleet-cli-server",
+    "valence-ed25519-and-bao-attestation",
+    "wire-live-forge-ingress-egress"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}

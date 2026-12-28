@@ -27,6 +27,7 @@ pub mod drain;
 pub mod merge_train;
 pub mod ouroboros;
 pub mod preserves;
+pub mod rsi;
 
 pub use authority::{
     AdmittedHostControlTarget, ConsumeOnceReplayLedger, HostControlAdmissionError,
@@ -63,3 +64,9 @@ pub use ouroboros::{
     is_constitutional_tcb_path,
 };
 pub use preserves::{DomainIdentity, encode_claim_preserves, encode_merge_verdict_preserves};
+pub use rsi::{
+    AntiGoodhartRsiInput, MIN_PAIRED_SEEDS, PairedTrialSample, ParetoVerdict,
+    REQUIRED_MUTANT_KILL_BPS, RSI_PROMOTION_SCHEMA, RsiError, RsiMetricsVector,
+    RsiPromotionVerdict, RsiVerificationEvidence, evaluate_anti_goodhart_rsi_gate,
+    evaluate_pareto_dominance,
+};

@@ -43,6 +43,7 @@ artifact-auth-core = { path = "../artifact/crates/artifact-auth-core", features 
 artifact-binding-core = { path = "../artifact/crates/artifact-binding-core" }
 artifact-transfer-core = { path = "../artifact/crates/artifact-transfer-core" }
 bounded-http-core = { path = "../bounded-http/crates/bounded-http-core" }
+campaign-core = { path = "../campaign/crates/campaign-core" }
 content-identity-core = { path = "../content-identity-core" }
 differential-execution-core = { path = "../differential-execution-harness/crates/differential-execution-core" }
 execution-graph-core = { path = "../choregraph/crates/execution-graph-core" }

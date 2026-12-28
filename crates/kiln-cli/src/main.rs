@@ -10,12 +10,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 
-use crate::commands::{
-    CasPlanArgs, CliError, DrainPlanArgs, OuroborosCheckArgs, RisingTideCheckArgs,
-    RisingTideProfileArg, StageProvenanceArg, TcbApprovalArg, describe_mcp_surface, run_cas_plan,
-    run_claims, run_cockpit_envelope, run_drain_plan, run_ouroboros_check, run_rising_tide_check,
-    run_status, run_train_compile, run_triad_status,
-};
+use crate::commands as cmd;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -24,91 +19,24 @@ use crate::commands::{
     about = "Thin SDLC Domain Authority & Projection CLI over Aspen and Lattice"
 )]
 struct Cli {
-    /// Target Aspen cluster identifier
     #[arg(long, default_value = "onix-prod", global = true)]
     cluster: String,
-
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Project authoritative Aspen dataspace status
     Status,
-    /// Project active exclusive claims grouped by host
     Claims,
-    /// Plan a zero-downtime host drain and compile its Lattice workflow
-    DrainPlan {
-        #[arg(long)]
-        host: String,
-        #[arg(long)]
-        dest: String,
-        #[arg(long, default_value = "planned host maintenance")]
-        reason: String,
-        #[arg(long, default_value_t = 3)]
-        total_hosts: u16,
-        #[arg(long, default_value_t = 3)]
-        raft_voters: u16,
-        #[arg(long = "guest")]
-        guests: Vec<String>,
-        #[arg(long, default_value_t = 1_700_000_000_000)]
-        now_ms: u64,
-    },
-    /// Evaluate a merge-train item and compile its Lattice workflow
-    TrainCompile {
-        #[arg(long, default_value = "batch-1")]
-        batch_id: String,
-        #[arg(long)]
-        repo: String,
-        #[arg(long)]
-        change_id: String,
-        #[arg(long)]
-        revision: String,
-    },
-    /// Emit the pinned Cockpit GUI DTO snapshot envelope
+    DrainPlan(cmd::DrainPlanArgs),
+    TrainCompile(cmd::TrainCompileArgs),
     CockpitContract,
-    /// Evaluate a fail-closed Rising-Tide promotion mandate and exit non-zero if denied
-    RisingTideCheck {
-        #[arg(long, value_enum, default_value_t = RisingTideProfileArg::FleetMultiHost)]
-        profile: RisingTideProfileArg,
-        #[arg(long = "min-hosts", default_value_t = 2)]
-        min_hosts: u16,
-        #[arg(long = "stage-provenance", value_enum, default_value_t = StageProvenanceArg::FreshPhysicalHost)]
-        stage_provenance: StageProvenanceArg,
-        #[arg(long = "host", value_name = "ID=ADDR")]
-        hosts: Vec<String>,
-        #[arg(long = "non-claim", value_name = "TEXT")]
-        non_claims: Vec<String>,
-        #[arg(long = "executable", value_name = "BIN")]
-        executables: Vec<String>,
-    },
-    /// Evaluate fail-closed Ouroboros constitutional brakes and exit non-zero unless admitted
-    OuroborosCheck {
-        #[arg(long, value_name = "CHANNEL")]
-        channel: String,
-        #[arg(long = "trusted-gen", value_name = "B3_HEX")]
-        trusted_gen: String,
-        #[arg(long = "candidate-gen", value_name = "B3_HEX")]
-        candidate_gen: String,
-        #[arg(long = "incident-fingerprint", value_name = "B3_HEX")]
-        incident_fingerprint: Option<String>,
-        #[arg(long = "changed", value_name = "PATH")]
-        changed_files: Vec<String>,
-        #[arg(long = "prior-attempts", default_value_t = 0)]
-        prior_attempts: u32,
-        #[arg(long = "differential-parity-passed")]
-        differential_parity_passed: bool,
-        #[arg(long = "rising-tide-promoted")]
-        rising_tide_promoted: bool,
-        #[arg(long = "tcb-approval", value_enum, default_value_t = TcbApprovalArg::None)]
-        tcb_approval: TcbApprovalArg,
-    },
-    /// Plan a 16 KiB Bao verified-streaming + Mantle CA Store object with Aspen lease-pin
-    CasPlan(CasPlanArgs),
-    /// Emit Mantle + Lattice + Aspen (Molten) + Bao/CAS + Cairn native status attestation
+    RisingTideCheck(cmd::RisingTideCheckArgs),
+    OuroborosCheck(cmd::OuroborosCheckArgs),
+    CasPlan(cmd::CasPlanArgs),
+    RsiGate(cmd::RsiGateArgs),
     TriadStatus,
-    /// Describe the read-only MCP tool surface
     McpDescribe,
 }
 
@@ -118,111 +46,59 @@ struct DispatchOutput {
     exit_code: ExitCode,
 }
 
-fn json_output<T: Serialize>(value: &T, exit_code: ExitCode) -> Result<DispatchOutput, CliError> {
+fn exit_for(ok: bool) -> ExitCode {
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn json_output<T: Serialize>(
+    value: &T,
+    exit_code: ExitCode,
+) -> Result<DispatchOutput, cmd::CliError> {
     Ok(DispatchOutput {
         stdout: serde_json::to_string_pretty(value)?,
         exit_code,
     })
 }
 
-fn dispatch(cli: Cli) -> Result<DispatchOutput, CliError> {
+fn dispatch(cli: Cli) -> Result<DispatchOutput, cmd::CliError> {
     match cli.command {
-        Command::Status => json_output(&run_status(&cli.cluster)?, ExitCode::SUCCESS),
-        Command::Claims => json_output(&run_claims(&cli.cluster)?, ExitCode::SUCCESS),
-        Command::DrainPlan {
-            host,
-            dest,
-            reason,
-            total_hosts,
-            raft_voters,
-            guests,
-            now_ms,
-        } => {
-            let bundle = run_drain_plan(DrainPlanArgs {
-                host,
-                destination_host: dest,
-                reason,
-                total_hosts,
-                raft_voters_total: raft_voters,
-                movable_guest_ids: guests,
-                now_ms,
-            })?;
-            json_output(&bundle, ExitCode::SUCCESS)
-        }
-        Command::TrainCompile {
-            batch_id,
-            repo,
-            change_id,
-            revision,
-        } => {
-            let bundle = run_train_compile(batch_id, repo, change_id, revision)?;
-            json_output(&bundle, ExitCode::SUCCESS)
-        }
+        Command::Status => json_output(&cmd::run_status(&cli.cluster)?, ExitCode::SUCCESS),
+        Command::Claims => json_output(&cmd::run_claims(&cli.cluster)?, ExitCode::SUCCESS),
+        Command::DrainPlan(a) => json_output(&cmd::run_drain_plan(a)?, ExitCode::SUCCESS),
+        Command::TrainCompile(a) => json_output(
+            &cmd::run_train_compile(a.batch_id, a.repo, a.change_id, a.revision)?,
+            ExitCode::SUCCESS,
+        ),
         Command::CockpitContract => {
-            json_output(&run_cockpit_envelope(&cli.cluster)?, ExitCode::SUCCESS)
+            json_output(&cmd::run_cockpit_envelope(&cli.cluster)?, ExitCode::SUCCESS)
         }
-        Command::RisingTideCheck {
-            profile,
-            min_hosts,
-            stage_provenance,
-            hosts,
-            non_claims,
-            executables,
-        } => {
-            let projection = run_rising_tide_check(RisingTideCheckArgs {
-                subject_id: cli.cluster,
-                profile,
-                min_hosts,
-                stage_provenance,
-                hosts,
-                non_claims,
-                executables,
-            })?;
-            let exit_code = if projection.promoted {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            };
-            json_output(&projection, exit_code)
+        Command::RisingTideCheck(mut a) => {
+            a.subject_id = cli.cluster;
+            let p = cmd::run_rising_tide_check(a)?;
+            json_output(&p, exit_for(p.promoted))
         }
-        Command::OuroborosCheck {
-            channel,
-            trusted_gen,
-            candidate_gen,
-            incident_fingerprint,
-            changed_files,
-            prior_attempts,
-            differential_parity_passed,
-            rising_tide_promoted,
-            tcb_approval,
-        } => {
-            let verdict = run_ouroboros_check(OuroborosCheckArgs {
-                incident_fingerprint,
-                channel,
-                trusted_gen,
-                candidate_gen,
-                changed_files,
-                prior_attempts,
-                differential_parity_passed,
-                rising_tide_promoted,
-                tcb_approval,
-            })?;
-            let exit_code = if verdict.decision.is_autonomous_admitted() {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            };
-            json_output(&verdict, exit_code)
+        Command::OuroborosCheck(a) => {
+            let v = cmd::run_ouroboros_check(a)?;
+            json_output(&v, exit_for(v.decision.is_autonomous_admitted()))
         }
-        Command::CasPlan(args) => json_output(&run_cas_plan(args)?, ExitCode::SUCCESS),
-        Command::TriadStatus => json_output(&run_triad_status(&cli.cluster)?, ExitCode::SUCCESS),
-        Command::McpDescribe => json_output(&describe_mcp_surface(), ExitCode::SUCCESS),
+        Command::CasPlan(a) => json_output(&cmd::run_cas_plan(a)?, ExitCode::SUCCESS),
+        Command::RsiGate(a) => {
+            let v = cmd::run_rsi_gate(a)?;
+            json_output(&v, exit_for(v.promoted))
+        }
+        Command::TriadStatus => {
+            json_output(&cmd::run_triad_status(&cli.cluster)?, ExitCode::SUCCESS)
+        }
+        Command::McpDescribe => json_output(&cmd::describe_mcp_surface(), ExitCode::SUCCESS),
     }
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    match dispatch(cli) {
+    match dispatch(Cli::parse()) {
         Ok(output) => {
             println!("{}", output.stdout);
             output.exit_code
@@ -502,7 +378,7 @@ mod tests {
         ])?;
         assert!(matches!(
             dispatch(nix_cli),
-            Err(CliError::BaoCas(
+            Err(cmd::CliError::BaoCas(
                 kiln_domain::BaoCasError::NonMantleStorePath
             ))
         ));
@@ -512,15 +388,87 @@ mod tests {
         let triad: crate::commands::TriadStatusReport = serde_json::from_str(&triad_out.stdout)?;
         assert_eq!(triad.bao_cas, crate::commands::NativeLayerStatus::Native);
         assert_eq!(triad.cairn, crate::commands::NativeLayerStatus::Native);
+        assert_eq!(triad.kamacite, crate::commands::NativeLayerStatus::Native);
+        assert_eq!(triad.mneme, crate::commands::NativeLayerStatus::Native);
         assert_eq!(triad.bao_chunk_bytes, 16_384);
-        assert_eq!(triad.lattice_workflows.len(), 7);
+        assert_eq!(triad.lattice_workflows.len(), 8);
+        assert!(
+            triad
+                .lattice_workflows
+                .iter()
+                .any(|w| w == "workflows/rsi-campaign.ncl")
+        );
 
         let mcp_out = dispatch(Cli::try_parse_from(["kiln2", "mcp-describe"])?)?;
         assert_eq!(mcp_out.exit_code, ExitCode::SUCCESS);
         let mcp: crate::commands::McpSurfaceDescriptor = serde_json::from_str(&mcp_out.stdout)?;
-        assert_eq!(mcp.tools.len(), 9);
+        assert_eq!(mcp.tools.len(), 10);
         assert!(mcp.tools.iter().all(|t| t.read_only));
         assert!(mcp.tools.iter().any(|t| t.name == "kiln2_cas_plan"));
+        assert!(mcp.tools.iter().any(|t| t.name == "kiln2_rsi_gate"));
+        Ok(())
+    }
+
+    #[test]
+    fn cli_rsi_gate_exits_zero_on_clean_pareto_and_nonzero_on_cheats() -> TestResult {
+        let stage1 = "b3:4444444444444444444444444444444444444444444444444444444444444444";
+        let argv = |stage2: &'static str, cand_p95: &'static str, mutant_bps: &'static str| {
+            [
+                "kiln2",
+                "rsi-gate",
+                "--campaign-tag",
+                "rsi-01",
+                "--channel",
+                "ouroboros/rsi-01",
+                "--trusted-gen",
+                "b3:1111111111111111111111111111111111111111111111111111111111111111",
+                "--candidate-gen",
+                "b3:2222222222222222222222222222222222222222222222222222222222222222",
+                "--changed",
+                "crates/kiln-projections/src/views.rs",
+                "--holdout-bao-root",
+                "b3:3333333333333333333333333333333333333333333333333333333333333333",
+                "--stage1-bao-root",
+                stage1,
+                "--stage2-bao-root",
+                stage2,
+                "--mutant-kill-bps",
+                mutant_bps,
+                "--baseline-loc",
+                "11500",
+                "--candidate-loc",
+                "11400",
+                "--baseline-p95",
+                "450",
+                "--candidate-p95",
+                cand_p95,
+                "--octet-no-weaker-drift",
+                "--sealed-holdout-passed",
+                "--differential-parity-passed",
+                "--rising-tide-promoted",
+            ]
+        };
+
+        let pass = dispatch(Cli::try_parse_from(argv(stage1, "400", "10000"))?)?;
+        assert_eq!(pass.exit_code, ExitCode::SUCCESS);
+        let parsed: kiln_domain::RsiPromotionVerdict = serde_json::from_str(&pass.stdout)?;
+        assert!(parsed.promoted);
+
+        let mutant_out = dispatch(Cli::try_parse_from(argv(stage1, "400", "9999"))?)?;
+        assert_eq!(mutant_out.exit_code, ExitCode::FAILURE);
+        let mutant_parsed: kiln_domain::RsiPromotionVerdict =
+            serde_json::from_str(&mutant_out.stdout)?;
+        assert!(!mutant_parsed.promoted);
+
+        let bao_out = dispatch(Cli::try_parse_from(argv(
+            "b3:5555555555555555555555555555555555555555555555555555555555555555",
+            "400",
+            "10000",
+        ))?)?;
+        assert_eq!(bao_out.exit_code, ExitCode::FAILURE);
+
+        let reg_out = dispatch(Cli::try_parse_from(argv(stage1, "460", "10000"))?)?;
+        assert_eq!(reg_out.exit_code, ExitCode::FAILURE);
         Ok(())
     }
 }

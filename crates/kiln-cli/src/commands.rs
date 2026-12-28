@@ -2,26 +2,10 @@
 
 use clap::{Args, ValueEnum};
 use kiln_aspen_actors::SdlcDataspaceActor;
-use kiln_domain::{
-    BAO_CAS_PLAN_SCHEMA, BAO_CHUNK_BYTES, BaoCasError, BaoCasObjectSpec, BaoCasPlan, Blake3Hex64,
-    CapabilityError, DEFAULT_ASPEN_LEASE_TTL_SECS, FleetDisruptionBudget, HostDrainPlan,
-    HostDrainRequest, MergeTrainEntry, MergeTrainInput, OUROBOROS_CONSTITUTION_SCHEMA,
-    OuroborosCandidate, OuroborosError, OuroborosVerdict, StorePath, TcbApprovalAttestation,
-    evaluate_merge_gate, evaluate_ouroboros_proposal, plan_bao_cas_object,
-};
-use kiln_lattice_compiler::{
-    CompiledWorkflow, DEFAULT_WORKFLOW_PLATFORM, HostDrainCompileOptions,
-    MIN_MULTI_HOST_PHYSICAL_HOSTS, MergeTrainBatchSpec, compile_host_drain_workflow,
-    compile_merge_train_workflow,
-};
-use kiln_projections::{
-    COCKPIT_DTO_CONTRACT_SCHEMA, COCKPIT_DTO_IDENTITY_SCHEME, COCKPIT_DTO_SCHEMA_BLAKE3,
-    ClaimsSummaryView, CockpitSnapshotEnvelope, EvidenceProvenanceClass, FleetStatusView,
-    HostEndpointObservation, MandateProjectionError, RISING_TIDE_MANDATE_VIEW_SCHEMA,
-    RisingTideMandateProjection, RisingTidePromotionGate, StageEvidenceObservation,
-    StageExecutionStatus, project_claims, project_cockpit_envelope, project_fleet_status,
-    project_rising_tide_mandate,
-};
+use kiln_domain as dom;
+use kiln_domain::{BAO_CHUNK_BYTES, Blake3Hex64};
+use kiln_lattice_compiler as lat;
+use kiln_projections as proj;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -31,47 +15,46 @@ pub enum CliError {
     #[error("Aspen actor error: {0}")]
     Actor(#[from] kiln_aspen_actors::ActorError),
     #[error("drain planning error: {0}")]
-    Drain(#[from] kiln_domain::DrainError),
+    Drain(#[from] dom::DrainError),
     #[error("merge-train error: {0}")]
-    MergeTrain(#[from] kiln_domain::MergeTrainError),
+    MergeTrain(#[from] dom::MergeTrainError),
     #[error("Lattice compiler error: {0}")]
-    Compiler(#[from] kiln_lattice_compiler::CompilerError),
+    Compiler(#[from] lat::CompilerError),
     #[error("Rising-Tide mandate projection error: {0}")]
-    Mandate(#[from] MandateProjectionError),
+    Mandate(#[from] proj::MandateProjectionError),
     #[error("invalid rising-tide-check argument: {0}")]
     InvalidRisingTideArg(String),
     #[error("Ouroboros constitutional error: {0}")]
-    Ouroboros(#[from] OuroborosError),
+    Ouroboros(#[from] dom::OuroborosError),
     #[error("invalid ouroboros-check argument: {0}")]
     InvalidOuroborosArg(String),
     #[error("Bao/CAS planning error: {0}")]
-    BaoCas(#[from] BaoCasError),
+    BaoCas(#[from] dom::BaoCasError),
+    #[error("Anti-Goodhart RSI error: {0}")]
+    Rsi(#[from] dom::RsiError),
     #[error("capability validation error: {0}")]
-    Capability(#[from] CapabilityError),
+    Capability(#[from] dom::CapabilityError),
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
 }
 
-/// Output payload for `kiln2 drain plan`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DrainPlanBundle {
     pub schema: String,
-    pub plan: HostDrainPlan,
+    pub plan: dom::HostDrainPlan,
     pub lattice_workflow_identity: String,
-    pub lattice_workflow: CompiledWorkflow,
+    pub lattice_workflow: lat::CompiledWorkflow,
 }
 
-/// Output payload for `kiln2 train compile`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MergeTrainCompileBundle {
     pub schema: String,
     pub lattice_workflow_identity: String,
-    pub lattice_workflow: CompiledWorkflow,
+    pub lattice_workflow: lat::CompiledWorkflow,
 }
 
-/// One read-only MCP tool descriptor advertised by `kiln2 mcp-describe`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpToolDescriptor {
@@ -81,7 +64,6 @@ pub struct McpToolDescriptor {
     pub description: String,
 }
 
-/// Descriptor payload for `kiln2 mcp-describe`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpSurfaceDescriptor {
@@ -89,89 +71,97 @@ pub struct McpSurfaceDescriptor {
     pub tools: Vec<McpToolDescriptor>,
 }
 
-/// Build a clean baseline Aspen dataspace actor for local inspection/projection commands.
 pub fn baseline_actor(cluster_id: &str) -> Result<SdlcDataspaceActor, CliError> {
     Ok(SdlcDataspaceActor::new(cluster_id, "kiln2-cli", 1)?)
 }
 
-/// Compute fleet status projection for `kiln2 status`.
-pub fn run_status(cluster_id: &str) -> Result<FleetStatusView, CliError> {
-    let actor = baseline_actor(cluster_id)?;
-    let snapshot = actor.snapshot();
-    Ok(project_fleet_status(&snapshot, &[], &[]))
+pub fn run_status(cluster_id: &str) -> Result<proj::FleetStatusView, CliError> {
+    let s = baseline_actor(cluster_id)?.snapshot();
+    Ok(proj::project_fleet_status(&s, &[], &[]))
 }
 
-/// Compute claims projection for `kiln2 claims`.
-pub fn run_claims(cluster_id: &str) -> Result<ClaimsSummaryView, CliError> {
-    let actor = baseline_actor(cluster_id)?;
-    let snapshot = actor.snapshot();
-    Ok(project_claims(&snapshot))
+pub fn run_claims(cluster_id: &str) -> Result<proj::ClaimsSummaryView, CliError> {
+    let s = baseline_actor(cluster_id)?.snapshot();
+    Ok(proj::project_claims(&s))
 }
 
-/// Parameters for [`run_drain_plan`].
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Args)]
 pub struct DrainPlanArgs {
+    #[arg(long)]
     pub host: String,
+    #[arg(long = "dest")]
     pub destination_host: String,
+    #[arg(long, default_value = "planned host maintenance")]
     pub reason: String,
+    #[arg(long, default_value_t = 3)]
     pub total_hosts: u16,
+    #[arg(long = "raft-voters", default_value_t = 3)]
     pub raft_voters_total: u16,
+    #[arg(long = "guest")]
     pub movable_guest_ids: Vec<String>,
+    #[arg(long, default_value_t = 1_700_000_000_000)]
     pub now_ms: u64,
 }
 
-/// Plan a zero-downtime host drain and compile its Lattice workflow.
 pub fn run_drain_plan(args: DrainPlanArgs) -> Result<DrainPlanBundle, CliError> {
-    let min_available = args.total_hosts.saturating_sub(1);
-    let raft_voters_healthy_after_drain = args.raft_voters_total.saturating_sub(1);
-    let req = HostDrainRequest {
+    let plan = dom::HostDrainPlan::plan(&dom::HostDrainRequest {
         host: args.host,
         destination_host: args.destination_host,
         reason: args.reason,
-        budget: FleetDisruptionBudget {
+        budget: dom::FleetDisruptionBudget {
             total_hosts: args.total_hosts,
             currently_unavailable: 0,
             max_unavailable: 1,
-            min_available,
+            min_available: args.total_hosts.saturating_sub(1),
         },
         raft_voters_total: args.raft_voters_total,
-        raft_voters_healthy_after_drain,
+        raft_voters_healthy_after_drain: args.raft_voters_total.saturating_sub(1),
         movable_guest_ids: args.movable_guest_ids,
         pinned_workload_ids: Vec::new(),
         allow_pinned_stop: false,
         now_ms: args.now_ms,
-    };
-    let plan = HostDrainPlan::plan(&req)?;
-    let opts = HostDrainCompileOptions {
-        platform: DEFAULT_WORKFLOW_PLATFORM.to_owned(),
+    })?;
+    let opts = lat::HostDrainCompileOptions {
+        platform: lat::DEFAULT_WORKFLOW_PLATFORM.to_owned(),
         policy_digest: Blake3Hex64::hash_bytes(b"kiln2.drain-policy.v1"),
         pipeline_revision_digest: Blake3Hex64::hash_bytes(b"kiln2.drain-pipeline.v1"),
         attempt: 1,
     };
-    let compiled = compile_host_drain_workflow(&plan, &opts)?;
-    let wf_id = compiled.request_identity.as_str().to_owned();
+    let compiled = lat::compile_host_drain_workflow(&plan, &opts)?;
+    let lattice_workflow_identity = compiled.request_identity.as_str().to_owned();
     Ok(DrainPlanBundle {
         schema: "kiln2.drain-plan-bundle.v1".to_owned(),
         plan,
-        lattice_workflow_identity: wf_id,
+        lattice_workflow_identity,
         lattice_workflow: compiled,
     })
 }
 
-/// Evaluate a merge-train item and compile its Lattice batch workflow.
+#[derive(Clone, Debug, Eq, PartialEq, Args)]
+pub struct TrainCompileArgs {
+    #[arg(long, default_value = "batch-1")]
+    pub batch_id: String,
+    #[arg(long)]
+    pub repo: String,
+    #[arg(long)]
+    pub change_id: String,
+    #[arg(long)]
+    pub revision: String,
+}
+
 pub fn run_train_compile(
     batch_id: String,
     repo: String,
     change_id: String,
     revision: String,
 ) -> Result<MergeTrainCompileBundle, CliError> {
-    let entry = MergeTrainEntry {
+    let entry = dom::MergeTrainEntry {
         change_id,
         repo: repo.clone(),
         head_digest: Blake3Hex64::hash_bytes(revision.as_bytes()),
         priority: 1,
     };
-    let verdict = evaluate_merge_gate(&MergeTrainInput {
+    let verdict = dom::evaluate_merge_gate(&dom::MergeTrainInput {
         entry: entry.clone(),
         changed_files: Vec::new(),
         octet_seams_passed: true,
@@ -179,258 +169,338 @@ pub fn run_train_compile(
         proof_receipts: Vec::new(),
         negative_deny_receipts: Vec::new(),
     })?;
-    let spec = MergeTrainBatchSpec {
+    let compiled = lat::compile_merge_train_workflow(&lat::MergeTrainBatchSpec {
         batch_id,
         repo,
         base_revision: revision,
         source_provider: "pijul".to_owned(),
-        platform: DEFAULT_WORKFLOW_PLATFORM.to_owned(),
+        platform: lat::DEFAULT_WORKFLOW_PLATFORM.to_owned(),
         policy_digest: Blake3Hex64::hash_bytes(b"kiln2.merge-policy.v1"),
         pipeline_revision_digest: Blake3Hex64::hash_bytes(b"kiln2.merge-pipeline.v1"),
         attempt: 1,
         entries: vec![entry],
         verdicts: vec![verdict],
-    };
-    let compiled = compile_merge_train_workflow(&spec)?;
-    let wf_id = compiled.request_identity.as_str().to_owned();
+    })?;
+    let lattice_workflow_identity = compiled.request_identity.as_str().to_owned();
     Ok(MergeTrainCompileBundle {
         schema: "kiln2.merge-train-compile-bundle.v1".to_owned(),
-        lattice_workflow_identity: wf_id,
+        lattice_workflow_identity,
         lattice_workflow: compiled,
     })
 }
 
-/// Rising-Tide promotion profile flag for `kiln2 rising-tide-check`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub enum RisingTideProfileArg {
-    #[value(name = "fleet-multi-host")]
     FleetMultiHost,
-    #[value(name = "chaos-control-vm")]
     ChaosControlVm,
-    #[value(name = "hermetic-local-vm")]
     HermeticLocalVm,
 }
 
-/// Stage provenance class flag for `kiln2 rising-tide-check`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub enum StageProvenanceArg {
-    #[value(name = "fresh-physical-host", alias = "fresh_physical_host")]
+    #[value(alias = "fresh_physical_host")]
     FreshPhysicalHost,
     #[value(
-        name = "deterministic-chaos-control-vm",
         alias = "deterministic_chaos_control_vm",
         alias = "deterministic_chaoscontrol_vm",
         alias = "chaos-control-vm"
     )]
     DeterministicChaosControlVm,
-    #[value(name = "hermetic-local-vm", alias = "hermetic_local_vm")]
+    #[value(alias = "hermetic_local_vm")]
     HermeticLocalVm,
-    #[value(name = "cassette-replay", alias = "cassette_replay")]
+    #[value(alias = "cassette_replay")]
     CassetteReplay,
 }
 
 impl StageProvenanceArg {
-    pub const fn into_provenance_class(self) -> EvidenceProvenanceClass {
+    pub const fn into_provenance_class(self) -> proj::EvidenceProvenanceClass {
+        use proj::EvidenceProvenanceClass as P;
         match self {
-            Self::FreshPhysicalHost => EvidenceProvenanceClass::FreshPhysicalHost,
-            Self::DeterministicChaosControlVm => {
-                EvidenceProvenanceClass::DeterministicChaosControlVm
-            }
-            Self::HermeticLocalVm => EvidenceProvenanceClass::HermeticLocalVm,
-            Self::CassetteReplay => EvidenceProvenanceClass::CassetteReplay,
+            Self::FreshPhysicalHost => P::FreshPhysicalHost,
+            Self::DeterministicChaosControlVm => P::DeterministicChaosControlVm,
+            Self::HermeticLocalVm => P::HermeticLocalVm,
+            Self::CassetteReplay => P::CassetteReplay,
         }
     }
 }
 
-/// Parameters for [`run_rising_tide_check`].
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Args)]
 pub struct RisingTideCheckArgs {
+    #[arg(skip)]
     pub subject_id: String,
+    #[arg(long, value_enum, default_value_t = RisingTideProfileArg::FleetMultiHost)]
     pub profile: RisingTideProfileArg,
+    #[arg(long, default_value_t = 2)]
     pub min_hosts: u16,
+    #[arg(long, value_enum, default_value_t = StageProvenanceArg::FreshPhysicalHost)]
     pub stage_provenance: StageProvenanceArg,
+    #[arg(long = "host")]
     pub hosts: Vec<String>,
+    #[arg(long = "non-claim")]
     pub non_claims: Vec<String>,
+    #[arg(long = "executable")]
     pub executables: Vec<String>,
 }
 
-fn parse_host_endpoint(raw: &str) -> Result<HostEndpointObservation, CliError> {
-    let Some((host_id, address)) = raw.split_once('=') else {
-        return Err(CliError::InvalidRisingTideArg(format!(
-            "host `{raw}` must be formatted as <ID=ADDR>"
-        )));
-    };
-    let trimmed_id = host_id.trim();
-    let trimmed_addr = address.trim();
-    if trimmed_id.is_empty() || trimmed_addr.is_empty() {
-        return Err(CliError::InvalidRisingTideArg(format!(
-            "host `{raw}` must contain non-empty ID and ADDR"
-        )));
+fn parse_host_endpoint(raw: &str) -> Result<proj::HostEndpointObservation, CliError> {
+    let err = |m: &str| CliError::InvalidRisingTideArg(format!("host `{raw}` {m}"));
+    let (id, addr) = raw
+        .split_once('=')
+        .ok_or_else(|| err("must be <ID=ADDR>"))?;
+    let (id, addr) = (id.trim(), addr.trim());
+    if id.is_empty() || addr.is_empty() {
+        return Err(err("must have non-empty ID and ADDR"));
     }
-    Ok(HostEndpointObservation {
-        physical_host_id: trimmed_id.to_owned(),
-        routable_address: trimmed_addr.to_owned(),
+    Ok(proj::HostEndpointObservation {
+        physical_host_id: id.to_owned(),
+        routable_address: addr.to_owned(),
     })
 }
 
-/// Evaluate a fail-closed Rising-Tide mandate check via [`project_rising_tide_mandate`].
 pub fn run_rising_tide_check(
     args: RisingTideCheckArgs,
-) -> Result<RisingTideMandateProjection, CliError> {
+) -> Result<proj::RisingTideMandateProjection, CliError> {
+    use proj::RisingTidePromotionGate as Gate;
     let gate = match args.profile {
-        RisingTideProfileArg::FleetMultiHost => {
-            if args.min_hosts < MIN_MULTI_HOST_PHYSICAL_HOSTS {
-                return Err(CliError::InvalidRisingTideArg(format!(
-                    "fleet-multi-host profile requires --min-hosts >= {MIN_MULTI_HOST_PHYSICAL_HOSTS}, got {}",
-                    args.min_hosts
-                )));
-            }
-            RisingTidePromotionGate::fresh_multi_host(args.min_hosts)
+        RisingTideProfileArg::FleetMultiHost
+            if args.min_hosts < lat::MIN_MULTI_HOST_PHYSICAL_HOSTS =>
+        {
+            return Err(CliError::InvalidRisingTideArg(format!(
+                "fleet-multi-host requires --min-hosts >= {}, got {}",
+                lat::MIN_MULTI_HOST_PHYSICAL_HOSTS,
+                args.min_hosts
+            )));
         }
-        RisingTideProfileArg::ChaosControlVm => RisingTidePromotionGate::chaos_control_vm(),
-        RisingTideProfileArg::HermeticLocalVm => RisingTidePromotionGate::hermetic_local_vm(),
+        RisingTideProfileArg::FleetMultiHost => Gate::fresh_multi_host(args.min_hosts),
+        RisingTideProfileArg::ChaosControlVm => Gate::chaos_control_vm(),
+        RisingTideProfileArg::HermeticLocalVm => Gate::hermetic_local_vm(),
     };
-
-    let mut host_endpoints = Vec::with_capacity(args.hosts.len());
-    for raw_host in &args.hosts {
-        host_endpoints.push(parse_host_endpoint(raw_host)?);
-    }
-
+    let eps = args
+        .hosts
+        .iter()
+        .map(|h| parse_host_endpoint(h))
+        .collect::<Result<Vec<_>, _>>()?;
     let provenance = args.stage_provenance.into_provenance_class();
-    let observations: Vec<StageEvidenceObservation> = args
+    let obs: Vec<_> = args
         .executables
         .into_iter()
         .enumerate()
-        .map(|(idx, executable)| StageEvidenceObservation {
-            stage_id: format!("stage-{}", idx.saturating_add(1)),
-            status: StageExecutionStatus::Passed,
+        .map(|(i, executable)| proj::StageEvidenceObservation {
+            stage_id: format!("stage-{}", i.saturating_add(1)),
+            status: proj::StageExecutionStatus::Passed,
             provenance,
             executable,
-            host_endpoints: host_endpoints.clone(),
+            host_endpoints: eps.clone(),
             non_claims: args.non_claims.clone(),
         })
         .collect();
-
-    Ok(project_rising_tide_mandate(
+    Ok(proj::project_rising_tide_mandate(
         &args.subject_id,
         &gate,
-        &observations,
+        &obs,
         None,
     )?)
 }
 
-/// TCB approval attestation flag for `kiln2 ouroboros-check`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
 pub enum TcbApprovalArg {
     #[default]
-    #[value(name = "none")]
     None,
-    #[value(name = "human-only", alias = "human_only")]
+    #[value(alias = "human_only")]
     HumanOnly,
-    #[value(name = "human-with-ban5", alias = "human_with_ban5")]
+    #[value(alias = "human_with_ban5")]
     HumanWithBan5,
 }
 
 impl TcbApprovalArg {
-    pub const fn into_attestation(self) -> TcbApprovalAttestation {
+    pub const fn into_attestation(self) -> dom::TcbApprovalAttestation {
         match self {
-            Self::None => TcbApprovalAttestation::None,
-            Self::HumanOnly => TcbApprovalAttestation::HumanOnly,
-            Self::HumanWithBan5 => TcbApprovalAttestation::HumanWithBan5NegativeDeny,
+            Self::None => dom::TcbApprovalAttestation::None,
+            Self::HumanOnly => dom::TcbApprovalAttestation::HumanOnly,
+            Self::HumanWithBan5 => dom::TcbApprovalAttestation::HumanWithBan5NegativeDeny,
         }
     }
 }
 
-/// Parameters for [`run_ouroboros_check`].
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Args)]
 pub struct OuroborosCheckArgs {
+    #[arg(long)]
     pub incident_fingerprint: Option<String>,
+    #[arg(long)]
     pub channel: String,
+    #[arg(long)]
     pub trusted_gen: String,
+    #[arg(long)]
     pub candidate_gen: String,
+    #[arg(long = "changed")]
     pub changed_files: Vec<String>,
+    #[arg(long, default_value_t = 0)]
     pub prior_attempts: u32,
+    #[arg(long)]
     pub differential_parity_passed: bool,
+    #[arg(long)]
     pub rising_tide_promoted: bool,
+    #[arg(long, value_enum, default_value_t = TcbApprovalArg::None)]
     pub tcb_approval: TcbApprovalArg,
 }
 
 fn parse_ouroboros_digest(field: &str, raw: &str) -> Result<Blake3Hex64, CliError> {
-    Blake3Hex64::parse(raw.trim()).map_err(|err| {
-        CliError::InvalidOuroborosArg(format!(
-            "{field} `{raw}` is not a valid BLAKE3 digest: {err}"
-        ))
-    })
+    Blake3Hex64::parse(raw.trim())
+        .map_err(|e| CliError::InvalidOuroborosArg(format!("{field} `{raw}` invalid BLAKE3: {e}")))
 }
 
-/// Evaluate all 5 Ouroboros constitutional brakes fail-closed via [`evaluate_ouroboros_proposal`].
-pub fn run_ouroboros_check(args: OuroborosCheckArgs) -> Result<OuroborosVerdict, CliError> {
+pub fn run_ouroboros_check(args: OuroborosCheckArgs) -> Result<dom::OuroborosVerdict, CliError> {
     let incident_fingerprint = match args.incident_fingerprint.as_deref() {
         Some(raw) => parse_ouroboros_digest("incident-fingerprint", raw)?,
         None => Blake3Hex64::hash_bytes(b"kiln2.ouroboros.no-incident"),
     };
-    let trusted_verifier_gen = parse_ouroboros_digest("trusted-gen", &args.trusted_gen)?;
-    let candidate_gen = parse_ouroboros_digest("candidate-gen", &args.candidate_gen)?;
-    let candidate = OuroborosCandidate {
-        incident_fingerprint,
-        channel_name: args.channel,
-        trusted_verifier_gen,
-        candidate_gen,
-        changed_files: args.changed_files,
-        prior_attempts: args.prior_attempts,
-        differential_parity_passed: args.differential_parity_passed,
-        rising_tide_promoted: args.rising_tide_promoted,
-        tcb_approval: args.tcb_approval.into_attestation(),
-    };
-    Ok(evaluate_ouroboros_proposal(&candidate)?)
+    Ok(dom::evaluate_ouroboros_proposal(
+        &dom::OuroborosCandidate {
+            incident_fingerprint,
+            channel_name: args.channel,
+            trusted_verifier_gen: parse_ouroboros_digest("trusted-gen", &args.trusted_gen)?,
+            candidate_gen: parse_ouroboros_digest("candidate-gen", &args.candidate_gen)?,
+            changed_files: args.changed_files,
+            prior_attempts: args.prior_attempts,
+            differential_parity_passed: args.differential_parity_passed,
+            rising_tide_promoted: args.rising_tide_promoted,
+            tcb_approval: args.tcb_approval.into_attestation(),
+        },
+    )?)
 }
 
-/// Parameters for [`run_cas_plan`].
 #[derive(Clone, Debug, Eq, PartialEq, Args)]
 pub struct CasPlanArgs {
-    #[arg(long = "bao-root", value_name = "B3_HEX")]
+    #[arg(long)]
     pub bao_root: String,
-    #[arg(long = "total-bytes")]
+    #[arg(long)]
     pub total_bytes: u64,
-    #[arg(long = "store-path", value_name = "PATH")]
+    #[arg(long)]
     pub store_path: Option<String>,
-    #[arg(long = "ttl-secs", default_value_t = DEFAULT_ASPEN_LEASE_TTL_SECS)]
+    #[arg(long, default_value_t = dom::DEFAULT_ASPEN_LEASE_TTL_SECS)]
     pub ttl_secs: u64,
-    #[arg(long = "pull-source", default_value = "blob-ticket-local")]
+    #[arg(long, default_value = "blob-ticket-local")]
     pub pull_source: String,
-    #[arg(long = "allow-unsigned-pull")]
+    #[arg(long)]
     pub allow_unsigned_pull: bool,
 }
 
-/// Validate 16 KiB Bao chunk geometry and emit a Mantle CA Store + Aspen lease-pin plan.
-pub fn run_cas_plan(args: CasPlanArgs) -> Result<BaoCasPlan, CliError> {
-    let bao_root = Blake3Hex64::parse(args.bao_root.trim())?;
-    let mantle_store_path = args.store_path.map(|p| StorePath::parse(&p)).transpose()?;
-    let spec = BaoCasObjectSpec {
-        bao_root,
+pub fn run_cas_plan(args: CasPlanArgs) -> Result<dom::BaoCasPlan, CliError> {
+    let spec = dom::BaoCasObjectSpec {
+        bao_root: Blake3Hex64::parse(args.bao_root.trim())?,
         total_bytes: args.total_bytes,
-        mantle_store_path,
+        mantle_store_path: args
+            .store_path
+            .map(|p| dom::StorePath::parse(&p))
+            .transpose()?,
         aspen_lease_ttl_secs: args.ttl_secs,
         require_signed_pull: !args.allow_unsigned_pull,
     };
-    Ok(plan_bao_cas_object(&spec, &args.pull_source)?)
+    Ok(dom::plan_bao_cas_object(&spec, &args.pull_source)?)
 }
 
-/// Emit the pinned Cockpit GUI DTO projection envelope.
-pub fn run_cockpit_envelope(cluster_id: &str) -> Result<CockpitSnapshotEnvelope, CliError> {
-    let actor = baseline_actor(cluster_id)?;
-    let snapshot = actor.snapshot();
-    Ok(project_cockpit_envelope(&snapshot, &[], &[], &[]))
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Args)]
+pub struct RsiGateFlags {
+    #[arg(long)]
+    pub differential_parity_passed: bool,
+    #[arg(long)]
+    pub rising_tide_promoted: bool,
 }
 
-/// Native triad mode classification for `kiln2 triad-status`.
+#[derive(Clone, Debug, Eq, PartialEq, Args)]
+pub struct RsiGateArgs {
+    #[arg(long)]
+    pub campaign_tag: String,
+    #[arg(long)]
+    pub channel: String,
+    #[arg(long)]
+    pub trusted_gen: String,
+    #[arg(long)]
+    pub candidate_gen: String,
+    #[arg(long = "changed")]
+    pub changed: Vec<String>,
+    #[arg(long)]
+    pub holdout_bao_root: String,
+    #[arg(long)]
+    pub stage1_bao_root: String,
+    #[arg(long)]
+    pub stage2_bao_root: String,
+    #[arg(long, default_value_t = dom::REQUIRED_MUTANT_KILL_BPS)]
+    pub mutant_kill_bps: u16,
+    #[arg(long, default_value_t = 11_500)]
+    pub baseline_loc: u64,
+    #[arg(long, default_value_t = 11_400)]
+    pub candidate_loc: u64,
+    #[arg(long, default_value_t = 450)]
+    pub baseline_p95: u64,
+    #[arg(long, default_value_t = 400)]
+    pub candidate_p95: u64,
+    #[arg(long, default_value_t = 3)]
+    pub seeds: u16,
+    #[arg(long)]
+    pub octet_no_weaker_drift: bool,
+    #[arg(long)]
+    pub sealed_holdout_passed: bool,
+    #[command(flatten)]
+    pub flags: RsiGateFlags,
+}
+
+pub fn run_rsi_gate(args: RsiGateArgs) -> Result<dom::RsiPromotionVerdict, CliError> {
+    let vec_of = |loc, p95| dom::RsiMetricsVector {
+        shipped_prod_loc: loc,
+        vein_duplicate_groups: 0,
+        eval_p95_micros: p95,
+        preserves_wire_bytes: 512,
+    };
+    let (baseline, candidate) = (
+        vec_of(args.baseline_loc, args.baseline_p95),
+        vec_of(args.candidate_loc, args.candidate_p95),
+    );
+    let parse = |s: &str| Blake3Hex64::parse(s.trim());
+    Ok(dom::evaluate_anti_goodhart_rsi_gate(
+        &dom::AntiGoodhartRsiInput {
+            ouroboros: dom::OuroborosCandidate {
+                incident_fingerprint: Blake3Hex64::hash_bytes(args.campaign_tag.as_bytes()),
+                channel_name: args.channel,
+                trusted_verifier_gen: parse(&args.trusted_gen)?,
+                candidate_gen: parse(&args.candidate_gen)?,
+                changed_files: args.changed,
+                prior_attempts: 0,
+                differential_parity_passed: args.flags.differential_parity_passed,
+                rising_tide_promoted: args.flags.rising_tide_promoted,
+                tcb_approval: dom::TcbApprovalAttestation::None,
+            },
+            campaign_tag: args.campaign_tag,
+            evidence: dom::RsiVerificationEvidence {
+                octet_no_weaker_drift: args.octet_no_weaker_drift,
+                mutant_kill_rate_bps: args.mutant_kill_bps,
+                sealed_holdout_bao_root: parse(&args.holdout_bao_root)?,
+                sealed_holdout_passed: args.sealed_holdout_passed,
+                stage1_bao_root: parse(&args.stage1_bao_root)?,
+                stage2_bao_root: parse(&args.stage2_bao_root)?,
+            },
+            paired_trials: (1..=args.seeds)
+                .map(|s| dom::PairedTrialSample {
+                    seed: u64::from(s),
+                    baseline,
+                    candidate,
+                })
+                .collect(),
+        },
+    )?)
+}
+
+pub fn run_cockpit_envelope(cluster_id: &str) -> Result<proj::CockpitSnapshotEnvelope, CliError> {
+    let snap = baseline_actor(cluster_id)?.snapshot();
+    Ok(proj::project_cockpit_envelope(&snap, &[], &[], &[]))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NativeLayerStatus {
     Native,
 }
 
-/// Native five-pillar status attestation for `kiln2 triad-status`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TriadStatusReport {
@@ -441,6 +511,8 @@ pub struct TriadStatusReport {
     pub aspen_molten: NativeLayerStatus,
     pub bao_cas: NativeLayerStatus,
     pub cairn: NativeLayerStatus,
+    pub kamacite: NativeLayerStatus,
+    pub mneme: NativeLayerStatus,
     pub bao_chunk_bytes: u64,
     pub store_prefix: String,
     pub aspen_partitions: Vec<String>,
@@ -449,116 +521,63 @@ pub struct TriadStatusReport {
     pub dataspace_state_digest: Blake3Hex64,
 }
 
-/// Emit the live Mantle + Lattice + Aspen (Molten) + Bao/CAS + Cairn native status attestation.
 pub fn run_triad_status(cluster_id: &str) -> Result<TriadStatusReport, CliError> {
-    let actor = baseline_actor(cluster_id)?;
-    let snapshot = actor.snapshot();
+    let snap = baseline_actor(cluster_id)?.snapshot();
+    let wfs = "pre-commit ci-verify host-drain-evacuate ouroboros-bootstrap ouroboros-self-heal ouroboros-rollout mantle-cas-bao rsi-campaign";
+    let parts = "claims host-drains merge-train cairn-changes";
+    let n = NativeLayerStatus::Native;
     Ok(TriadStatusReport {
         schema: "kiln2.triad-native-status.v1".to_owned(),
-        cluster_id: snapshot.cluster_id,
-        mantle: NativeLayerStatus::Native,
-        lattice: NativeLayerStatus::Native,
-        aspen_molten: NativeLayerStatus::Native,
-        bao_cas: NativeLayerStatus::Native,
-        cairn: NativeLayerStatus::Native,
+        cluster_id: snap.cluster_id,
+        mantle: n,
+        lattice: n,
+        aspen_molten: n,
+        bao_cas: n,
+        cairn: n,
+        kamacite: n,
+        mneme: n,
         bao_chunk_bytes: BAO_CHUNK_BYTES,
         store_prefix: "/mantle/store".to_owned(),
-        aspen_partitions: vec![
-            "claims".to_owned(),
-            "host-drains".to_owned(),
-            "merge-train".to_owned(),
-            "cairn-changes".to_owned(),
-        ],
-        lattice_workflows: vec![
-            "workflows/pre-commit.ncl".to_owned(),
-            "workflows/ci-verify.ncl".to_owned(),
-            "workflows/host-drain-evacuate.ncl".to_owned(),
-            "workflows/ouroboros-bootstrap.ncl".to_owned(),
-            "workflows/ouroboros-self-heal.ncl".to_owned(),
-            "workflows/ouroboros-rollout.ncl".to_owned(),
-            "workflows/mantle-cas-bao.ncl".to_owned(),
-        ],
+        aspen_partitions: parts.split_whitespace().map(str::to_owned).collect(),
+        lattice_workflows: wfs
+            .split_whitespace()
+            .map(|w| format!("workflows/{w}.ncl"))
+            .collect(),
         rising_tide_mandate_enforced: true,
-        dataspace_state_digest: snapshot.state_digest,
+        dataspace_state_digest: snap.state_digest,
     })
 }
 
-/// Return the canonical read-only MCP tool descriptor surface for `kiln2`.
 pub fn describe_mcp_surface() -> McpSurfaceDescriptor {
+    let ck = proj::COCKPIT_DTO_CONTRACT_SCHEMA;
+    let rt = proj::RISING_TIDE_MANDATE_VIEW_SCHEMA;
+    let ou = dom::OUROBOROS_CONSTITUTION_SCHEMA;
+    let bc = dom::BAO_CAS_PLAN_SCHEMA;
+    let rs = dom::RSI_PROMOTION_SCHEMA;
+    let rows = [
+        ("kiln2_status", "project_fleet_status", "Status"),
+        ("kiln2_claims", "project_claims", "Claims"),
+        ("kiln2_drain_plan", "compile_host_drain", "Drain"),
+        ("kiln2_train_compile", "compile_merge_train", "Train"),
+        ("kiln2_cockpit_envelope", ck, "Cockpit DTO"),
+        ("kiln2_rising_tide_check", rt, "Rising-Tide"),
+        ("kiln2_triad_status", "triad-native-status", "7 pillars"),
+        ("kiln2_ouroboros_check", ou, "Ouroboros"),
+        ("kiln2_cas_plan", bc, "16 KiB Bao CAS"),
+        ("kiln2_rsi_gate", rs, "Anti-Goodhart RSI"),
+    ];
+    let tools = rows
+        .into_iter()
+        .map(|(n, b, d)| McpToolDescriptor {
+            name: n.to_owned(),
+            read_only: true,
+            backed_by: b.to_owned(),
+            description: d.to_owned(),
+        })
+        .collect();
     McpSurfaceDescriptor {
         schema: "kiln2.mcp-surface.v1".to_owned(),
-        tools: vec![
-            McpToolDescriptor {
-                name: "kiln2_status".to_owned(),
-                read_only: true,
-                backed_by: "kiln-projections::project_fleet_status".to_owned(),
-                description: "Project authoritative Aspen dataspace status and Lattice counts"
-                    .to_owned(),
-            },
-            McpToolDescriptor {
-                name: "kiln2_claims".to_owned(),
-                read_only: true,
-                backed_by: "kiln-projections::project_claims".to_owned(),
-                description: "Project active exclusive claims grouped deterministically by host"
-                    .to_owned(),
-            },
-            McpToolDescriptor {
-                name: "kiln2_drain_plan".to_owned(),
-                read_only: true,
-                backed_by: "kiln-lattice-compiler::compile_host_drain_workflow".to_owned(),
-                description: "Validate FDB/Raft quorum and compile a zero-downtime host drain DAG"
-                    .to_owned(),
-            },
-            McpToolDescriptor {
-                name: "kiln2_train_compile".to_owned(),
-                read_only: true,
-                backed_by: "kiln-lattice-compiler::compile_merge_train_workflow".to_owned(),
-                description: "Evaluate Vein/Octet/Ban-5 merge gate and compile Lattice batch DAG"
-                    .to_owned(),
-            },
-            McpToolDescriptor {
-                name: "kiln2_cockpit_envelope".to_owned(),
-                read_only: true,
-                backed_by: format!(
-                    "{COCKPIT_DTO_CONTRACT_SCHEMA} ({COCKPIT_DTO_IDENTITY_SCHEME}, {COCKPIT_DTO_SCHEMA_BLAKE3})"
-                ),
-                description: "Emit pinned Cockpit GUI DTO snapshot envelope".to_owned(),
-            },
-            McpToolDescriptor {
-                name: "kiln2_rising_tide_check".to_owned(),
-                read_only: true,
-                backed_by: format!(
-                    "kiln-projections::project_rising_tide_mandate ({RISING_TIDE_MANDATE_VIEW_SCHEMA})"
-                ),
-                description:
-                    "Evaluate fail-closed Rising-Tide promotion mandate and artifact-auth subject binding"
-                        .to_owned(),
-            },
-            McpToolDescriptor {
-                name: "kiln2_triad_status".to_owned(),
-                read_only: true,
-                backed_by: "kiln2.triad-native-status.v1 (mantle.ncl + aspen.ncl + workflows/*.ncl)"
-                    .to_owned(),
-                description: "Emit Mantle + Lattice + Aspen (Molten) native triad status"
-                    .to_owned(),
-            },
-            McpToolDescriptor {
-                name: "kiln2_ouroboros_check".to_owned(),
-                read_only: true,
-                backed_by: format!(
-                    "kiln-domain::evaluate_ouroboros_proposal ({OUROBOROS_CONSTITUTION_SCHEMA})"
-                ),
-                description: "Evaluate fail-closed Ouroboros constitutional brakes and previous-generation verifier law"
-                    .to_owned(),
-            },
-            McpToolDescriptor {
-                name: "kiln2_cas_plan".to_owned(),
-                read_only: true,
-                backed_by: format!("kiln-domain::plan_bao_cas_object ({BAO_CAS_PLAN_SCHEMA})"),
-                description: "Validate 16 KiB Bao geometry and emit Mantle CA Store + Aspen lease-pin plan"
-                    .to_owned(),
-            },
-        ],
+        tools,
     }
 }
 
@@ -566,8 +585,13 @@ pub fn describe_mcp_surface() -> McpSurfaceDescriptor {
 mod tests {
     use std::error::Error;
 
-    use kiln_domain::OuroborosDecision;
-    use kiln_projections::RisingTideViolationCode;
+    use kiln_domain::{
+        BaoCasError, OUROBOROS_CONSTITUTION_SCHEMA, OuroborosDecision, REQUIRED_MUTANT_KILL_BPS,
+        RSI_PROMOTION_SCHEMA,
+    };
+    use kiln_projections::{
+        COCKPIT_DTO_SCHEMA_BLAKE3, RISING_TIDE_MANDATE_VIEW_SCHEMA, RisingTideViolationCode,
+    };
 
     use super::*;
 
@@ -611,9 +635,11 @@ mod tests {
         assert_eq!(triad.aspen_molten, NativeLayerStatus::Native);
         assert_eq!(triad.bao_cas, NativeLayerStatus::Native);
         assert_eq!(triad.cairn, NativeLayerStatus::Native);
+        assert_eq!(triad.kamacite, NativeLayerStatus::Native);
+        assert_eq!(triad.mneme, NativeLayerStatus::Native);
         assert_eq!(triad.bao_chunk_bytes, BAO_CHUNK_BYTES);
         assert_eq!(triad.aspen_partitions.len(), 4);
-        assert_eq!(triad.lattice_workflows.len(), 7);
+        assert_eq!(triad.lattice_workflows.len(), 8);
         assert!(
             triad
                 .lattice_workflows
@@ -638,9 +664,15 @@ mod tests {
                 .iter()
                 .any(|w| w == "workflows/mantle-cas-bao.ncl")
         );
+        assert!(
+            triad
+                .lattice_workflows
+                .iter()
+                .any(|w| w == "workflows/rsi-campaign.ncl")
+        );
 
         let mcp = describe_mcp_surface();
-        assert_eq!(mcp.tools.len(), 9);
+        assert_eq!(mcp.tools.len(), 10);
         assert!(mcp.tools.iter().all(|t| t.read_only));
         assert!(
             mcp.tools
@@ -650,6 +682,7 @@ mod tests {
         assert!(mcp.tools.iter().any(|t| t.name == "kiln2_triad_status"));
         assert!(mcp.tools.iter().any(|t| t.name == "kiln2_ouroboros_check"));
         assert!(mcp.tools.iter().any(|t| t.name == "kiln2_cas_plan"));
+        assert!(mcp.tools.iter().any(|t| t.name == "kiln2_rsi_gate"));
         Ok(())
     }
 
@@ -839,6 +872,58 @@ mod tests {
         assert!(matches!(
             run_ouroboros_check(bad_digest),
             Err(CliError::InvalidOuroborosArg(_))
+        ));
+        Ok(())
+    }
+
+    fn clean_rsi_gate_args() -> RsiGateArgs {
+        let stage = Blake3Hex64::hash_bytes(b"stage-fixed-point").to_wire();
+        RsiGateArgs {
+            campaign_tag: "rsi-01".to_owned(),
+            channel: "ouroboros/rsi-01".to_owned(),
+            trusted_gen: Blake3Hex64::hash_bytes(b"gen-1").to_wire(),
+            candidate_gen: Blake3Hex64::hash_bytes(b"gen-2").to_wire(),
+            changed: vec!["crates/kiln-projections/src/views.rs".to_owned()],
+            holdout_bao_root: Blake3Hex64::hash_bytes(b"holdout-root").to_wire(),
+            stage1_bao_root: stage.clone(),
+            stage2_bao_root: stage,
+            mutant_kill_bps: REQUIRED_MUTANT_KILL_BPS,
+            baseline_loc: 11_500,
+            candidate_loc: 11_400,
+            baseline_p95: 450,
+            candidate_p95: 400,
+            seeds: 3,
+            octet_no_weaker_drift: true,
+            sealed_holdout_passed: true,
+            flags: RsiGateFlags {
+                differential_parity_passed: true,
+                rising_tide_promoted: true,
+            },
+        }
+    }
+
+    #[test]
+    fn rsi_gate_promotes_clean_pareto_candidate_and_denies_goodhart_cheats() -> TestResult {
+        let pass = run_rsi_gate(clean_rsi_gate_args())?;
+        assert_eq!(pass.schema, RSI_PROMOTION_SCHEMA);
+        assert!(pass.promoted);
+        assert!(pass.reasons.is_empty());
+
+        let mut mutant = clean_rsi_gate_args();
+        mutant.mutant_kill_bps = 9_999;
+        assert!(!run_rsi_gate(mutant)?.promoted);
+
+        let mut bao = clean_rsi_gate_args();
+        bao.stage2_bao_root = Blake3Hex64::hash_bytes(b"drifted-stage2").to_wire();
+        assert!(!run_rsi_gate(bao)?.promoted);
+
+        let mut regressed = clean_rsi_gate_args();
+        regressed.candidate_p95 = 451;
+        let reg_verdict = run_rsi_gate(regressed)?;
+        assert!(!reg_verdict.promoted);
+        assert!(matches!(
+            reg_verdict.pareto,
+            kiln_domain::ParetoVerdict::Regressed { .. }
         ));
         Ok(())
     }

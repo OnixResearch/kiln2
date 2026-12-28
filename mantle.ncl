@@ -48,6 +48,24 @@ let MantleNativeProject = {
     changes_dir | std.contract.Equal ".cairn/changes",
     require_zero_validate_findings | std.contract.Equal true,
   },
+  kamacite_interchange | {
+    kamacite_native | std.contract.Equal true,
+    cockpit_dto_schema | std.contract.Equal "kamacite.cockpit-gui-dto-contract.v1",
+    preserves_identity_scheme | std.contract.Equal "kamacite-preserves-packed-canonical-v2",
+  },
+  mneme_memory | {
+    mneme_native | std.contract.Equal true,
+    architecture_mneme | std.contract.Equal "docs/architecture.mneme",
+    strict_check_required | std.contract.Equal true,
+  },
+  rsi_anti_goodhart | {
+    schema | std.contract.Equal "kiln2.rsi-anti-goodhart.v1",
+    forbid_single_scalar_optimization | std.contract.Equal true,
+    min_paired_seeds | std.contract.Equal 3,
+    required_mutant_kill_bps | std.contract.Equal 10000,
+    require_double_bootstrap_bao_equality | std.contract.Equal true,
+    require_sealed_holdout_bao_root | std.contract.Equal true,
+  },
   rising_tide_mandate | {
     schema | std.contract.Equal "kiln2.rising-tide-mandate.v1",
     forbid_cross_class_substitution | std.contract.Equal true,
@@ -88,6 +106,24 @@ in
     specs_dir = ".cairn/specs",
     changes_dir = ".cairn/changes",
     require_zero_validate_findings = true,
+  },
+  kamacite_interchange = {
+    kamacite_native = true,
+    cockpit_dto_schema = "kamacite.cockpit-gui-dto-contract.v1",
+    preserves_identity_scheme = "kamacite-preserves-packed-canonical-v2",
+  },
+  mneme_memory = {
+    mneme_native = true,
+    architecture_mneme = "docs/architecture.mneme",
+    strict_check_required = true,
+  },
+  rsi_anti_goodhart = {
+    schema = "kiln2.rsi-anti-goodhart.v1",
+    forbid_single_scalar_optimization = true,
+    min_paired_seeds = 3,
+    required_mutant_kill_bps = 10000,
+    require_double_bootstrap_bao_equality = true,
+    require_sealed_holdout_bao_root = true,
   },
   rising_tide_mandate = {
     schema = "kiln2.rising-tide-mandate.v1",

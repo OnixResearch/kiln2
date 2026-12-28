@@ -128,6 +128,29 @@ pub const REQUIRED_BAO_CAS_CAIRN_MANTLE_ASSIGNMENTS: [(&str, &str); 7] = [
     ("require_zero_validate_findings", "true"),
 ];
 
+/// Required Mneme epistemic architecture contract path.
+pub const REQUIRED_ARCHITECTURE_MNEME: &str = "docs/architecture.mneme";
+
+/// Required scope declaration in `docs/architecture.mneme`.
+pub const REQUIRED_ARCHITECTURE_MNEME_SCOPE: &str = "scope project:kiln2-architecture";
+
+/// Required Lattice-native Anti-Goodhart RSI campaign workflow DAG.
+pub const REQUIRED_RSI_CAMPAIGN_WORKFLOW: &str = "workflows/rsi-campaign.ncl";
+
+/// Required frozen RSI module path inside `kiln_domain::CONSTITUTIONAL_TCB_FILES`.
+pub const REQUIRED_RSI_TCB_FILE: &str = "crates/kiln-domain/src/rsi.rs";
+
+/// Required Kamacite, Mneme, and Anti-Goodhart RSI assignments in `mantle.ncl`.
+pub const REQUIRED_KAMACITE_MNEME_RSI_MANTLE_ASSIGNMENTS: [(&str, &str); 7] = [
+    ("kamacite_native", "true"),
+    ("mneme_native", "true"),
+    ("forbid_single_scalar_optimization", "true"),
+    ("min_paired_seeds", "3"),
+    ("required_mutant_kill_bps", "10000"),
+    ("require_double_bootstrap_bao_equality", "true"),
+    ("require_sealed_holdout_bao_root", "true"),
+];
+
 /// Files strictly forbidden from existing at the repository root.
 pub const FORBIDDEN_REPO_FILES: [&str; 1] = ["GEMINI.md"];
 
@@ -1757,6 +1780,120 @@ pub fn verify_bao_cas_and_cairn_native(root: &Path) -> Result<(), ConformanceErr
     Ok(())
 }
 
+/// Verify `docs/architecture.mneme` is non-empty and declares `scope project:kiln2-architecture`.
+pub fn check_architecture_mneme_invariants(content: &str) -> Result<(), ConformanceError> {
+    if content.trim().is_empty() {
+        return Err(ConformanceError::InvariantViolation(format!(
+            "empty Mneme architecture contract: {REQUIRED_ARCHITECTURE_MNEME}"
+        )));
+    }
+    let has_scope = content
+        .lines()
+        .map(strip_toml_comment)
+        .any(|line| line.trim() == REQUIRED_ARCHITECTURE_MNEME_SCOPE);
+    if !has_scope {
+        return Err(ConformanceError::InvariantViolation(format!(
+            "{REQUIRED_ARCHITECTURE_MNEME} is missing required `{REQUIRED_ARCHITECTURE_MNEME_SCOPE}`"
+        )));
+    }
+    Ok(())
+}
+
+/// Verify `mantle.ncl` declares all required Kamacite, Mneme, and Anti-Goodhart RSI invariants.
+pub fn check_kamacite_mneme_rsi_mantle_invariants(
+    mantle_ncl: &str,
+) -> Result<(), ConformanceError> {
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for raw_line in mantle_ncl.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((key, value)) = parse_nickel_assignment(line)
+            && let Some((_, expected)) = REQUIRED_KAMACITE_MNEME_RSI_MANTLE_ASSIGNMENTS
+                .iter()
+                .find(|(req_key, _)| *req_key == key)
+        {
+            if value == *expected {
+                seen.insert(key);
+            } else {
+                return Err(ConformanceError::InvariantViolation(format!(
+                    "mantle.ncl `{key}` must equal {expected}, found {value}"
+                )));
+            }
+        }
+    }
+    for (key, expected) in REQUIRED_KAMACITE_MNEME_RSI_MANTLE_ASSIGNMENTS {
+        if !seen.contains(key) {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "mantle.ncl is missing required `{key} = {expected}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Verify Kamacite, Mneme, and Anti-Goodhart RSI Day-0 invariants across
+/// `docs/architecture.mneme`, `mantle.ncl`, `Cargo.toml`, `workflows/rsi-campaign.ncl`, and
+/// `kiln_domain::CONSTITUTIONAL_TCB_FILES`.
+pub fn verify_kamacite_mneme_and_rsi_native(root: &Path) -> Result<(), ConformanceError> {
+    let mneme_path = root.join(REQUIRED_ARCHITECTURE_MNEME);
+    if !mneme_path.is_file() {
+        return Err(ConformanceError::InvariantViolation(format!(
+            "missing required Mneme architecture contract: {REQUIRED_ARCHITECTURE_MNEME}"
+        )));
+    }
+    let mneme_text = read_text(&mneme_path)?;
+    check_architecture_mneme_invariants(&mneme_text)?;
+
+    let mantle_path = root.join("mantle.ncl");
+    if !mantle_path.is_file() {
+        return Err(ConformanceError::InvariantViolation(
+            "missing required Mantle-native manifest: mantle.ncl".to_string(),
+        ));
+    }
+    let mantle_text = read_text(&mantle_path)?;
+    check_kamacite_mneme_rsi_mantle_invariants(&mantle_text)?;
+
+    let cargo_toml = read_text(&root.join("Cargo.toml"))?;
+    let has_campaign_core = cargo_toml
+        .lines()
+        .map(strip_toml_comment)
+        .any(|line| line.contains("campaign-core ="));
+    if !has_campaign_core {
+        return Err(ConformanceError::InvariantViolation(
+            "root Cargo.toml missing required `campaign-core =` dependency".to_string(),
+        ));
+    }
+
+    let wf_path = root.join(REQUIRED_RSI_CAMPAIGN_WORKFLOW);
+    if !wf_path.is_file() {
+        return Err(ConformanceError::InvariantViolation(format!(
+            "missing required Anti-Goodhart RSI workflow: {REQUIRED_RSI_CAMPAIGN_WORKFLOW}"
+        )));
+    }
+    let wf_text = read_text(&wf_path)?;
+    if wf_text.trim().is_empty() {
+        return Err(ConformanceError::InvariantViolation(format!(
+            "empty Anti-Goodhart RSI workflow: {REQUIRED_RSI_CAMPAIGN_WORKFLOW}"
+        )));
+    }
+    let glue = find_forbidden_shell_glue_in_workflow(&wf_text);
+    if let Some((line, token)) = glue.first() {
+        return Err(ConformanceError::InvariantViolation(format!(
+            "{REQUIRED_RSI_CAMPAIGN_WORKFLOW}:{line} contains forbidden shell-glue executable `{token}`"
+        )));
+    }
+
+    if !kiln_domain::CONSTITUTIONAL_TCB_FILES.contains(&REQUIRED_RSI_TCB_FILE) {
+        return Err(ConformanceError::InvariantViolation(format!(
+            "`{REQUIRED_RSI_TCB_FILE}` must be frozen in kiln_domain::CONSTITUTIONAL_TCB_FILES"
+        )));
+    }
+
+    Ok(())
+}
+
 /// Verify Mantle, Pijul, 1-way Git mirror, Lattice pre-commit, and agent-doc scaffolding.
 pub fn verify_repo_scaffolding(root: &Path) -> Result<(), ConformanceError> {
     for &rel_dir in &REQUIRED_REPO_DIRS {
@@ -1882,6 +2019,7 @@ pub fn audit_workspace(root: &Path) -> Result<WorkspaceAuditReport, ConformanceE
     verify_lattice_native_workflows(root)?;
     verify_ouroboros_workflows(root)?;
     verify_bao_cas_and_cairn_native(root)?;
+    verify_kamacite_mneme_and_rsi_native(root)?;
     verify_repo_scaffolding(root)?;
 
     Ok(WorkspaceAuditReport {

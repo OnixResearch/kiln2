@@ -151,6 +151,19 @@ in
       store_name_prefixes = ["lean4-", "lean-"],
       prefer_local_bin = true,
     },
+    "kamacite-validate" = {
+      bin = "kamacite-validate",
+      description = "Kamacite lossless Nickel/Rust/Preserves interchange and proof-cert validator",
+      store_name_prefixes = ["kamacite-"],
+      prefer_local_bin = true,
+      version_args = ["--help"],
+    },
+    mneme = {
+      bin = "mneme",
+      description = "Mneme epistemic memory consistency checker and lab-run receipt ingestor",
+      store_name_prefixes = ["mneme-"],
+      prefer_local_bin = true,
+    },
   },
   env_policy = {
     RUSTC_WRAPPER = "",

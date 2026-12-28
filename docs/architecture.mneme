@@ -1,0 +1,64 @@
+# OnixResearch/kiln2 architectural contracts, 8-crate layers, 7 native pillars, and Anti-Goodhart RSI invariants.
+# Checked zero-write via `mneme check docs/architecture.mneme --strict --json`.
+
+scope project:kiln2-architecture
+
+declare functional crate_layer
+declare functional native_pillar
+declare inertial unsafe_policy
+declare inertial cve_ignore_policy
+declare inertial rsi_policy
+
+propose c_domain: kiln-domain crate_layer pure-no-std-core source "Cargo.toml"
+ratify c_domain by architecture-owner because "Pure no_std SDLC domain authority: capabilities, claims, drain, merge-train, Bao/CAS, Ouroboros constitution, and Anti-Goodhart RSI"
+
+propose c_aspen: kiln-aspen-actors crate_layer pure-no-std-core source "Cargo.toml"
+ratify c_aspen by architecture-owner because "Pure no_std Aspen Multi-Raft Dataspace actors and WASM Cairn Operation Pack admission"
+
+propose c_lattice: kiln-lattice-compiler crate_layer pure-core source "Cargo.toml"
+ratify c_lattice by architecture-owner because "Deterministic Lattice workflow compiler, execution-graph DAGs, host-control topology, and Rising-Tide Mandate"
+
+propose c_proj: kiln-projections crate_layer pure-core source "Cargo.toml"
+ratify c_proj by architecture-owner because "Stateless read-only projections over Aspen dataspace and Lattice streams emitting Kamacite Cockpit DTOs"
+
+propose c_gh: kiln-forge-github crate_layer forge-adapter source "Cargo.toml"
+ratify c_gh by architecture-owner because "Single-writer GitHub webhook ingress with constant-time HMAC and consume-once replay ledger"
+
+propose c_rad: kiln-forge-radicle crate_layer forge-adapter source "Cargo.toml"
+ratify c_rad by architecture-owner because "Single-writer Radicle COB translator with fail-closed operator publication guard and consume-once replay ledger"
+
+propose c_cli: kiln-cli crate_layer operator-cli source "Cargo.toml"
+ratify c_cli by architecture-owner because "Thin operator CLI and read-only MCP surface over projections, compiler, and constitutional gates"
+
+propose c_conf: kiln-conformance crate_layer conformance-harness source "Cargo.toml"
+ratify c_conf by architecture-owner because "Day-0 architectural ratchets, differential shadow parity, and negative-DENY anti-theater suite"
+
+propose p_mantle: mantle native_pillar build-and-cas source "mantle.ncl"
+ratify p_mantle by architecture-owner because "Zero-Nix /mantle/store declarative build, devshell, and rustc CA store"
+
+propose p_lattice: lattice native_pillar workflow-and-hooks source "workflows/pre-commit.ncl"
+ratify p_lattice by architecture-owner because "Typed Nickel workflow DAGs, branch simulation, and shift-left pre-commit hygiene"
+
+propose p_aspen: aspen-molten native_pillar state-and-consensus source "aspen.ncl"
+ratify p_aspen by architecture-owner because "4-partition Multi-Raft Preserves dataspace with zero local SQLite"
+
+propose p_bao: bao-cas native_pillar verified-streaming source "mantle.ncl"
+ratify p_bao by architecture-owner because "16 KiB Bao chunk geometry via artifact-transfer-core and Aspen GC lease-pinning"
+
+propose p_cairn: cairn native_pillar spec-governance source ".cairn/specs/triad-native/spec.md"
+ratify p_cairn by architecture-owner because "Zero-finding spec-driven change lifecycle enforced in pre-commit and CI"
+
+propose p_kamacite: kamacite native_pillar lossless-interchange source "contracts/cockpit-gui-dto/schema.json"
+ratify p_kamacite by architecture-owner because "Lossless Nickel/Rust/TypeScript DTO contracts and Vein proof-certificate interchange"
+
+propose p_mneme: mneme native_pillar epistemic-memory source "docs/architecture.mneme"
+ratify p_mneme by architecture-owner because "Zero-write epistemic architecture checks, lab-run ingestion, and RSI memory branches"
+
+event e_invariants at 2026-12-28T00:00:00Z accepted {
+  sets repo unsafe_policy forbidden;
+  sets repo cve_ignore_policy zero;
+  sets repo rsi_policy anti-goodhart-pareto-and-tcb-freeze;
+}
+
+rule pure_core_crate(C) :- assertion(C, crate_layer, "pure-no-std-core", A).
+rule all_native_pillars(P) :- assertion(P, native_pillar, Role, A).

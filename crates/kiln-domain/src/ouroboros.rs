@@ -38,7 +38,7 @@ pub const CONSTITUTIONAL_TCB_PREFIXES: [&str; 3] = [
 ];
 
 /// Exact repository files frozen inside the Constitutional TCB.
-pub const CONSTITUTIONAL_TCB_FILES: [&str; 12] = [
+pub const CONSTITUTIONAL_TCB_FILES: [&str; 13] = [
     "deny.toml",
     "dylint.toml",
     "mantle.ncl",
@@ -51,6 +51,7 @@ pub const CONSTITUTIONAL_TCB_FILES: [&str; 12] = [
     "crates/kiln-domain/src/merge_train.rs",
     "crates/kiln-domain/src/authority.rs",
     "crates/kiln-domain/src/ouroboros.rs",
+    "crates/kiln-domain/src/rsi.rs",
 ];
 
 /// Explicit TCB approval attestation level for Ouroboros proposals touching frozen TCB paths.

@@ -43,6 +43,13 @@
         "bounded-http-core"
       ]
     },
+    "campaign": {
+      "path": "../campaign",
+      "head": "5c40d92cefe386f7ebb47384d1201e9e2942e940",
+      "crates": [
+        "campaign-core"
+      ]
+    },
     "choregraph": {
       "path": "../choregraph",
       "head": "bec559fadaffd29a7f4d67d54e300d305d883e22",

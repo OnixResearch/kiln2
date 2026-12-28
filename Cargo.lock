@@ -131,6 +131,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "campaign-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+]
+
+[[package]]
 name = "cc"
 version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -413,6 +420,7 @@ version = "0.1.0"
 dependencies = [
  "artifact-transfer-core",
  "blake3",
+ "campaign-core",
  "content-identity-core 0.1.0",
  "host-control-core",
  "molten-preserves-core",

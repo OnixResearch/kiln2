@@ -14,9 +14,9 @@ use kiln_conformance::{
     find_forbidden_script_files, find_forbidden_shell_glue_in_workflow, find_lean_proof_holes,
     find_ssh_urls_in_lockfile, parse_workspace_members, scan_production_rust_hygiene,
     verify_aspen_native_manifest, verify_bao_cas_and_cairn_native, verify_cockpit_gui_dto_contract,
-    verify_dylint_and_clippy_configs, verify_lattice_native_workflows,
-    verify_mantle_native_manifest, verify_ouroboros_workflows, verify_repo_scaffolding,
-    verify_vermilion_lean_proofs,
+    verify_dylint_and_clippy_configs, verify_kamacite_mneme_and_rsi_native,
+    verify_lattice_native_workflows, verify_mantle_native_manifest, verify_ouroboros_workflows,
+    verify_repo_scaffolding, verify_vermilion_lean_proofs,
 };
 
 fn workspace_root() -> Result<PathBuf, ConformanceError> {
@@ -221,6 +221,12 @@ fn ouroboros_workflows_exist_and_contain_zero_shell_glue() -> Result<(), Conform
 fn bao_cas_and_cairn_native_invariants_hold() -> Result<(), ConformanceError> {
     let root = workspace_root()?;
     verify_bao_cas_and_cairn_native(&root)
+}
+
+#[test]
+fn kamacite_mneme_and_rsi_native_invariants_hold() -> Result<(), ConformanceError> {
+    let root = workspace_root()?;
+    verify_kamacite_mneme_and_rsi_native(&root)
 }
 
 #[test]

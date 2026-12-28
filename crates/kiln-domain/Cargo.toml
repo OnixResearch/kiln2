@@ -14,7 +14,10 @@ std = ["serde/std", "thiserror/std", "blake3/std"]
 [dependencies]
 blake3 = { workspace = true }
 content-identity-core = { workspace = true }
+host-control-core = { workspace = true }
 molten-preserves-core = { workspace = true }
+replay-ledger-core = { workspace = true }
+revocation-view-core = { workspace = true }
 secret-screen-core = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }

@@ -7,14 +7,20 @@
 //! `lattice_workflow_contract::WorkflowRequest` bundles, and provides thin fail-closed
 //! SDLC wrappers for:
 //! - [`compiler`]: Cairn verification, merge-train batch, and rolling host-drain compilers.
+//! - [`dag`]: Deterministic SDLC execution DAG admission, readiness, and resumable lifecycle planning.
+//! - [`host_topology`]: Transport-neutral host-control topology and evacuation binding.
 //! - [`promotion`]: Non-substitutable multi-host Rising-Tide promotion gating.
+//! - [`rising_tide_mandate`]: Non-bypassable Rising-Tide Mandate and Valence Evidence IR envelope.
 //! - [`reconnect`]: Epoch- and placement-fence-scoped host-drain guest reconnect receipts.
 //! - [`incidents`]: Deterministic BLAKE3 Mneme incident ingestion with Temporal retry classification.
 
 pub mod compiler;
+pub mod dag;
+pub mod host_topology;
 pub mod incidents;
 pub mod promotion;
 pub mod reconnect;
+pub mod rising_tide_mandate;
 
 pub use compiler::{
     CairnVerificationSpec, CompiledWorkflow, CompilerError, DEFAULT_WORKFLOW_PLATFORM,
@@ -22,6 +28,25 @@ pub use compiler::{
     SDLC_MAX_LOG_REFERENCES, SDLC_MAX_NODES, SDLC_MAX_TOTAL_LOG_BYTES, WorkflowKind,
     compile_cairn_verification_workflow, compile_host_drain_workflow, compile_merge_train_workflow,
     sdlc_capability_profile,
+};
+pub use dag::{
+    Bottleneck, DagError, ExecutionGraphEdge, ExecutionGraphNode, ExecutionGraphPlan,
+    ExecutionGraphTopology, ExecutionGroup, GraphDiagnostic, GraphDiagnosticCode, ResumeDecision,
+    SDLC_EXECUTION_DAG_SCHEMA, SdlcExecutionDag, SdlcExecutionDagSummary, StepAction, StepState,
+    StepTransitionError, admit_graph, admit_sdlc_dag, compile_cairn_execution_dag,
+    compile_drain_execution_dag, compile_merge_batch_dag, compile_workflow_execution_dag,
+    direct_dependencies, direct_dependents, is_terminal_state, ready_nodes, resume_decision,
+    transition_step_state, validate_graph_topology, would_create_cycle,
+};
+pub use host_topology::{
+    HOST_CONTROL_PROTOCOL_VERSION, HOST_EVACUATION_TOPOLOGY_SCHEMA, HostControlEnvelope,
+    HostControlError, HostEvacuationTopology, HostEvacuationTopologySummary, HostOperation,
+    HostResourceKind, HostSelector, HostSelectorDraft, HostSemanticStatus, HostTopologyError,
+    HostTopologyResource, HostTopologyResourceDraft, HostTopologySnapshot,
+    HostTopologySnapshotDraft, MappingError, PhysicalHostObservation, SelectorLifetime,
+    SelectorWire, SemanticStatus, StreamItem, StreamState, TopologyCommand, TopologyCommandDraft,
+    advance_evacuation_stream, advance_stream, map_animus_status, validate_drain_host_topology,
+    validate_scoped_index,
 };
 pub use incidents::{
     DEFAULT_NON_RETRYABLE_ERROR_CODES, IncidentError, IncidentSeverity, LatticeRunIncident,
@@ -44,6 +69,17 @@ pub use reconnect::{
     compute_handoff_token, confirm_drain_guest_evacuation, confirm_reconnect, fence_frame,
     fence_guest_frame, halt_drain_guest_evacuation_uncertain, mark_reconnect_uncertain,
     verify_handoff_token,
+};
+pub use rising_tide_mandate::{
+    ALGORITHM_BLAKE3, ALGORITHM_ED25519, ArtifactRef, ArtifactStatement, AuthenticationDecision,
+    AuthenticationIssue, AuthenticationPolicy, AuthenticationScope, CryptographicObservation,
+    ED25519_PUBLIC_KEY_PROFILE_V1, KeyCurrentness, MandateAuthAttestation, MandateProvenanceClass,
+    MandateStageEvidence, MandateViolation, MandateViolationCode, POLICY_SCHEMA_V1,
+    RISING_TIDE_MANDATE_SCHEMA, RisingTideMandateError, RisingTideMandateReport,
+    STATEMENT_SCHEMA_V1, SignatureEvidence, TrustedKeyObservation,
+    VALENCE_EVIDENCE_ENVELOPE_SCHEMA, ValenceEvidenceEnvelope, enforce_rising_tide_mandate,
+    evaluate_authentication, evaluate_rising_tide_mandate, mandate_provenance_satisfies_strict,
+    required_non_claims,
 };
 
 #[cfg(test)]

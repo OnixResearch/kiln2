@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+artifact-auth-core = { workspace = true }
 blake3 = { workspace = true, features = ["std"] }
 kiln-aspen-actors = { workspace = true, features = ["std"] }
 kiln-domain = { workspace = true, features = ["std"] }

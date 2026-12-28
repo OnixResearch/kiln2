@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+differential-execution-core = { workspace = true }
 kiln-aspen-actors = { workspace = true, features = ["std"] }
 kiln-domain = { workspace = true, features = ["std"] }
 kiln-forge-github = { workspace = true }

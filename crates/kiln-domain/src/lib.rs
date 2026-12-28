@@ -4,6 +4,9 @@
 //! Pure `#![no_std]` + `alloc` SDLC Domain Authority for `OnixResearch/kiln2`.
 //!
 //! Owns the minimal, formally verified SDLC laws lifted from `OnixResearch/kiln`:
+//! - [`authority`]: pure consume-once replay ledger, revocation currentness/lookup policy, and
+//!   host-control label/topology admission over `replay-ledger-core`, `revocation-view-core`,
+//!   and `host-control-core`.
 //! - [`capabilities`]: parse-don't-validate capability newtypes (`SafeAbsPath`, `Blake3Hex64`,
 //!   `DirectLanIrohUri`, `ArgvSafe`, non-deserializable `PinnedTrustRoot`) and canonical
 //!   `/mantle/store` + `/nix/store` store-path validation.
@@ -16,11 +19,19 @@
 
 extern crate alloc;
 
+pub mod authority;
 pub mod capabilities;
 pub mod claims;
 pub mod drain;
 pub mod merge_train;
 pub mod preserves;
+
+pub use authority::{
+    AdmittedHostControlTarget, ConsumeOnceReplayLedger, HostControlAdmissionError,
+    HostControlTargetDescriptor, ReplayConsumptionInput, ReplayGuardError, ReplayNamespace,
+    RevocationGuardError, RevocationPolicyGuard, admit_host_control_label,
+    admit_host_control_target, admit_host_topology_snapshot,
+};
 
 pub use capabilities::{
     ArgvSafe, Blake3Hex64, CapabilityError, DirectLanIrohUri, PinnedTrustRoot, SafeAbsPath,

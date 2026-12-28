@@ -56,7 +56,8 @@ pub const REQUIRED_VERMILION_PROOFS: [&str; 2] = [
 pub const REQUIRED_REPO_DIRS: [&str; 2] = [".pijul", ".git"];
 
 /// Required Mantle, Pijul/Git mirror, Lattice pre-commit, and agent-doc files.
-pub const REQUIRED_REPO_FILES: [&str; 9] = [
+pub const REQUIRED_REPO_FILES: [&str; 10] = [
+    "mantle.ncl",
     "mantle-project.ncl",
     "mantle.lock",
     "mantle.devshell.ncl",
@@ -70,6 +71,24 @@ pub const REQUIRED_REPO_FILES: [&str; 9] = [
 
 /// Files strictly forbidden from existing at the repository root.
 pub const FORBIDDEN_REPO_FILES: [&str; 1] = ["GEMINI.md"];
+
+/// Legacy Nix flake files strictly forbidden anywhere in a Mantle-native repository.
+pub const FORBIDDEN_NIX_FILES: [&str; 2] = ["flake.nix", "flake.lock"];
+
+/// Required top-level Mantle-native assignments in `mantle.ncl`.
+pub const REQUIRED_MANTLE_TOP_LEVEL_ASSIGNMENTS: [(&str, &str); 3] = [
+    ("nix_invocations_allowed", "0"),
+    ("store_prefix", "\"/mantle/store\""),
+    ("flake_nix_forbidden", "true"),
+];
+
+/// Required `rising_tide_mandate` block assignments in `mantle.ncl`.
+pub const REQUIRED_RISING_TIDE_MANDATE_ASSIGNMENTS: [(&str, &str); 4] = [
+    ("forbid_cross_class_substitution", "true"),
+    ("require_explicit_non_claims", "true"),
+    ("forbid_shell_glue_executables", "true"),
+    ("fail_closed_on_stage_error", "true"),
+];
 
 /// Directory names skipped when walking the repository tree for forbidden script files.
 pub const SKIP_WALK_DIRS: [&str; 4] = [".git", ".pijul", ".mantle", "target"];
@@ -303,7 +322,8 @@ fn extract_quoted_strings(fragment: &str, out: &mut Vec<String>) {
     }
 }
 
-/// Collect all production Rust files under `crates/*/src/**/*.rs` in sorted order.
+/// Collect all production Rust files under `crates/*/src/**/*.rs` in sorted order,
+/// excluding external module files declared strictly under `#[cfg(test)] mod <name>;`.
 pub fn collect_production_rust_files(root: &Path) -> Result<Vec<PathBuf>, ConformanceError> {
     let crates_dir = root.join("crates");
     let entries = fs::read_dir(&crates_dir).map_err(|err| ConformanceError::Io {
@@ -322,8 +342,78 @@ pub fn collect_production_rust_files(root: &Path) -> Result<Vec<PathBuf>, Confor
             collect_rs_files_recursive(&src_dir, &mut files)?;
         }
     }
+
+    let mut test_only_files = BTreeSet::new();
+    let mut test_only_dirs = Vec::new();
+    for file in &files {
+        let content = read_text(file)?;
+        for mod_name in find_cfg_test_external_modules(&content) {
+            if let Some(base_dir) = module_child_dir(file) {
+                test_only_files.insert(base_dir.join(format!("{mod_name}.rs")));
+                test_only_dirs.push(base_dir.join(mod_name));
+            }
+        }
+    }
+
+    files.retain(|path| {
+        !test_only_files.contains(path) && !test_only_dirs.iter().any(|dir| path.starts_with(dir))
+    });
     files.sort();
     Ok(files)
+}
+
+fn module_child_dir(file: &Path) -> Option<PathBuf> {
+    let parent = file.parent()?;
+    let stem = file.file_stem().and_then(|s| s.to_str())?;
+    if matches!(stem, "lib" | "main" | "mod") {
+        Some(parent.to_path_buf())
+    } else {
+        Some(parent.join(stem))
+    }
+}
+
+fn extract_external_mod_name(fragment: &str) -> Option<String> {
+    let trimmed = fragment.trim();
+    let without_semi = trimmed.strip_suffix(';')?;
+    let rest = without_semi
+        .strip_prefix("pub ")
+        .unwrap_or(without_semi)
+        .trim_start();
+    let name = rest.strip_prefix("mod ")?.trim();
+    if !name.is_empty() && name.chars().all(is_ident_char) {
+        Some(name.to_string())
+    } else {
+        None
+    }
+}
+
+fn find_cfg_test_external_modules(source: &str) -> Vec<String> {
+    let cleaned = lex_lines(source);
+    let mut state = CfgTestState::Prod;
+    let mut external_mods = Vec::new();
+
+    for line in cleaned {
+        match state {
+            CfgTestState::Prod => {
+                if let Some(after_attr) = find_cfg_test_tail(&line.code_tokens_only) {
+                    if let Some(name) = extract_external_mod_name(after_attr) {
+                        external_mods.push(name);
+                    }
+                    state = advance_after_cfg_test(after_attr);
+                }
+            }
+            CfgTestState::AwaitingItem => {
+                if let Some(name) = extract_external_mod_name(&line.code_tokens_only) {
+                    external_mods.push(name);
+                }
+                state = advance_awaiting_item(&line.code_tokens_only);
+            }
+            CfgTestState::InBlock(depth) => {
+                state = advance_in_block(depth, &line.code_tokens_only);
+            }
+        }
+    }
+    external_mods
 }
 
 fn collect_rs_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), ConformanceError> {
@@ -392,15 +482,27 @@ pub fn count_production_loc(source: &str) -> usize {
     extract_production_lines(source).len()
 }
 
-/// Count total production Rust LOC across all `crates/*/src/**/*.rs` files in `root`.
+fn is_conformance_harness_file(root: &Path, file: &Path) -> bool {
+    file.strip_prefix(root)
+        .ok()
+        .is_some_and(|rel| rel.starts_with("crates/kiln-conformance"))
+}
+
+/// Count total production Rust LOC across the 7 shipped crates (excluding the `kiln-conformance`
+/// test harness itself, which still undergoes full hygiene scanning).
 pub fn count_workspace_production_loc(root: &Path) -> Result<(usize, usize), ConformanceError> {
     let files = collect_production_rust_files(root)?;
+    let mut shipped_files = 0usize;
     let mut total_loc = 0usize;
     for file in &files {
+        if is_conformance_harness_file(root, file) {
+            continue;
+        }
+        shipped_files = shipped_files.saturating_add(1);
         let content = read_text(file)?;
         total_loc = total_loc.saturating_add(count_production_loc(&content));
     }
-    Ok((files.len(), total_loc))
+    Ok((shipped_files, total_loc))
 }
 
 fn find_cfg_test_tail(tokens_line: &str) -> Option<&str> {
@@ -1131,6 +1233,198 @@ pub fn verify_vermilion_lean_proofs(root: &Path) -> Result<(), ConformanceError>
     Ok(())
 }
 
+/// Find any forbidden `ssh://` URLs in non-comment lines of `Cargo.lock`.
+pub fn find_ssh_urls_in_lockfile(lock_content: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for raw_line in lock_content.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.to_ascii_lowercase().contains("ssh://") {
+            found.push(line.to_string());
+        }
+    }
+    found
+}
+
+/// Walk `root` (skipping `.git/`, `.pijul/`, `.mantle/`, `target/`) and return any `flake.nix` or
+/// `flake.lock` files.
+pub fn find_forbidden_nix_files(root: &Path) -> Result<Vec<PathBuf>, ConformanceError> {
+    let mut found = Vec::new();
+    walk_for_forbidden_nix_files(root, &mut found)?;
+    found.sort();
+    Ok(found)
+}
+
+fn walk_for_forbidden_nix_files(
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), ConformanceError> {
+    let entries = fs::read_dir(dir).map_err(|err| ConformanceError::Io {
+        path: dir.to_path_buf(),
+        message: err.to_string(),
+    })?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| ConformanceError::Io {
+            path: dir.to_path_buf(),
+            message: err.to_string(),
+        })?;
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(|err| ConformanceError::Io {
+            path: path.clone(),
+            message: err.to_string(),
+        })?;
+        if file_type.is_dir() {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && SKIP_WALK_DIRS.contains(&name)
+            {
+                continue;
+            }
+            walk_for_forbidden_nix_files(&path, out)?;
+        } else if let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && FORBIDDEN_NIX_FILES
+                .iter()
+                .any(|forbidden| name.eq_ignore_ascii_case(forbidden))
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn parse_nickel_assignment(line: &str) -> Option<(&str, &str)> {
+    let (lhs, rhs) = line.split_once('=')?;
+    if lhs.contains('|') {
+        return None;
+    }
+    let key = lhs.trim();
+    if key.is_empty() || !key.chars().all(is_ident_char) {
+        return None;
+    }
+    let value = rhs.trim().trim_end_matches(',').trim();
+    Some((key, value))
+}
+
+fn count_braces_outside_strings(line: &str) -> (usize, usize) {
+    let mut opens = 0usize;
+    let mut closes = 0usize;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '{' => opens = opens.saturating_add(1),
+                '}' => closes = closes.saturating_add(1),
+                _ => {}
+            }
+        }
+    }
+    (opens, closes)
+}
+
+/// Verify `mantle.ncl` declares all required Mantle-native and Rising-Tide Mandate invariants.
+pub fn check_mantle_ncl_invariants(mantle_ncl: &str) -> Result<(), ConformanceError> {
+    let mut seen_top_level: BTreeSet<&str> = BTreeSet::new();
+    let mut seen_rising_tide: BTreeSet<&str> = BTreeSet::new();
+    let mut saw_rising_tide_block = false;
+    let mut rising_tide_depth: Option<usize> = None;
+
+    for raw_line in mantle_ncl.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        if let Some(depth) = rising_tide_depth {
+            if let Some((key, value)) = parse_nickel_assignment(line)
+                && let Some((_, expected)) = REQUIRED_RISING_TIDE_MANDATE_ASSIGNMENTS
+                    .iter()
+                    .find(|(req_key, _)| *req_key == key)
+            {
+                if value == *expected {
+                    seen_rising_tide.insert(key);
+                } else {
+                    return Err(ConformanceError::InvariantViolation(format!(
+                        "mantle.ncl rising_tide_mandate.{key} must equal {expected}, found {value}"
+                    )));
+                }
+            }
+            let (opens, closes) = count_braces_outside_strings(line);
+            let next_depth = depth.saturating_add(opens).saturating_sub(closes);
+            rising_tide_depth = if next_depth == 0 {
+                None
+            } else {
+                Some(next_depth)
+            };
+            continue;
+        }
+
+        if let Some((key, value)) = parse_nickel_assignment(line) {
+            if key == "rising_tide_mandate" && value.starts_with('{') {
+                saw_rising_tide_block = true;
+                let (opens, closes) = count_braces_outside_strings(value);
+                let next_depth = opens.saturating_sub(closes);
+                if next_depth > 0 {
+                    rising_tide_depth = Some(next_depth);
+                }
+                continue;
+            }
+            if let Some((_, expected)) = REQUIRED_MANTLE_TOP_LEVEL_ASSIGNMENTS
+                .iter()
+                .find(|(req_key, _)| *req_key == key)
+            {
+                if value == *expected {
+                    seen_top_level.insert(key);
+                } else {
+                    return Err(ConformanceError::InvariantViolation(format!(
+                        "mantle.ncl {key} must equal {expected}, found {value}"
+                    )));
+                }
+            }
+        }
+    }
+
+    for (key, expected) in REQUIRED_MANTLE_TOP_LEVEL_ASSIGNMENTS {
+        if !seen_top_level.contains(key) {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "mantle.ncl is missing required `{key} = {expected}`"
+            )));
+        }
+    }
+    if !saw_rising_tide_block {
+        return Err(ConformanceError::InvariantViolation(
+            "mantle.ncl is missing required `rising_tide_mandate = { ... }` block".to_string(),
+        ));
+    }
+    for (key, expected) in REQUIRED_RISING_TIDE_MANDATE_ASSIGNMENTS {
+        if !seen_rising_tide.contains(key) {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "mantle.ncl rising_tide_mandate is missing required `{key} = {expected}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Verify `mantle.ncl` exists at `root` and satisfies all Mantle-native and Rising-Tide invariants.
+pub fn verify_mantle_native_manifest(root: &Path) -> Result<(), ConformanceError> {
+    let path = root.join("mantle.ncl");
+    if !path.is_file() {
+        return Err(ConformanceError::InvariantViolation(
+            "missing required Mantle-native manifest: mantle.ncl".to_string(),
+        ));
+    }
+    let text = read_text(&path)?;
+    check_mantle_ncl_invariants(&text)
+}
+
 /// Verify Mantle, Pijul, 1-way Git mirror, Lattice pre-commit, and agent-doc scaffolding.
 pub fn verify_repo_scaffolding(root: &Path) -> Result<(), ConformanceError> {
     for &rel_dir in &REQUIRED_REPO_DIRS {
@@ -1192,6 +1486,13 @@ pub fn audit_workspace(root: &Path) -> Result<WorkspaceAuditReport, ConformanceE
             bad_lock.join(", ")
         )));
     }
+    let ssh_urls = find_ssh_urls_in_lockfile(&cargo_lock);
+    if !ssh_urls.is_empty() {
+        return Err(ConformanceError::InvariantViolation(format!(
+            "forbidden ssh:// URLs found in Cargo.lock: {}",
+            ssh_urls.join(", ")
+        )));
+    }
     let bad_manifest = find_forbidden_crates_in_manifest(&cargo_toml);
     if !bad_manifest.is_empty() {
         return Err(ConformanceError::InvariantViolation(format!(
@@ -1210,12 +1511,21 @@ pub fn audit_workspace(root: &Path) -> Result<WorkspaceAuditReport, ConformanceE
         )));
     }
 
+    let bad_nix_files = find_forbidden_nix_files(root)?;
+    if !bad_nix_files.is_empty() {
+        return Err(ConformanceError::InvariantViolation(format!(
+            "forbidden Nix flake files found: {bad_nix_files:?}"
+        )));
+    }
+
     let prod_files = collect_production_rust_files(root)?;
     let mut total_loc = 0usize;
     let mut violations = Vec::new();
     for file in &prod_files {
         let src = read_text(file)?;
-        total_loc = total_loc.saturating_add(count_production_loc(&src));
+        if !is_conformance_harness_file(root, file) {
+            total_loc = total_loc.saturating_add(count_production_loc(&src));
+        }
         violations.extend(scan_production_rust_hygiene(file, &src));
     }
 
@@ -1235,6 +1545,7 @@ pub fn audit_workspace(root: &Path) -> Result<WorkspaceAuditReport, ConformanceE
     verify_dylint_and_clippy_configs(root)?;
     verify_cockpit_gui_dto_contract(root)?;
     verify_vermilion_lean_proofs(root)?;
+    verify_mantle_native_manifest(root)?;
     verify_repo_scaffolding(root)?;
 
     Ok(WorkspaceAuditReport {
@@ -1340,5 +1651,42 @@ theorem hole : False := by sorry
 ";
         let holes = find_lean_proof_holes(dirty);
         assert_eq!(holes, vec![(1, "axiom"), (2, "sorry")]);
+    }
+
+    #[test]
+    fn mantle_ncl_and_ssh_lockfile_scanners_enforce_fail_closed_invariants() {
+        let valid_mantle = "\
+{
+  store_prefix = \"/mantle/store\",
+  nix_invocations_allowed = 0,
+  flake_nix_forbidden = true,
+  rising_tide_mandate = {
+    forbid_cross_class_substitution = true,
+    require_explicit_non_claims = true,
+    forbid_shell_glue_executables = true,
+    fail_closed_on_stage_error = true,
+  },
+}
+";
+        assert!(check_mantle_ncl_invariants(valid_mantle).is_ok());
+
+        let tampered_nix =
+            valid_mantle.replace("nix_invocations_allowed = 0", "nix_invocations_allowed = 1");
+        assert!(check_mantle_ncl_invariants(&tampered_nix).is_err());
+
+        let tampered_rt = valid_mantle.replace(
+            "forbid_cross_class_substitution = true",
+            "forbid_cross_class_substitution = false",
+        );
+        assert!(check_mantle_ncl_invariants(&tampered_rt).is_err());
+
+        let ssh_lock = "[[package]]\nsource = \"git+ssh://git@example.invalid/repo.git#abc\"\n";
+        assert_eq!(find_ssh_urls_in_lockfile(ssh_lock).len(), 1);
+        assert!(
+            find_ssh_urls_in_lockfile(
+                "source = \"registry+https://github.com/rust-lang/crates.io-index\""
+            )
+            .is_empty()
+        );
     }
 }

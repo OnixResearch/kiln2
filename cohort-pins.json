@@ -5,6 +5,7 @@
     "canonical": "pijul",
     "mirror": "git-one-way"
   },
+  "build_system": "mantle-native",
   "store_prefix": "/mantle/store",
   "siblings": {
     "aspen": {
@@ -26,6 +27,14 @@
         "lattice-core"
       ]
     },
+    "artifact": {
+      "path": "../artifact",
+      "head": "e8e9bdf219b02349254b14405f73df6f22c0a011",
+      "crates": [
+        "artifact-auth-core",
+        "artifact-binding-core"
+      ]
+    },
     "bounded-http": {
       "path": "../bounded-http",
       "head": "bc4fe8d81f3defc178ed702096452f73d9675c76",
@@ -33,11 +42,40 @@
         "bounded-http-core"
       ]
     },
+    "choregraph": {
+      "path": "../choregraph",
+      "head": "bec559fadaffd29a7f4d67d54e300d305d883e22",
+      "crates": [
+        "execution-graph-core"
+      ]
+    },
     "content-identity-core": {
       "path": "../content-identity-core",
       "head": "17a083188d360e09d0eb03b170b72a27a0977d88",
       "crates": [
         "content-identity-core"
+      ]
+    },
+    "differential-execution-harness": {
+      "path": "../differential-execution-harness",
+      "head": "72f710f9267273aea423657582a239a9bd5b5a6e",
+      "crates": [
+        "differential-execution-core"
+      ]
+    },
+    "durable-authority-state": {
+      "path": "../durable-authority-state",
+      "head": "5ffb6a7db4525ae3c7ce2e82ce5617c95473a9cd",
+      "crates": [
+        "replay-ledger-core",
+        "revocation-view-core"
+      ]
+    },
+    "host-control": {
+      "path": "../host-control",
+      "head": "8f3cccc6f146b23717422436243164e634dca5f9",
+      "crates": [
+        "host-control-core"
       ]
     },
     "secret-screen-core": {

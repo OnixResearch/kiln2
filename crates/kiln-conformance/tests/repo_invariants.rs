@@ -8,11 +8,13 @@ use std::path::{Path, PathBuf};
 
 use kiln_conformance::{
     ConformanceError, MAX_PROD_RUST_LOC, MAX_WORKSPACE_CRATES, audit_workspace,
-    check_deny_toml_zero_ignores, collect_production_rust_files, count_workspace_production_loc,
-    discover_workspace_root, find_forbidden_crates_in_lockfile, find_forbidden_crates_in_manifest,
-    find_forbidden_script_files, find_lean_proof_holes, parse_workspace_members,
+    check_deny_toml_zero_ignores, check_mantle_ncl_invariants, collect_production_rust_files,
+    count_workspace_production_loc, discover_workspace_root, find_forbidden_crates_in_lockfile,
+    find_forbidden_crates_in_manifest, find_forbidden_nix_files, find_forbidden_script_files,
+    find_lean_proof_holes, find_ssh_urls_in_lockfile, parse_workspace_members,
     scan_production_rust_hygiene, verify_cockpit_gui_dto_contract,
-    verify_dylint_and_clippy_configs, verify_repo_scaffolding, verify_vermilion_lean_proofs,
+    verify_dylint_and_clippy_configs, verify_mantle_native_manifest, verify_repo_scaffolding,
+    verify_vermilion_lean_proofs,
 };
 
 fn workspace_root() -> Result<PathBuf, ConformanceError> {
@@ -179,6 +181,34 @@ fn vermilion_lean_proofs_exist_with_zero_sorry_or_axiom() -> Result<(), Conforma
 }
 
 #[test]
+fn zero_flake_nix_or_flake_lock_anywhere_in_repo() -> Result<(), ConformanceError> {
+    let root = workspace_root()?;
+    let forbidden = find_forbidden_nix_files(&root)?;
+    assert!(
+        forbidden.is_empty(),
+        "forbidden Nix flake files found in Mantle-native repository: {forbidden:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn mantle_ncl_enforces_mantle_native_and_rising_tide_mandate() -> Result<(), ConformanceError> {
+    let root = workspace_root()?;
+    verify_mantle_native_manifest(&root)
+}
+
+#[test]
+fn cargo_lock_contains_zero_ssh_urls() -> Result<(), ConformanceError> {
+    let cargo_lock = read_repo_file("Cargo.lock")?;
+    let ssh_hits = find_ssh_urls_in_lockfile(&cargo_lock);
+    assert!(
+        ssh_hits.is_empty(),
+        "forbidden ssh:// URLs present in Cargo.lock: {ssh_hits:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn mantle_pijul_git_mirror_and_precommit_artifacts_exist_and_no_gemini_md()
 -> Result<(), ConformanceError> {
     let root = workspace_root()?;
@@ -193,6 +223,62 @@ fn full_workspace_audit_passes() -> Result<(), ConformanceError> {
     assert!(report.production_rust_files > 0);
     assert!(report.production_rust_loc <= MAX_PROD_RUST_LOC);
     Ok(())
+}
+
+#[test]
+fn negative_deny_mantle_native_and_zero_ssh_scanners_fail_closed() {
+    let ssh_lock = "[[package]]\nname = \"dep\"\nsource = \"git+ssh://git@github.com/OnixResearch/dep.git#deadbeef\"\n";
+    assert_eq!(find_ssh_urls_in_lockfile(ssh_lock).len(), 1);
+
+    let baseline = "\
+{
+  store_prefix = \"/mantle/store\",
+  nix_invocations_allowed = 0,
+  flake_nix_forbidden = true,
+  rising_tide_mandate = {
+    forbid_cross_class_substitution = true,
+    require_explicit_non_claims = true,
+    forbid_shell_glue_executables = true,
+    fail_closed_on_stage_error = true,
+  },
+}
+";
+    assert!(check_mantle_ncl_invariants(baseline).is_ok());
+
+    let tampered_cases = [
+        baseline.replace(
+            "nix_invocations_allowed = 0",
+            "nix_invocations_allowed = 1",
+        ),
+        baseline.replace(
+            "store_prefix = \"/mantle/store\"",
+            "store_prefix = \"/nix/store\"",
+        ),
+        baseline.replace("flake_nix_forbidden = true", "flake_nix_forbidden = false"),
+        baseline.replace(
+            "forbid_cross_class_substitution = true",
+            "forbid_cross_class_substitution = false",
+        ),
+        baseline.replace(
+            "require_explicit_non_claims = true",
+            "require_explicit_non_claims = false",
+        ),
+        baseline.replace(
+            "forbid_shell_glue_executables = true",
+            "forbid_shell_glue_executables = false",
+        ),
+        baseline.replace(
+            "fail_closed_on_stage_error = true",
+            "fail_closed_on_stage_error = false",
+        ),
+        "{ store_prefix = \"/mantle/store\", nix_invocations_allowed = 0, flake_nix_forbidden = true }".to_string(),
+    ];
+    for tampered in &tampered_cases {
+        assert!(
+            check_mantle_ncl_invariants(tampered).is_err(),
+            "expected tampered mantle.ncl to be denied:\n{tampered}"
+        );
+    }
 }
 
 #[test]

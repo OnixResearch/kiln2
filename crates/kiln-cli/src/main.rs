@@ -10,8 +10,9 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 use crate::commands::{
-    CliError, DrainPlanArgs, describe_mcp_surface, run_claims, run_cockpit_envelope,
-    run_drain_plan, run_status, run_train_compile,
+    CliError, DrainPlanArgs, RisingTideCheckArgs, RisingTideProfileArg, StageProvenanceArg,
+    describe_mcp_surface, run_claims, run_cockpit_envelope, run_drain_plan, run_rising_tide_check,
+    run_status, run_train_compile,
 };
 
 #[derive(Debug, Parser)]
@@ -65,14 +66,41 @@ enum Command {
     },
     /// Emit the pinned Cockpit GUI DTO snapshot envelope
     CockpitContract,
+    /// Evaluate a fail-closed Rising-Tide promotion mandate and exit non-zero if denied
+    RisingTideCheck {
+        #[arg(long, value_enum, default_value_t = RisingTideProfileArg::FleetMultiHost)]
+        profile: RisingTideProfileArg,
+        #[arg(long = "min-hosts", default_value_t = 2)]
+        min_hosts: u16,
+        #[arg(long = "stage-provenance", value_enum, default_value_t = StageProvenanceArg::FreshPhysicalHost)]
+        stage_provenance: StageProvenanceArg,
+        #[arg(long = "host", value_name = "ID=ADDR")]
+        hosts: Vec<String>,
+        #[arg(long = "non-claim", value_name = "TEXT")]
+        non_claims: Vec<String>,
+        #[arg(long = "executable", value_name = "BIN")]
+        executables: Vec<String>,
+    },
     /// Describe the read-only MCP tool surface
     McpDescribe,
 }
 
-fn dispatch(cli: Cli) -> Result<String, CliError> {
+#[derive(Debug)]
+struct DispatchOutput {
+    stdout: String,
+    exit_code: ExitCode,
+}
+
+fn dispatch(cli: Cli) -> Result<DispatchOutput, CliError> {
     match cli.command {
-        Command::Status => Ok(serde_json::to_string_pretty(&run_status(&cli.cluster)?)?),
-        Command::Claims => Ok(serde_json::to_string_pretty(&run_claims(&cli.cluster)?)?),
+        Command::Status => Ok(DispatchOutput {
+            stdout: serde_json::to_string_pretty(&run_status(&cli.cluster)?)?,
+            exit_code: ExitCode::SUCCESS,
+        }),
+        Command::Claims => Ok(DispatchOutput {
+            stdout: serde_json::to_string_pretty(&run_claims(&cli.cluster)?)?,
+            exit_code: ExitCode::SUCCESS,
+        }),
         Command::DrainPlan {
             host,
             dest,
@@ -91,7 +119,10 @@ fn dispatch(cli: Cli) -> Result<String, CliError> {
                 movable_guest_ids: guests,
                 now_ms,
             })?;
-            Ok(serde_json::to_string_pretty(&bundle)?)
+            Ok(DispatchOutput {
+                stdout: serde_json::to_string_pretty(&bundle)?,
+                exit_code: ExitCode::SUCCESS,
+            })
         }
         Command::TrainCompile {
             batch_id,
@@ -100,26 +131,158 @@ fn dispatch(cli: Cli) -> Result<String, CliError> {
             revision,
         } => {
             let bundle = run_train_compile(batch_id, repo, change_id, revision)?;
-            Ok(serde_json::to_string_pretty(&bundle)?)
+            Ok(DispatchOutput {
+                stdout: serde_json::to_string_pretty(&bundle)?,
+                exit_code: ExitCode::SUCCESS,
+            })
         }
         Command::CockpitContract => {
             let env = run_cockpit_envelope(&cli.cluster)?;
-            Ok(serde_json::to_string_pretty(&env)?)
+            Ok(DispatchOutput {
+                stdout: serde_json::to_string_pretty(&env)?,
+                exit_code: ExitCode::SUCCESS,
+            })
         }
-        Command::McpDescribe => Ok(serde_json::to_string_pretty(&describe_mcp_surface())?),
+        Command::RisingTideCheck {
+            profile,
+            min_hosts,
+            stage_provenance,
+            hosts,
+            non_claims,
+            executables,
+        } => {
+            let projection = run_rising_tide_check(RisingTideCheckArgs {
+                subject_id: cli.cluster,
+                profile,
+                min_hosts,
+                stage_provenance,
+                hosts,
+                non_claims,
+                executables,
+            })?;
+            let exit_code = if projection.promoted {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+            Ok(DispatchOutput {
+                stdout: serde_json::to_string_pretty(&projection)?,
+                exit_code,
+            })
+        }
+        Command::McpDescribe => Ok(DispatchOutput {
+            stdout: serde_json::to_string_pretty(&describe_mcp_surface())?,
+            exit_code: ExitCode::SUCCESS,
+        }),
     }
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match dispatch(cli) {
-        Ok(json) => {
-            println!("{json}");
-            ExitCode::SUCCESS
+        Ok(output) => {
+            println!("{}", output.stdout);
+            output.exit_code
         }
         Err(err) => {
             eprintln!("kiln2 error: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use kiln_projections::RisingTideMandateProjection;
+
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn Error>>;
+
+    #[test]
+    fn cli_rising_tide_check_passes_and_exits_zero() -> TestResult {
+        let cli = Cli::try_parse_from([
+            "kiln2",
+            "rising-tide-check",
+            "--profile",
+            "fleet-multi-host",
+            "--min-hosts",
+            "2",
+            "--stage-provenance",
+            "fresh-physical-host",
+            "--host",
+            "aspen1=10.42.0.11",
+            "--host",
+            "aspen2=10.42.0.12",
+            "--non-claim",
+            "two-host check does not prove WAN partition tolerance",
+            "--executable",
+            "kiln2",
+        ])?;
+        let output = dispatch(cli)?;
+        assert_eq!(output.exit_code, ExitCode::SUCCESS);
+        let parsed: RisingTideMandateProjection = serde_json::from_str(&output.stdout)?;
+        assert!(parsed.promoted);
+        assert_eq!(parsed.violation_count, 0);
+        assert!(parsed.mantle_native);
+        Ok(())
+    }
+
+    #[test]
+    fn cli_rising_tide_check_denies_cassette_replay_and_exits_nonzero() -> TestResult {
+        let cli = Cli::try_parse_from([
+            "kiln2",
+            "rising-tide-check",
+            "--profile",
+            "fleet-multi-host",
+            "--min-hosts",
+            "2",
+            "--stage-provenance",
+            "cassette-replay",
+            "--host",
+            "aspen1=10.42.0.11",
+            "--host",
+            "aspen2=10.42.0.12",
+            "--non-claim",
+            "cassette replay cannot substitute for live physical hosts",
+            "--executable",
+            "kiln2",
+        ])?;
+        let output = dispatch(cli)?;
+        assert_eq!(output.exit_code, ExitCode::FAILURE);
+        let parsed: RisingTideMandateProjection = serde_json::from_str(&output.stdout)?;
+        assert!(!parsed.promoted);
+        assert!(parsed.violation_count >= 1);
+        Ok(())
+    }
+
+    #[test]
+    fn cli_rising_tide_check_denies_bash_shell_glue_and_exits_nonzero() -> TestResult {
+        let cli = Cli::try_parse_from([
+            "kiln2",
+            "rising-tide-check",
+            "--profile",
+            "fleet-multi-host",
+            "--min-hosts",
+            "2",
+            "--stage-provenance",
+            "fresh-physical-host",
+            "--host",
+            "aspen1=10.42.0.11",
+            "--host",
+            "aspen2=10.42.0.12",
+            "--non-claim",
+            "shell glue must be denied",
+            "--executable",
+            "bash",
+        ])?;
+        let output = dispatch(cli)?;
+        assert_eq!(output.exit_code, ExitCode::FAILURE);
+        let parsed: RisingTideMandateProjection = serde_json::from_str(&output.stdout)?;
+        assert!(!parsed.promoted);
+        assert!(!parsed.mantle_native);
+        Ok(())
     }
 }

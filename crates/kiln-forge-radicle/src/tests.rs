@@ -1,9 +1,11 @@
-use kiln_domain::{Blake3Hex64, MergeGateVerdict};
+use kiln_domain::{Blake3Hex64, MergeGateVerdict, ReplayGuardError};
+use replay_ledger_core::{QuarantineReason, ReplayStateClass};
 
 use crate::{
     MAX_RADICLE_PAYLOAD_BYTES, OperatorPublicationGuard, PublicationAuthorization, RadicleCobEvent,
-    RadicleEventKind, RadicleEventPayload, RadicleForgeError, RadicleMutationCommand,
-    RadiclePatchEvent, authorize_publication, translate_radicle_event, translate_radicle_json,
+    RadicleEventKind, RadicleEventPayload, RadicleEventReplayGuard, RadicleForgeError,
+    RadicleMutationCommand, RadiclePatchEvent, authorize_publication, translate_radicle_event,
+    translate_radicle_event_once, translate_radicle_json, translate_radicle_json_once,
 };
 
 const TEST_RID: &str = "rad:z3gqcJUoA1n9HaHKufZs5FCSGgv5";
@@ -317,4 +319,85 @@ fn ingress_rejects_malformed_oid_and_author_did() {
             ..
         })
     ));
+}
+
+#[test]
+fn translate_radicle_event_once_accepts_first_and_rejects_duplicate_patch_and_cob()
+-> Result<(), RadicleForgeError> {
+    let mut guard = RadicleEventReplayGuard::new();
+    assert!(guard.is_empty());
+
+    let patch_payload = RadicleEventPayload::Patch(sample_patch_event(
+        "Consume-once Radicle patch",
+        Some("Initial patch delivery"),
+    ));
+    let patch_event = translate_radicle_event_once(&mut guard, &patch_payload)?;
+    let patch_receipt = patch_event.event_receipt.to_hex();
+    assert_eq!(guard.consumed_count(), 1);
+    assert_eq!(
+        guard.last_receipt().map(|r| r.state),
+        Some(ReplayStateClass::Committed)
+    );
+
+    // Exact duplicate patch event fails closed.
+    assert_eq!(
+        translate_radicle_event_once(&mut guard, &patch_payload),
+        Err(RadicleForgeError::ReplayRejected {
+            event_receipt: patch_receipt,
+            reason: ReplayGuardError::DuplicateConsumption,
+        })
+    );
+
+    // First COB event succeeds; duplicate COB event via JSON helper also fails closed.
+    let cob_payload = RadicleEventPayload::Cob(RadicleCobEvent {
+        rid: TEST_RID.to_string(),
+        cob_type: "xyz.radicle.review".to_string(),
+        object_id: TEST_PATCH_ID.to_string(),
+        head_oid: TEST_HEAD_OID.to_string(),
+        action: "comment".to_string(),
+        summary: "Consume-once review COB".to_string(),
+        body: Some("Approved".to_string()),
+        author_did: TEST_DID.to_string(),
+    });
+    let cob_event = translate_radicle_event_once(&mut guard, &cob_payload)?;
+    let cob_receipt = cob_event.event_receipt.to_hex();
+    assert_eq!(guard.consumed_count(), 2);
+
+    let cob_json =
+        serde_json::to_vec(&cob_payload).map_err(|err| RadicleForgeError::InvalidJsonPayload {
+            message: err.to_string(),
+        })?;
+    assert_eq!(
+        translate_radicle_json_once(&mut guard, &cob_json),
+        Err(RadicleForgeError::ReplayRejected {
+            event_receipt: cob_receipt,
+            reason: ReplayGuardError::DuplicateConsumption,
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn radicle_replay_guard_rejects_conflicting_payload_and_quarantine() -> Result<(), RadicleForgeError>
+{
+    let mut guard = RadicleEventReplayGuard::new();
+    guard.admit_event_receipt(TEST_RID, TEST_DID, "cob", "cob-evt-7", b"payload-1")?;
+    assert_eq!(
+        guard.admit_event_receipt(TEST_RID, TEST_DID, "cob", "cob-evt-7", b"payload-2"),
+        Err(RadicleForgeError::ReplayRejected {
+            event_receipt: "cob-evt-7".to_string(),
+            reason: ReplayGuardError::ConflictingNonceReuse,
+        })
+    );
+
+    guard.quarantine(QuarantineReason::InconsistentState);
+    let fresh_patch = RadicleEventPayload::Patch(sample_patch_event("After quarantine", None));
+    assert!(matches!(
+        translate_radicle_event_once(&mut guard, &fresh_patch),
+        Err(RadicleForgeError::ReplayRejected {
+            reason: ReplayGuardError::Quarantined(QuarantineReason::InconsistentState),
+            ..
+        })
+    ));
+    Ok(())
 }

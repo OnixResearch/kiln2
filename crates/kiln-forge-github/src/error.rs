@@ -62,6 +62,12 @@ pub enum GithubForgeError {
     /// Untrusted field tripped `secret-screen-core` hygiene screening (value intentionally omitted).
     #[error("secret-screen hygiene violation in field '{field}'")]
     SecretScreenViolation { field: &'static str },
+    /// Duplicate or conflicting webhook delivery ID was rejected by `replay-ledger-core`.
+    #[error("webhook delivery '{delivery_id}' rejected by replay guard: {reason}")]
+    ReplayRejected {
+        delivery_id: String,
+        reason: kiln_domain::ReplayGuardError,
+    },
     /// Outbound egress JSON serialization failed.
     #[error("failed to serialize GitHub egress JSON: {message}")]
     EgressSerialization { message: String },

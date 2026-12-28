@@ -8,12 +8,21 @@
 //! slices.
 
 pub mod cockpit;
+pub mod mandate;
 pub mod views;
 
 pub use cockpit::{
     COCKPIT_DTO_CONTRACT_SCHEMA, COCKPIT_DTO_IDENTITY_SCHEME, COCKPIT_DTO_SCHEMA_BLAKE3,
     CockpitSnapshotEnvelope, ReceiptVerdict, RisingTideReceiptSummary, VerificationClass,
     project_cockpit_envelope,
+};
+pub use mandate::{
+    EvidenceProvenanceClass, HostEndpointObservation, MandateAuthBinding, MandateAuthBindingMode,
+    MandateAuthEvidence, MandateProjectionError, RISING_TIDE_GATE_SCHEMA,
+    RISING_TIDE_MANDATE_VIEW_SCHEMA, RisingTideGateVerdict, RisingTideMandateProjection,
+    RisingTidePromotionGate, RisingTideViolation, RisingTideViolationCode,
+    StageEvidenceObservation, StageExecutionStatus, build_mandate_auth_scope,
+    evaluate_rising_tide_promotion_gate, project_rising_tide_mandate,
 };
 pub use views::{
     ClaimProjectionRow, ClaimsSummaryView, DrainProjectionRow, DrainStatusView, FleetStatusView,

@@ -1,13 +1,15 @@
 use bounded_http_core::{HeaderError, RequestError, UrlError};
-use kiln_domain::{Blake3Hex64, MergeGateVerdict};
+use kiln_domain::{Blake3Hex64, MergeGateVerdict, ReplayGuardError};
+use replay_ledger_core::{QuarantineReason, ReplayStateClass};
 
 use crate::{
     DEFAULT_MAX_WEBHOOK_BODY_BYTES, GithubCheckRunConclusion, GithubCheckRunEgress,
     GithubCheckRunStatus, GithubCommitState, GithubCommitStatusEgress, GithubEventKind,
-    GithubForgeError, GithubWebhookRequest, MAX_COMMIT_STATUS_DESCRIPTION_CHARS,
-    compute_webhook_signature, ingest_webhook, project_check_run, project_commit_status,
-    render_check_run_json, render_commit_status_json, translate_webhook_payload,
-    validate_webhook_request, verify_webhook_signature,
+    GithubForgeError, GithubWebhookReplayGuard, GithubWebhookRequest,
+    MAX_COMMIT_STATUS_DESCRIPTION_CHARS, compute_webhook_signature, ingest_webhook,
+    ingest_webhook_once, project_check_run, project_commit_status, render_check_run_json,
+    render_commit_status_json, translate_webhook_payload, validate_webhook_request,
+    verify_webhook_signature,
 };
 
 const TEST_WEBHOOK_URL: &str = "https://hooks.kiln.example/github/webhook";
@@ -433,5 +435,105 @@ fn commit_status_truncates_long_utf8_description_safely() -> Result<(), GithubFo
         MAX_COMMIT_STATUS_DESCRIPTION_CHARS
     );
     assert!(status.description.ends_with("..."));
+    Ok(())
+}
+
+#[test]
+fn ingest_webhook_once_accepts_first_and_rejects_duplicate_or_conflicting_delivery()
+-> Result<(), GithubForgeError> {
+    let secret = b"kiln2-replay-signing-key";
+    let mut guard = GithubWebhookReplayGuard::new();
+    assert!(guard.is_empty());
+
+    let body_a = sample_pr_payload("Consume-once PR", "first delivery", false);
+    let req_a = signed_request("pull_request", "deliv-once-1", secret, body_a)?;
+    let event = ingest_webhook_once(&mut guard, &req_a, secret, DEFAULT_MAX_WEBHOOK_BODY_BYTES)?;
+    assert_eq!(event.delivery_id, "deliv-once-1");
+    assert_eq!(guard.consumed_count(), 1);
+    assert_eq!(
+        guard.last_receipt().map(|r| r.state),
+        Some(ReplayStateClass::Committed)
+    );
+
+    // Exact duplicate delivery must fail closed.
+    assert_eq!(
+        ingest_webhook_once(&mut guard, &req_a, secret, DEFAULT_MAX_WEBHOOK_BODY_BYTES),
+        Err(GithubForgeError::ReplayRejected {
+            delivery_id: "deliv-once-1".to_string(),
+            reason: ReplayGuardError::DuplicateConsumption,
+        })
+    );
+
+    // Different payload reusing the same delivery ID must fail closed as a conflict.
+    let body_b = sample_pr_payload("Tampered replay PR", "second body", false);
+    let req_conflict = signed_request("pull_request", "deliv-once-1", secret, body_b)?;
+    assert_eq!(
+        ingest_webhook_once(
+            &mut guard,
+            &req_conflict,
+            secret,
+            DEFAULT_MAX_WEBHOOK_BODY_BYTES
+        ),
+        Err(GithubForgeError::ReplayRejected {
+            delivery_id: "deliv-once-1".to_string(),
+            reason: ReplayGuardError::ConflictingNonceReuse,
+        })
+    );
+
+    // Distinct delivery ID succeeds cleanly.
+    let body_c = sample_check_suite_payload(Some("success"));
+    let req_c = signed_request("check_suite", "deliv-once-2", secret, body_c)?;
+    let event_c = ingest_webhook_once(&mut guard, &req_c, secret, DEFAULT_MAX_WEBHOOK_BODY_BYTES)?;
+    assert_eq!(event_c.delivery_id, "deliv-once-2");
+    assert_eq!(guard.consumed_count(), 2);
+    Ok(())
+}
+
+#[test]
+fn forged_signature_does_not_consume_replay_slot_and_quarantine_fails_closed()
+-> Result<(), GithubForgeError> {
+    let secret = b"kiln2-replay-signing-key";
+    let mut guard = GithubWebhookReplayGuard::new();
+    let body = sample_pr_payload("Clean PR", "legit body", false);
+    let valid_req = signed_request("pull_request", "deliv-forged-1", secret, body)?;
+
+    // Invalid signature fails before mutating the replay ledger.
+    assert_eq!(
+        ingest_webhook_once(
+            &mut guard,
+            &valid_req,
+            b"wrong-secret",
+            DEFAULT_MAX_WEBHOOK_BODY_BYTES
+        ),
+        Err(GithubForgeError::InvalidSignature)
+    );
+    assert!(guard.is_empty());
+
+    // Legitimate delivery with the same delivery ID is still admitted once.
+    let admitted = ingest_webhook_once(
+        &mut guard,
+        &valid_req,
+        secret,
+        DEFAULT_MAX_WEBHOOK_BODY_BYTES,
+    )?;
+    assert_eq!(admitted.delivery_id, "deliv-forged-1");
+    assert_eq!(guard.consumed_count(), 1);
+
+    // Quarantined guard rejects even fresh deliveries.
+    guard.quarantine(QuarantineReason::UncertainCommit);
+    let fresh_body = sample_check_suite_payload(Some("success"));
+    let fresh_req = signed_request("check_suite", "deliv-after-quarantine", secret, fresh_body)?;
+    assert_eq!(
+        ingest_webhook_once(
+            &mut guard,
+            &fresh_req,
+            secret,
+            DEFAULT_MAX_WEBHOOK_BODY_BYTES
+        ),
+        Err(GithubForgeError::ReplayRejected {
+            delivery_id: "deliv-after-quarantine".to_string(),
+            reason: ReplayGuardError::Quarantined(QuarantineReason::UncertainCommit),
+        })
+    );
     Ok(())
 }

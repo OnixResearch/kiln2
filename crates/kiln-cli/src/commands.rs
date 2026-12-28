@@ -1,18 +1,23 @@
 //! Pure command handlers for the thin `kiln2` operator CLI and MCP bridge.
 
+use clap::ValueEnum;
 use kiln_aspen_actors::SdlcDataspaceActor;
 use kiln_domain::{
     Blake3Hex64, FleetDisruptionBudget, HostDrainPlan, HostDrainRequest, MergeTrainEntry,
     MergeTrainInput, evaluate_merge_gate,
 };
 use kiln_lattice_compiler::{
-    CompiledWorkflow, DEFAULT_WORKFLOW_PLATFORM, HostDrainCompileOptions, MergeTrainBatchSpec,
-    compile_host_drain_workflow, compile_merge_train_workflow,
+    CompiledWorkflow, DEFAULT_WORKFLOW_PLATFORM, HostDrainCompileOptions,
+    MIN_MULTI_HOST_PHYSICAL_HOSTS, MergeTrainBatchSpec, compile_host_drain_workflow,
+    compile_merge_train_workflow,
 };
 use kiln_projections::{
     COCKPIT_DTO_CONTRACT_SCHEMA, COCKPIT_DTO_IDENTITY_SCHEME, COCKPIT_DTO_SCHEMA_BLAKE3,
-    ClaimsSummaryView, CockpitSnapshotEnvelope, FleetStatusView, project_claims,
-    project_cockpit_envelope, project_fleet_status,
+    ClaimsSummaryView, CockpitSnapshotEnvelope, EvidenceProvenanceClass, FleetStatusView,
+    HostEndpointObservation, MandateProjectionError, RISING_TIDE_MANDATE_VIEW_SCHEMA,
+    RisingTideMandateProjection, RisingTidePromotionGate, StageEvidenceObservation,
+    StageExecutionStatus, project_claims, project_cockpit_envelope, project_fleet_status,
+    project_rising_tide_mandate,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -28,6 +33,10 @@ pub enum CliError {
     MergeTrain(#[from] kiln_domain::MergeTrainError),
     #[error("Lattice compiler error: {0}")]
     Compiler(#[from] kiln_lattice_compiler::CompilerError),
+    #[error("Rising-Tide mandate projection error: {0}")]
+    Mandate(#[from] MandateProjectionError),
+    #[error("invalid rising-tide-check argument: {0}")]
+    InvalidRisingTideArg(String),
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -180,6 +189,125 @@ pub fn run_train_compile(
     })
 }
 
+/// Rising-Tide promotion profile flag for `kiln2 rising-tide-check`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum RisingTideProfileArg {
+    #[value(name = "fleet-multi-host")]
+    FleetMultiHost,
+    #[value(name = "chaos-control-vm")]
+    ChaosControlVm,
+    #[value(name = "hermetic-local-vm")]
+    HermeticLocalVm,
+}
+
+/// Stage provenance class flag for `kiln2 rising-tide-check`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum StageProvenanceArg {
+    #[value(name = "fresh-physical-host", alias = "fresh_physical_host")]
+    FreshPhysicalHost,
+    #[value(
+        name = "deterministic-chaos-control-vm",
+        alias = "deterministic_chaos_control_vm",
+        alias = "deterministic_chaoscontrol_vm",
+        alias = "chaos-control-vm"
+    )]
+    DeterministicChaosControlVm,
+    #[value(name = "hermetic-local-vm", alias = "hermetic_local_vm")]
+    HermeticLocalVm,
+    #[value(name = "cassette-replay", alias = "cassette_replay")]
+    CassetteReplay,
+}
+
+impl StageProvenanceArg {
+    pub const fn into_provenance_class(self) -> EvidenceProvenanceClass {
+        match self {
+            Self::FreshPhysicalHost => EvidenceProvenanceClass::FreshPhysicalHost,
+            Self::DeterministicChaosControlVm => {
+                EvidenceProvenanceClass::DeterministicChaosControlVm
+            }
+            Self::HermeticLocalVm => EvidenceProvenanceClass::HermeticLocalVm,
+            Self::CassetteReplay => EvidenceProvenanceClass::CassetteReplay,
+        }
+    }
+}
+
+/// Parameters for [`run_rising_tide_check`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RisingTideCheckArgs {
+    pub subject_id: String,
+    pub profile: RisingTideProfileArg,
+    pub min_hosts: u16,
+    pub stage_provenance: StageProvenanceArg,
+    pub hosts: Vec<String>,
+    pub non_claims: Vec<String>,
+    pub executables: Vec<String>,
+}
+
+fn parse_host_endpoint(raw: &str) -> Result<HostEndpointObservation, CliError> {
+    let Some((host_id, address)) = raw.split_once('=') else {
+        return Err(CliError::InvalidRisingTideArg(format!(
+            "host `{raw}` must be formatted as <ID=ADDR>"
+        )));
+    };
+    let trimmed_id = host_id.trim();
+    let trimmed_addr = address.trim();
+    if trimmed_id.is_empty() || trimmed_addr.is_empty() {
+        return Err(CliError::InvalidRisingTideArg(format!(
+            "host `{raw}` must contain non-empty ID and ADDR"
+        )));
+    }
+    Ok(HostEndpointObservation {
+        physical_host_id: trimmed_id.to_owned(),
+        routable_address: trimmed_addr.to_owned(),
+    })
+}
+
+/// Evaluate a fail-closed Rising-Tide mandate check via [`project_rising_tide_mandate`].
+pub fn run_rising_tide_check(
+    args: RisingTideCheckArgs,
+) -> Result<RisingTideMandateProjection, CliError> {
+    let gate = match args.profile {
+        RisingTideProfileArg::FleetMultiHost => {
+            if args.min_hosts < MIN_MULTI_HOST_PHYSICAL_HOSTS {
+                return Err(CliError::InvalidRisingTideArg(format!(
+                    "fleet-multi-host profile requires --min-hosts >= {MIN_MULTI_HOST_PHYSICAL_HOSTS}, got {}",
+                    args.min_hosts
+                )));
+            }
+            RisingTidePromotionGate::fresh_multi_host(args.min_hosts)
+        }
+        RisingTideProfileArg::ChaosControlVm => RisingTidePromotionGate::chaos_control_vm(),
+        RisingTideProfileArg::HermeticLocalVm => RisingTidePromotionGate::hermetic_local_vm(),
+    };
+
+    let mut host_endpoints = Vec::with_capacity(args.hosts.len());
+    for raw_host in &args.hosts {
+        host_endpoints.push(parse_host_endpoint(raw_host)?);
+    }
+
+    let provenance = args.stage_provenance.into_provenance_class();
+    let observations: Vec<StageEvidenceObservation> = args
+        .executables
+        .into_iter()
+        .enumerate()
+        .map(|(idx, executable)| StageEvidenceObservation {
+            stage_id: format!("stage-{}", idx.saturating_add(1)),
+            status: StageExecutionStatus::Passed,
+            provenance,
+            executable,
+            host_endpoints: host_endpoints.clone(),
+            non_claims: args.non_claims.clone(),
+        })
+        .collect();
+
+    Ok(project_rising_tide_mandate(
+        &args.subject_id,
+        &gate,
+        &observations,
+        None,
+    )?)
+}
+
 /// Emit the pinned Cockpit GUI DTO projection envelope.
 pub fn run_cockpit_envelope(cluster_id: &str) -> Result<CockpitSnapshotEnvelope, CliError> {
     let actor = baseline_actor(cluster_id)?;
@@ -228,6 +356,16 @@ pub fn describe_mcp_surface() -> McpSurfaceDescriptor {
                 ),
                 description: "Emit pinned Cockpit GUI DTO snapshot envelope".to_owned(),
             },
+            McpToolDescriptor {
+                name: "kiln2_rising_tide_check".to_owned(),
+                read_only: true,
+                backed_by: format!(
+                    "kiln-projections::project_rising_tide_mandate ({RISING_TIDE_MANDATE_VIEW_SCHEMA})"
+                ),
+                description:
+                    "Evaluate fail-closed Rising-Tide promotion mandate and artifact-auth subject binding"
+                        .to_owned(),
+            },
         ],
     }
 }
@@ -235,6 +373,8 @@ pub fn describe_mcp_surface() -> McpSurfaceDescriptor {
 #[cfg(test)]
 mod tests {
     use std::error::Error;
+
+    use kiln_projections::RisingTideViolationCode;
 
     use super::*;
 
@@ -273,8 +413,80 @@ mod tests {
         assert_eq!(cockpit.schema_blake3, COCKPIT_DTO_SCHEMA_BLAKE3);
 
         let mcp = describe_mcp_surface();
-        assert_eq!(mcp.tools.len(), 5);
+        assert_eq!(mcp.tools.len(), 6);
         assert!(mcp.tools.iter().all(|t| t.read_only));
+        assert!(
+            mcp.tools
+                .iter()
+                .any(|t| t.name == "kiln2_rising_tide_check")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rising_tide_check_passes_with_two_physical_hosts_non_claims_and_clean_binary() -> TestResult
+    {
+        let proj = run_rising_tide_check(RisingTideCheckArgs {
+            subject_id: "onix-prod".to_owned(),
+            profile: RisingTideProfileArg::FleetMultiHost,
+            min_hosts: 2,
+            stage_provenance: StageProvenanceArg::FreshPhysicalHost,
+            hosts: vec![
+                "aspen1=10.42.0.11".to_owned(),
+                "aspen2=10.42.0.12".to_owned(),
+            ],
+            non_claims: vec!["two-host check does not prove multi-region WAN failover".to_owned()],
+            executables: vec!["kiln2".to_owned()],
+        })?;
+        assert!(proj.promoted);
+        assert_eq!(proj.violation_count, 0);
+        assert!(proj.mantle_native);
+        assert!(proj.forbid_cross_class_substitution);
+        assert_eq!(proj.schema, RISING_TIDE_MANDATE_VIEW_SCHEMA);
+        Ok(())
+    }
+
+    #[test]
+    fn rising_tide_check_denies_cassette_substitution_and_bash_shell_glue() -> TestResult {
+        let cassette = run_rising_tide_check(RisingTideCheckArgs {
+            subject_id: "onix-prod".to_owned(),
+            profile: RisingTideProfileArg::FleetMultiHost,
+            min_hosts: 2,
+            stage_provenance: StageProvenanceArg::CassetteReplay,
+            hosts: vec![
+                "aspen1=10.42.0.11".to_owned(),
+                "aspen2=10.42.0.12".to_owned(),
+            ],
+            non_claims: vec!["cassette replay does not prove live host execution".to_owned()],
+            executables: vec!["kiln2".to_owned()],
+        })?;
+        assert!(!cassette.promoted);
+        assert!(cassette.violation_count >= 1);
+        assert!(
+            cassette
+                .verdict
+                .has_violation(RisingTideViolationCode::CassetteReplayNotFresh)
+        );
+
+        let shell_glue = run_rising_tide_check(RisingTideCheckArgs {
+            subject_id: "onix-prod".to_owned(),
+            profile: RisingTideProfileArg::FleetMultiHost,
+            min_hosts: 2,
+            stage_provenance: StageProvenanceArg::FreshPhysicalHost,
+            hosts: vec![
+                "aspen1=10.42.0.11".to_owned(),
+                "aspen2=10.42.0.12".to_owned(),
+            ],
+            non_claims: vec!["shell glue test".to_owned()],
+            executables: vec!["bash".to_owned()],
+        })?;
+        assert!(!shell_glue.promoted);
+        assert!(!shell_glue.mantle_native);
+        assert!(
+            shell_glue
+                .verdict
+                .has_violation(RisingTideViolationCode::ShellGlueForbidden)
+        );
         Ok(())
     }
 }

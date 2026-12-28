@@ -29,6 +29,12 @@ pub enum RadicleForgeError {
     /// Radicle mutation or publication refused because `operator_attestation` was empty or whitespace.
     #[error("Radicle mutation/publication denied: non-empty operator_attestation is required")]
     EmptyOperatorAttestation,
+    /// Duplicate or conflicting Radicle event was rejected by `replay-ledger-core`.
+    #[error("Radicle event '{event_receipt}' rejected by replay guard: {reason}")]
+    ReplayRejected {
+        event_receipt: String,
+        reason: kiln_domain::ReplayGuardError,
+    },
     /// Internal BLAKE3 digest parsing invariant failure.
     #[error("failed to construct canonical BLAKE3 digest")]
     DigestEncoding,

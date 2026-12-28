@@ -24,7 +24,7 @@ prelude.build_standard_workflow {
       label = "nickel-check-staged",
       rule = "*.ncl",
       timeout_secs = 60,
-      command = "lattice pre-commit nickel-check --eval mantle.devshell.ncl --eval mantle-project.ncl --eval .cairn/claim-units.ncl --eval workflows/pre-commit.ncl",
+      command = "lattice pre-commit nickel-check --eval mantle.ncl --eval mantle.devshell.ncl --eval mantle-project.ncl --eval .cairn/claim-units.ncl --eval workflows/pre-commit.ncl",
     },
     {
       id = "rustfmt",
@@ -70,6 +70,10 @@ nu -c '
       command = prelude.sibling_oid_bind_cmd [
         { label = "aspen", path = "../aspen" },
         { label = "lattice", path = "../lattice" },
+        { label = "durable-authority-state", path = "../durable-authority-state" },
+        { label = "choregraph", path = "../choregraph" },
+        { label = "host-control", path = "../host-control" },
+        { label = "differential-execution-harness", path = "../differential-execution-harness" },
       ],
     },
   ],

@@ -1,0 +1,82 @@
+# Triad Native Specification
+
+## Purpose
+
+Defines the `triad-native` capability for `OnixResearch/kiln2`: Mantle-native build and store hygiene (zero Nix), Lattice-native typed Nickel workflow orchestration (zero GitHub Actions YAML), Aspen (Molten)-native Multi-Raft and Preserves dataspace execution (zero SQLite and zero custom Raft), and Day-0 workspace crate, CVE, and hygiene ceilings enforced by `kiln-conformance`.
+
+## Requirements
+
+### Requirement: Mantle-native store and zero-Nix project manifest
+
+r[kiln2.triad_native.mantle] `OnixResearch/kiln2` MUST declare its canonical store prefix as `/mantle/store` across `mantle.ncl` (`mantle.native-project.v1`), `mantle-project.ncl`, `mantle.lock`, and `mantle.devshell.ncl` with `nix_invocations_allowed = 0`, `flake_nix_forbidden = true`, `CARGO_INCREMENTAL = "0"`, `mantle-rustc-wrapper` CA build integration, and non-empty explicit `non_claims` on every declared check target. The repository MUST contain zero `flake.nix` files, zero `flake.lock` files, and zero `nix` CLI invocations.
+
+#### Scenario: Mantle-native manifest and repository pass zero-Nix conformance
+
+r[kiln2.triad_native.mantle.accepted]
+- GIVEN `mantle.ncl` declaring `store_prefix = "/mantle/store"`, `nix_invocations_allowed = 0`, `flake_nix_forbidden = true`, and a repository tree free of Nix flake files
+- WHEN `kiln-conformance::verify_mantle_native_manifest` and `find_forbidden_nix_files` run
+- THEN conformance MUST succeed with zero findings
+- AND `kiln2 triad-status` MUST report `mantle: "native"` and `store_prefix: "/mantle/store"`.
+
+#### Scenario: Nix flake file or tampered mantle.ncl fails conformance closed
+
+r[kiln2.triad_native.mantle.rejected]
+- GIVEN a repository containing `flake.nix` or `flake.lock`, or a `mantle.ncl` setting `store_prefix = "/nix/store"`, `nix_invocations_allowed = 1`, or `flake_nix_forbidden = false`
+- WHEN Mantle-native conformance validation executes
+- THEN validation MUST fail closed citing the forbidden Nix file or invariant breach.
+
+### Requirement: Lattice-native typed Nickel workflows and strict lint enforcement
+
+r[kiln2.triad_native.lattice] All CI verification, pre-commit hygiene, host drain evacuation, and Ouroboros workflows MUST be authored as typed Nickel contracts under `workflows/*.ncl` (`pre-commit.ncl`, `ci-verify.ncl`, `host-drain-evacuate.ncl`, `ouroboros-bootstrap.ncl`, `ouroboros-self-heal.ncl`, `ouroboros-rollout.ncl`) with zero `.github/workflows` YAML files. Every workflow MUST pass `lattice pre-commit nickel-check --eval`, `lattice lint <workflow> --strict`, and deterministic branch/DAG compilation in `kiln-lattice-compiler` with zero forbidden shell-glue executables (`sh`, `bash`, `zsh`, `dash`, `python`, `python3`, `#!/bin/sh`).
+
+#### Scenario: Typed Nickel workflows pass strict Lattice lint and deterministic compilation
+
+r[kiln2.triad_native.lattice.accepted]
+- GIVEN all six canonical Nickel workflow contracts under `workflows/*.ncl` with zero `.github/workflows` YAML files and zero shell-glue commands
+- WHEN `lattice lint --strict`, `verify_lattice_native_workflows`, and `verify_ouroboros_workflows` execute
+- THEN every workflow MUST pass strict lint and contract evaluation cleanly
+- AND `kiln2 triad-status` MUST report `lattice: "native"` with all six canonical workflows registered.
+
+#### Scenario: GitHub Actions YAML or shell-glue workflow command fails closed
+
+r[kiln2.triad_native.lattice.rejected]
+- GIVEN a `.github/workflows/*.yml` file or a Nickel workflow command invoking `bash`, `sh`, `python3`, or a `#!/bin/sh` shebang
+- WHEN `verify_lattice_native_workflows` or `find_forbidden_shell_glue_in_workflow` executes
+- THEN conformance MUST reject the workflow fail closed citing the forbidden YAML or shell-glue line.
+
+### Requirement: Aspen (Molten)-native Multi-Raft partitions and Preserves dataspace
+
+r[kiln2.triad_native.aspen] `OnixResearch/kiln2` MUST run its SDLC state over Aspen (`molten`) using `aspen.ncl` (`molten.kiln2-runtime.v1`), Preserves canonical packed dataspace encoding (`preserves-packed-canonical-v1`), logical-time-only actors, `wasm_policy_wasi_forbidden = true`, `local_sqlite_forbidden = true`, and `custom_raft_forbidden = true`. `kiln-aspen-actors::SdlcPartitionRouter` MUST isolate the four canonical SDLC Multi-Raft partitions (`claims` -> `MultiRaftGroupId::KilnFleet`, `host-drains` -> `Custom(101)`, `merge-train` -> `Custom(102)`, `cairn-changes` -> `Custom(103)`) by `(group_id, profile, generation, group_binding_ref)` and enforce Raft Section 4.1 dynamic reconfiguration barriers and quorum intersection.
+
+#### Scenario: Four Multi-Raft partitions enforce strict routing isolation and quorum intersection
+
+r[kiln2.triad_native.aspen.accepted]
+- GIVEN an `SdlcPartitionRouter` initialized for a valid `cluster_id`, dynamic `RaftEngineProfile`, and positive `generation`
+- WHEN envelopes are validated for each of the four `SdlcPartition`s and Raft Section 4.1 single-server membership changes are proposed
+- THEN each partition MUST map bijectively to its dedicated `MultiRaftGroupId` and `blake3:` `group_binding_ref`
+- AND every admitted membership transition MUST satisfy the commit barrier and quorum intersection (`quorum(C_old) + quorum(C_new) > |C_old U C_new|`).
+
+#### Scenario: Cross-partition bleed, static dynamic-membership mutation, or SQLite/custom Raft fails closed
+
+r[kiln2.triad_native.aspen.rejected]
+- GIVEN an envelope carrying a mismatched `group_id`, `profile`, `generation`, or `group_binding_ref`, a dynamic membership mutation on a static Raft profile, or an `aspen.ncl` setting `local_sqlite_forbidden = false` or `custom_raft_forbidden = false`
+- WHEN `SdlcPartitionRouter::validate_envelope`, `propose_membership_change`, or `check_aspen_ncl_invariants` runs
+- THEN validation MUST fail closed with a typed `PartitionError` or `ConformanceError`.
+
+### Requirement: Day-0 workspace crate, CVE, and production Rust hygiene ceilings
+
+r[kiln2.triad_native.day0_ceilings] The `OnixResearch/kiln2` workspace MUST uphold all Day-0 architectural and supply-chain ceilings enforced by `kiln-conformance`: at most 8 workspace crates (`MAX_WORKSPACE_CRATES = 8`), zero CVEs and zero ignored advisories (`deny.toml` `ignore = []`, `yanked = "deny"`), zero forbidden legacy crates (`rusqlite`, `openssl-sys`, `git2`, `libpijul`, `serde_yaml`, `reqwest`) in `Cargo.toml` and `Cargo.lock`, zero `ssh://` URLs in `Cargo.lock`, zero `.py` or `.sh` scripts, zero `unsafe` keywords, zero `std::os::unix`, zero `.split_at(`, zero bug-class `#[allow(clippy::...)]` suppressions, zero `env!("CARGO_MANIFEST_DIR")` in production Rust, and pure `#![no_std]` compilation for `kiln-domain` and `kiln-aspen-actors`.
+
+#### Scenario: Workspace satisfies Day-0 crate count, supply-chain, and hygiene ratchets
+
+r[kiln2.triad_native.day0_ceilings.accepted]
+- GIVEN the 8-crate `OnixResearch/kiln2` workspace with `deny.toml` `ignore = []` and clean production Rust sources
+- WHEN `kiln-conformance::audit_workspace`, `cargo deny check advisories`, and `--no-default-features` checks on `kiln-domain` and `kiln-aspen-actors` run
+- THEN all audits MUST pass with `<= 8` crates, `0` CVEs, `0` ignores, and `0` hygiene violations.
+
+#### Scenario: Supply-chain ignore, forbidden crate, SSH lockfile URL, or bug-class suppression fails closed
+
+r[kiln2.triad_native.day0_ceilings.rejected]
+- GIVEN a workspace exceeding 8 crates, a `deny.toml` listing any ignored advisory ID, a `Cargo.lock` referencing `rusqlite` or `git+ssh://`, or a production Rust file containing `unsafe`, `std::os::unix`, `.split_at(`, or `#[allow(clippy::indexing_slicing)]`
+- WHEN `kiln-conformance` repo-invariant checks run
+- THEN the conformance suite MUST fail closed reporting every violating file or rule.

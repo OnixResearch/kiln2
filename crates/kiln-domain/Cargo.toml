@@ -12,6 +12,7 @@ default = []
 std = ["serde/std", "thiserror/std", "blake3/std"]
 
 [dependencies]
+artifact-transfer-core = { workspace = true }
 blake3 = { workspace = true }
 content-identity-core = { workspace = true }
 host-control-core = { workspace = true }

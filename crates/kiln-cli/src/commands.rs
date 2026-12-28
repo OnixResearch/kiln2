@@ -1,11 +1,13 @@
 //! Pure command handlers for the thin `kiln2` operator CLI and MCP bridge.
 
-use clap::ValueEnum;
+use clap::{Args, ValueEnum};
 use kiln_aspen_actors::SdlcDataspaceActor;
 use kiln_domain::{
-    Blake3Hex64, FleetDisruptionBudget, HostDrainPlan, HostDrainRequest, MergeTrainEntry,
-    MergeTrainInput, OUROBOROS_CONSTITUTION_SCHEMA, OuroborosCandidate, OuroborosError,
-    OuroborosVerdict, TcbApprovalAttestation, evaluate_merge_gate, evaluate_ouroboros_proposal,
+    BAO_CAS_PLAN_SCHEMA, BAO_CHUNK_BYTES, BaoCasError, BaoCasObjectSpec, BaoCasPlan, Blake3Hex64,
+    CapabilityError, DEFAULT_ASPEN_LEASE_TTL_SECS, FleetDisruptionBudget, HostDrainPlan,
+    HostDrainRequest, MergeTrainEntry, MergeTrainInput, OUROBOROS_CONSTITUTION_SCHEMA,
+    OuroborosCandidate, OuroborosError, OuroborosVerdict, StorePath, TcbApprovalAttestation,
+    evaluate_merge_gate, evaluate_ouroboros_proposal, plan_bao_cas_object,
 };
 use kiln_lattice_compiler::{
     CompiledWorkflow, DEFAULT_WORKFLOW_PLATFORM, HostDrainCompileOptions,
@@ -42,6 +44,10 @@ pub enum CliError {
     Ouroboros(#[from] OuroborosError),
     #[error("invalid ouroboros-check argument: {0}")]
     InvalidOuroborosArg(String),
+    #[error("Bao/CAS planning error: {0}")]
+    BaoCas(#[from] BaoCasError),
+    #[error("capability validation error: {0}")]
+    Capability(#[from] CapabilityError),
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -379,6 +385,37 @@ pub fn run_ouroboros_check(args: OuroborosCheckArgs) -> Result<OuroborosVerdict,
     Ok(evaluate_ouroboros_proposal(&candidate)?)
 }
 
+/// Parameters for [`run_cas_plan`].
+#[derive(Clone, Debug, Eq, PartialEq, Args)]
+pub struct CasPlanArgs {
+    #[arg(long = "bao-root", value_name = "B3_HEX")]
+    pub bao_root: String,
+    #[arg(long = "total-bytes")]
+    pub total_bytes: u64,
+    #[arg(long = "store-path", value_name = "PATH")]
+    pub store_path: Option<String>,
+    #[arg(long = "ttl-secs", default_value_t = DEFAULT_ASPEN_LEASE_TTL_SECS)]
+    pub ttl_secs: u64,
+    #[arg(long = "pull-source", default_value = "blob-ticket-local")]
+    pub pull_source: String,
+    #[arg(long = "allow-unsigned-pull")]
+    pub allow_unsigned_pull: bool,
+}
+
+/// Validate 16 KiB Bao chunk geometry and emit a Mantle CA Store + Aspen lease-pin plan.
+pub fn run_cas_plan(args: CasPlanArgs) -> Result<BaoCasPlan, CliError> {
+    let bao_root = Blake3Hex64::parse(args.bao_root.trim())?;
+    let mantle_store_path = args.store_path.map(|p| StorePath::parse(&p)).transpose()?;
+    let spec = BaoCasObjectSpec {
+        bao_root,
+        total_bytes: args.total_bytes,
+        mantle_store_path,
+        aspen_lease_ttl_secs: args.ttl_secs,
+        require_signed_pull: !args.allow_unsigned_pull,
+    };
+    Ok(plan_bao_cas_object(&spec, &args.pull_source)?)
+}
+
 /// Emit the pinned Cockpit GUI DTO projection envelope.
 pub fn run_cockpit_envelope(cluster_id: &str) -> Result<CockpitSnapshotEnvelope, CliError> {
     let actor = baseline_actor(cluster_id)?;
@@ -393,7 +430,7 @@ pub enum NativeLayerStatus {
     Native,
 }
 
-/// Native triad status attestation for `kiln2 triad-status` (Mantle + Lattice + Aspen/Molten).
+/// Native five-pillar status attestation for `kiln2 triad-status`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TriadStatusReport {
@@ -402,6 +439,9 @@ pub struct TriadStatusReport {
     pub mantle: NativeLayerStatus,
     pub lattice: NativeLayerStatus,
     pub aspen_molten: NativeLayerStatus,
+    pub bao_cas: NativeLayerStatus,
+    pub cairn: NativeLayerStatus,
+    pub bao_chunk_bytes: u64,
     pub store_prefix: String,
     pub aspen_partitions: Vec<String>,
     pub lattice_workflows: Vec<String>,
@@ -409,7 +449,7 @@ pub struct TriadStatusReport {
     pub dataspace_state_digest: Blake3Hex64,
 }
 
-/// Emit the live Mantle + Lattice + Aspen (Molten) triad-native status attestation.
+/// Emit the live Mantle + Lattice + Aspen (Molten) + Bao/CAS + Cairn native status attestation.
 pub fn run_triad_status(cluster_id: &str) -> Result<TriadStatusReport, CliError> {
     let actor = baseline_actor(cluster_id)?;
     let snapshot = actor.snapshot();
@@ -419,6 +459,9 @@ pub fn run_triad_status(cluster_id: &str) -> Result<TriadStatusReport, CliError>
         mantle: NativeLayerStatus::Native,
         lattice: NativeLayerStatus::Native,
         aspen_molten: NativeLayerStatus::Native,
+        bao_cas: NativeLayerStatus::Native,
+        cairn: NativeLayerStatus::Native,
+        bao_chunk_bytes: BAO_CHUNK_BYTES,
         store_prefix: "/mantle/store".to_owned(),
         aspen_partitions: vec![
             "claims".to_owned(),
@@ -433,6 +476,7 @@ pub fn run_triad_status(cluster_id: &str) -> Result<TriadStatusReport, CliError>
             "workflows/ouroboros-bootstrap.ncl".to_owned(),
             "workflows/ouroboros-self-heal.ncl".to_owned(),
             "workflows/ouroboros-rollout.ncl".to_owned(),
+            "workflows/mantle-cas-bao.ncl".to_owned(),
         ],
         rising_tide_mandate_enforced: true,
         dataspace_state_digest: snapshot.state_digest,
@@ -507,6 +551,13 @@ pub fn describe_mcp_surface() -> McpSurfaceDescriptor {
                 description: "Evaluate fail-closed Ouroboros constitutional brakes and previous-generation verifier law"
                     .to_owned(),
             },
+            McpToolDescriptor {
+                name: "kiln2_cas_plan".to_owned(),
+                read_only: true,
+                backed_by: format!("kiln-domain::plan_bao_cas_object ({BAO_CAS_PLAN_SCHEMA})"),
+                description: "Validate 16 KiB Bao geometry and emit Mantle CA Store + Aspen lease-pin plan"
+                    .to_owned(),
+            },
         ],
     }
 }
@@ -558,8 +609,11 @@ mod tests {
         assert_eq!(triad.mantle, NativeLayerStatus::Native);
         assert_eq!(triad.lattice, NativeLayerStatus::Native);
         assert_eq!(triad.aspen_molten, NativeLayerStatus::Native);
+        assert_eq!(triad.bao_cas, NativeLayerStatus::Native);
+        assert_eq!(triad.cairn, NativeLayerStatus::Native);
+        assert_eq!(triad.bao_chunk_bytes, BAO_CHUNK_BYTES);
         assert_eq!(triad.aspen_partitions.len(), 4);
-        assert_eq!(triad.lattice_workflows.len(), 6);
+        assert_eq!(triad.lattice_workflows.len(), 7);
         assert!(
             triad
                 .lattice_workflows
@@ -578,9 +632,15 @@ mod tests {
                 .iter()
                 .any(|w| w == "workflows/ouroboros-rollout.ncl")
         );
+        assert!(
+            triad
+                .lattice_workflows
+                .iter()
+                .any(|w| w == "workflows/mantle-cas-bao.ncl")
+        );
 
         let mcp = describe_mcp_surface();
-        assert_eq!(mcp.tools.len(), 8);
+        assert_eq!(mcp.tools.len(), 9);
         assert!(mcp.tools.iter().all(|t| t.read_only));
         assert!(
             mcp.tools
@@ -589,6 +649,39 @@ mod tests {
         );
         assert!(mcp.tools.iter().any(|t| t.name == "kiln2_triad_status"));
         assert!(mcp.tools.iter().any(|t| t.name == "kiln2_ouroboros_check"));
+        assert!(mcp.tools.iter().any(|t| t.name == "kiln2_cas_plan"));
+        Ok(())
+    }
+
+    #[test]
+    fn cas_plan_validates_16kib_geometry_and_rejects_nix_store_path() -> TestResult {
+        let root = Blake3Hex64::hash_bytes(b"kiln2-cas-plan-test").to_wire();
+        let plan = run_cas_plan(CasPlanArgs {
+            bao_root: root.clone(),
+            total_bytes: BAO_CHUNK_BYTES * 3,
+            store_path: Some("/mantle/store/0123456789abcdfghijklmnpqrsvwxyz-kiln2-cas".to_owned()),
+            ttl_secs: kiln_domain::DEFAULT_ASPEN_LEASE_TTL_SECS,
+            pull_source: "blob-ticket-local".to_owned(),
+            allow_unsigned_pull: false,
+        })?;
+        assert_eq!(plan.chunk_bytes, 16_384);
+        assert_eq!(plan.chunk_count, 3);
+        assert_eq!(plan.final_chunk_bytes, 16_384);
+        assert!(plan.require_signed_pull);
+        assert!(!plan.non_claims.is_empty());
+
+        let nix_err = run_cas_plan(CasPlanArgs {
+            bao_root: root,
+            total_bytes: BAO_CHUNK_BYTES,
+            store_path: Some("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-legacy".to_owned()),
+            ttl_secs: kiln_domain::DEFAULT_ASPEN_LEASE_TTL_SECS,
+            pull_source: "blob-ticket-local".to_owned(),
+            allow_unsigned_pull: false,
+        });
+        assert!(matches!(
+            nix_err,
+            Err(CliError::BaoCas(BaoCasError::NonMantleStorePath))
+        ));
         Ok(())
     }
 

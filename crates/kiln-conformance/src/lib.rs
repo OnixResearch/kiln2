@@ -106,6 +106,28 @@ pub const REQUIRED_OUROBOROS_WORKFLOWS: [&str; 3] = [
     "workflows/ouroboros-rollout.ncl",
 ];
 
+/// Required Lattice-native Bao/CAS + Cairn workflow DAG.
+pub const REQUIRED_BAO_CAS_WORKFLOW: &str = "workflows/mantle-cas-bao.ncl";
+
+/// Required Cairn Day-0 specification documents under `.cairn/specs/`.
+pub const REQUIRED_CAIRN_SPECS: [&str; 4] = [
+    ".cairn/specs/domain-authority/spec.md",
+    ".cairn/specs/triad-native/spec.md",
+    ".cairn/specs/bao-cas/spec.md",
+    ".cairn/specs/rising-tide/spec.md",
+];
+
+/// Required Bao/CAS and Cairn governance assignments in `mantle.ncl`.
+pub const REQUIRED_BAO_CAS_CAIRN_MANTLE_ASSIGNMENTS: [(&str, &str); 7] = [
+    ("bao_chunk_bytes", "16384"),
+    ("bao_verified_streaming", "true"),
+    ("ca_store_required", "true"),
+    ("aspen_lease_pin_required", "true"),
+    ("cairn_native", "true"),
+    ("specs_dir", "\".cairn/specs\""),
+    ("require_zero_validate_findings", "true"),
+];
+
 /// Files strictly forbidden from existing at the repository root.
 pub const FORBIDDEN_REPO_FILES: [&str; 1] = ["GEMINI.md"];
 
@@ -1626,6 +1648,115 @@ pub fn verify_ouroboros_workflows(root: &Path) -> Result<(), ConformanceError> {
     Ok(())
 }
 
+/// Verify `mantle.ncl` declares all required 16 KiB Bao/CAS and Cairn-native invariants.
+pub fn check_bao_cas_and_cairn_mantle_invariants(mantle_ncl: &str) -> Result<(), ConformanceError> {
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for raw_line in mantle_ncl.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((key, value)) = parse_nickel_assignment(line)
+            && let Some((_, expected)) = REQUIRED_BAO_CAS_CAIRN_MANTLE_ASSIGNMENTS
+                .iter()
+                .find(|(req_key, _)| *req_key == key)
+        {
+            if value == *expected {
+                seen.insert(key);
+            } else {
+                return Err(ConformanceError::InvariantViolation(format!(
+                    "mantle.ncl `{key}` must equal {expected}, found {value}"
+                )));
+            }
+        }
+    }
+    for (key, expected) in REQUIRED_BAO_CAS_CAIRN_MANTLE_ASSIGNMENTS {
+        if !seen.contains(key) {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "mantle.ncl is missing required `{key} = {expected}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Verify a Cairn specification markdown file is non-empty and declares both
+/// `### Requirement:` and `#### Scenario:` sections.
+pub fn check_cairn_spec_invariants(rel: &str, content: &str) -> Result<(), ConformanceError> {
+    if content.trim().is_empty() {
+        return Err(ConformanceError::InvariantViolation(format!(
+            "empty Cairn specification file: {rel}"
+        )));
+    }
+    if !content.contains("### Requirement:") {
+        return Err(ConformanceError::InvariantViolation(format!(
+            "{rel} is missing required `### Requirement:` section"
+        )));
+    }
+    if !content.contains("#### Scenario:") {
+        return Err(ConformanceError::InvariantViolation(format!(
+            "{rel} is missing required `#### Scenario:` section"
+        )));
+    }
+    Ok(())
+}
+
+/// Verify Bao/CAS-native and Cairn-native Day-0 invariants across `mantle.ncl`, `Cargo.toml`,
+/// `workflows/mantle-cas-bao.ncl`, and all 4 required `.cairn/specs/*/spec.md` files.
+pub fn verify_bao_cas_and_cairn_native(root: &Path) -> Result<(), ConformanceError> {
+    let mantle_path = root.join("mantle.ncl");
+    if !mantle_path.is_file() {
+        return Err(ConformanceError::InvariantViolation(
+            "missing required Mantle-native manifest: mantle.ncl".to_string(),
+        ));
+    }
+    let mantle_text = read_text(&mantle_path)?;
+    check_bao_cas_and_cairn_mantle_invariants(&mantle_text)?;
+
+    let cargo_toml = read_text(&root.join("Cargo.toml"))?;
+    let has_artifact_transfer = cargo_toml
+        .lines()
+        .map(strip_toml_comment)
+        .any(|line| line.contains("artifact-transfer-core ="));
+    if !has_artifact_transfer {
+        return Err(ConformanceError::InvariantViolation(
+            "root Cargo.toml missing required `artifact-transfer-core =` dependency".to_string(),
+        ));
+    }
+
+    let wf_path = root.join(REQUIRED_BAO_CAS_WORKFLOW);
+    if !wf_path.is_file() {
+        return Err(ConformanceError::InvariantViolation(format!(
+            "missing required Bao/CAS Lattice workflow: {REQUIRED_BAO_CAS_WORKFLOW}"
+        )));
+    }
+    let wf_text = read_text(&wf_path)?;
+    if wf_text.trim().is_empty() {
+        return Err(ConformanceError::InvariantViolation(format!(
+            "empty Bao/CAS Lattice workflow: {REQUIRED_BAO_CAS_WORKFLOW}"
+        )));
+    }
+    let glue = find_forbidden_shell_glue_in_workflow(&wf_text);
+    if let Some((line, token)) = glue.first() {
+        return Err(ConformanceError::InvariantViolation(format!(
+            "{REQUIRED_BAO_CAS_WORKFLOW}:{line} contains forbidden shell-glue executable `{token}`"
+        )));
+    }
+
+    for &rel in &REQUIRED_CAIRN_SPECS {
+        let spec_path = root.join(rel);
+        if !spec_path.is_file() {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "missing required Cairn specification: {rel}"
+            )));
+        }
+        let spec_text = read_text(&spec_path)?;
+        check_cairn_spec_invariants(rel, &spec_text)?;
+    }
+
+    Ok(())
+}
+
 /// Verify Mantle, Pijul, 1-way Git mirror, Lattice pre-commit, and agent-doc scaffolding.
 pub fn verify_repo_scaffolding(root: &Path) -> Result<(), ConformanceError> {
     for &rel_dir in &REQUIRED_REPO_DIRS {
@@ -1750,6 +1881,7 @@ pub fn audit_workspace(root: &Path) -> Result<WorkspaceAuditReport, ConformanceE
     verify_aspen_native_manifest(root)?;
     verify_lattice_native_workflows(root)?;
     verify_ouroboros_workflows(root)?;
+    verify_bao_cas_and_cairn_native(root)?;
     verify_repo_scaffolding(root)?;
 
     Ok(WorkspaceAuditReport {

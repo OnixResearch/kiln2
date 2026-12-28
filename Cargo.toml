@@ -41,6 +41,7 @@ lattice-core = { path = "../lattice/crates/lattice-core" }
 # Shared Onix pure kernels
 artifact-auth-core = { path = "../artifact/crates/artifact-auth-core", features = ["serde"] }
 artifact-binding-core = { path = "../artifact/crates/artifact-binding-core" }
+artifact-transfer-core = { path = "../artifact/crates/artifact-transfer-core" }
 bounded-http-core = { path = "../bounded-http/crates/bounded-http-core" }
 content-identity-core = { path = "../content-identity-core" }
 differential-execution-core = { path = "../differential-execution-harness/crates/differential-execution-core" }

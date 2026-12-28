@@ -91,6 +91,10 @@ version = "0.1.0"
 source = "git+https://github.com/OnixResearch/onix-artifact.git?rev=5f3962d7471d1547e044f57daeda72f56621fd52#5f3962d7471d1547e044f57daeda72f56621fd52"
 
 [[package]]
+name = "artifact-transfer-core"
+version = "0.1.0"
+
+[[package]]
 name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -407,6 +411,7 @@ dependencies = [
 name = "kiln-domain"
 version = "0.1.0"
 dependencies = [
+ "artifact-transfer-core",
  "blake3",
  "content-identity-core 0.1.0",
  "host-control-core",

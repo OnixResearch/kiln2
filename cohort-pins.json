@@ -32,7 +32,8 @@
       "head": "e8e9bdf219b02349254b14405f73df6f22c0a011",
       "crates": [
         "artifact-auth-core",
-        "artifact-binding-core"
+        "artifact-binding-core",
+        "artifact-transfer-core"
       ]
     },
     "bounded-http": {

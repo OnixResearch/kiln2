@@ -20,6 +20,7 @@
 extern crate alloc;
 
 pub mod authority;
+pub mod bao_cas;
 pub mod capabilities;
 pub mod claims;
 pub mod drain;
@@ -34,6 +35,11 @@ pub use authority::{
     admit_host_control_target, admit_host_topology_snapshot,
 };
 
+pub use bao_cas::{
+    BAO_CAS_PLAN_SCHEMA, BAO_CHUNK_BYTES, BaoCasError, BaoCasObjectSpec, BaoCasPlan,
+    BaoRangeRequest, DEFAULT_ASPEN_LEASE_TTL_SECS, MAX_ASPEN_LEASE_TTL_SECS,
+    MAX_BAO_ARTIFACT_BYTES, MAX_BAO_PLAN_CHUNKS, plan_bao_cas_object, validate_bao_range_pull,
+};
 pub use capabilities::{
     ArgvSafe, Blake3Hex64, CapabilityError, DirectLanIrohUri, PinnedTrustRoot, SafeAbsPath,
     StorePath,

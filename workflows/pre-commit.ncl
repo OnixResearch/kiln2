@@ -24,14 +24,21 @@ prelude.build_standard_workflow {
       label = "nickel-check-staged",
       rule = "*.ncl",
       timeout_secs = 60,
-      command = "lattice pre-commit nickel-check --eval aspen.ncl --eval mantle.ncl --eval mantle.devshell.ncl --eval mantle-project.ncl --eval .cairn/claim-units.ncl --eval workflows/pre-commit.ncl --eval workflows/ci-verify.ncl --eval workflows/host-drain-evacuate.ncl --eval workflows/ouroboros-bootstrap.ncl --eval workflows/ouroboros-self-heal.ncl --eval workflows/ouroboros-rollout.ncl",
+      command = "lattice pre-commit nickel-check --eval aspen.ncl --eval mantle.ncl --eval mantle.devshell.ncl --eval mantle-project.ncl --eval .cairn/claim-units.ncl --eval workflows/pre-commit.ncl --eval workflows/ci-verify.ncl --eval workflows/host-drain-evacuate.ncl --eval workflows/ouroboros-bootstrap.ncl --eval workflows/ouroboros-self-heal.ncl --eval workflows/ouroboros-rollout.ncl --eval workflows/mantle-cas-bao.ncl",
     },
     {
       id = "lattice_workflows",
       label = "lattice-strict-workflow-lint",
       rule = "workflows/:.ncl",
       timeout_secs = 60,
-      command = "nu -c '^lattice lint workflows/pre-commit.ncl --strict; ^lattice lint workflows/ci-verify.ncl --strict; ^lattice lint workflows/host-drain-evacuate.ncl --strict; ^lattice lint workflows/ouroboros-bootstrap.ncl --strict; ^lattice lint workflows/ouroboros-self-heal.ncl --strict; ^lattice lint workflows/ouroboros-rollout.ncl --strict'",
+      command = "nu -c '^lattice lint workflows/pre-commit.ncl --strict; ^lattice lint workflows/ci-verify.ncl --strict; ^lattice lint workflows/host-drain-evacuate.ncl --strict; ^lattice lint workflows/ouroboros-bootstrap.ncl --strict; ^lattice lint workflows/ouroboros-self-heal.ncl --strict; ^lattice lint workflows/ouroboros-rollout.ncl --strict; ^lattice lint workflows/mantle-cas-bao.ncl --strict'",
+    },
+    {
+      id = "cairn",
+      label = "cairn-validate-specs",
+      rule = ".cairn/",
+      timeout_secs = 60,
+      command = "cairn validate --root .",
     },
     {
       id = "rustfmt",

@@ -13,7 +13,7 @@ use kiln_conformance::{
     find_forbidden_crates_in_lockfile, find_forbidden_crates_in_manifest, find_forbidden_nix_files,
     find_forbidden_script_files, find_forbidden_shell_glue_in_workflow, find_lean_proof_holes,
     find_ssh_urls_in_lockfile, parse_workspace_members, scan_production_rust_hygiene,
-    verify_aspen_native_manifest, verify_cockpit_gui_dto_contract,
+    verify_aspen_native_manifest, verify_bao_cas_and_cairn_native, verify_cockpit_gui_dto_contract,
     verify_dylint_and_clippy_configs, verify_lattice_native_workflows,
     verify_mantle_native_manifest, verify_ouroboros_workflows, verify_repo_scaffolding,
     verify_vermilion_lean_proofs,
@@ -215,6 +215,12 @@ fn workflows_and_lattice_spine_are_lattice_native() -> Result<(), ConformanceErr
 fn ouroboros_workflows_exist_and_contain_zero_shell_glue() -> Result<(), ConformanceError> {
     let root = workspace_root()?;
     verify_ouroboros_workflows(&root)
+}
+
+#[test]
+fn bao_cas_and_cairn_native_invariants_hold() -> Result<(), ConformanceError> {
+    let root = workspace_root()?;
+    verify_bao_cas_and_cairn_native(&root)
 }
 
 #[test]

@@ -1,0 +1,106 @@
+# Domain Authority Specification
+
+## Purpose
+
+Defines the `domain-authority` capability for `OnixResearch/kiln2`: pure `#![no_std]` exclusive claim leasing and atomic host transfer, `FleetDisruptionBudget` and Raft quorum zero-downtime host drain, Vein/Octet/Kamacite and Ban 5 merge-train admission, consume-once replay and revocation policy enforcement, and the five Ouroboros constitutional brakes.
+
+## Requirements
+
+### Requirement: Exclusive claim leases and atomic host transfer
+
+r[kiln2.domain_authority.claims] `kiln-domain::claims::ClaimRegistry` MUST enforce exclusive hierarchical and whole-target (`.`) claim leases with strictly monotonic fencing tokens (`fence`), per-holder cap `MAX_CLAIMS_PER_HOLDER = 6`, narrow lease cap `MAX_NARROW_LEASE_MS = 14_400_000` (4 hours), whole-repo lease cap `MAX_WHOLE_REPO_LEASE_MS = 1_200_000` (20 minutes) requiring `force_whole = true` and a non-empty `whole_reason`, whole-repo renewal limits (`MAX_WHOLE_REPO_RENEWALS = 1` and `MIN_TOUCHED_UNITS_FOR_WHOLE_RENEWAL = 3`), `secret-screen-core` hygiene screening on `purpose` and `whole_reason`, and atomic `transfer_host` migration that updates `holder.host` and advances `fence` without releasing scope fences.
+
+#### Scenario: Exclusive claim acquisition and atomic host transfer advance fence monotonically
+
+r[kiln2.domain_authority.claims.transfer]
+- GIVEN an active `ClaimLease` held by session `S` on `host-a` with fence `F` and non-overlapping scopes
+- WHEN `ClaimRegistry::transfer_host` migrates the claim to distinct non-empty `host-b` with `expected_fence = F`
+- THEN `holder.host` MUST transition atomically to `host-b` without dropping any claimed scopes
+- AND the returned `ClaimTransferOutcome` MUST record `new_fence > F` matching `ClaimRegistry::current_fence()`.
+
+#### Scenario: Overlapping scopes, stale fences, cap breaches, and secret violations fail closed
+
+r[kiln2.domain_authority.claims.rejected]
+- GIVEN a claim request with empty scopes, a secret-bearing `purpose` or `whole_reason`, an overlapping scope held by another session, an active claim count at `MAX_CLAIMS_PER_HOLDER`, a whole-repo `.` claim missing `force_whole` or `whole_reason`, a lease exceeding its cap, a renewal with fewer than 3 touched units on a whole-repo claim, or a stale `expected_fence`
+- WHEN `ClaimRegistry` validates the acquisition, renewal, transfer, or release
+- THEN the registry MUST fail closed with the corresponding `ClaimError` variant
+- AND existing leases and fencing tokens MUST remain unmodified.
+
+### Requirement: FleetDisruptionBudget and Raft quorum zero-downtime host drain
+
+r[kiln2.domain_authority.drain] `kiln-domain::drain` (`HostDrainPlan` and `HostDrainState`) MUST validate `FleetDisruptionBudget` (`min_available` and `max_unavailable`), strict majority Raft quorum (`raft_quorum_size(voters) = voters / 2 + 1`), and hardware-pinned workload override policy (`allow_pinned_stop`) before emitting a deterministic BLAKE3-addressed drain plan across ordered stages (`CordonHost`, `TransferRaftLeaders`, `EvacuateGuests`, `TransferAgentClaims`, `StopPinnedWorkloads`, `VerifyEvacuation`). `HostDrainState` MUST halt fail-closed in `DrainOutcome::HaltedUncertain` upon any `Uncertain` stage observation and MUST refuse `EvacuatedReadyForMaintenance` while any host-bound claim remains in `ClaimRegistry`.
+
+#### Scenario: Admitted host drain evacuates claims and reaches maintenance readiness
+
+r[kiln2.domain_authority.drain.accepted]
+- GIVEN a `HostDrainRequest` with distinct non-empty `host` and `destination_host`, sufficient `FleetDisruptionBudget`, `raft_voters_healthy_after_drain >= raft_quorum_size(raft_voters_total)`, and no unapproved pinned workloads
+- WHEN all planned stages complete, `transfer_all_host_claims` atomically migrates every claim bound to `host`, and `verify_evacuation` checks the live `ClaimRegistry`
+- THEN `verify_evacuation` MUST confirm zero remaining claims on `host`
+- AND `HostDrainState::ready_for_maintenance()` MUST become `true` only after `DrainOutcome::EvacuatedReadyForMaintenance`.
+
+#### Scenario: Budget breach, Raft quorum loss, pinned workloads, or Uncertain stage fails closed
+
+r[kiln2.domain_authority.drain.rejected]
+- GIVEN a drain request that breaches `FleetDisruptionBudget`, drops healthy Raft voters below strict majority quorum, includes `pinned_workload_ids` with `allow_pinned_stop = false`, leaves host-bound claims active, or observes `DrainStageStatus::Uncertain`
+- WHEN `HostDrainPlan::plan`, `observe_stage`, or `verify_evacuation` runs
+- THEN the operation MUST fail closed (`DisruptionBudgetBreached`, `RaftQuorumBreached`, `PinnedWorkloadsRequireOverride`, `HostClaimsStillActive`, or `HaltedUncertain` / `DrainHalted`)
+- AND `ready_for_maintenance()` MUST remain `false`.
+
+### Requirement: Vein, Octet, Kamacite, and Ban 5 merge-train admission gate
+
+r[kiln2.domain_authority.merge_train] `kiln-domain::merge_train::evaluate_merge_gate` MUST enforce fail-closed merge-train admission requiring `octet_seams_passed = true`, zero weaker semantic drift or concrete witnesses (`VeinDriftFinding`), valid chained Kamacite + `compiler-lab` `ProofCertReceipt` entries restricted strictly to `STRICT_LEAN_AXIOMS` (`propext`, `Classical.choice`, `Quot.sound`) whenever `EquivCerts.lean` or `RustNickelEquivCerts.lean` is modified, and at least one passing Ban 5 production-entrypoint `NegativeDenyReceipt` whenever any file in `SECURITY_GATE_FILES` (`capabilities.rs`, `merge_train.rs`, `drain.rs`, `claims.rs`, `admission.rs`) is modified, emitting a deterministic BLAKE3 `gate_digest`.
+
+#### Scenario: Clean merge-train candidate with valid proof and Ban 5 receipts is admitted
+
+r[kiln2.domain_authority.merge_train.accepted]
+- GIVEN a `MergeTrainInput` with non-empty `change_id` and `repo`, `octet_seams_passed = true`, zero weaker drift findings, valid Lean proof receipts using only `STRICT_LEAN_AXIOMS` for touched cert files, and passing `NegativeDenyReceipt` entries for touched security-gate files
+- WHEN `evaluate_merge_gate` evaluates the candidate
+- THEN it MUST return `MergeGateVerdict` with `admitted = true`, empty `reasons`, and a deterministic `gate_digest`.
+
+#### Scenario: Semantic drift, unapproved Lean axiom, or missing Ban 5 receipt denies merge
+
+r[kiln2.domain_authority.merge_train.rejected]
+- GIVEN a `MergeTrainInput` where `octet_seams_passed = false`, a `VeinDriftFinding` reports `strictly_weaker = true` or `has_concrete_witness = true`, a touched Lean cert lacks a passing receipt or uses an axiom outside `STRICT_LEAN_AXIOMS`, or a touched security-gate file lacks a passing `NegativeDenyReceipt`
+- WHEN `evaluate_merge_gate` evaluates the candidate
+- THEN it MUST emit `admitted = false` with explicit diagnostic `reasons`
+- AND the merge train MUST NOT admit the change.
+
+### Requirement: Consume-once replay ledger and revocation currentness policy guards
+
+r[kiln2.domain_authority.replay_revocation] `kiln-domain::authority::ConsumeOnceReplayLedger` (backed by `replay-ledger-core`) MUST enforce domain-separated consume-once admission across `GithubWebhookDelivery`, `RadicleCobEvent`, and `ClaimTransferToken` namespaces with positive authority generations (`>= 1`), rejecting duplicate consumptions, conflicting nonce reuse, empty fields, and quarantined gates fail closed. `kiln-domain::authority::RevocationPolicyGuard` (backed by `revocation-view-core`) MUST verify revocation snapshot source, minimum generation, effective time window, completeness, and authenticity before admitting any credential identifier.
+
+#### Scenario: First nonce consumption and current complete verified revocation snapshot succeed
+
+r[kiln2.domain_authority.replay_revocation.accepted]
+- GIVEN an open `ConsumeOnceReplayLedger` with a fresh non-empty nonce and positive generation, and a complete verified `RevocationSnapshot` within its effective window at or above `minimum_generation`
+- WHEN `consume_once` and `admit_credential_id` execute for a non-revoked credential
+- THEN `consume_once` MUST commit the slot and return a deterministic `ReplayReceipt`
+- AND `admit_credential_id` MUST admit the credential.
+
+#### Scenario: Replay, conflicting nonce, quarantined gate, revoked credential, or stale snapshot fails closed
+
+r[kiln2.domain_authority.replay_revocation.rejected]
+- GIVEN a repeated nonce, a nonce reused with a different payload, a zero authority generation, a quarantined replay ledger, a revoked credential ID, or a revocation snapshot that is expired, not yet effective, below `minimum_generation`, partial, or unverified
+- WHEN replay or revocation admission runs
+- THEN the guard MUST fail closed with `DuplicateConsumption`, `ConflictingNonceReuse`, `Quarantined`, `CredentialRevoked`, or `SnapshotNotCurrent`
+- AND MUST NOT authorize the operation.
+
+### Requirement: Ouroboros five constitutional brakes and previous-generation verifier law
+
+r[kiln2.domain_authority.ouroboros] `kiln-domain::ouroboros::evaluate_ouroboros_proposal` (`kiln2.ouroboros-constitution.v1`) MUST enforce all five constitutional brakes fail closed: (1) channel isolation strictly under `ouroboros/<slug>` (forbidding `main`), (2) previous-generation verifier law requiring `candidate_gen != trusted_verifier_gen`, (3) circuit breaker capping autonomous retries at `MAX_AUTONOMOUS_ATTEMPTS_PER_FINGERPRINT = 2` per incident fingerprint (`CircuitOpenEscalation`), (4) both `differential_parity_passed = true` and `rising_tide_promoted = true`, and (5) Constitutional TCB freeze across `CONSTITUTIONAL_TCB_PREFIXES`, `CONSTITUTIONAL_TCB_FILES`, and any path-traversal or backslash path requiring `TcbApprovalAttestation::HumanWithBan5NegativeDeny`. Every `OuroborosVerdict` MUST include non-empty `non_claims`, and `kiln2 ouroboros-check` MUST exit non-zero unless `OuroborosDecision::AutonomousMergeAdmitted` is reached.
+
+#### Scenario: Clean isolated non-TCB candidate verified by distinct trusted generation is admitted
+
+r[kiln2.domain_authority.ouroboros.accepted]
+- GIVEN an `OuroborosCandidate` on channel `ouroboros/<slug>` with `candidate_gen != trusted_verifier_gen`, `prior_attempts < 2`, `differential_parity_passed = true`, `rising_tide_promoted = true`, and only non-TCB changed files
+- WHEN `evaluate_ouroboros_proposal` and `kiln2 ouroboros-check` run
+- THEN the verdict MUST be `OuroborosDecision::AutonomousMergeAdmitted` with non-empty `non_claims` and a deterministic `verdict_digest`
+- AND `kiln2 ouroboros-check` MUST exit with status `0`.
+
+#### Scenario: Constitutional brake violation blocks autonomous merge fail closed
+
+r[kiln2.domain_authority.ouroboros.rejected]
+- GIVEN an `OuroborosCandidate` targeting `main`, self-attesting with `candidate_gen == trusted_verifier_gen`, failing differential parity or Rising-Tide promotion, reaching `prior_attempts >= 2`, or modifying a frozen TCB path (such as `deny.toml`, `crates/kiln-conformance/**`, or traversal `../`) without `TcbApprovalAttestation::HumanWithBan5NegativeDeny`
+- WHEN `evaluate_ouroboros_proposal` and `kiln2 ouroboros-check` run
+- THEN the decision MUST be `Rejected`, `CircuitOpenEscalation`, or `HumanApprovalRequired`
+- AND `kiln2 ouroboros-check` MUST exit non-zero without admitting autonomous merge.

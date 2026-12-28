@@ -11,10 +11,10 @@ use clap::{Parser, Subcommand};
 use serde::Serialize;
 
 use crate::commands::{
-    CliError, DrainPlanArgs, OuroborosCheckArgs, RisingTideCheckArgs, RisingTideProfileArg,
-    StageProvenanceArg, TcbApprovalArg, describe_mcp_surface, run_claims, run_cockpit_envelope,
-    run_drain_plan, run_ouroboros_check, run_rising_tide_check, run_status, run_train_compile,
-    run_triad_status,
+    CasPlanArgs, CliError, DrainPlanArgs, OuroborosCheckArgs, RisingTideCheckArgs,
+    RisingTideProfileArg, StageProvenanceArg, TcbApprovalArg, describe_mcp_surface, run_cas_plan,
+    run_claims, run_cockpit_envelope, run_drain_plan, run_ouroboros_check, run_rising_tide_check,
+    run_status, run_train_compile, run_triad_status,
 };
 
 #[derive(Debug, Parser)]
@@ -104,7 +104,9 @@ enum Command {
         #[arg(long = "tcb-approval", value_enum, default_value_t = TcbApprovalArg::None)]
         tcb_approval: TcbApprovalArg,
     },
-    /// Emit Mantle + Lattice + Aspen (Molten) native triad status attestation
+    /// Plan a 16 KiB Bao verified-streaming + Mantle CA Store object with Aspen lease-pin
+    CasPlan(CasPlanArgs),
+    /// Emit Mantle + Lattice + Aspen (Molten) + Bao/CAS + Cairn native status attestation
     TriadStatus,
     /// Describe the read-only MCP tool surface
     McpDescribe,
@@ -212,6 +214,7 @@ fn dispatch(cli: Cli) -> Result<DispatchOutput, CliError> {
             };
             json_output(&verdict, exit_code)
         }
+        Command::CasPlan(args) => json_output(&run_cas_plan(args)?, ExitCode::SUCCESS),
         Command::TriadStatus => json_output(&run_triad_status(&cli.cluster)?, ExitCode::SUCCESS),
         Command::McpDescribe => json_output(&describe_mcp_surface(), ExitCode::SUCCESS),
     }
@@ -463,6 +466,61 @@ mod tests {
             parsed.decision,
             OuroborosDecision::CircuitOpenEscalation { .. }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn cli_cas_plan_triad_status_and_mcp_describe_enforce_five_pillars() -> TestResult {
+        let cas_cli = Cli::try_parse_from([
+            "kiln2",
+            "cas-plan",
+            "--bao-root",
+            "b3:1111111111111111111111111111111111111111111111111111111111111111",
+            "--total-bytes",
+            "49152",
+            "--store-path",
+            "/mantle/store/0123456789abcdfghijklmnpqrsvwxyz-kiln2-cas",
+            "--pull-source",
+            "blob-ticket-local",
+        ])?;
+        let cas_out = dispatch(cas_cli)?;
+        assert_eq!(cas_out.exit_code, ExitCode::SUCCESS);
+        let plan: kiln_domain::BaoCasPlan = serde_json::from_str(&cas_out.stdout)?;
+        assert_eq!(plan.chunk_bytes, 16_384);
+        assert_eq!(plan.chunk_count, 3);
+        assert!(plan.require_signed_pull);
+
+        let nix_cli = Cli::try_parse_from([
+            "kiln2",
+            "cas-plan",
+            "--bao-root",
+            "b3:1111111111111111111111111111111111111111111111111111111111111111",
+            "--total-bytes",
+            "16384",
+            "--store-path",
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-legacy",
+        ])?;
+        assert!(matches!(
+            dispatch(nix_cli),
+            Err(CliError::BaoCas(
+                kiln_domain::BaoCasError::NonMantleStorePath
+            ))
+        ));
+
+        let triad_out = dispatch(Cli::try_parse_from(["kiln2", "triad-status"])?)?;
+        assert_eq!(triad_out.exit_code, ExitCode::SUCCESS);
+        let triad: crate::commands::TriadStatusReport = serde_json::from_str(&triad_out.stdout)?;
+        assert_eq!(triad.bao_cas, crate::commands::NativeLayerStatus::Native);
+        assert_eq!(triad.cairn, crate::commands::NativeLayerStatus::Native);
+        assert_eq!(triad.bao_chunk_bytes, 16_384);
+        assert_eq!(triad.lattice_workflows.len(), 7);
+
+        let mcp_out = dispatch(Cli::try_parse_from(["kiln2", "mcp-describe"])?)?;
+        assert_eq!(mcp_out.exit_code, ExitCode::SUCCESS);
+        let mcp: crate::commands::McpSurfaceDescriptor = serde_json::from_str(&mcp_out.stdout)?;
+        assert_eq!(mcp.tools.len(), 9);
+        assert!(mcp.tools.iter().all(|t| t.read_only));
+        assert!(mcp.tools.iter().any(|t| t.name == "kiln2_cas_plan"));
         Ok(())
     }
 }

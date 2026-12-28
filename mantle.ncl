@@ -37,6 +37,16 @@ let MantleNativeProject = {
     cas_url | NonEmptyString,
     rustc_wrapper | NonEmptyString,
     incremental | std.contract.Equal "0",
+    bao_chunk_bytes | std.contract.Equal 16384,
+    bao_verified_streaming | std.contract.Equal true,
+    ca_store_required | std.contract.Equal true,
+    aspen_lease_pin_required | std.contract.Equal true,
+  },
+  cairn_governance | {
+    cairn_native | std.contract.Equal true,
+    specs_dir | std.contract.Equal ".cairn/specs",
+    changes_dir | std.contract.Equal ".cairn/changes",
+    require_zero_validate_findings | std.contract.Equal true,
   },
   rising_tide_mandate | {
     schema | std.contract.Equal "kiln2.rising-tide-mandate.v1",
@@ -68,6 +78,16 @@ in
     cas_url = "http://127.0.0.1:7780",
     rustc_wrapper = "mantle-rustc-wrapper",
     incremental = "0",
+    bao_chunk_bytes = 16384,
+    bao_verified_streaming = true,
+    ca_store_required = true,
+    aspen_lease_pin_required = true,
+  },
+  cairn_governance = {
+    cairn_native = true,
+    specs_dir = ".cairn/specs",
+    changes_dir = ".cairn/changes",
+    require_zero_validate_findings = true,
   },
   rising_tide_mandate = {
     schema = "kiln2.rising-tide-mandate.v1",

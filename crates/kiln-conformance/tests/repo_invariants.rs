@@ -8,12 +8,13 @@ use std::path::{Path, PathBuf};
 
 use kiln_conformance::{
     ConformanceError, MAX_PROD_RUST_LOC, MAX_WORKSPACE_CRATES, audit_workspace,
-    check_deny_toml_zero_ignores, check_mantle_ncl_invariants, collect_production_rust_files,
-    count_workspace_production_loc, discover_workspace_root, find_forbidden_crates_in_lockfile,
-    find_forbidden_crates_in_manifest, find_forbidden_nix_files, find_forbidden_script_files,
-    find_lean_proof_holes, find_ssh_urls_in_lockfile, parse_workspace_members,
-    scan_production_rust_hygiene, verify_cockpit_gui_dto_contract,
-    verify_dylint_and_clippy_configs, verify_mantle_native_manifest, verify_repo_scaffolding,
+    check_aspen_ncl_invariants, check_deny_toml_zero_ignores, check_mantle_ncl_invariants,
+    collect_production_rust_files, count_workspace_production_loc, discover_workspace_root,
+    find_forbidden_crates_in_lockfile, find_forbidden_crates_in_manifest, find_forbidden_nix_files,
+    find_forbidden_script_files, find_lean_proof_holes, find_ssh_urls_in_lockfile,
+    parse_workspace_members, scan_production_rust_hygiene, verify_aspen_native_manifest,
+    verify_cockpit_gui_dto_contract, verify_dylint_and_clippy_configs,
+    verify_lattice_native_workflows, verify_mantle_native_manifest, verify_repo_scaffolding,
     verify_vermilion_lean_proofs,
 };
 
@@ -195,6 +196,59 @@ fn zero_flake_nix_or_flake_lock_anywhere_in_repo() -> Result<(), ConformanceErro
 fn mantle_ncl_enforces_mantle_native_and_rising_tide_mandate() -> Result<(), ConformanceError> {
     let root = workspace_root()?;
     verify_mantle_native_manifest(&root)
+}
+
+#[test]
+fn aspen_ncl_and_molten_spine_are_aspen_native() -> Result<(), ConformanceError> {
+    let root = workspace_root()?;
+    verify_aspen_native_manifest(&root)
+}
+
+#[test]
+fn workflows_and_lattice_spine_are_lattice_native() -> Result<(), ConformanceError> {
+    let root = workspace_root()?;
+    verify_lattice_native_workflows(&root)
+}
+
+#[test]
+fn negative_deny_tampered_aspen_ncl_is_rejected() {
+    let valid = "\
+{
+  schema = \"molten.kiln2-runtime.v1\",
+  runtime_binary = \"molten\",
+  local_sqlite_forbidden = true,
+  custom_raft_forbidden = true,
+  logical_time_only = true,
+  receipt_grants_authority = false,
+  wasm_policy_wasi_forbidden = true,
+  partitions = [
+    { name = \"claims\" },
+    { name = \"host-drains\" },
+    { name = \"merge-train\" },
+    { name = \"cairn-changes\" },
+  ],
+  non_claims = [\"actor-identity-does-not-grant-authority\"],
+}
+";
+    assert!(check_aspen_ncl_invariants(valid).is_ok());
+    assert!(
+        check_aspen_ncl_invariants(&valid.replace(
+            "local_sqlite_forbidden = true",
+            "local_sqlite_forbidden = false"
+        ))
+        .is_err()
+    );
+    assert!(
+        check_aspen_ncl_invariants(&valid.replace(
+            "custom_raft_forbidden = true",
+            "custom_raft_forbidden = false"
+        ))
+        .is_err()
+    );
+    assert!(
+        check_aspen_ncl_invariants(&valid.replace("name = \"merge-train\"", "name = \"other\""))
+            .is_err()
+    );
 }
 
 #[test]

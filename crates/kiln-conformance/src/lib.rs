@@ -55,8 +55,9 @@ pub const REQUIRED_VERMILION_PROOFS: [&str; 2] = [
 /// Required VCS root directories (canonical Pijul + 1-way Git mirror).
 pub const REQUIRED_REPO_DIRS: [&str; 2] = [".pijul", ".git"];
 
-/// Required Mantle, Pijul/Git mirror, Lattice pre-commit, and agent-doc files.
-pub const REQUIRED_REPO_FILES: [&str; 10] = [
+/// Required Mantle, Aspen (Molten), Lattice, Pijul/Git mirror, and agent-doc files.
+pub const REQUIRED_REPO_FILES: [&str; 13] = [
+    "aspen.ncl",
     "mantle.ncl",
     "mantle-project.ncl",
     "mantle.lock",
@@ -66,8 +67,37 @@ pub const REQUIRED_REPO_FILES: [&str; 10] = [
     "scripts/pijul-git-mirror.nu",
     "workflows/pre-commit.ncl",
     "workflows/pre-commit-prelude.ncl",
+    "workflows/ci-verify.ncl",
+    "workflows/host-drain-evacuate.ncl",
     "AGENTS.md",
 ];
+
+/// Required top-level Aspen (Molten)-native assignments in `aspen.ncl`.
+pub const REQUIRED_ASPEN_TOP_LEVEL_ASSIGNMENTS: [(&str, &str); 7] = [
+    ("schema", "\"molten.kiln2-runtime.v1\""),
+    ("runtime_binary", "\"molten\""),
+    ("local_sqlite_forbidden", "true"),
+    ("custom_raft_forbidden", "true"),
+    ("logical_time_only", "true"),
+    ("receipt_grants_authority", "false"),
+    ("wasm_policy_wasi_forbidden", "true"),
+];
+
+/// Required Aspen Multi-Raft SDLC partition names in `aspen.ncl`.
+pub const REQUIRED_ASPEN_PARTITIONS: [&str; 4] =
+    ["claims", "host-drains", "merge-train", "cairn-changes"];
+
+/// Required Aspen (`molten-*`) workspace crates wired in root `Cargo.toml`.
+pub const REQUIRED_ASPEN_CRATES: [&str; 5] = [
+    "molten-preserves-core",
+    "molten-dataspace-core",
+    "molten-raft-core",
+    "molten-capability-authority-core",
+    "molten-wasm-policy-core",
+];
+
+/// Required Lattice workspace crates wired in root `Cargo.toml`.
+pub const REQUIRED_LATTICE_CRATES: [&str; 2] = ["lattice-workflow-contract", "lattice-core"];
 
 /// Files strictly forbidden from existing at the repository root.
 pub const FORBIDDEN_REPO_FILES: [&str; 1] = ["GEMINI.md"];
@@ -1425,6 +1455,113 @@ pub fn verify_mantle_native_manifest(root: &Path) -> Result<(), ConformanceError
     check_mantle_ncl_invariants(&text)
 }
 
+/// Validate Aspen (Molten)-native runtime invariants in `aspen.ncl`.
+pub fn check_aspen_ncl_invariants(aspen_ncl: &str) -> Result<(), ConformanceError> {
+    let mut seen = BTreeSet::new();
+    for raw_line in aspen_ncl.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        // Only check top-level assignments (2-space indented inside the root record) so nested
+        // sub-records like `survival_matrix = { schema = "..." }` do not collide.
+        if raw_line.starts_with("    ") {
+            continue;
+        }
+        let cleaned = trimmed.trim_end_matches(',').trim();
+        if let Some((lhs, rhs)) = cleaned.split_once('=') {
+            let key = lhs.trim();
+            let val = rhs.trim();
+            for (req_key, req_val) in REQUIRED_ASPEN_TOP_LEVEL_ASSIGNMENTS {
+                if key == req_key {
+                    if val != req_val {
+                        return Err(ConformanceError::InvariantViolation(format!(
+                            "aspen.ncl `{req_key}` must be `{req_val}`, found `{val}`"
+                        )));
+                    }
+                    seen.insert(req_key);
+                }
+            }
+        }
+    }
+    for (req_key, req_val) in REQUIRED_ASPEN_TOP_LEVEL_ASSIGNMENTS {
+        if !seen.contains(req_key) {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "aspen.ncl missing required `{req_key} = {req_val}`"
+            )));
+        }
+    }
+    for part in REQUIRED_ASPEN_PARTITIONS {
+        let needle = format!("name = \"{part}\"");
+        if !aspen_ncl.contains(&needle) {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "aspen.ncl missing required Multi-Raft partition `{part}`"
+            )));
+        }
+    }
+    if !aspen_ncl.contains("non_claims = [") {
+        return Err(ConformanceError::InvariantViolation(
+            "aspen.ncl missing required `non_claims` list".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Verify `aspen.ncl` and root `Cargo.toml` satisfy Aspen (Molten)-native invariants.
+pub fn verify_aspen_native_manifest(root: &Path) -> Result<(), ConformanceError> {
+    let path = root.join("aspen.ncl");
+    if !path.is_file() {
+        return Err(ConformanceError::InvariantViolation(
+            "missing required Aspen (Molten)-native manifest: aspen.ncl".to_string(),
+        ));
+    }
+    let text = read_text(&path)?;
+    check_aspen_ncl_invariants(&text)?;
+    let cargo_toml = read_text(&root.join("Cargo.toml"))?;
+    for crate_name in REQUIRED_ASPEN_CRATES {
+        let dep_needle = format!("{crate_name} =");
+        if !cargo_toml.contains(&dep_needle) {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "root Cargo.toml missing required Aspen crate `{crate_name}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Verify Lattice-native workflows exist, legacy `.github/workflows` YAML is absent, and Lattice
+/// core crates are wired in root `Cargo.toml`.
+pub fn verify_lattice_native_workflows(root: &Path) -> Result<(), ConformanceError> {
+    let legacy_ci = root.join(".github").join("workflows");
+    if legacy_ci.exists() {
+        return Err(ConformanceError::InvariantViolation(
+            "legacy .github/workflows directory is forbidden in Lattice-native kiln2".to_string(),
+        ));
+    }
+    for rel in [
+        "workflows/pre-commit-prelude.ncl",
+        "workflows/pre-commit.ncl",
+        "workflows/ci-verify.ncl",
+        "workflows/host-drain-evacuate.ncl",
+    ] {
+        if !root.join(rel).is_file() {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "missing required Lattice-native workflow: {rel}"
+            )));
+        }
+    }
+    let cargo_toml = read_text(&root.join("Cargo.toml"))?;
+    for crate_name in REQUIRED_LATTICE_CRATES {
+        let dep_needle = format!("{crate_name} =");
+        if !cargo_toml.contains(&dep_needle) {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "root Cargo.toml missing required Lattice crate `{crate_name}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Verify Mantle, Pijul, 1-way Git mirror, Lattice pre-commit, and agent-doc scaffolding.
 pub fn verify_repo_scaffolding(root: &Path) -> Result<(), ConformanceError> {
     for &rel_dir in &REQUIRED_REPO_DIRS {
@@ -1546,6 +1683,8 @@ pub fn audit_workspace(root: &Path) -> Result<WorkspaceAuditReport, ConformanceE
     verify_cockpit_gui_dto_contract(root)?;
     verify_vermilion_lean_proofs(root)?;
     verify_mantle_native_manifest(root)?;
+    verify_aspen_native_manifest(root)?;
+    verify_lattice_native_workflows(root)?;
     verify_repo_scaffolding(root)?;
 
     Ok(WorkspaceAuditReport {

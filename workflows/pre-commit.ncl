@@ -24,7 +24,14 @@ prelude.build_standard_workflow {
       label = "nickel-check-staged",
       rule = "*.ncl",
       timeout_secs = 60,
-      command = "lattice pre-commit nickel-check --eval mantle.ncl --eval mantle.devshell.ncl --eval mantle-project.ncl --eval .cairn/claim-units.ncl --eval workflows/pre-commit.ncl",
+      command = "lattice pre-commit nickel-check --eval aspen.ncl --eval mantle.ncl --eval mantle.devshell.ncl --eval mantle-project.ncl --eval .cairn/claim-units.ncl --eval workflows/pre-commit.ncl --eval workflows/ci-verify.ncl --eval workflows/host-drain-evacuate.ncl",
+    },
+    {
+      id = "lattice_workflows",
+      label = "lattice-strict-workflow-lint",
+      rule = "workflows/:.ncl",
+      timeout_secs = 60,
+      command = "nu -c '^lattice lint workflows/pre-commit.ncl --strict; ^lattice lint workflows/ci-verify.ncl --strict; ^lattice lint workflows/host-drain-evacuate.ncl --strict'",
     },
     {
       id = "rustfmt",

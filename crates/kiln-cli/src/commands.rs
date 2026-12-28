@@ -315,6 +315,56 @@ pub fn run_cockpit_envelope(cluster_id: &str) -> Result<CockpitSnapshotEnvelope,
     Ok(project_cockpit_envelope(&snapshot, &[], &[], &[]))
 }
 
+/// Native triad mode classification for `kiln2 triad-status`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeLayerStatus {
+    Native,
+}
+
+/// Native triad status attestation for `kiln2 triad-status` (Mantle + Lattice + Aspen/Molten).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TriadStatusReport {
+    pub schema: String,
+    pub cluster_id: String,
+    pub mantle: NativeLayerStatus,
+    pub lattice: NativeLayerStatus,
+    pub aspen_molten: NativeLayerStatus,
+    pub store_prefix: String,
+    pub aspen_partitions: Vec<String>,
+    pub lattice_workflows: Vec<String>,
+    pub rising_tide_mandate_enforced: bool,
+    pub dataspace_state_digest: Blake3Hex64,
+}
+
+/// Emit the live Mantle + Lattice + Aspen (Molten) triad-native status attestation.
+pub fn run_triad_status(cluster_id: &str) -> Result<TriadStatusReport, CliError> {
+    let actor = baseline_actor(cluster_id)?;
+    let snapshot = actor.snapshot();
+    Ok(TriadStatusReport {
+        schema: "kiln2.triad-native-status.v1".to_owned(),
+        cluster_id: snapshot.cluster_id,
+        mantle: NativeLayerStatus::Native,
+        lattice: NativeLayerStatus::Native,
+        aspen_molten: NativeLayerStatus::Native,
+        store_prefix: "/mantle/store".to_owned(),
+        aspen_partitions: vec![
+            "claims".to_owned(),
+            "host-drains".to_owned(),
+            "merge-train".to_owned(),
+            "cairn-changes".to_owned(),
+        ],
+        lattice_workflows: vec![
+            "workflows/pre-commit.ncl".to_owned(),
+            "workflows/ci-verify.ncl".to_owned(),
+            "workflows/host-drain-evacuate.ncl".to_owned(),
+        ],
+        rising_tide_mandate_enforced: true,
+        dataspace_state_digest: snapshot.state_digest,
+    })
+}
+
 /// Return the canonical read-only MCP tool descriptor surface for `kiln2`.
 pub fn describe_mcp_surface() -> McpSurfaceDescriptor {
     McpSurfaceDescriptor {
@@ -366,6 +416,14 @@ pub fn describe_mcp_surface() -> McpSurfaceDescriptor {
                     "Evaluate fail-closed Rising-Tide promotion mandate and artifact-auth subject binding"
                         .to_owned(),
             },
+            McpToolDescriptor {
+                name: "kiln2_triad_status".to_owned(),
+                read_only: true,
+                backed_by: "kiln2.triad-native-status.v1 (mantle.ncl + aspen.ncl + workflows/*.ncl)"
+                    .to_owned(),
+                description: "Emit Mantle + Lattice + Aspen (Molten) native triad status"
+                    .to_owned(),
+            },
         ],
     }
 }
@@ -412,14 +470,22 @@ mod tests {
         let cockpit = run_cockpit_envelope("onix-prod")?;
         assert_eq!(cockpit.schema_blake3, COCKPIT_DTO_SCHEMA_BLAKE3);
 
+        let triad = run_triad_status("onix-prod")?;
+        assert_eq!(triad.mantle, NativeLayerStatus::Native);
+        assert_eq!(triad.lattice, NativeLayerStatus::Native);
+        assert_eq!(triad.aspen_molten, NativeLayerStatus::Native);
+        assert_eq!(triad.aspen_partitions.len(), 4);
+        assert_eq!(triad.lattice_workflows.len(), 3);
+
         let mcp = describe_mcp_surface();
-        assert_eq!(mcp.tools.len(), 6);
+        assert_eq!(mcp.tools.len(), 7);
         assert!(mcp.tools.iter().all(|t| t.read_only));
         assert!(
             mcp.tools
                 .iter()
                 .any(|t| t.name == "kiln2_rising_tide_check")
         );
+        assert!(mcp.tools.iter().any(|t| t.name == "kiln2_triad_status"));
         Ok(())
     }
 

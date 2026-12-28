@@ -12,7 +12,7 @@ use clap::{Parser, Subcommand};
 use crate::commands::{
     CliError, DrainPlanArgs, RisingTideCheckArgs, RisingTideProfileArg, StageProvenanceArg,
     describe_mcp_surface, run_claims, run_cockpit_envelope, run_drain_plan, run_rising_tide_check,
-    run_status, run_train_compile,
+    run_status, run_train_compile, run_triad_status,
 };
 
 #[derive(Debug, Parser)]
@@ -81,6 +81,8 @@ enum Command {
         #[arg(long = "executable", value_name = "BIN")]
         executables: Vec<String>,
     },
+    /// Emit Mantle + Lattice + Aspen (Molten) native triad status attestation
+    TriadStatus,
     /// Describe the read-only MCP tool surface
     McpDescribe,
 }
@@ -170,6 +172,10 @@ fn dispatch(cli: Cli) -> Result<DispatchOutput, CliError> {
                 exit_code,
             })
         }
+        Command::TriadStatus => Ok(DispatchOutput {
+            stdout: serde_json::to_string_pretty(&run_triad_status(&cli.cluster)?)?,
+            exit_code: ExitCode::SUCCESS,
+        }),
         Command::McpDescribe => Ok(DispatchOutput {
             stdout: serde_json::to_string_pretty(&describe_mcp_surface())?,
             exit_code: ExitCode::SUCCESS,

@@ -107,6 +107,12 @@ in
       store_name_prefixes = ["lattice-"],
       prefer_local_bin = true,
     },
+    molten = {
+      bin = "molten",
+      description = "Aspen (Molten) distributed runtime, dataspace, Multi-Raft, and Rising-Tide CLI",
+      store_name_prefixes = ["molten-", "aspen-"],
+      prefer_local_bin = true,
+    },
     b3sum = {
       bin = "b3sum",
       description = "BLAKE3 content-addressing digest utility",

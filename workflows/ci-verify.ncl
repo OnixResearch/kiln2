@@ -1,0 +1,43 @@
+# Lattice-native CI verification DAG for OnixResearch/kiln2.
+#
+# Replaces legacy GitHub Actions YAML with a typed, content-addressed Lattice workflow.
+# Verified with:
+#   lattice lint workflows/ci-verify.ncl --strict
+#   lattice plan workflows/ci-verify.ncl
+#   lattice sim workflows/ci-verify.ncl --all-branches
+let prelude = import "./pre-commit-prelude.ncl" in
+
+{
+  meta = {
+    name = "kiln2-ci-verify",
+    description = "Mantle-native, Aspen-backed, Lattice-orchestrated full verification DAG for OnixResearch/kiln2.",
+    created = "2026-12-28T00:00:00Z",
+    modified = "2026-12-28T00:00:00Z",
+  },
+  nodes = [
+    prelude.root_shell_node 1 "mantle-triad-devshell" 0 180,
+    prelude.shell_node 2 "no-std-cores" 260 60,
+    prelude.shell_node 3 "workspace-tests-and-parity" 260 180,
+    prelude.shell_node 4 "strict-clippy-and-audit" 260 300,
+    prelude.shell_node 5 "octet-dto-and-lean4" 520 180,
+    prelude.merge_node 6 "merge-ci-settled" 780 180 ["no_std", "tests", "clippy_audit", "formal"],
+  ],
+  edges = [
+    { source = 11, target = 20 },
+    { source = 11, target = 30 },
+    { source = 11, target = 40 },
+    { source = 31, target = 50 },
+    { source = 21, target = 60 },
+    { source = 31, target = 61 },
+    { source = 41, target = 62 },
+    { source = 51, target = 63 },
+  ],
+  configs = [
+    prelude.shell_cfg 1 60 "nu scripts/mantle_shell.nu --check",
+    prelude.shell_cfg 2 180 "nu scripts/mantle_shell.nu --exec cargo check -p kiln-domain -p kiln-aspen-actors --no-default-features --locked",
+    prelude.shell_cfg 3 300 "nu scripts/mantle_shell.nu --exec cargo test --workspace --locked",
+    prelude.shell_cfg 4 300 "nu scripts/mantle_shell.nu --exec cargo clippy --workspace --all-targets --locked -- -D warnings",
+    prelude.shell_cfg 5 180 "nu checks/octet-anti-theater/test.nu",
+    prelude.merge_cfg 6 "settled" ["no_std", "tests", "clippy_audit", "formal"],
+  ],
+} | prelude.Workflow

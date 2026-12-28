@@ -18,6 +18,7 @@ def main [--repo-root: string = "."] {
     cp ($repo_root | path join "crates/kiln-projections/src/cockpit.rs") ($tmp | path join "crates/kiln-projections/src/cockpit.rs")
     cp ($repo_root | path join "crates/kiln-projections/src/views.rs") ($tmp | path join "crates/kiln-projections/src/views.rs")
     cp ($repo_root | path join "contracts/cockpit-gui-dto/schema.json") ($tmp | path join "contracts/cockpit-gui-dto/schema.json")
+    cp ($repo_root | path join "contracts/cockpit-gui-dto/render.ncl") ($tmp | path join "contracts/cockpit-gui-dto/render.ncl")
     cp ($repo_root | path join "contracts/cockpit-gui-dto/index.d.ts") ($tmp | path join "contracts/cockpit-gui-dto/index.d.ts")
     cp ($repo_root | path join "contracts/cockpit-gui-dto/manifest.json") ($tmp | path join "contracts/cockpit-gui-dto/manifest.json")
 

@@ -7,6 +7,7 @@
 //! [`discover_workspace_root`] or [`discover_workspace_root_from_cwd`]; compile-time
 //! `CARGO_MANIFEST_DIR` lookups are forbidden outside `#[cfg(test)]` and integration tests.
 
+pub mod anti_theater;
 mod hygiene;
 mod manifests;
 mod rust_lexer;
@@ -16,6 +17,7 @@ mod workflows;
 
 use std::path::Path;
 
+pub use anti_theater::*;
 pub use hygiene::{BUG_CLASS_CLIPPY_LINTS, MAX_PROD_RUST_LOC, scan_production_rust_hygiene};
 pub use manifests::{
     FORBIDDEN_REPO_FILES, REQUIRED_ARCHITECTURE_MNEME, REQUIRED_ARCHITECTURE_MNEME_SCOPE,
@@ -58,6 +60,7 @@ pub fn audit_workspace(root: &Path) -> Result<WorkspaceAuditReport, ConformanceE
     let workspace_crate_count = audit_supply_chain(root)?;
     let (production_rust_files, production_rust_loc) = audit_production_rust(root)?;
     audit_manifests_and_workflows(root)?;
+    verify_anti_theater_fixtures_and_crates(root)?;
 
     Ok(WorkspaceAuditReport {
         workspace_crate_count,

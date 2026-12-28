@@ -2,8 +2,10 @@
 #
 # Installed via `lattice pre-commit --install` and executed on every Git mirror commit.
 # Enforces fail-closed hygiene (secrets, vault policy, host-path leaks, lockfile SSH URLs),
-# Nickel contract checks, Rust 2024 formatting, Octet pure-core guards, anti-theater Bans 1-4,
-# Cockpit GUI DTO drift, and Aspen/Lattice sibling OID binding.
+# Nickel contract checks, Rust 2024 formatting, full Octet (pure-core + workspace guards,
+# seams/domain-boundary bans, anti-theater Bans 1-4), full Vein (V4 staged pre-commit guard
+# + semantic/Nickel/Rust-Nickel drift regression gates), Mneme, Cairn, Cockpit GUI DTO drift,
+# and Aspen/Lattice sibling OID binding.
 let prelude = import "./pre-commit-prelude.ncl" in
 
 prelude.build_standard_workflow {
@@ -63,11 +65,25 @@ nu -c '
 "%,
     },
     {
-      id = "octet",
+      id = "octet_pure_core",
       label = "octet-pure-core-guard",
-      rule = "crates/kiln-domain/:.rs",
+      rule = "crates/kiln-domain/:.rs,crates/kiln-aspen-actors/:.rs,scripts/vein_octet_precommit.nu",
       timeout_secs = 90,
-      command = prelude.octet_guard_cmd "crates/kiln-domain/*.rs",
+      command = "# lattice:index-only\nnu scripts/vein_octet_precommit.nu octet-guard --mode pure-core --staged",
+    },
+    {
+      id = "octet_workspace",
+      label = "octet-workspace-guard",
+      rule = "crates/:.rs,scripts/vein_octet_precommit.nu",
+      timeout_secs = 90,
+      command = "# lattice:index-only\nnu scripts/vein_octet_precommit.nu octet-guard --mode workspace --staged",
+    },
+    {
+      id = "octet_seams",
+      label = "octet-seams-and-domain-bans",
+      rule = "crates/:.rs,*.ncl,workflows/:.ncl,scripts/vein_octet_precommit.nu",
+      timeout_secs = 90,
+      command = "nu scripts/vein_octet_precommit.nu octet-seams --staged",
     },
     {
       id = "antitheater",
@@ -75,6 +91,20 @@ nu -c '
       rule = "crates/:.rs,checks/octet-anti-theater/",
       timeout_secs = 90,
       command = "nu checks/octet-anti-theater/test.nu",
+    },
+    {
+      id = "vein_pre_commit",
+      label = "vein-v4-staged-guard",
+      rule = "crates/:.rs,*.ncl,workflows/:.ncl,scripts/vein_octet_precommit.nu",
+      timeout_secs = 90,
+      command = "# lattice:index-only\nnu scripts/vein_octet_precommit.nu vein-precommit",
+    },
+    {
+      id = "vein_drift",
+      label = "vein-semantic-and-nickel-drift",
+      rule = "crates/:.rs,*.ncl,workflows/:.ncl,scripts/vein_octet_precommit.nu",
+      timeout_secs = 90,
+      command = "nu scripts/vein_octet_precommit.nu vein-drift",
     },
     {
       id = "cockpit_dto",

@@ -28,9 +28,9 @@ pub use egress::{
 };
 pub use error::GithubForgeError;
 pub use ingress::{
-    DEFAULT_MAX_WEBHOOK_BODY_BYTES, GithubEventKind, GithubIngressEvent, GithubWebhookRequest,
-    ValidatedWebhookRequest, ingest_webhook, screen_untrusted_text, translate_webhook_payload,
-    validate_webhook_request,
+    DEFAULT_MAX_WEBHOOK_BODY_BYTES, GitRevision, GithubEventKind, GithubIngressEvent,
+    GithubWebhookRequest, ValidatedWebhookRequest, ingest_webhook, screen_untrusted_text,
+    translate_webhook_payload, validate_webhook_request,
 };
 pub use replay::{GithubWebhookReplayGuard, ingest_webhook_once};
 pub use signature::{

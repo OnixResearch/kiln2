@@ -1602,6 +1602,28 @@ pub fn verify_lattice_native_workflows(root: &Path) -> Result<(), ConformanceErr
             )));
         }
     }
+    let gate_script = root.join("scripts/vein_octet_precommit.nu");
+    if !gate_script.is_file() {
+        return Err(ConformanceError::InvariantViolation(
+            "missing required Vein + Octet pre-commit runner: scripts/vein_octet_precommit.nu"
+                .to_string(),
+        ));
+    }
+    let precommit_ncl = read_text(&root.join("workflows/pre-commit.ncl"))?;
+    for required_gate in [
+        "id = \"octet_pure_core\"",
+        "id = \"octet_workspace\"",
+        "id = \"octet_seams\"",
+        "id = \"antitheater\"",
+        "id = \"vein_pre_commit\"",
+        "id = \"vein_drift\"",
+    ] {
+        if !precommit_ncl.contains(required_gate) {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "workflows/pre-commit.ncl missing required Vein/Octet gate `{required_gate}`"
+            )));
+        }
+    }
     let cargo_toml = read_text(&root.join("Cargo.toml"))?;
     for crate_name in REQUIRED_LATTICE_CRATES {
         let dep_needle = format!("{crate_name} =");

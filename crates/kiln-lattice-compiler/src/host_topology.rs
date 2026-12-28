@@ -199,13 +199,21 @@ impl From<MappingError> for HostTopologyError {
     }
 }
 
+/// Negotiation state of a host-control event stream before advancement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NegotiationState {
+    Pending,
+    Negotiated,
+}
+
 /// Advance a snapshot-first host-control event stream via `host_control_core::profiles::advance_stream`.
 pub fn advance_evacuation_stream(
-    negotiated: bool,
+    negotiation: NegotiationState,
     state: StreamState,
     item: StreamItem,
 ) -> Result<StreamState, HostTopologyError> {
-    advance_stream(negotiated, state, item).map_err(HostTopologyError::from)
+    advance_stream(negotiation == NegotiationState::Negotiated, state, item)
+        .map_err(HostTopologyError::from)
 }
 
 /// Validate a [`HostDrainPlan`] against observed physical host metadata and bind it
@@ -216,93 +224,37 @@ pub fn validate_drain_host_topology(
 ) -> Result<HostEvacuationTopology, HostTopologyError> {
     let source_host = plan.host.trim();
     let dest_host = plan.destination_host.trim();
-    if source_host.is_empty() || dest_host.is_empty() || source_host == dest_host {
-        return Err(HostTopologyError::InvalidDrainHosts);
-    }
+    let (source_obs, dest_obs, source_status, dest_status) =
+        resolve_drain_hosts(source_host, dest_host, observations)?;
 
-    let indexed = index_and_validate_observations(observations)?;
-    let source_obs =
-        indexed
-            .get(source_host)
-            .ok_or_else(|| HostTopologyError::MissingHostObservation {
-                host_id: source_host.to_owned(),
-            })?;
-    let dest_obs =
-        indexed
-            .get(dest_host)
-            .ok_or_else(|| HostTopologyError::MissingHostObservation {
-                host_id: dest_host.to_owned(),
-            })?;
+    let mut source = build_source_selectors_and_resources(plan, source_obs, dest_obs)?;
 
-    let source_status = map_animus_status(source_obs.semantic_status.trim())?;
-    let dest_status = map_animus_status(dest_obs.semantic_status.trim())?;
-    let _ = HostSemanticStatus::parse(source_obs.semantic_status.trim())?;
-    let dest_host_status = HostSemanticStatus::parse(dest_obs.semantic_status.trim())?;
-    if dest_host_status == HostSemanticStatus::Failed || dest_status == SemanticStatus::Failed {
-        return Err(HostTopologyError::DestinationHostFailed {
-            host_id: dest_host.to_owned(),
-        });
-    }
+    let dest_wire = workspace_selector_wire(dest_host, dest_obs.topology_revision);
+    let dest_selector = dest_wire.validate()?;
+    source.wires.push(dest_wire);
 
-    let source_hosted: BTreeSet<&str> = source_obs
-        .hosted_resource_ids
-        .iter()
-        .map(|id| id.trim())
-        .filter(|id| !id.is_empty())
-        .collect();
-    let dest_hosted: BTreeSet<&str> = dest_obs
-        .hosted_resource_ids
-        .iter()
-        .map(|id| id.trim())
-        .filter(|id| !id.is_empty())
-        .collect();
-
-    let (source_selectors, source_resources, evacuation_selectors, selector_wires) =
-        build_source_selectors_and_resources(
-            plan,
-            source_obs,
-            dest_host,
-            &source_hosted,
-            &dest_hosted,
-        )?;
-
-    let dest_workspace_wire = SelectorWire {
-        host_id: dest_host.to_owned(),
-        resource_id: format!("host-workspace:{dest_host}"),
-        kind: HostResourceKind::Workspace.as_str().to_owned(),
-        lifetime: SelectorLifetime::Durable.as_str().to_owned(),
-        revision: dest_obs.topology_revision,
-    };
-    let dest_workspace_selector = dest_workspace_wire.validate()?;
-
-    let mut all_wires = selector_wires;
-    all_wires.push(dest_workspace_wire);
-
-    let source_labels = [source_host];
-    let dest_labels = [dest_host];
     let source_snapshot = HostTopologySnapshot::validate(HostTopologySnapshotDraft {
         host_id: source_host,
         revision: source_obs.topology_revision,
-        selectors: &source_selectors,
-        labels: &source_labels,
+        selectors: &source.selectors,
+        labels: &[source_host],
         supported_operations: &SOURCE_SUPPORTED_OPERATIONS,
     })?;
     let destination_snapshot = HostTopologySnapshot::validate(HostTopologySnapshotDraft {
         host_id: dest_host,
         revision: dest_obs.topology_revision,
-        selectors: std::slice::from_ref(&dest_workspace_selector),
-        labels: &dest_labels,
+        selectors: std::slice::from_ref(&dest_selector),
+        labels: &[dest_host],
         supported_operations: &DESTINATION_SUPPORTED_OPERATIONS,
     })?;
 
     let evacuation_envelopes =
-        build_evacuation_envelopes(plan, &source_snapshot, &evacuation_selectors)?;
-
+        build_evacuation_envelopes(plan, &source_snapshot, &source.evacuation_selectors)?;
     let topology_digest = compute_topology_digest(
         plan,
         source_obs,
         dest_obs,
-        &all_wires,
+        &source.wires,
         evacuation_envelopes.len(),
     );
 
@@ -317,12 +269,68 @@ pub fn validate_drain_host_topology(
         destination_status: dest_status,
         source_snapshot,
         destination_snapshot,
-        source_resources,
-        evacuation_selectors,
+        source_resources: source.resources,
+        evacuation_selectors: source.evacuation_selectors,
         evacuation_envelopes,
-        selector_wires: all_wires,
+        selector_wires: source.wires,
         topology_digest,
     })
+}
+
+type ResolvedDrainHosts<'a> = (
+    &'a PhysicalHostObservation,
+    &'a PhysicalHostObservation,
+    SemanticStatus,
+    SemanticStatus,
+);
+
+fn resolve_drain_hosts<'a>(
+    source_host: &str,
+    dest_host: &str,
+    observations: &'a [PhysicalHostObservation],
+) -> Result<ResolvedDrainHosts<'a>, HostTopologyError> {
+    if source_host.is_empty() || dest_host.is_empty() || source_host == dest_host {
+        return Err(HostTopologyError::InvalidDrainHosts);
+    }
+    let indexed = index_and_validate_observations(observations)?;
+    let lookup = |host: &str| {
+        indexed
+            .get(host)
+            .copied()
+            .ok_or_else(|| HostTopologyError::MissingHostObservation {
+                host_id: host.to_owned(),
+            })
+    };
+    let source_obs = lookup(source_host)?;
+    let dest_obs = lookup(dest_host)?;
+    let source_status = map_animus_status(source_obs.semantic_status.trim())?;
+    let dest_status = map_animus_status(dest_obs.semantic_status.trim())?;
+    let _ = HostSemanticStatus::parse(source_obs.semantic_status.trim())?;
+    let dest_host_status = HostSemanticStatus::parse(dest_obs.semantic_status.trim())?;
+    if dest_host_status == HostSemanticStatus::Failed || dest_status == SemanticStatus::Failed {
+        return Err(HostTopologyError::DestinationHostFailed {
+            host_id: dest_host.to_owned(),
+        });
+    }
+    Ok((source_obs, dest_obs, source_status, dest_status))
+}
+
+fn hosted_resource_set(obs: &PhysicalHostObservation) -> BTreeSet<&str> {
+    obs.hosted_resource_ids
+        .iter()
+        .map(|id| id.trim())
+        .filter(|id| !id.is_empty())
+        .collect()
+}
+
+fn workspace_selector_wire(host_id: &str, revision: u64) -> SelectorWire {
+    SelectorWire {
+        host_id: host_id.to_owned(),
+        resource_id: format!("host-workspace:{host_id}"),
+        kind: HostResourceKind::Workspace.as_str().to_owned(),
+        lifetime: SelectorLifetime::Durable.as_str().to_owned(),
+        revision,
+    }
 }
 
 fn index_and_validate_observations(
@@ -368,113 +376,125 @@ fn index_and_validate_observations(
     Ok(by_host)
 }
 
-type SourceTopologyParts = (
-    Vec<HostSelector>,
-    Vec<HostTopologyResource>,
-    Vec<HostSelector>,
-    Vec<SelectorWire>,
-);
+struct SourceTopologyParts {
+    selectors: Vec<HostSelector>,
+    resources: Vec<HostTopologyResource>,
+    evacuation_selectors: Vec<HostSelector>,
+    wires: Vec<SelectorWire>,
+}
+
+struct SourceResourceContext<'a> {
+    source_host: &'a str,
+    dest_host: &'a str,
+    revision: u64,
+    status: &'a str,
+    source_hosted: &'a BTreeSet<&'a str>,
+    dest_hosted: &'a BTreeSet<&'a str>,
+}
 
 fn build_source_selectors_and_resources(
     plan: &HostDrainPlan,
     source_obs: &PhysicalHostObservation,
-    dest_host: &str,
-    source_hosted: &BTreeSet<&str>,
-    dest_hosted: &BTreeSet<&str>,
+    dest_obs: &PhysicalHostObservation,
 ) -> Result<SourceTopologyParts, HostTopologyError> {
     let source_host = plan.host.trim();
-    let mut seen_resources: BTreeSet<String> = BTreeSet::new();
-    let mut source_selectors = Vec::new();
-    let mut source_resources = Vec::new();
-    let mut evacuation_selectors = Vec::new();
-    let mut selector_wires = Vec::new();
-
-    let source_workspace_wire = SelectorWire {
-        host_id: source_host.to_owned(),
-        resource_id: format!("host-workspace:{source_host}"),
-        kind: HostResourceKind::Workspace.as_str().to_owned(),
-        lifetime: SelectorLifetime::Durable.as_str().to_owned(),
-        revision: source_obs.topology_revision,
+    let dest_host = plan.destination_host.trim();
+    let status = source_obs.semantic_status.trim();
+    let source_hosted = hosted_resource_set(source_obs);
+    let dest_hosted = hosted_resource_set(dest_obs);
+    let mut seen = BTreeSet::new();
+    let mut parts = SourceTopologyParts {
+        selectors: Vec::new(),
+        resources: Vec::new(),
+        evacuation_selectors: Vec::new(),
+        wires: Vec::new(),
     };
-    let source_workspace_selector = source_workspace_wire.validate()?;
-    source_resources.push(HostTopologyResource::validate(HostTopologyResourceDraft {
-        selector: &source_workspace_selector,
-        label: Some(source_host),
-        cwd_summary: None,
-        provenance_summary: Some("kiln2-host-drain-source"),
-        focused: true,
-        status: Some(source_obs.semantic_status.trim()),
-    })?);
-    source_selectors.push(source_workspace_selector);
-    selector_wires.push(source_workspace_wire);
 
-    for raw_guest in &plan.movable_guest_ids {
-        let guest_id = raw_guest.trim();
+    let ws_wire = workspace_selector_wire(source_host, source_obs.topology_revision);
+    let ws_sel = ws_wire.validate()?;
+    parts
+        .resources
+        .push(HostTopologyResource::validate(HostTopologyResourceDraft {
+            selector: &ws_sel,
+            label: Some(source_host),
+            cwd_summary: None,
+            provenance_summary: Some("kiln2-host-drain-source"),
+            focused: true,
+            status: Some(status),
+        })?);
+    parts.selectors.push(ws_sel);
+    parts.wires.push(ws_wire);
+
+    let ctx = SourceResourceContext {
+        source_host,
+        dest_host,
+        revision: source_obs.topology_revision,
+        status,
+        source_hosted: &source_hosted,
+        dest_hosted: &dest_hosted,
+    };
+    parts.evacuation_selectors = append_source_plan_resources(
+        &ctx,
+        &plan.movable_guest_ids,
+        HostResourceKind::Agent,
+        "movable-guest-evacuation",
+        &mut seen,
+        &mut parts,
+    )?;
+    let _ = append_source_plan_resources(
+        &ctx,
+        &plan.pinned_workload_ids,
+        HostResourceKind::Pane,
+        "pinned-workload-stop",
+        &mut seen,
+        &mut parts,
+    )?;
+
+    Ok(parts)
+}
+
+fn append_source_plan_resources(
+    ctx: &SourceResourceContext<'_>,
+    resource_ids: &[String],
+    kind: HostResourceKind,
+    provenance: &str,
+    seen: &mut BTreeSet<String>,
+    parts: &mut SourceTopologyParts,
+) -> Result<Vec<HostSelector>, HostTopologyError> {
+    let mut added = Vec::with_capacity(resource_ids.len());
+    for raw_id in resource_ids {
+        let resource_id = raw_id.trim();
         validate_plan_resource_membership(
-            guest_id,
-            source_host,
-            dest_host,
-            source_hosted,
-            dest_hosted,
-            &mut seen_resources,
+            resource_id,
+            ctx.source_host,
+            ctx.dest_host,
+            ctx.source_hosted,
+            ctx.dest_hosted,
+            seen,
         )?;
         let wire = SelectorWire {
-            host_id: source_host.to_owned(),
-            resource_id: guest_id.to_owned(),
-            kind: HostResourceKind::Agent.as_str().to_owned(),
+            host_id: ctx.source_host.to_owned(),
+            resource_id: resource_id.to_owned(),
+            kind: kind.as_str().to_owned(),
             lifetime: SelectorLifetime::Live.as_str().to_owned(),
-            revision: source_obs.topology_revision,
+            revision: ctx.revision,
         };
         let selector = wire.validate()?;
-        source_resources.push(HostTopologyResource::validate(HostTopologyResourceDraft {
-            selector: &selector,
-            label: Some(guest_id),
-            cwd_summary: None,
-            provenance_summary: Some("movable-guest-evacuation"),
-            focused: false,
-            status: Some(source_obs.semantic_status.trim()),
-        })?);
-        source_selectors.push(selector.clone());
-        evacuation_selectors.push(selector);
-        selector_wires.push(wire);
+        parts
+            .resources
+            .push(HostTopologyResource::validate(HostTopologyResourceDraft {
+                selector: &selector,
+                label: Some(resource_id),
+                cwd_summary: None,
+                provenance_summary: Some(provenance),
+                focused: false,
+                status: Some(ctx.status),
+            })?);
+        parts.selectors.push(selector.clone());
+        added.push(selector);
+        parts.wires.push(wire);
     }
-
-    for raw_workload in &plan.pinned_workload_ids {
-        let workload_id = raw_workload.trim();
-        validate_plan_resource_membership(
-            workload_id,
-            source_host,
-            dest_host,
-            source_hosted,
-            dest_hosted,
-            &mut seen_resources,
-        )?;
-        let wire = SelectorWire {
-            host_id: source_host.to_owned(),
-            resource_id: workload_id.to_owned(),
-            kind: HostResourceKind::Pane.as_str().to_owned(),
-            lifetime: SelectorLifetime::Live.as_str().to_owned(),
-            revision: source_obs.topology_revision,
-        };
-        let selector = wire.validate()?;
-        source_resources.push(HostTopologyResource::validate(HostTopologyResourceDraft {
-            selector: &selector,
-            label: Some(workload_id),
-            cwd_summary: None,
-            provenance_summary: Some("pinned-workload-stop"),
-            focused: false,
-            status: Some(source_obs.semantic_status.trim()),
-        })?);
-        source_selectors.push(selector);
-        selector_wires.push(wire);
-    }
-
-    Ok((
-        source_selectors,
-        source_resources,
-        evacuation_selectors,
-        selector_wires,
-    ))
+    Ok(added)
 }
 
 fn validate_plan_resource_membership(
@@ -730,11 +750,19 @@ mod tests {
 
         // Snapshot-first stream advancement enforces Snapshot before Incremental.
         assert_eq!(
-            advance_evacuation_stream(true, StreamState::AwaitingSnapshot, StreamItem::Incremental),
+            advance_evacuation_stream(
+                NegotiationState::Negotiated,
+                StreamState::AwaitingSnapshot,
+                StreamItem::Incremental
+            ),
             Err(HostTopologyError::ProfileMapping(MappingError::StreamOrder))
         );
         assert_eq!(
-            advance_evacuation_stream(true, StreamState::AwaitingSnapshot, StreamItem::Snapshot),
+            advance_evacuation_stream(
+                NegotiationState::Negotiated,
+                StreamState::AwaitingSnapshot,
+                StreamItem::Snapshot
+            ),
             Ok(StreamState::Active)
         );
 

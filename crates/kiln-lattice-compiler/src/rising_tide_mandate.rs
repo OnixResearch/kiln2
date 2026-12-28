@@ -71,48 +71,17 @@ pub enum MandateProvenanceClass {
 impl MandateProvenanceClass {
     /// Returns `true` strictly when `self` matches `required` with zero cross-class substitution.
     pub const fn satisfies(self, required: Self) -> bool {
-        match (self, required) {
+        matches!(
+            (self, required),
             (Self::FreshPhysicalHost, Self::FreshPhysicalHost)
-            | (Self::DeterministicChaosControlVm, Self::DeterministicChaosControlVm)
-            | (Self::HermeticLocalVm, Self::HermeticLocalVm)
-            | (Self::CassetteReplay, Self::CassetteReplay)
-            | (Self::LoopbackUnit, Self::LoopbackUnit) => true,
-            (
-                Self::FreshPhysicalHost,
-                Self::DeterministicChaosControlVm
-                | Self::HermeticLocalVm
-                | Self::CassetteReplay
-                | Self::LoopbackUnit,
-            )
-            | (
-                Self::DeterministicChaosControlVm,
-                Self::FreshPhysicalHost
-                | Self::HermeticLocalVm
-                | Self::CassetteReplay
-                | Self::LoopbackUnit,
-            )
-            | (
-                Self::HermeticLocalVm,
-                Self::FreshPhysicalHost
-                | Self::DeterministicChaosControlVm
-                | Self::CassetteReplay
-                | Self::LoopbackUnit,
-            )
-            | (
-                Self::CassetteReplay,
-                Self::FreshPhysicalHost
-                | Self::DeterministicChaosControlVm
-                | Self::HermeticLocalVm
-                | Self::LoopbackUnit,
-            )
-            | (
-                Self::LoopbackUnit,
-                Self::FreshPhysicalHost
-                | Self::DeterministicChaosControlVm
-                | Self::HermeticLocalVm
-                | Self::CassetteReplay,
-            ) => false,
-        }
+                | (
+                    Self::DeterministicChaosControlVm,
+                    Self::DeterministicChaosControlVm
+                )
+                | (Self::HermeticLocalVm, Self::HermeticLocalVm)
+                | (Self::CassetteReplay, Self::CassetteReplay)
+                | (Self::LoopbackUnit, Self::LoopbackUnit)
+        )
     }
 
     /// Canonical snake-case wire label.
@@ -382,38 +351,7 @@ pub fn enforce_rising_tide_mandate(
 /// complete diagnostic set alongside the deterministic content-addressed evidence identity.
 pub fn evaluate_rising_tide_mandate(envelope: &ValenceEvidenceEnvelope) -> RisingTideMandateReport {
     let mut violations = Vec::new();
-
-    if envelope.schema != VALENCE_EVIDENCE_ENVELOPE_SCHEMA {
-        violations.push(MandateViolation {
-            code: MandateViolationCode::InvalidSchema,
-            stage_id: None,
-            detail: format!(
-                "expected envelope schema `{VALENCE_EVIDENCE_ENVELOPE_SCHEMA}`, got `{}`",
-                envelope.schema
-            ),
-        });
-    }
-
-    let candidate_id = match normalized_adapter_field(CANDIDATE_ID_FIELD, &envelope.candidate_id) {
-        Ok(valid) => valid,
-        Err(err) => {
-            violations.push(MandateViolation {
-                code: MandateViolationCode::InvalidField,
-                stage_id: None,
-                detail: format!("invalid candidate_id: {err}"),
-            });
-            envelope.candidate_id.trim().to_owned()
-        }
-    };
-
-    if !has_non_empty_non_claims(&envelope.non_claims) {
-        violations.push(MandateViolation {
-            code: MandateViolationCode::MissingNonClaims,
-            stage_id: None,
-            detail: "Valence evidence envelope must declare at least one non-empty non-claim"
-                .to_owned(),
-        });
-    }
+    let candidate_id = validate_envelope_header(envelope, &mut violations);
 
     let evidence_digest = compute_envelope_digest(envelope);
     let evidence_artifact_id =
@@ -463,6 +401,42 @@ pub fn evaluate_rising_tide_mandate(envelope: &ValenceEvidenceEnvelope) -> Risin
         violations,
         report_digest,
     }
+}
+
+fn validate_envelope_header(
+    envelope: &ValenceEvidenceEnvelope,
+    violations: &mut Vec<MandateViolation>,
+) -> String {
+    if envelope.schema != VALENCE_EVIDENCE_ENVELOPE_SCHEMA {
+        violations.push(MandateViolation {
+            code: MandateViolationCode::InvalidSchema,
+            stage_id: None,
+            detail: format!(
+                "expected envelope schema `{VALENCE_EVIDENCE_ENVELOPE_SCHEMA}`, got `{}`",
+                envelope.schema
+            ),
+        });
+    }
+    let candidate_id = match normalized_adapter_field(CANDIDATE_ID_FIELD, &envelope.candidate_id) {
+        Ok(valid) => valid,
+        Err(err) => {
+            violations.push(MandateViolation {
+                code: MandateViolationCode::InvalidField,
+                stage_id: None,
+                detail: format!("invalid candidate_id: {err}"),
+            });
+            envelope.candidate_id.trim().to_owned()
+        }
+    };
+    if !has_non_empty_non_claims(&envelope.non_claims) {
+        violations.push(MandateViolation {
+            code: MandateViolationCode::MissingNonClaims,
+            stage_id: None,
+            detail: "Valence evidence envelope must declare at least one non-empty non-claim"
+                .to_owned(),
+        });
+    }
+    candidate_id
 }
 
 fn build_mandate_gate(
@@ -633,41 +607,32 @@ fn resolve_evidence_binding(
     violations: &mut Vec<MandateViolation>,
 ) -> String {
     let artifact_id_wire = format!("blake3:{}", evidence_digest.to_hex());
+    let mut push_err = |detail: String| {
+        violations.push(MandateViolation {
+            code: MandateViolationCode::InvalidArtifactBinding,
+            stage_id: None,
+            detail,
+        });
+    };
 
     if let Err(err) = BindingKey::try_new(&envelope.binding_key, MAX_BINDING_ID_BYTES) {
-        violations.push(MandateViolation {
-            code: MandateViolationCode::InvalidArtifactBinding,
-            stage_id: None,
-            detail: format!("invalid artifact binding_key: {err}"),
-        });
+        push_err(format!("invalid artifact binding_key: {err}"));
     }
     if let Err(err) = ContractId::try_new(RISING_TIDE_MANDATE_SCHEMA, MAX_BINDING_ID_BYTES) {
-        violations.push(MandateViolation {
-            code: MandateViolationCode::InvalidArtifactBinding,
-            stage_id: None,
-            detail: format!("invalid mandate contract id: {err}"),
-        });
+        push_err(format!("invalid mandate contract id: {err}"));
     }
 
     let target = match ArtifactId::try_new(&artifact_id_wire, MAX_BINDING_ID_BYTES) {
         Ok(id) => id,
         Err(err) => {
-            violations.push(MandateViolation {
-                code: MandateViolationCode::InvalidArtifactBinding,
-                stage_id: None,
-                detail: format!("invalid evidence artifact id: {err}"),
-            });
+            push_err(format!("invalid evidence artifact id: {err}"));
             return artifact_id_wire;
         }
     };
     let snapshot = match SnapshotId::try_new(&envelope.snapshot_id, MAX_BINDING_ID_BYTES) {
         Ok(id) => id,
         Err(err) => {
-            violations.push(MandateViolation {
-                code: MandateViolationCode::InvalidArtifactBinding,
-                stage_id: None,
-                detail: format!("invalid artifact snapshot_id: {err}"),
-            });
+            push_err(format!("invalid artifact snapshot_id: {err}"));
             return artifact_id_wire;
         }
     };
@@ -680,11 +645,9 @@ fn resolve_evidence_binding(
     match resolve(&request, None, ResolutionLimits { max_bindings: 1 }) {
         Ok(resolved) => resolved.target.as_str().to_owned(),
         Err(err) => {
-            violations.push(MandateViolation {
-                code: MandateViolationCode::InvalidArtifactBinding,
-                stage_id: None,
-                detail: format!("pinned artifact binding resolution failed: {err:?}"),
-            });
+            push_err(format!(
+                "pinned artifact binding resolution failed: {err:?}"
+            ));
             artifact_id_wire
         }
     }
@@ -828,50 +791,48 @@ fn compute_envelope_digest(envelope: &ValenceEvidenceEnvelope) -> Blake3Hex64 {
     hasher.update(b"\0");
     hasher.update(envelope.snapshot_id.as_bytes());
 
-    let mut canonical_non_claims: Vec<&str> = envelope
-        .non_claims
-        .iter()
-        .map(|claim| claim.trim())
-        .collect();
-    canonical_non_claims.sort_unstable();
     hasher.update(b"\0non_claims:");
-    for claim in canonical_non_claims {
-        hasher.update(b"\x1f");
-        hasher.update(claim.as_bytes());
-    }
+    hash_sorted_claims(&mut hasher, 0x1f, &envelope.non_claims);
 
     hasher.update(b"\0stages:");
     for stage in &envelope.stages {
-        hasher.update(b"\x1e");
-        hasher.update(stage.stage_id.trim().as_bytes());
-        hasher.update(b"|");
-        hasher.update(stage.status.as_str().as_bytes());
-        hasher.update(b"|");
-        hasher.update(stage.provenance.as_str().as_bytes());
-        hasher.update(b"|");
-        hasher.update(stage.executable.trim().as_bytes());
-        let mut endpoints: Vec<(&str, &str)> = stage
-            .host_endpoints
-            .iter()
-            .map(|ep| (ep.physical_host_id.trim(), ep.routable_address.trim()))
-            .collect();
-        endpoints.sort_unstable();
-        for (host_id, addr) in endpoints {
-            hasher.update(b"\x1f");
-            hasher.update(host_id.as_bytes());
-            hasher.update(b"@");
-            hasher.update(addr.as_bytes());
-        }
-        let mut stage_claims: Vec<&str> =
-            stage.non_claims.iter().map(|claim| claim.trim()).collect();
-        stage_claims.sort_unstable();
-        for claim in stage_claims {
-            hasher.update(b"\x1d");
-            hasher.update(claim.as_bytes());
-        }
+        hash_stage_evidence(&mut hasher, stage);
     }
 
     Blake3Hex64::hash_bytes(hasher.finalize().as_bytes())
+}
+
+fn hash_stage_evidence(hasher: &mut blake3::Hasher, stage: &MandateStageEvidence) {
+    hasher.update(b"\x1e");
+    hasher.update(stage.stage_id.trim().as_bytes());
+    hasher.update(b"|");
+    hasher.update(stage.status.as_str().as_bytes());
+    hasher.update(b"|");
+    hasher.update(stage.provenance.as_str().as_bytes());
+    hasher.update(b"|");
+    hasher.update(stage.executable.trim().as_bytes());
+    let mut endpoints: Vec<(&str, &str)> = stage
+        .host_endpoints
+        .iter()
+        .map(|ep| (ep.physical_host_id.trim(), ep.routable_address.trim()))
+        .collect();
+    endpoints.sort_unstable();
+    for (host_id, addr) in endpoints {
+        hasher.update(b"\x1f");
+        hasher.update(host_id.as_bytes());
+        hasher.update(b"@");
+        hasher.update(addr.as_bytes());
+    }
+    hash_sorted_claims(hasher, 0x1d, &stage.non_claims);
+}
+
+fn hash_sorted_claims(hasher: &mut blake3::Hasher, sep: u8, claims: &[String]) {
+    let mut sorted: Vec<&str> = claims.iter().map(|claim| claim.trim()).collect();
+    sorted.sort_unstable();
+    for claim in sorted {
+        hasher.update(&[sep]);
+        hasher.update(claim.as_bytes());
+    }
 }
 
 fn compute_report_digest(

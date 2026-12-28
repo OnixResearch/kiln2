@@ -169,49 +169,8 @@ pub fn project_rising_tide_mandate(
     let verdict = evaluate_rising_tide_promotion_gate(gate, observations);
     let scope = build_mandate_auth_scope(trimmed_subject, gate, &verdict);
     let scope_statement_blake3 = compute_scope_statement_digest(&scope)?;
-
-    let (auth_binding, auth_passed, auth_violation_count) = match auth {
-        Some(auth_evidence) => {
-            let policy_blake3 = match policy_identity(&auth_evidence.policy) {
-                Ok(hex) => Some(
-                    Blake3Hex64::parse(&hex)
-                        .map_err(|_| MandateProjectionError::InvalidAuthDigest)?,
-                ),
-                Err(_) => None,
-            };
-            let decision =
-                evaluate_authentication(&auth_evidence.policy, &scope, &auth_evidence.evidence);
-            let passed = decision.passed;
-            let issue_count = decision.issues.len();
-            let mode = if passed {
-                MandateAuthBindingMode::Authenticated
-            } else {
-                MandateAuthBindingMode::AuthenticationDenied
-            };
-            (
-                MandateAuthBinding {
-                    mode,
-                    scope,
-                    scope_statement_blake3,
-                    policy_blake3,
-                    decision: Some(decision),
-                },
-                passed,
-                issue_count,
-            )
-        }
-        None => (
-            MandateAuthBinding {
-                mode: MandateAuthBindingMode::SubjectBoundUnverified,
-                scope,
-                scope_statement_blake3,
-                policy_blake3: None,
-                decision: None,
-            },
-            true,
-            0,
-        ),
-    };
+    let (auth_binding, auth_passed, auth_violation_count) =
+        evaluate_mandate_auth_binding(scope, scope_statement_blake3, auth)?;
 
     let non_claims = collect_canonical_non_claims(observations, &auth_binding);
     let mantle_native = !observations.is_empty()
@@ -253,6 +212,49 @@ pub fn project_rising_tide_mandate(
         violation_count,
         projection_digest,
     })
+}
+
+fn evaluate_mandate_auth_binding(
+    scope: AuthenticationScope,
+    scope_statement_blake3: Blake3Hex64,
+    auth: Option<&MandateAuthEvidence>,
+) -> Result<(MandateAuthBinding, bool, usize), MandateProjectionError> {
+    let Some(auth_evidence) = auth else {
+        return Ok((
+            MandateAuthBinding {
+                mode: MandateAuthBindingMode::SubjectBoundUnverified,
+                scope,
+                scope_statement_blake3,
+                policy_blake3: None,
+                decision: None,
+            },
+            true,
+            0,
+        ));
+    };
+    let policy_blake3 = policy_identity(&auth_evidence.policy)
+        .ok()
+        .map(|hex| Blake3Hex64::parse(&hex).map_err(|_| MandateProjectionError::InvalidAuthDigest))
+        .transpose()?;
+    let decision = evaluate_authentication(&auth_evidence.policy, &scope, &auth_evidence.evidence);
+    let passed = decision.passed;
+    let issue_count = decision.issues.len();
+    let mode = if passed {
+        MandateAuthBindingMode::Authenticated
+    } else {
+        MandateAuthBindingMode::AuthenticationDenied
+    };
+    Ok((
+        MandateAuthBinding {
+            mode,
+            scope,
+            scope_statement_blake3,
+            policy_blake3,
+            decision: Some(decision),
+        },
+        passed,
+        issue_count,
+    ))
 }
 
 fn compute_scope_statement_digest(

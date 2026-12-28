@@ -83,44 +83,17 @@ pub const fn is_forbidden_whitespace_or_format(ch: char) -> bool {
     )
 }
 
-fn is_lower_hex_64(raw: &str) -> bool {
-    raw.len() == 64 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn decode_hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
-    }
-}
-
 fn decode_hex_32(raw: &str) -> Option<[u8; 32]> {
-    if !is_lower_hex_64(raw) {
+    if !content_identity_core::is_blake3_hex(raw) {
         return None;
     }
-    let bytes = raw.as_bytes();
-    let mut out = [0u8; 32];
-    for (idx, slot) in out.iter_mut().enumerate() {
-        let hi = decode_hex_nibble(*bytes.get(idx * 2)?)?;
-        let lo = decode_hex_nibble(*bytes.get(idx * 2 + 1)?)?;
-        *slot = (hi << 4) | lo;
-    }
-    Some(out)
+    content_identity_core::Digest::from_hex(raw)
+        .ok()
+        .map(|digest| *digest.as_bytes())
 }
 
 fn encode_hex_32(bytes: &[u8; 32]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for &b in bytes {
-        let hi = usize::from(b >> 4);
-        let lo = usize::from(b & 0x0f);
-        if let (Some(&h), Some(&l)) = (HEX.get(hi), HEX.get(lo)) {
-            out.push(char::from(h));
-            out.push(char::from(l));
-        }
-    }
-    out
+    content_identity_core::Digest::from_bytes(*bytes).to_hex()
 }
 
 fn is_weak_key_32(bytes: &[u8; 32]) -> bool {

@@ -3,7 +3,7 @@ use kiln_domain::{Blake3Hex64, MergeGateVerdict, ReplayGuardError};
 use replay_ledger_core::{QuarantineReason, ReplayStateClass};
 
 use crate::{
-    DEFAULT_MAX_WEBHOOK_BODY_BYTES, GithubCheckRunConclusion, GithubCheckRunEgress,
+    DEFAULT_MAX_WEBHOOK_BODY_BYTES, GitRevision, GithubCheckRunConclusion, GithubCheckRunEgress,
     GithubCheckRunStatus, GithubCommitState, GithubCommitStatusEgress, GithubEventKind,
     GithubForgeError, GithubWebhookReplayGuard, GithubWebhookRequest,
     MAX_COMMIT_STATUS_DESCRIPTION_CHARS, compute_webhook_signature, ingest_webhook,
@@ -248,7 +248,15 @@ fn ingest_pull_request_and_check_suite_produce_deterministic_merge_train_entries
 
     assert_eq!(pr_event.event_kind, GithubEventKind::PullRequest);
     assert_eq!(pr_event.repo, "OnixResearch/kiln2");
+    assert_eq!(pr_event.commit_sha.as_str(), TEST_SHA);
     assert_eq!(pr_event.pr_number, Some(42));
+    assert_eq!(
+        GitRevision::new("head_sha", "NOT-HEX".to_string()),
+        Err(GithubForgeError::InvalidField {
+            field: "head_sha",
+            reason: "must be 40 or 64 lowercase hexadecimal characters",
+        })
+    );
     assert_eq!(
         pr_event.merge_train_entry.change_id,
         "gh:OnixResearch/kiln2#pr-42"

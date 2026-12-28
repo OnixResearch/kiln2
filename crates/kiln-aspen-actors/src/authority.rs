@@ -285,6 +285,28 @@ pub fn reviewed_cairn_effects_profile() -> RuntimeProfile {
     )
 }
 
+const fn reviewed_feature_cohort() -> FeatureCohort {
+    FeatureCohort {
+        component_model: true,
+        multi_value: true,
+        bulk_memory: true,
+        reference_types: true,
+        simd: true,
+        relaxed_simd: false,
+        threads: false,
+        tail_call: false,
+        multi_memory: false,
+        exceptions: false,
+        gc: false,
+        memory64: false,
+        extended_const: false,
+        function_references: false,
+        custom_page_sizes: false,
+        wide_arithmetic: false,
+        component_async: false,
+    }
+}
+
 fn build_reviewed_profile(
     profile_id: &str,
     wit_package: &str,
@@ -309,25 +331,7 @@ fn build_reviewed_profile(
             world: wit_world.to_string(),
             source_ref: wit_source_ref.to_string(),
         },
-        features: FeatureCohort {
-            component_model: true,
-            multi_value: true,
-            bulk_memory: true,
-            reference_types: true,
-            simd: true,
-            relaxed_simd: false,
-            threads: false,
-            tail_call: false,
-            multi_memory: false,
-            exceptions: false,
-            gc: false,
-            memory64: false,
-            extended_const: false,
-            function_references: false,
-            custom_page_sizes: false,
-            wide_arithmetic: false,
-            component_async: false,
-        },
+        features: reviewed_feature_cohort(),
         determinism: DeterminismProfile {
             fuel_interruption: true,
             nan_canonicalization: true,

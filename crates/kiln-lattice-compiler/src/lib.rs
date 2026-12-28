@@ -43,10 +43,10 @@ pub use host_topology::{
     HostControlError, HostEvacuationTopology, HostEvacuationTopologySummary, HostOperation,
     HostResourceKind, HostSelector, HostSelectorDraft, HostSemanticStatus, HostTopologyError,
     HostTopologyResource, HostTopologyResourceDraft, HostTopologySnapshot,
-    HostTopologySnapshotDraft, MappingError, PhysicalHostObservation, SelectorLifetime,
-    SelectorWire, SemanticStatus, StreamItem, StreamState, TopologyCommand, TopologyCommandDraft,
-    advance_evacuation_stream, advance_stream, map_animus_status, validate_drain_host_topology,
-    validate_scoped_index,
+    HostTopologySnapshotDraft, MappingError, NegotiationState, PhysicalHostObservation,
+    SelectorLifetime, SelectorWire, SemanticStatus, StreamItem, StreamState, TopologyCommand,
+    TopologyCommandDraft, advance_evacuation_stream, advance_stream, map_animus_status,
+    validate_drain_host_topology, validate_scoped_index,
 };
 pub use incidents::{
     DEFAULT_NON_RETRYABLE_ERROR_CODES, IncidentError, IncidentSeverity, LatticeRunIncident,

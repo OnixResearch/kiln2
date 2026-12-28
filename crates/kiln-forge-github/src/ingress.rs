@@ -81,6 +81,30 @@ impl GithubEventKind {
     }
 }
 
+/// Validated Git commit revision (40 or 64 lowercase hexadecimal characters).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct GitRevision(String);
+
+impl GitRevision {
+    /// Validate and construct a [`GitRevision`] from a raw commit SHA string.
+    pub fn new(field: &'static str, raw: String) -> Result<Self, GithubForgeError> {
+        validate_commit_sha(field, &raw)?;
+        Ok(Self(raw))
+    }
+
+    /// Returns the validated lowercase hexadecimal commit SHA.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl core::fmt::Display for GitRevision {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// Normalized, secret-screened GitHub ingress event and projected [`MergeTrainEntry`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -94,7 +118,7 @@ pub struct GithubIngressEvent {
     /// Canonical `owner/repo` full name.
     pub repo: String,
     /// Validated Git commit SHA (40 or 64 lowercase hex characters).
-    pub commit_sha: String,
+    pub commit_sha: GitRevision,
     /// Associated pull-request number when present.
     pub pr_number: Option<u64>,
     /// Associated check-suite identifier when present.
@@ -156,6 +180,11 @@ fn validate_non_control_text(field: &'static str, value: &str) -> Result<(), Git
         });
     }
     Ok(())
+}
+
+fn validate_screened_text(field: &'static str, value: &str) -> Result<(), GithubForgeError> {
+    validate_non_control_text(field, value)?;
+    screen_untrusted_text(field, value)
 }
 
 fn validate_optional_text(
@@ -292,6 +321,37 @@ fn is_json_content_type(value: &str) -> bool {
     media_type.eq_ignore_ascii_case("application/json")
 }
 
+fn parse_webhook_headers(
+    raw_headers: &[(String, String)],
+) -> Result<(Vec<PublicHeader>, String, String, String), GithubForgeError> {
+    let mut public_headers = Vec::with_capacity(raw_headers.len());
+    for (name, value) in raw_headers {
+        public_headers
+            .push(PublicHeader::new(name, value).map_err(GithubForgeError::InvalidHeader)?);
+    }
+    let (mut event_name, mut delivery_raw, mut signature_256) = (None, None, None);
+    for header in &public_headers {
+        match header.name().as_str() {
+            "x-github-event" => event_name = Some(header.value().to_string()),
+            "x-github-delivery" => delivery_raw = Some(header.value().to_string()),
+            "x-hub-signature-256" => signature_256 = Some(header.value().to_string()),
+            "content-type" if !is_json_content_type(header.value()) => {
+                return Err(GithubForgeError::UnsupportedContentType);
+            }
+            _ => {}
+        }
+    }
+    let need = |val: Option<String>, header: &'static str| {
+        val.ok_or(GithubForgeError::MissingRequiredHeader { header })
+    };
+    Ok((
+        public_headers,
+        need(event_name, "x-github-event")?,
+        need(delivery_raw, "x-github-delivery")?,
+        need(signature_256, "x-hub-signature-256")?,
+    ))
+}
+
 /// Validate a raw GitHub webhook HTTP request via `bounded-http-core`.
 ///
 /// Rejects oversized bodies, invalid URLs, duplicate or malformed headers, sensitive headers
@@ -310,38 +370,8 @@ pub fn validate_webhook_request(
     let profiles = build_ingress_profiles(&url, max_body_bytes)?;
     admit_url(&url, &profiles.destination).map_err(GithubForgeError::DestinationRejected)?;
 
-    let mut public_headers = Vec::with_capacity(request.headers.len());
-    for (name, value) in &request.headers {
-        let header = PublicHeader::new(name, value).map_err(GithubForgeError::InvalidHeader)?;
-        public_headers.push(header);
-    }
-
-    let mut event_name: Option<String> = None;
-    let mut delivery_raw: Option<String> = None;
-    let mut signature_256: Option<String> = None;
-
-    for header in &public_headers {
-        match header.name().as_str() {
-            "x-github-event" => event_name = Some(header.value().to_string()),
-            "x-github-delivery" => delivery_raw = Some(header.value().to_string()),
-            "x-hub-signature-256" => signature_256 = Some(header.value().to_string()),
-            "content-type" if !is_json_content_type(header.value()) => {
-                return Err(GithubForgeError::UnsupportedContentType);
-            }
-            _ => {}
-        }
-    }
-
-    let event_name = event_name.ok_or(GithubForgeError::MissingRequiredHeader {
-        header: "x-github-event",
-    })?;
-    let delivery_raw = delivery_raw.ok_or(GithubForgeError::MissingRequiredHeader {
-        header: "x-github-delivery",
-    })?;
-    let signature_256 = signature_256.ok_or(GithubForgeError::MissingRequiredHeader {
-        header: "x-hub-signature-256",
-    })?;
-
+    let (public_headers, event_name, delivery_raw, signature_256) =
+        parse_webhook_headers(&request.headers)?;
     let operation = OperationId::new(&format!("github.webhook.{event_name}")).map_err(|error| {
         GithubForgeError::InvalidHttpIdentifier {
             field: "x-github-event",
@@ -448,19 +478,21 @@ fn derive_commit_head_digest(repo: &str, commit_sha: &str) -> Blake3Hex64 {
     Blake3Hex64::hash_bytes(&buf)
 }
 
-struct EventDigestInput<'a> {
-    delivery_id: &'a str,
+struct IngressEventBuild {
+    delivery_id: String,
     event_kind: GithubEventKind,
-    action: &'a str,
-    repo: &'a str,
-    commit_sha: &'a str,
+    action: String,
+    repo: String,
+    commit_sha: GitRevision,
     pr_number: Option<u64>,
     check_suite_id: Option<u64>,
-    conclusion: Option<&'a str>,
-    head_digest: Blake3Hex64,
+    conclusion: Option<String>,
+    change_id: String,
+    priority: u8,
+    request_identity_hex: Option<String>,
 }
 
-fn derive_event_digest(input: &EventDigestInput<'_>) -> Blake3Hex64 {
+fn derive_event_digest(input: &IngressEventBuild, head_digest: Blake3Hex64) -> Blake3Hex64 {
     let mut buf = Vec::new();
     buf.extend_from_slice(b"kiln2.forge.github.ingress.v1\0");
     buf.extend_from_slice(input.delivery_id.as_bytes());
@@ -471,7 +503,7 @@ fn derive_event_digest(input: &EventDigestInput<'_>) -> Blake3Hex64 {
     buf.push(0);
     buf.extend_from_slice(input.repo.as_bytes());
     buf.push(0);
-    buf.extend_from_slice(input.commit_sha.as_bytes());
+    buf.extend_from_slice(input.commit_sha.as_str().as_bytes());
     buf.push(0);
     if let Some(pr) = input.pr_number {
         buf.extend_from_slice(&pr.to_le_bytes());
@@ -481,12 +513,36 @@ fn derive_event_digest(input: &EventDigestInput<'_>) -> Blake3Hex64 {
         buf.extend_from_slice(&cs.to_le_bytes());
     }
     buf.push(0);
-    if let Some(conclusion) = input.conclusion {
+    if let Some(conclusion) = input.conclusion.as_deref() {
         buf.extend_from_slice(conclusion.as_bytes());
     }
     buf.push(0);
-    buf.extend_from_slice(input.head_digest.as_bytes());
+    buf.extend_from_slice(head_digest.as_bytes());
     Blake3Hex64::hash_bytes(&buf)
+}
+
+fn build_ingress_event(input: IngressEventBuild) -> GithubIngressEvent {
+    let head_digest = derive_commit_head_digest(&input.repo, input.commit_sha.as_str());
+    let event_digest = derive_event_digest(&input, head_digest);
+    let merge_train_entry = MergeTrainEntry {
+        change_id: input.change_id,
+        repo: input.repo.clone(),
+        head_digest,
+        priority: input.priority,
+    };
+    GithubIngressEvent {
+        delivery_id: input.delivery_id,
+        event_kind: input.event_kind,
+        action: input.action,
+        repo: input.repo,
+        commit_sha: input.commit_sha,
+        pr_number: input.pr_number,
+        check_suite_id: input.check_suite_id,
+        conclusion: input.conclusion,
+        merge_train_entry,
+        request_identity_hex: input.request_identity_hex,
+        event_digest,
+    }
 }
 
 fn translate_pull_request(
@@ -505,59 +561,34 @@ fn translate_pull_request(
             reason: "pull request number must be non-zero",
         });
     }
-    validate_non_control_text("action", &wire.action)?;
-    screen_untrusted_text("action", &wire.action)?;
+    validate_screened_text("action", &wire.action)?;
     validate_repo_full_name(&wire.repository.full_name)?;
-    validate_commit_sha("pull_request.head.sha", &wire.pull_request.head.sha)?;
-    validate_non_control_text("pull_request.title", &wire.pull_request.title)?;
-    screen_untrusted_text("pull_request.title", &wire.pull_request.title)?;
+    let commit_sha = GitRevision::new("pull_request.head.sha", wire.pull_request.head.sha)?;
+    validate_screened_text("pull_request.title", &wire.pull_request.title)?;
     validate_optional_text("pull_request.body", wire.pull_request.body.as_deref())?;
-    validate_non_control_text("pull_request.head.ref", &wire.pull_request.head.ref_name)?;
-    screen_untrusted_text("pull_request.head.ref", &wire.pull_request.head.ref_name)?;
-    validate_non_control_text("pull_request.base.ref", &wire.pull_request.base.ref_name)?;
-    screen_untrusted_text("pull_request.base.ref", &wire.pull_request.base.ref_name)?;
-    validate_non_control_text("pull_request.user.login", &wire.pull_request.user.login)?;
-    screen_untrusted_text("pull_request.user.login", &wire.pull_request.user.login)?;
+    validate_screened_text("pull_request.head.ref", &wire.pull_request.head.ref_name)?;
+    validate_screened_text("pull_request.base.ref", &wire.pull_request.base.ref_name)?;
+    validate_screened_text("pull_request.user.login", &wire.pull_request.user.login)?;
 
-    let head_digest =
-        derive_commit_head_digest(&wire.repository.full_name, &wire.pull_request.head.sha);
     let priority = if wire.pull_request.draft {
         DEFAULT_PRIORITY_DRAFT_PR
     } else {
         DEFAULT_PRIORITY_READY_PR
     };
-    let merge_train_entry = MergeTrainEntry {
-        change_id: format!("gh:{}#pr-{}", wire.repository.full_name, wire.number),
-        repo: wire.repository.full_name.clone(),
-        head_digest,
-        priority,
-    };
-
-    let event_digest = derive_event_digest(&EventDigestInput {
-        delivery_id,
-        event_kind: GithubEventKind::PullRequest,
-        action: &wire.action,
-        repo: &wire.repository.full_name,
-        commit_sha: &wire.pull_request.head.sha,
-        pr_number: Some(wire.number),
-        check_suite_id: None,
-        conclusion: None,
-        head_digest,
-    });
-
-    Ok(GithubIngressEvent {
+    let change_id = format!("gh:{}#pr-{}", wire.repository.full_name, wire.number);
+    Ok(build_ingress_event(IngressEventBuild {
         delivery_id: delivery_id.to_string(),
         event_kind: GithubEventKind::PullRequest,
         action: wire.action,
         repo: wire.repository.full_name,
-        commit_sha: wire.pull_request.head.sha,
+        commit_sha,
         pr_number: Some(wire.number),
         check_suite_id: None,
         conclusion: None,
-        merge_train_entry,
+        change_id,
+        priority,
         request_identity_hex,
-        event_digest,
-    })
+    }))
 }
 
 fn translate_check_suite(
@@ -576,12 +607,10 @@ fn translate_check_suite(
             reason: "check suite id must be non-zero",
         });
     }
-    validate_non_control_text("action", &wire.action)?;
-    screen_untrusted_text("action", &wire.action)?;
+    validate_screened_text("action", &wire.action)?;
     validate_repo_full_name(&wire.repository.full_name)?;
-    validate_commit_sha("check_suite.head_sha", &wire.check_suite.head_sha)?;
-    validate_non_control_text("check_suite.status", &wire.check_suite.status)?;
-    screen_untrusted_text("check_suite.status", &wire.check_suite.status)?;
+    let commit_sha = GitRevision::new("check_suite.head_sha", wire.check_suite.head_sha)?;
+    validate_screened_text("check_suite.status", &wire.check_suite.status)?;
     validate_optional_text(
         "check_suite.head_branch",
         wire.check_suite.head_branch.as_deref(),
@@ -592,12 +621,8 @@ fn translate_check_suite(
     )?;
 
     let pr_number = wire.check_suite.pull_requests.first().map(|pr| pr.number);
-    let head_digest =
-        derive_commit_head_digest(&wire.repository.full_name, &wire.check_suite.head_sha);
     let change_id = match pr_number {
-        Some(number) if number > 0 => {
-            format!("gh:{}#pr-{number}", wire.repository.full_name)
-        }
+        Some(number) if number > 0 => format!("gh:{}#pr-{number}", wire.repository.full_name),
         _ => format!(
             "gh:{}#cs-{}",
             wire.repository.full_name, wire.check_suite.id
@@ -609,38 +634,19 @@ fn translate_check_suite(
         DEFAULT_PRIORITY_CHECK_SUITE_OTHER
     };
 
-    let merge_train_entry = MergeTrainEntry {
-        change_id,
-        repo: wire.repository.full_name.clone(),
-        head_digest,
-        priority,
-    };
-
-    let event_digest = derive_event_digest(&EventDigestInput {
-        delivery_id,
-        event_kind: GithubEventKind::CheckSuite,
-        action: &wire.action,
-        repo: &wire.repository.full_name,
-        commit_sha: &wire.check_suite.head_sha,
-        pr_number,
-        check_suite_id: Some(wire.check_suite.id),
-        conclusion: wire.check_suite.conclusion.as_deref(),
-        head_digest,
-    });
-
-    Ok(GithubIngressEvent {
+    Ok(build_ingress_event(IngressEventBuild {
         delivery_id: delivery_id.to_string(),
         event_kind: GithubEventKind::CheckSuite,
         action: wire.action,
         repo: wire.repository.full_name,
-        commit_sha: wire.check_suite.head_sha,
+        commit_sha,
         pr_number,
         check_suite_id: Some(wire.check_suite.id),
         conclusion: wire.check_suite.conclusion,
-        merge_train_entry,
+        change_id,
+        priority,
         request_identity_hex,
-        event_digest,
-    })
+    }))
 }
 
 /// Purely translate a verified GitHub `pull_request` or `check_suite` JSON payload into a
@@ -653,8 +659,7 @@ pub fn translate_webhook_payload(
     if has_forbidden_body_control_byte(payload) {
         return Err(GithubForgeError::ControlCharactersInBody);
     }
-    validate_non_control_text("delivery_id", delivery_id)?;
-    screen_untrusted_text("delivery_id", delivery_id)?;
+    validate_screened_text("delivery_id", delivery_id)?;
 
     match event_name {
         "pull_request" => translate_pull_request(delivery_id, payload, None),
@@ -685,17 +690,10 @@ pub fn ingest_webhook(
     screen_untrusted_text("delivery_id", delivery_id)?;
     let request_identity_hex = Some(validated.canonical_request().identity().to_hex());
 
+    let body = validated.canonical_request().body();
     match validated.event_name() {
-        "pull_request" => translate_pull_request(
-            delivery_id,
-            validated.canonical_request().body(),
-            request_identity_hex,
-        ),
-        "check_suite" => translate_check_suite(
-            delivery_id,
-            validated.canonical_request().body(),
-            request_identity_hex,
-        ),
+        "pull_request" => translate_pull_request(delivery_id, body, request_identity_hex),
+        "check_suite" => translate_check_suite(delivery_id, body, request_identity_hex),
         other => Err(GithubForgeError::UnsupportedEvent {
             event: other.to_string(),
         }),

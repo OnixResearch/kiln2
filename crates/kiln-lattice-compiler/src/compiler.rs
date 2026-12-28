@@ -181,14 +181,14 @@ pub enum CompilerError {
 /// Construct and validate the canonical SDLC `CapabilityProfile` for `platform`.
 pub fn sdlc_capability_profile(platform: &str) -> Result<CapabilityProfile, CompilerError> {
     let platform_label = make_label(platform, "platform")?;
-    let mut node_kinds = Vec::with_capacity(NODE_KINDS.len());
-    for kind in NODE_KINDS {
-        node_kinds.push(make_label(kind, "node_kind")?);
-    }
-    let mut adapter_kinds = Vec::with_capacity(ADAPTER_KINDS.len());
-    for adapter in ADAPTER_KINDS {
-        adapter_kinds.push(make_label(adapter, "adapter_kind")?);
-    }
+    let node_kinds = NODE_KINDS
+        .iter()
+        .map(|kind| make_label(kind, "node_kind"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let adapter_kinds = ADAPTER_KINDS
+        .iter()
+        .map(|adapter| make_label(adapter, "adapter_kind"))
+        .collect::<Result<Vec<_>, _>>()?;
 
     let profile = CapabilityProfile {
         schema: PROFILE_SCHEMA.to_owned(),
@@ -292,73 +292,57 @@ fn build_cairn_verification_graph(
         spec.policy_digest.as_bytes(),
     ];
 
-    let validate_id = make_label("01-cairn-validate", "node_id")?;
-    let test_id = make_label("02-cargo-test", "node_id")?;
-    let mut nodes = vec![
-        build_node(
-            validate_id.clone(),
-            "verify",
-            EffectClass::Read,
-            "cairn",
-            hash_fields(b"kiln2.op.cairn-validate.v1", &base_parts),
-        )?,
-        build_node(
-            test_id.clone(),
-            "test",
-            EffectClass::Test,
-            "mantle",
-            hash_fields(b"kiln2.op.cairn-cargo-test.v1", &base_parts),
-        )?,
-    ];
+    let mut nodes = Vec::new();
+    let validate_id = push_node(
+        &mut nodes,
+        "01-cairn-validate",
+        "verify",
+        EffectClass::Read,
+        "cairn",
+        hash_fields(b"kiln2.op.cairn-validate.v1", &base_parts),
+    )?;
+    let test_id = push_node(
+        &mut nodes,
+        "02-cargo-test",
+        "test",
+        EffectClass::Test,
+        "mantle",
+        hash_fields(b"kiln2.op.cairn-cargo-test.v1", &base_parts),
+    )?;
     let mut fan_out_ids = vec![test_id];
 
     if spec.run_octet_seams {
-        let seams_id = make_label("03-octet-seams", "node_id")?;
-        nodes.push(build_node(
-            seams_id.clone(),
+        fan_out_ids.push(push_node(
+            &mut nodes,
+            "03-octet-seams",
             "verify",
             EffectClass::Test,
             "octet",
             hash_fields(b"kiln2.op.cairn-octet-seams.v1", &base_parts),
         )?);
-        fan_out_ids.push(seams_id);
     }
-
     if spec.run_lean_proof_check {
-        let lean_id = make_label("04-lean-proof-audit", "node_id")?;
-        nodes.push(build_node(
-            lean_id.clone(),
+        fan_out_ids.push(push_node(
+            &mut nodes,
+            "04-lean-proof-audit",
             "verify",
             EffectClass::Test,
             "kamacite",
             hash_fields(b"kiln2.op.cairn-lean-audit.v1", &base_parts),
         )?);
-        fan_out_ids.push(lean_id);
     }
 
     append_extra_cairn_checks(spec, &base_parts, &mut nodes, &mut fan_out_ids)?;
-
-    let verdict_id = make_label("99-emit-verdict", "node_id")?;
-    nodes.push(build_node(
-        verdict_id.clone(),
+    let verdict_id = push_node(
+        &mut nodes,
+        "99-emit-verdict",
         "report",
         EffectClass::Notify,
         "aspen",
         hash_fields(b"kiln2.op.cairn-verdict.v1", &base_parts),
-    )?);
+    )?;
 
-    let mut edges = Vec::with_capacity(fan_out_ids.len().saturating_mul(2));
-    for check_id in &fan_out_ids {
-        edges.push(WorkflowEdge {
-            source: validate_id.clone(),
-            target: check_id.clone(),
-        });
-        edges.push(WorkflowEdge {
-            source: check_id.clone(),
-            target: verdict_id.clone(),
-        });
-    }
-
+    let edges = fan_out_edges(&validate_id, &fan_out_ids, &verdict_id);
     finalize_graph(nodes, edges)
 }
 
@@ -530,56 +514,22 @@ fn build_merge_train_graph(
     ordered_entries: &[&MergeTrainEntry],
 ) -> Result<WorkflowGraph, CompilerError> {
     let mut nodes = Vec::with_capacity(ordered_entries.len().saturating_add(4));
-    let mut edges = Vec::with_capacity(ordered_entries.len().saturating_mul(2).saturating_add(2));
-
-    let merge_id = make_label("01-speculative-merge", "node_id")?;
-    let suite_id = make_label("03-batch-test-suite", "node_id")?;
-    let gate_id = make_label("04-rising-tide-gate", "node_id")?;
-    let publish_id = make_label("05-fast-forward-publish", "node_id")?;
-
-    nodes.push(build_node(
-        merge_id.clone(),
+    let merge_parts = [
+        repo.as_bytes(),
+        batch_id.as_bytes(),
+        base_revision.as_bytes(),
+        batch_digest.as_bytes(),
+    ];
+    let merge_id = push_node(
+        &mut nodes,
+        "01-speculative-merge",
         "build",
         EffectClass::Build,
         "pijul",
-        hash_fields(
-            b"kiln2.op.merge-train.speculative-merge.v1",
-            &[
-                repo.as_bytes(),
-                batch_id.as_bytes(),
-                base_revision.as_bytes(),
-                batch_digest.as_bytes(),
-            ],
-        ),
-    )?);
-
-    for (idx, entry) in ordered_entries.iter().enumerate() {
-        let verify_id = make_label(&format!("02-verify-{idx:03}"), "node_id")?;
-        nodes.push(build_node(
-            verify_id.clone(),
-            "verify",
-            EffectClass::Test,
-            "octet",
-            hash_fields(
-                b"kiln2.op.merge-train.verify-entry.v1",
-                &[
-                    repo.as_bytes(),
-                    batch_id.as_bytes(),
-                    entry.change_id.as_bytes(),
-                    entry.head_digest.as_bytes(),
-                    spec.policy_digest.as_bytes(),
-                ],
-            ),
-        )?);
-        edges.push(WorkflowEdge {
-            source: merge_id.clone(),
-            target: verify_id.clone(),
-        });
-        edges.push(WorkflowEdge {
-            source: verify_id,
-            target: suite_id.clone(),
-        });
-    }
+        hash_fields(b"kiln2.op.merge-train.speculative-merge.v1", &merge_parts),
+    )?;
+    let verify_ids =
+        build_merge_entry_verifiers(spec, repo, batch_id, ordered_entries, &mut nodes)?;
 
     let batch_parts = [
         repo.as_bytes(),
@@ -587,28 +537,32 @@ fn build_merge_train_graph(
         batch_digest.as_bytes(),
         spec.policy_digest.as_bytes(),
     ];
-    nodes.push(build_node(
-        suite_id.clone(),
+    let suite_id = push_node(
+        &mut nodes,
+        "03-batch-test-suite",
         "test",
         EffectClass::Test,
         "mantle",
         hash_fields(b"kiln2.op.merge-train.test-suite.v1", &batch_parts),
-    )?);
-    nodes.push(build_node(
-        gate_id.clone(),
+    )?;
+    let gate_id = push_node(
+        &mut nodes,
+        "04-rising-tide-gate",
         "gate",
         EffectClass::Read,
         "lattice",
         hash_fields(b"kiln2.op.merge-train.rising-tide-gate.v1", &batch_parts),
-    )?);
-    nodes.push(build_node(
-        publish_id.clone(),
+    )?;
+    let publish_id = push_node(
+        &mut nodes,
+        "05-fast-forward-publish",
         "publish",
         EffectClass::Publish,
         "pijul",
         hash_fields(b"kiln2.op.merge-train.publish.v1", &batch_parts),
-    )?);
+    )?;
 
+    let mut edges = fan_out_edges(&merge_id, &verify_ids, &suite_id);
     edges.push(WorkflowEdge {
         source: suite_id,
         target: gate_id.clone(),
@@ -617,8 +571,69 @@ fn build_merge_train_graph(
         source: gate_id,
         target: publish_id,
     });
-
     finalize_graph(nodes, edges)
+}
+
+fn build_merge_entry_verifiers(
+    spec: &MergeTrainBatchSpec,
+    repo: &str,
+    batch_id: &str,
+    ordered_entries: &[&MergeTrainEntry],
+    nodes: &mut Vec<WorkflowNode>,
+) -> Result<Vec<Label>, CompilerError> {
+    let mut verify_ids = Vec::with_capacity(ordered_entries.len());
+    for (idx, entry) in ordered_entries.iter().enumerate() {
+        let parts = [
+            repo.as_bytes(),
+            batch_id.as_bytes(),
+            entry.change_id.as_bytes(),
+            entry.head_digest.as_bytes(),
+            spec.policy_digest.as_bytes(),
+        ];
+        verify_ids.push(push_node(
+            nodes,
+            &format!("02-verify-{idx:03}"),
+            "verify",
+            EffectClass::Test,
+            "octet",
+            hash_fields(b"kiln2.op.merge-train.verify-entry.v1", &parts),
+        )?);
+    }
+    Ok(verify_ids)
+}
+
+fn push_node(
+    nodes: &mut Vec<WorkflowNode>,
+    id: &str,
+    kind: &str,
+    effect_class: EffectClass,
+    adapter_kind: &str,
+    operation_digest: Blake3Hex64,
+) -> Result<Label, CompilerError> {
+    let label = make_label(id, "node_id")?;
+    nodes.push(build_node(
+        label.clone(),
+        kind,
+        effect_class,
+        adapter_kind,
+        operation_digest,
+    )?);
+    Ok(label)
+}
+
+fn fan_out_edges(source: &Label, middle: &[Label], sink: &Label) -> Vec<WorkflowEdge> {
+    let mut edges = Vec::with_capacity(middle.len().saturating_mul(2));
+    for mid in middle {
+        edges.push(WorkflowEdge {
+            source: source.clone(),
+            target: mid.clone(),
+        });
+        edges.push(WorkflowEdge {
+            source: mid.clone(),
+            target: sink.clone(),
+        });
+    }
+    edges
 }
 
 /// Compile a `kiln_domain::HostDrainPlan` into a validated, sequential Lattice workflow request.
@@ -629,43 +644,10 @@ pub fn compile_host_drain_workflow(
     let host = require_non_empty(&plan.host, "plan.host")?;
     let dest = require_non_empty(&plan.destination_host, "plan.destination_host")?;
     let attempt = require_attempt(options.attempt)?;
-    if plan.stages.is_empty() {
-        return Err(CompilerError::EmptyDrainStages);
-    }
-
     let profile = sdlc_capability_profile(&options.platform)?;
     let platform = make_label(&options.platform, "platform")?;
+    let graph = build_host_drain_graph(plan, &options.policy_digest)?;
 
-    let mut seen_stages = BTreeSet::new();
-    let mut stage_node_ids = Vec::with_capacity(plan.stages.len());
-    let mut nodes = Vec::with_capacity(plan.stages.len());
-
-    for &stage in &plan.stages {
-        if !seen_stages.insert(stage) {
-            return Err(CompilerError::DuplicateDrainStage(stage));
-        }
-        let (label_str, kind, effect_class, adapter) = drain_stage_descriptor(stage);
-        let node_id = make_label(label_str, "drain_stage")?;
-        let op_digest = hash_drain_stage_operation(plan, stage, &options.policy_digest);
-        nodes.push(build_node(
-            node_id.clone(),
-            kind,
-            effect_class,
-            adapter,
-            op_digest,
-        )?);
-        stage_node_ids.push(node_id);
-    }
-
-    let mut edges = Vec::with_capacity(stage_node_ids.len().saturating_sub(1));
-    for (prev, next) in stage_node_ids.iter().zip(stage_node_ids.iter().skip(1)) {
-        edges.push(WorkflowEdge {
-            source: prev.clone(),
-            target: next.clone(),
-        });
-    }
-
-    let graph = finalize_graph(nodes, edges)?;
     let plan_hex = plan.plan_id.to_hex();
     let kiln = build_kiln_linkage(
         WorkflowKind::HostDrain,
@@ -698,6 +680,43 @@ pub fn compile_host_drain_workflow(
         source: None,
         graph,
     })
+}
+
+fn build_host_drain_graph(
+    plan: &HostDrainPlan,
+    policy_digest: &Blake3Hex64,
+) -> Result<WorkflowGraph, CompilerError> {
+    if plan.stages.is_empty() {
+        return Err(CompilerError::EmptyDrainStages);
+    }
+    let mut seen_stages = BTreeSet::new();
+    let mut stage_node_ids = Vec::with_capacity(plan.stages.len());
+    let mut nodes = Vec::with_capacity(plan.stages.len());
+    for &stage in &plan.stages {
+        if !seen_stages.insert(stage) {
+            return Err(CompilerError::DuplicateDrainStage(stage));
+        }
+        let (label_str, kind, effect_class, adapter) = drain_stage_descriptor(stage);
+        let node_id = make_label(label_str, "drain_stage")?;
+        let op_digest = hash_drain_stage_operation(plan, stage, policy_digest);
+        nodes.push(build_node(
+            node_id.clone(),
+            kind,
+            effect_class,
+            adapter,
+            op_digest,
+        )?);
+        stage_node_ids.push(node_id);
+    }
+    let edges = stage_node_ids
+        .iter()
+        .zip(stage_node_ids.iter().skip(1))
+        .map(|(prev, next)| WorkflowEdge {
+            source: prev.clone(),
+            target: next.clone(),
+        })
+        .collect();
+    finalize_graph(nodes, edges)
 }
 
 fn validate_merge_verdicts(
@@ -779,23 +798,17 @@ fn hash_drain_stage_operation(
     hasher.update(label_str.as_bytes());
     hasher.update(b"\0");
     hasher.update(policy_digest.as_bytes());
-    match stage {
-        DrainStage::EvacuateGuests => {
-            for guest in &plan.movable_guest_ids {
-                hasher.update(b"\x1f");
-                hasher.update(guest.as_bytes());
-            }
-        }
-        DrainStage::StopPinnedWorkloads => {
-            for workload in &plan.pinned_workload_ids {
-                hasher.update(b"\x1f");
-                hasher.update(workload.as_bytes());
-            }
-        }
+    let items: &[String] = match stage {
+        DrainStage::EvacuateGuests => &plan.movable_guest_ids,
+        DrainStage::StopPinnedWorkloads => &plan.pinned_workload_ids,
         DrainStage::CordonHost
         | DrainStage::TransferRaftLeaders
         | DrainStage::TransferAgentClaims
-        | DrainStage::VerifyEvacuation => {}
+        | DrainStage::VerifyEvacuation => &[],
+    };
+    for item in items {
+        hasher.update(b"\x1f");
+        hasher.update(item.as_bytes());
     }
     Blake3Hex64::hash_bytes(hasher.finalize().as_bytes())
 }

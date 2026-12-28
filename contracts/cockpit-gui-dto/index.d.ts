@@ -8,6 +8,9 @@ export const COCKPIT_DTO_CONTRACT_SCHEMA = "kamacite.cockpit-gui-dto-contract.v1
 export const COCKPIT_DTO_IDENTITY_SCHEME = "kamacite-preserves-packed-canonical-v2" as const;
 export const COCKPIT_DTO_SCHEMA_BLAKE3 = "d9be856e779e574092b4d610464f10381e4b4be93838b34119eb46d898a3611d" as const;
 
+/** Kamacite DTO alias from `kiln_domain::Blake3Hex64` (64-char lowercase hex BLAKE3 digest) */
+export type Blake3Hex64 = string;
+
 /** Kamacite DTO from `kiln_projections::cockpit::VerificationClass` */
 export type VerificationClass = "loopback_unit" | "cassette_replay" | "deterministic_chaoscontrol_vm" | "fresh_physical_host" | "cross_host_live";
 
@@ -32,7 +35,7 @@ export interface FleetStatusView {
   readonly actor_id: string;
   readonly sequence: number;
   readonly current_fence: number;
-  readonly state_digest: string;
+  readonly state_digest: Blake3Hex64;
   readonly dataspace_snapshot_ref: string;
   readonly assertion_count: number;
   readonly active_claim_count: number;
@@ -49,7 +52,7 @@ export interface CockpitSnapshotEnvelope {
   readonly contract_schema: string;
   readonly identity_scheme: string;
   readonly schema_blake3: string;
-  readonly envelope_digest: string;
+  readonly envelope_digest: Blake3Hex64;
   readonly fleet: FleetStatusView;
   readonly workflow_identities: readonly string[];
   readonly incident_fingerprints: readonly string[];
@@ -72,7 +75,7 @@ export interface ClaimProjectionRow {
 /** Kamacite DTO from `kiln_projections::views::ClaimsSummaryView` */
 export interface ClaimsSummaryView {
   readonly schema: string;
-  readonly state_digest: string;
+  readonly state_digest: Blake3Hex64;
   readonly total_active: number;
   readonly by_host_counts: Record<string, number>;
   readonly claims: readonly ClaimProjectionRow[];
@@ -82,14 +85,14 @@ export interface ClaimsSummaryView {
 export interface MergeTrainRow {
   readonly change_id: string;
   readonly admitted: boolean;
-  readonly gate_digest: string;
+  readonly gate_digest: Blake3Hex64;
   readonly reasons: readonly string[];
 }
 
 /** Kamacite DTO from `kiln_projections::views::MergeTrainStatusView` */
 export interface MergeTrainStatusView {
   readonly schema: string;
-  readonly state_digest: string;
+  readonly state_digest: Blake3Hex64;
   readonly admitted_count: number;
   readonly rejected_count: number;
   readonly verdicts: readonly MergeTrainRow[];

@@ -16,28 +16,86 @@ def MAX_FINALIZER_ATTEMPTS : Nat := 3
 
 /-! ## Section 1: FleetDisruptionBudget Quorum Preservation -/
 
-/-- Mirror of `kiln_fleet_core::scheduling::FleetDisruptionBudget`. -/
+/-- Mirror of `kiln_domain::drain::FleetDisruptionBudget`. -/
 structure FleetDisruptionBudget where
+  total_hosts : Nat
+  currently_unavailable : Nat
+  max_unavailable : Nat
+  min_available : Nat
+  deriving DecidableEq, Repr
+
+/-- Quorum safety invariant for a `FleetDisruptionBudget`. -/
+def BudgetQuorumSafe (b : FleetDisruptionBudget) : Prop :=
+  b.currently_unavailable ≤ b.max_unavailable ∧
+  b.total_hosts - b.currently_unavailable ≥ b.min_available
+
+/-- Pure admission predicate mirroring `kiln_domain::drain::FleetDisruptionBudget::allows_additional_drain`. -/
+def allowsAdditionalDrain (b : FleetDisruptionBudget) : Bool :=
+  let nextUnavail := b.currently_unavailable + 1
+  let nextAvail := b.total_hosts - nextUnavail
+  decide (nextUnavail ≤ b.max_unavailable ∧ nextAvail ≥ b.min_available)
+
+/-- Pure drain admission transition advancing `currently_unavailable` by 1 iff permitted. -/
+def admitAdditionalDrain (b : FleetDisruptionBudget) : Option FleetDisruptionBudget :=
+  if allowsAdditionalDrain b then
+    some { b with currently_unavailable := b.currently_unavailable + 1 }
+  else
+    none
+
+/-- Theorem 3a: Admitting an additional drain strictly preserves both `max_unavailable`
+    and `min_available` quorum bounds. -/
+theorem admit_additional_drain_preserves_quorum
+    (b next : FleetDisruptionBudget)
+    (hAdmit : admitAdditionalDrain b = some next) :
+    BudgetQuorumSafe next ∧ next.currently_unavailable = b.currently_unavailable + 1 := by
+  unfold admitAdditionalDrain at hAdmit
+  split at hAdmit
+  · rename_i hAllow
+    injection hAdmit with hNext
+    subst hNext
+    unfold allowsAdditionalDrain at hAllow
+    dsimp only at hAllow
+    rw [decide_eq_true_eq] at hAllow
+    exact ⟨hAllow, rfl⟩
+  · contradiction
+
+/-- Theorem 3b: `allowsAdditionalDrain` rejects any drain that would exceed `max_unavailable`
+    or drop available hosts below `min_available`. -/
+theorem allows_additional_drain_fail_closed
+    (b : FleetDisruptionBudget)
+    (hBreach : b.currently_unavailable + 1 > b.max_unavailable ∨
+               b.total_hosts - (b.currently_unavailable + 1) < b.min_available) :
+    admitAdditionalDrain b = none := by
+  have hFalse : allowsAdditionalDrain b = false := by
+    unfold allowsAdditionalDrain
+    dsimp only
+    rw [decide_eq_false_iff_not]
+    omega
+  unfold admitAdditionalDrain
+  simp [hFalse]
+
+/-- Host-scoped disruption budget pairing a `FleetDisruptionBudget` with its member host list. -/
+structure ScopedDisruptionBudget where
   name : String
   hosts : List String
-  maxUnavailable : Nat
+  budget : FleetDisruptionBudget
   deriving DecidableEq, Repr
 
 /-- Count of budget hosts currently present in `unavailable` (assuming deduplicated `hosts`). -/
-def unavailableCount (budget : FleetDisruptionBudget) (unavailable : List String) : Nat :=
-  (budget.hosts.filter (fun h => unavailable.contains h)).length
+def unavailableCount (scopedBudget : ScopedDisruptionBudget) (unavailable : List String) : Nat :=
+  (scopedBudget.hosts.filter (fun h => unavailable.contains h)).length
 
-/-- Pure admission predicate mirroring `kiln_fleet_core::scheduling::admit_disruption`. -/
+/-- Pure multi-budget host admission predicate over `ScopedDisruptionBudget`. -/
 def admitDisruption
-    (budgets : List FleetDisruptionBudget)
+    (budgets : List ScopedDisruptionBudget)
     (alreadyUnavailable : List String)
     (candidateHost : String) : Bool :=
   if alreadyUnavailable.contains candidateHost then
     true
   else
-    budgets.all (fun b =>
-      !(b.hosts.contains candidateHost) ||
-      decide (unavailableCount b alreadyUnavailable < b.maxUnavailable))
+    budgets.all (fun sb =>
+      !(sb.hosts.contains candidateHost) ||
+      allowsAdditionalDrain { sb.budget with currently_unavailable := unavailableCount sb alreadyUnavailable })
 
 /-- Helper: adding `candidateHost` increases a filter count on a deduplicated list by at most 1. -/
 theorem filter_contains_cons_le (xs : List String) (u : List String) (cand : String)
@@ -71,9 +129,9 @@ theorem filter_contains_cons_le (xs : List String) (u : List String) (cand : Str
       · simp only [Bool.false_eq_true, ↓reduceIte]; exact hRec
       · simp only [↓reduceIte, List.length_cons]; omega
 
-/-- Theorem 3a: `admitDisruption` is idempotent on already-unavailable hosts. -/
+/-- Theorem 3c: `admitDisruption` is idempotent on already-unavailable hosts. -/
 theorem admit_disruption_idempotent
-    (budgets : List FleetDisruptionBudget)
+    (budgets : List ScopedDisruptionBudget)
     (alreadyUnavailable : List String)
     (candidateHost : String)
     (hAlready : alreadyUnavailable.contains candidateHost = true) :
@@ -82,28 +140,32 @@ theorem admit_disruption_idempotent
   rw [hAlready]
   rfl
 
-/-- Theorem 3b: FDB Quorum Preservation — if `admitDisruption` admits disrupting
+/-- Theorem 3d: FDB Quorum Preservation — if `admitDisruption` admits disrupting
     a fresh `candidateHost`, then for every applicable budget (with unique host list),
-    disrupting `candidateHost` keeps unavailable count `≤ maxUnavailable`. -/
+    disrupting `candidateHost` preserves BOTH `≤ max_unavailable` AND `≥ min_available`. -/
 theorem admit_disruption_preserves_quorum
-    (budgets : List FleetDisruptionBudget)
+    (budgets : List ScopedDisruptionBudget)
     (alreadyUnavailable : List String)
     (candidateHost : String)
     (hFresh : alreadyUnavailable.contains candidateHost = false)
     (hAdmit : admitDisruption budgets alreadyUnavailable candidateHost = true)
-    (b : FleetDisruptionBudget)
-    (hbMem : b ∈ budgets)
-    (hbNodup : b.hosts.Nodup)
-    (hbHasCand : b.hosts.contains candidateHost = true) :
-    unavailableCount b (candidateHost :: alreadyUnavailable) ≤ b.maxUnavailable := by
+    (sb : ScopedDisruptionBudget)
+    (hsbMem : sb ∈ budgets)
+    (hsbNodup : sb.hosts.Nodup)
+    (hsbHasCand : sb.hosts.contains candidateHost = true) :
+    unavailableCount sb (candidateHost :: alreadyUnavailable) ≤ sb.budget.max_unavailable ∧
+    sb.budget.total_hosts - unavailableCount sb (candidateHost :: alreadyUnavailable) ≥ sb.budget.min_available := by
   unfold admitDisruption at hAdmit
   rw [hFresh] at hAdmit
   simp only [Bool.false_eq_true, ↓reduceIte, List.all_eq_true] at hAdmit
-  have hbCond := hAdmit b hbMem
-  rw [hbHasCand] at hbCond
-  simp only [Bool.not_true, Bool.false_or, decide_eq_true_eq] at hbCond
-  unfold unavailableCount at hbCond ⊢
-  have hStep := filter_contains_cons_le b.hosts alreadyUnavailable candidateHost hbNodup
+  have hsbCond := hAdmit sb hsbMem
+  rw [hsbHasCand] at hsbCond
+  simp only [Bool.not_true, Bool.false_or] at hsbCond
+  unfold allowsAdditionalDrain at hsbCond
+  dsimp only at hsbCond
+  rw [decide_eq_true_eq] at hsbCond
+  unfold unavailableCount at hsbCond ⊢
+  have hStep := filter_contains_cons_le sb.hosts alreadyUnavailable candidateHost hsbNodup
   omega
 
 /-! ## Section 2: Finalizer Terminal Safety -/

@@ -7,6 +7,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
+use core::marker::PhantomData;
 
 use host_control_core::validation::{FieldName, normalized_adapter_field};
 use host_control_core::{
@@ -15,17 +16,16 @@ use host_control_core::{
 };
 use replay_ledger_core::{
     ActorDigest, AdmissionError as ReplayAdmissionError, AttemptIdentity, AuthorityGeneration,
-    CommitObservation, ConsumptionDecision, DIGEST_BYTES as REPLAY_DIGEST_BYTES,
-    DurabilityObservation, GateStatus, LedgerNamespaceDigest, NonceDigest, OperationProfileDigest,
-    OutcomeDigest, QuarantineReason, ReceiptError, ReplayReceipt, ReplayRecord, ReplayScope,
-    ReplayScopeInput, ReplaySlotIdentity, RequestDigest, SlotObservation, TenantDigest,
-    TransitionError, plan_commit, plan_consumption, project_receipt, quarantine_gate,
+    CommitObservation, ConsumptionDecision, DurabilityObservation, GateStatus,
+    LedgerNamespaceDigest, NonceDigest, OperationProfileDigest, OutcomeDigest, QuarantineReason,
+    ReceiptError, ReplayReceipt, ReplayRecord, ReplayScope, ReplayScopeInput, ReplaySlotIdentity,
+    ReplayStateClass, RequestDigest, SlotObservation, TenantDigest, TransitionError, plan_commit,
+    plan_consumption, project_receipt, quarantine_gate,
 };
 use revocation_view_core::{
     AdmissionError as RevocationAdmissionError, CurrentnessDecision, CurrentnessRequirement,
-    DIGEST_BYTES as REVOCATION_DIGEST_BYTES, LookupDecision, RevocationEntryDigest,
-    RevocationSnapshot, SnapshotInput, SourceDigest, SourceGeneration, UnixTime,
-    evaluate_currentness, lookup,
+    LookupDecision, RevocationEntryDigest, RevocationSnapshot, SnapshotInput, SourceDigest,
+    SourceGeneration, UnixTime, evaluate_currentness, lookup,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -128,17 +128,7 @@ impl Default for ConsumeOnceReplayLedger {
     }
 }
 
-fn require_non_empty_replay_field(
-    field: &'static str,
-    value: &str,
-) -> Result<(), ReplayGuardError> {
-    if value.trim().is_empty() {
-        return Err(ReplayGuardError::EmptyField { field });
-    }
-    Ok(())
-}
-
-fn replay_domain_hash(domain: &[u8], payload: &[u8]) -> [u8; REPLAY_DIGEST_BYTES] {
+fn domain_hash_32(domain: &[u8], payload: &[u8]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(domain);
     hasher.update(&[0u8]);
@@ -146,67 +136,72 @@ fn replay_domain_hash(domain: &[u8], payload: &[u8]) -> [u8; REPLAY_DIGEST_BYTES
     *hasher.finalize().as_bytes()
 }
 
+fn hd<T>(
+    tag: &[u8],
+    data: &[u8],
+    ctor: fn([u8; 32]) -> Result<T, ReplayAdmissionError>,
+) -> Result<T, ReplayGuardError> {
+    ctor(domain_hash_32(tag, data)).map_err(ReplayGuardError::Admission)
+}
+
 fn build_replay_scope(
     input: ReplayConsumptionInput<'_>,
 ) -> Result<(ReplayScope, AttemptIdentity, OutcomeDigest), ReplayGuardError> {
-    require_non_empty_replay_field("tenant", input.tenant)?;
-    require_non_empty_replay_field("actor", input.actor)?;
-    require_non_empty_replay_field("operation", input.operation)?;
-    require_non_empty_replay_field("nonce", input.nonce)?;
-
-    let tenant = TenantDigest::new(replay_domain_hash(
-        b"kiln2.replay.tenant.v1",
-        input.tenant.as_bytes(),
-    ))
-    .map_err(ReplayGuardError::Admission)?;
-    let actor = ActorDigest::new(replay_domain_hash(
-        b"kiln2.replay.actor.v1",
-        input.actor.as_bytes(),
-    ))
-    .map_err(ReplayGuardError::Admission)?;
-    let operation_profile = OperationProfileDigest::new(replay_domain_hash(
-        b"kiln2.replay.operation.v1",
-        input.operation.as_bytes(),
-    ))
-    .map_err(ReplayGuardError::Admission)?;
-    let request = RequestDigest::new(replay_domain_hash(
-        b"kiln2.replay.request.v1",
-        input.request_payload,
-    ))
-    .map_err(ReplayGuardError::Admission)?;
-    let nonce = NonceDigest::new(replay_domain_hash(
-        b"kiln2.replay.nonce.v1",
-        input.nonce.as_bytes(),
-    ))
-    .map_err(ReplayGuardError::Admission)?;
-    let generation =
-        AuthorityGeneration::new(input.generation).map_err(ReplayGuardError::Admission)?;
-    let namespace = LedgerNamespaceDigest::new(replay_domain_hash(
-        b"kiln2.replay.namespace.v1",
-        input.namespace.as_str().as_bytes(),
-    ))
-    .map_err(ReplayGuardError::Admission)?;
-
+    for (field, value) in [
+        ("tenant", input.tenant),
+        ("actor", input.actor),
+        ("operation", input.operation),
+        ("nonce", input.nonce),
+    ] {
+        if value.trim().is_empty() {
+            return Err(ReplayGuardError::EmptyField { field });
+        }
+    }
     let scope = ReplayScope::new(ReplayScopeInput {
-        tenant,
-        actor,
-        operation_profile,
-        request,
-        nonce,
-        generation,
-        namespace,
+        tenant: hd(
+            b"kiln2.replay.tenant.v1",
+            input.tenant.as_bytes(),
+            TenantDigest::new,
+        )?,
+        actor: hd(
+            b"kiln2.replay.actor.v1",
+            input.actor.as_bytes(),
+            ActorDigest::new,
+        )?,
+        operation_profile: hd(
+            b"kiln2.replay.operation.v1",
+            input.operation.as_bytes(),
+            OperationProfileDigest::new,
+        )?,
+        request: hd(
+            b"kiln2.replay.request.v1",
+            input.request_payload,
+            RequestDigest::new,
+        )?,
+        nonce: hd(
+            b"kiln2.replay.nonce.v1",
+            input.nonce.as_bytes(),
+            NonceDigest::new,
+        )?,
+        generation: AuthorityGeneration::new(input.generation)
+            .map_err(ReplayGuardError::Admission)?,
+        namespace: hd(
+            b"kiln2.replay.namespace.v1",
+            input.namespace.as_str().as_bytes(),
+            LedgerNamespaceDigest::new,
+        )?,
     });
-    let record_id = scope.record_identity();
-    let attempt = AttemptIdentity::new(replay_domain_hash(
+    let id = scope.record_identity();
+    let attempt = hd(
         b"kiln2.replay.attempt.v1",
-        record_id.as_bytes(),
-    ))
-    .map_err(ReplayGuardError::Admission)?;
-    let outcome = OutcomeDigest::new(replay_domain_hash(
+        id.as_bytes(),
+        AttemptIdentity::new,
+    )?;
+    let outcome = hd(
         b"kiln2.replay.outcome.v1",
-        record_id.as_bytes(),
-    ))
-    .map_err(ReplayGuardError::Admission)?;
+        id.as_bytes(),
+        OutcomeDigest::new,
+    )?;
     Ok((scope, attempt, outcome))
 }
 
@@ -256,10 +251,11 @@ impl ConsumeOnceReplayLedger {
 
         let (scope, attempt, outcome) = build_replay_scope(input)?;
         let slot = scope.slot_identity();
-        let observation = match self.records.get(&slot).copied() {
-            Some(record) => SlotObservation::Present(record),
-            None => SlotObservation::Empty,
-        };
+        let observation = self
+            .records
+            .get(&slot)
+            .copied()
+            .map_or(SlotObservation::Empty, SlotObservation::Present);
 
         let reserve_cmd = match plan_consumption(scope, attempt, observation) {
             ConsumptionDecision::First { command } => command,
@@ -351,6 +347,124 @@ impl ConsumeOnceReplayLedger {
     }
 }
 
+/// Pure `#![no_std]` namespace-scoped consume-once replay guard backed by `replay-ledger-core`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScopedReplayGuard<M = ()> {
+    namespace: ReplayNamespace,
+    ledger: ConsumeOnceReplayLedger,
+    last_receipt: Option<ReplayReceipt>,
+    _marker: PhantomData<M>,
+}
+
+impl ScopedReplayGuard {
+    /// Create a fresh, open replay guard bound to `namespace`.
+    pub const fn new(namespace: ReplayNamespace) -> Self {
+        Self::new_scoped(namespace)
+    }
+}
+
+impl<M> ScopedReplayGuard<M> {
+    /// Create a fresh, open marker-scoped replay guard bound to `namespace`.
+    pub const fn new_scoped(namespace: ReplayNamespace) -> Self {
+        Self {
+            namespace,
+            ledger: ConsumeOnceReplayLedger::new(),
+            last_receipt: None,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Return the fixed [`ReplayNamespace`] enforced by this guard.
+    pub const fn namespace(&self) -> ReplayNamespace {
+        self.namespace
+    }
+
+    /// Enforce strict consume-once admission within this guard's namespace.
+    pub fn record(
+        &mut self,
+        tenant: &str,
+        actor: &str,
+        operation: &str,
+        nonce: &str,
+        request_payload: &[u8],
+        generation: u64,
+    ) -> Result<ReplayReceipt, ReplayGuardError> {
+        let receipt = self.ledger.consume_once(ReplayConsumptionInput {
+            namespace: self.namespace,
+            tenant,
+            actor,
+            operation,
+            nonce,
+            request_payload,
+            generation,
+        })?;
+        if receipt.state != ReplayStateClass::Committed {
+            return Err(ReplayGuardError::UncertainState);
+        }
+        self.last_receipt = Some(receipt);
+        Ok(receipt)
+    }
+
+    /// Return the number of unique replay slots admitted so far.
+    pub fn consumed_count(&self) -> usize {
+        self.ledger.len()
+    }
+
+    /// Return `true` when no replay slots have been admitted.
+    pub fn is_empty(&self) -> bool {
+        self.ledger.is_empty()
+    }
+
+    /// Return the most recent [`ReplayReceipt`] recorded by this guard.
+    pub const fn last_receipt(&self) -> Option<ReplayReceipt> {
+        self.last_receipt
+    }
+
+    /// Quarantine the underlying replay ledger so all subsequent admissions fail closed.
+    pub fn quarantine(&mut self, reason: QuarantineReason) {
+        self.ledger.quarantine(reason);
+    }
+}
+
+/// Declare a marker-scoped replay guard newtype delegating bookkeeping to [`ScopedReplayGuard`].
+#[macro_export]
+macro_rules! define_scoped_replay_guard {
+    ($(#[$meta:meta])* $vis:vis struct $name:ident ($domain:ident, $ns:expr);) => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        $vis struct $domain;
+
+        $(#[$meta])*
+        #[derive(Clone, Debug, Eq, PartialEq)]
+        $vis struct $name($crate::ScopedReplayGuard<$domain>);
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
+        impl ::core::ops::Deref for $name {
+            type Target = $crate::ScopedReplayGuard<$domain>;
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
+        }
+
+        impl ::core::ops::DerefMut for $name {
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                &mut self.0
+            }
+        }
+
+        impl $name {
+            /// Create a fresh, open replay guard bound to its fixed namespace.
+            pub const fn new() -> Self {
+                Self($crate::ScopedReplayGuard::new_scoped($ns))
+            }
+        }
+    };
+}
+
 /// Fail-closed error surface for [`RevocationPolicyGuard`].
 #[derive(Clone, Debug, Eq, PartialEq, Error)]
 pub enum RevocationGuardError {
@@ -366,14 +480,6 @@ pub enum RevocationGuardError {
     /// Credential identifier is explicitly revoked in the current snapshot.
     #[error("credential is revoked")]
     CredentialRevoked,
-}
-
-fn revocation_domain_hash(domain: &[u8], value: &str) -> [u8; REVOCATION_DIGEST_BYTES] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(domain);
-    hasher.update(&[0u8]);
-    hasher.update(value.as_bytes());
-    *hasher.finalize().as_bytes()
 }
 
 /// Pure fail-closed revocation currentness and lookup policy guard backed by
@@ -403,9 +509,9 @@ impl RevocationPolicyGuard {
                 field: "source_label",
             });
         }
-        let source = SourceDigest::new(revocation_domain_hash(
+        let source = SourceDigest::new(domain_hash_32(
             b"kiln2.revocation.source.v1",
-            source_label,
+            source_label.as_bytes(),
         ))
         .map_err(RevocationGuardError::Admission)?;
         let minimum_generation =
@@ -425,9 +531,9 @@ impl RevocationPolicyGuard {
                 field: "credential_id",
             });
         }
-        RevocationEntryDigest::new(revocation_domain_hash(
+        RevocationEntryDigest::new(domain_hash_32(
             b"kiln2.revocation.entry.v1",
-            credential_id,
+            credential_id.as_bytes(),
         ))
         .map_err(RevocationGuardError::Admission)
     }
@@ -746,6 +852,30 @@ mod tests {
                 QuarantineReason::CorruptRecord
             ))
         );
+    }
+
+    #[test]
+    fn scoped_replay_guard_enforces_namespace_and_quarantine() -> Result<(), ReplayGuardError> {
+        let mut guard = ScopedReplayGuard::new(ReplayNamespace::GithubWebhookDelivery);
+        assert_eq!(guard.namespace(), ReplayNamespace::GithubWebhookDelivery);
+        assert!(guard.is_empty());
+        assert_eq!(guard.last_receipt(), None);
+
+        let receipt = guard.record("github", "webhook", "pull_request", "n-1", b"body", 1)?;
+        assert_eq!(guard.consumed_count(), 1);
+        assert_eq!(guard.last_receipt(), Some(receipt));
+        assert_eq!(
+            guard.record("github", "webhook", "pull_request", "n-1", b"body", 1),
+            Err(ReplayGuardError::DuplicateConsumption)
+        );
+        guard.quarantine(QuarantineReason::CorruptRecord);
+        assert_eq!(
+            guard.record("github", "webhook", "pull_request", "n-2", b"body", 1),
+            Err(ReplayGuardError::Quarantined(
+                QuarantineReason::CorruptRecord
+            ))
+        );
+        Ok(())
     }
 
     #[test]

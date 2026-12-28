@@ -2,11 +2,12 @@
 
 use bounded_http_core::{
     AddressPolicy, CanonicalRequest, CanonicalUrl, DeadlineProfile, DestinationProfile,
-    HostPattern, HttpMethod, IdempotencyIdentity, OperationId, PublicHeader, RedirectProfile,
-    RequestDraft, RequestProfiles, ResourceLimits, RetryProfile, TlsProfile, TlsVersion, admit_url,
+    HostPattern, HttpMethod, IdempotencyIdentity, OperationId, ProfileError, PublicHeader,
+    RedirectProfile, RequestDraft, RequestProfiles, ResourceLimits, RetryProfile, TlsProfile,
+    TlsVersion, admit_url,
 };
 use kiln_domain::{Blake3Hex64, MergeTrainEntry};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::error::GithubForgeError;
 use crate::signature::verify_webhook_signature;
@@ -135,51 +136,15 @@ pub struct GithubIngressEvent {
 
 /// Screen an untrusted text value against `secret-screen-core` without echoing the secret.
 pub fn screen_untrusted_text(field: &'static str, value: &str) -> Result<(), GithubForgeError> {
-    if secret_screen_core::is_secret_value(value) {
+    if kiln_domain::contains_secret_token(value) {
         return Err(GithubForgeError::SecretScreenViolation { field });
     }
-    for token in value.split(|ch: char| {
-        ch.is_whitespace()
-            || matches!(
-                ch,
-                '=' | ':' | ',' | ';' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
-            )
-    }) {
-        if token.is_empty() {
-            continue;
-        }
-        let trimmed = token.trim_end_matches(['.', '!', '?']);
-        if secret_screen_core::is_secret_value(token)
-            || (!trimmed.is_empty() && secret_screen_core::is_secret_value(trimmed))
-        {
-            return Err(GithubForgeError::SecretScreenViolation { field });
-        }
-    }
     Ok(())
-}
-
-fn has_forbidden_body_control_byte(body: &[u8]) -> bool {
-    body.iter()
-        .any(|&byte| matches!(byte, 0x00..=0x08 | 0x0B..=0x0C | 0x0E..=0x1F | 0x7F))
 }
 
 fn validate_non_control_text(field: &'static str, value: &str) -> Result<(), GithubForgeError> {
-    if value.trim().is_empty() {
-        return Err(GithubForgeError::InvalidField {
-            field,
-            reason: "must not be empty",
-        });
-    }
-    if value
-        .chars()
-        .any(kiln_domain::capabilities::is_control_or_nul)
-    {
-        return Err(GithubForgeError::InvalidField {
-            field,
-            reason: "contains forbidden control or NUL characters",
-        });
-    }
-    Ok(())
+    kiln_domain::check_non_empty_text(value)
+        .map_err(|reason| GithubForgeError::InvalidField { field, reason })
 }
 
 fn validate_screened_text(field: &'static str, value: &str) -> Result<(), GithubForgeError> {
@@ -192,15 +157,8 @@ fn validate_optional_text(
     value: Option<&str>,
 ) -> Result<(), GithubForgeError> {
     if let Some(text) = value {
-        if text
-            .chars()
-            .any(kiln_domain::capabilities::is_control_or_nul)
-        {
-            return Err(GithubForgeError::InvalidField {
-                field,
-                reason: "contains forbidden control or NUL characters",
-            });
-        }
+        kiln_domain::check_text_no_control(text)
+            .map_err(|reason| GithubForgeError::InvalidField { field, reason })?;
         screen_untrusted_text(field, text)?;
     }
     Ok(())
@@ -241,8 +199,7 @@ fn validate_repo_full_name(repo: &str) -> Result<(), GithubForgeError> {
 }
 
 pub(crate) fn validate_commit_sha(field: &'static str, sha: &str) -> Result<(), GithubForgeError> {
-    let valid_len = sha.len() == 40 || sha.len() == 64;
-    if !valid_len || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if !kiln_domain::is_lowercase_git_oid(sha) {
         return Err(GithubForgeError::InvalidField {
             field,
             reason: "must be 40 or 64 lowercase hexadecimal characters",
@@ -254,20 +211,14 @@ pub(crate) fn validate_commit_sha(field: &'static str, sha: &str) -> Result<(), 
 fn build_ingress_profiles(
     url: &CanonicalUrl,
     max_body_bytes: u64,
-) -> Result<RequestProfiles, GithubForgeError> {
-    let host_pattern =
-        HostPattern::exact(url.host()).map_err(GithubForgeError::InvalidHttpProfile)?;
+) -> Result<RequestProfiles, ProfileError> {
     let destination = DestinationProfile::new(
         "kiln2-github-webhook-ingress",
-        vec![host_pattern],
+        vec![HostPattern::exact(url.host())?],
         vec![url.port()],
         AddressPolicy::public_only(),
-    )
-    .map_err(GithubForgeError::InvalidHttpProfile)?;
-
-    let tls = TlsProfile::new("kiln2-github-tls13", TlsVersion::Tls13)
-        .map_err(GithubForgeError::InvalidHttpProfile)?;
-
+    )?;
+    let tls = TlsProfile::new("kiln2-github-tls13", TlsVersion::Tls13)?;
     let resources = ResourceLimits {
         request_body_bytes: max_body_bytes,
         wire_response_bytes: 65_536,
@@ -280,9 +231,7 @@ fn build_ingress_profiles(
         resolver_candidates: 8,
         connections: 4,
     }
-    .validate()
-    .map_err(GithubForgeError::InvalidHttpProfile)?;
-
+    .validate()?;
     let deadlines = DeadlineProfile {
         resolve_ms: 2_000,
         connect_ms: 3_000,
@@ -292,20 +241,13 @@ fn build_ingress_profiles(
         body_ms: 10_000,
         total_ms: 15_000,
     }
-    .validate()
-    .map_err(GithubForgeError::InvalidHttpProfile)?;
-
-    let redirect = RedirectProfile::deny()
-        .validate()
-        .map_err(GithubForgeError::InvalidHttpProfile)?;
-
+    .validate()?;
+    let redirect = RedirectProfile::deny().validate()?;
     let retry = RetryProfile {
         max_attempts: 1,
         delay_ms: 0,
     }
-    .validate()
-    .map_err(GithubForgeError::InvalidHttpProfile)?;
-
+    .validate()?;
     Ok(RequestProfiles {
         destination,
         tls,
@@ -361,13 +303,14 @@ pub fn validate_webhook_request(
     request: &GithubWebhookRequest,
     max_body_bytes: u64,
 ) -> Result<ValidatedWebhookRequest, GithubForgeError> {
-    if has_forbidden_body_control_byte(&request.body) {
+    if kiln_domain::has_forbidden_control_byte(&request.body) {
         return Err(GithubForgeError::ControlCharactersInBody);
     }
 
     let url = CanonicalUrl::parse_https(&request.endpoint_url)
         .map_err(GithubForgeError::InvalidEndpointUrl)?;
-    let profiles = build_ingress_profiles(&url, max_body_bytes)?;
+    let profiles = build_ingress_profiles(&url, max_body_bytes)
+        .map_err(GithubForgeError::InvalidHttpProfile)?;
     admit_url(&url, &profiles.destination).map_err(GithubForgeError::DestinationRejected)?;
 
     let (public_headers, event_name, delivery_raw, signature_256) =
@@ -467,14 +410,13 @@ struct CheckSuiteWebhookWire {
     check_suite: CheckSuiteBodyWire,
 }
 
-fn derive_commit_head_digest(repo: &str, commit_sha: &str) -> Blake3Hex64 {
-    let mut buf = Vec::with_capacity(
-        b"kiln2.forge.github.commit.v1\0".len() + repo.len() + 1 + commit_sha.len(),
-    );
-    buf.extend_from_slice(b"kiln2.forge.github.commit.v1\0");
-    buf.extend_from_slice(repo.as_bytes());
-    buf.push(0);
-    buf.extend_from_slice(commit_sha.as_bytes());
+fn hash_nul_fields(fields: &[&[u8]], tail: &[u8]) -> Blake3Hex64 {
+    let mut buf = Vec::new();
+    for field in fields {
+        buf.extend_from_slice(field);
+        buf.push(0);
+    }
+    buf.extend_from_slice(tail);
     Blake3Hex64::hash_bytes(&buf)
 }
 
@@ -492,38 +434,27 @@ struct IngressEventBuild {
     request_identity_hex: Option<String>,
 }
 
-fn derive_event_digest(input: &IngressEventBuild, head_digest: Blake3Hex64) -> Blake3Hex64 {
-    let mut buf = Vec::new();
-    buf.extend_from_slice(b"kiln2.forge.github.ingress.v1\0");
-    buf.extend_from_slice(input.delivery_id.as_bytes());
-    buf.push(0);
-    buf.extend_from_slice(input.event_kind.as_str().as_bytes());
-    buf.push(0);
-    buf.extend_from_slice(input.action.as_bytes());
-    buf.push(0);
-    buf.extend_from_slice(input.repo.as_bytes());
-    buf.push(0);
-    buf.extend_from_slice(input.commit_sha.as_str().as_bytes());
-    buf.push(0);
-    if let Some(pr) = input.pr_number {
-        buf.extend_from_slice(&pr.to_le_bytes());
-    }
-    buf.push(0);
-    if let Some(cs) = input.check_suite_id {
-        buf.extend_from_slice(&cs.to_le_bytes());
-    }
-    buf.push(0);
-    if let Some(conclusion) = input.conclusion.as_deref() {
-        buf.extend_from_slice(conclusion.as_bytes());
-    }
-    buf.push(0);
-    buf.extend_from_slice(head_digest.as_bytes());
-    Blake3Hex64::hash_bytes(&buf)
-}
-
 fn build_ingress_event(input: IngressEventBuild) -> GithubIngressEvent {
-    let head_digest = derive_commit_head_digest(&input.repo, input.commit_sha.as_str());
-    let event_digest = derive_event_digest(&input, head_digest);
+    let head_digest = hash_nul_fields(
+        &[b"kiln2.forge.github.commit.v1", input.repo.as_bytes()],
+        input.commit_sha.as_str().as_bytes(),
+    );
+    let pr_bytes = input.pr_number.map(u64::to_le_bytes);
+    let cs_bytes = input.check_suite_id.map(u64::to_le_bytes);
+    let event_digest = hash_nul_fields(
+        &[
+            b"kiln2.forge.github.ingress.v1",
+            input.delivery_id.as_bytes(),
+            input.event_kind.as_str().as_bytes(),
+            input.action.as_bytes(),
+            input.repo.as_bytes(),
+            input.commit_sha.as_str().as_bytes(),
+            pr_bytes.as_ref().map_or(&[], <[u8; 8]>::as_slice),
+            cs_bytes.as_ref().map_or(&[], <[u8; 8]>::as_slice),
+            input.conclusion.as_deref().map_or(&[], str::as_bytes),
+        ],
+        head_digest.as_bytes(),
+    );
     let merge_train_entry = MergeTrainEntry {
         change_id: input.change_id,
         repo: input.repo.clone(),
@@ -545,15 +476,18 @@ fn build_ingress_event(input: IngressEventBuild) -> GithubIngressEvent {
     }
 }
 
+fn decode_json<T: DeserializeOwned>(payload: &[u8]) -> Result<T, GithubForgeError> {
+    serde_json::from_slice(payload).map_err(|err| GithubForgeError::InvalidJsonPayload {
+        message: err.to_string(),
+    })
+}
+
 fn translate_pull_request(
     delivery_id: &str,
     payload: &[u8],
     request_identity_hex: Option<String>,
 ) -> Result<GithubIngressEvent, GithubForgeError> {
-    let wire: PullRequestWebhookWire =
-        serde_json::from_slice(payload).map_err(|err| GithubForgeError::InvalidJsonPayload {
-            message: err.to_string(),
-        })?;
+    let wire: PullRequestWebhookWire = decode_json(payload)?;
 
     if wire.number == 0 {
         return Err(GithubForgeError::InvalidField {
@@ -596,10 +530,7 @@ fn translate_check_suite(
     payload: &[u8],
     request_identity_hex: Option<String>,
 ) -> Result<GithubIngressEvent, GithubForgeError> {
-    let wire: CheckSuiteWebhookWire =
-        serde_json::from_slice(payload).map_err(|err| GithubForgeError::InvalidJsonPayload {
-            message: err.to_string(),
-        })?;
+    let wire: CheckSuiteWebhookWire = decode_json(payload)?;
 
     if wire.check_suite.id == 0 {
         return Err(GithubForgeError::InvalidField {
@@ -649,6 +580,21 @@ fn translate_check_suite(
     }))
 }
 
+fn dispatch_event(
+    event_name: &str,
+    delivery_id: &str,
+    payload: &[u8],
+    request_identity_hex: Option<String>,
+) -> Result<GithubIngressEvent, GithubForgeError> {
+    match event_name {
+        "pull_request" => translate_pull_request(delivery_id, payload, request_identity_hex),
+        "check_suite" => translate_check_suite(delivery_id, payload, request_identity_hex),
+        other => Err(GithubForgeError::UnsupportedEvent {
+            event: other.to_string(),
+        }),
+    }
+}
+
 /// Purely translate a verified GitHub `pull_request` or `check_suite` JSON payload into a
 /// [`GithubIngressEvent`] and [`MergeTrainEntry`].
 pub fn translate_webhook_payload(
@@ -656,18 +602,11 @@ pub fn translate_webhook_payload(
     delivery_id: &str,
     payload: &[u8],
 ) -> Result<GithubIngressEvent, GithubForgeError> {
-    if has_forbidden_body_control_byte(payload) {
+    if kiln_domain::has_forbidden_control_byte(payload) {
         return Err(GithubForgeError::ControlCharactersInBody);
     }
     validate_screened_text("delivery_id", delivery_id)?;
-
-    match event_name {
-        "pull_request" => translate_pull_request(delivery_id, payload, None),
-        "check_suite" => translate_check_suite(delivery_id, payload, None),
-        other => Err(GithubForgeError::UnsupportedEvent {
-            event: other.to_string(),
-        }),
-    }
+    dispatch_event(event_name, delivery_id, payload, None)
 }
 
 /// End-to-end pure webhook ingress pipeline:
@@ -690,12 +629,10 @@ pub fn ingest_webhook(
     screen_untrusted_text("delivery_id", delivery_id)?;
     let request_identity_hex = Some(validated.canonical_request().identity().to_hex());
 
-    let body = validated.canonical_request().body();
-    match validated.event_name() {
-        "pull_request" => translate_pull_request(delivery_id, body, request_identity_hex),
-        "check_suite" => translate_check_suite(delivery_id, body, request_identity_hex),
-        other => Err(GithubForgeError::UnsupportedEvent {
-            event: other.to_string(),
-        }),
-    }
+    dispatch_event(
+        validated.event_name(),
+        delivery_id,
+        validated.canonical_request().body(),
+        request_identity_hex,
+    )
 }

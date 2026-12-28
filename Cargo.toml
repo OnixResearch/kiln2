@@ -85,3 +85,11 @@ must_use_candidate = "allow"
 default_scope = ["--workspace"]
 cargo_check_args = ["--all-targets"]
 
+[patch."https://github.com/OnixResearch/onix-artifact.git"]
+artifact-auth-core = { path = "../artifact/crates/artifact-auth-core" }
+artifact-binding-core = { path = "../artifact/crates/artifact-binding-core" }
+
+[patch."https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git"]
+content-identity-core = { path = "../content-identity-core" }
+
+

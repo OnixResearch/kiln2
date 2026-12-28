@@ -1,0 +1,552 @@
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use crate::types::{
+    ConformanceError, contains_standalone_ident, is_ident_char, read_text, strip_toml_comment,
+};
+
+/// Required Cockpit GUI DTO contract files under `contracts/cockpit-gui-dto/`.
+pub const REQUIRED_COCKPIT_CONTRACT_FILES: [&str; 4] = [
+    "contracts/cockpit-gui-dto/schema.json",
+    "contracts/cockpit-gui-dto/index.d.ts",
+    "contracts/cockpit-gui-dto/manifest.json",
+    "contracts/cockpit-gui-dto/test_drift.nu",
+];
+
+/// Required Vermilion Lean 4 formal proof files under `verification/vermilion/`.
+pub const REQUIRED_VERMILION_PROOFS: [&str; 2] = [
+    "verification/vermilion/ClaimExclusivity.lean",
+    "verification/vermilion/FdbAndFinalizers.lean",
+];
+
+/// Required VCS root directories (canonical Pijul + 1-way Git mirror).
+pub const REQUIRED_REPO_DIRS: [&str; 2] = [".pijul", ".git"];
+
+/// Required Mantle, Aspen (Molten), Lattice, Pijul/Git mirror, and agent-doc files.
+pub const REQUIRED_REPO_FILES: [&str; 13] = [
+    "aspen.ncl",
+    "mantle.ncl",
+    "mantle-project.ncl",
+    "mantle.lock",
+    "mantle.devshell.ncl",
+    "cohort-pins.json",
+    "scripts/mantle_shell.nu",
+    "scripts/pijul-git-mirror.nu",
+    "workflows/pre-commit.ncl",
+    "workflows/pre-commit-prelude.ncl",
+    "workflows/ci-verify.ncl",
+    "workflows/host-drain-evacuate.ncl",
+    "AGENTS.md",
+];
+
+/// Required top-level Aspen (Molten)-native assignments in `aspen.ncl`.
+pub const REQUIRED_ASPEN_TOP_LEVEL_ASSIGNMENTS: [(&str, &str); 7] = [
+    ("schema", "\"molten.kiln2-runtime.v1\""),
+    ("runtime_binary", "\"molten\""),
+    ("local_sqlite_forbidden", "true"),
+    ("custom_raft_forbidden", "true"),
+    ("logical_time_only", "true"),
+    ("receipt_grants_authority", "false"),
+    ("wasm_policy_wasi_forbidden", "true"),
+];
+
+/// Required Aspen Multi-Raft SDLC partition names in `aspen.ncl`.
+pub const REQUIRED_ASPEN_PARTITIONS: [&str; 4] =
+    ["claims", "host-drains", "merge-train", "cairn-changes"];
+
+/// Required Aspen (`molten-*`) workspace crates wired in root `Cargo.toml`.
+pub const REQUIRED_ASPEN_CRATES: [&str; 5] = [
+    "molten-preserves-core",
+    "molten-dataspace-core",
+    "molten-raft-core",
+    "molten-capability-authority-core",
+    "molten-wasm-policy-core",
+];
+
+/// Required Bao/CAS and Cairn governance assignments in `mantle.ncl`.
+pub const REQUIRED_BAO_CAS_CAIRN_MANTLE_ASSIGNMENTS: [(&str, &str); 7] = [
+    ("bao_chunk_bytes", "16384"),
+    ("bao_verified_streaming", "true"),
+    ("ca_store_required", "true"),
+    ("aspen_lease_pin_required", "true"),
+    ("cairn_native", "true"),
+    ("specs_dir", "\".cairn/specs\""),
+    ("require_zero_validate_findings", "true"),
+];
+
+/// Required Mneme epistemic architecture contract path.
+pub const REQUIRED_ARCHITECTURE_MNEME: &str = "docs/architecture.mneme";
+
+/// Required scope declaration in `docs/architecture.mneme`.
+pub const REQUIRED_ARCHITECTURE_MNEME_SCOPE: &str = "scope project:kiln2-architecture";
+
+/// Required Kamacite, Mneme, and Anti-Goodhart RSI assignments in `mantle.ncl`.
+pub const REQUIRED_KAMACITE_MNEME_RSI_MANTLE_ASSIGNMENTS: [(&str, &str); 7] = [
+    ("kamacite_native", "true"),
+    ("mneme_native", "true"),
+    ("forbid_single_scalar_optimization", "true"),
+    ("min_paired_seeds", "3"),
+    ("required_mutant_kill_bps", "10000"),
+    ("require_double_bootstrap_bao_equality", "true"),
+    ("require_sealed_holdout_bao_root", "true"),
+];
+
+/// Files strictly forbidden from existing at the repository root.
+pub const FORBIDDEN_REPO_FILES: [&str; 1] = ["GEMINI.md"];
+
+/// Required top-level Mantle-native assignments in `mantle.ncl`.
+pub const REQUIRED_MANTLE_TOP_LEVEL_ASSIGNMENTS: [(&str, &str); 3] = [
+    ("nix_invocations_allowed", "0"),
+    ("store_prefix", "\"/mantle/store\""),
+    ("flake_nix_forbidden", "true"),
+];
+
+/// Required `rising_tide_mandate` block assignments in `mantle.ncl`.
+pub const REQUIRED_RISING_TIDE_MANDATE_ASSIGNMENTS: [(&str, &str); 4] = [
+    ("forbid_cross_class_substitution", "true"),
+    ("require_explicit_non_claims", "true"),
+    ("forbid_shell_glue_executables", "true"),
+    ("fail_closed_on_stage_error", "true"),
+];
+
+/// Verify `contracts/cockpit-gui-dto/` artifacts exist and `schema.json` + `manifest.json` are valid JSON.
+pub fn verify_cockpit_gui_dto_contract(root: &Path) -> Result<(), ConformanceError> {
+    for &rel in &REQUIRED_COCKPIT_CONTRACT_FILES {
+        let path = root.join(rel);
+        if !path.is_file() {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "missing Cockpit GUI DTO contract artifact: {rel}"
+            )));
+        }
+        let text = read_text(&path)?;
+        if text.trim().is_empty() {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "empty Cockpit GUI DTO contract artifact: {rel}"
+            )));
+        }
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        {
+            let parsed: serde_json::Value =
+                serde_json::from_str(&text).map_err(|err| ConformanceError::Parse {
+                    path: path.clone(),
+                    message: err.to_string(),
+                })?;
+            if !parsed.is_object() {
+                return Err(ConformanceError::InvariantViolation(format!(
+                    "expected top-level JSON object in {rel}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Scan Lean 4 source text for forbidden `sorry` or `axiom ` proof holes (ignoring comments).
+pub fn find_lean_proof_holes(lean_source: &str) -> Vec<(usize, &'static str)> {
+    let mut holes = Vec::new();
+    let mut block_depth = 0usize;
+
+    for (idx, raw_line) in lean_source.lines().enumerate() {
+        let code = strip_lean_comments_line(raw_line, &mut block_depth);
+        if contains_standalone_ident(&code, "sorry") {
+            holes.push((idx + 1, "sorry"));
+        }
+        let trimmed = code.trim_start();
+        if trimmed.starts_with("axiom ") || contains_standalone_ident(&code, "axiom") {
+            holes.push((idx + 1, "axiom"));
+        }
+    }
+    holes
+}
+
+fn strip_lean_comments_line(raw_line: &str, block_depth: &mut usize) -> String {
+    let mut code = String::with_capacity(raw_line.len());
+    let chars: Vec<char> = raw_line.chars().collect();
+    let mut pos = 0usize;
+
+    while let Some(&ch) = chars.get(pos) {
+        let next = chars.get(pos + 1).copied();
+        if *block_depth > 0 {
+            if ch == '/' && next == Some('-') {
+                *block_depth = block_depth.saturating_add(1);
+                pos += 2;
+            } else if ch == '-' && next == Some('/') {
+                *block_depth -= 1;
+                pos += 2;
+            } else {
+                pos += 1;
+            }
+        } else if ch == '-' && next == Some('-') {
+            break;
+        } else if ch == '/' && next == Some('-') {
+            *block_depth = 1;
+            code.push(' ');
+            pos += 2;
+        } else {
+            code.push(ch);
+            pos += 1;
+        }
+    }
+    code
+}
+
+/// Verify `verification/vermilion/{ClaimExclusivity,FdbAndFinalizers}.lean` exist with zero `sorry` or `axiom `.
+pub fn verify_vermilion_lean_proofs(root: &Path) -> Result<(), ConformanceError> {
+    for &rel in &REQUIRED_VERMILION_PROOFS {
+        let path = root.join(rel);
+        if !path.is_file() {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "missing Vermilion Lean proof file: {rel}"
+            )));
+        }
+        let text = read_text(&path)?;
+        if text.trim().is_empty() {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "empty Vermilion Lean proof file: {rel}"
+            )));
+        }
+        let holes = find_lean_proof_holes(&text);
+        if let Some((line, kind)) = holes.first() {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "{rel}:{line} contains forbidden Lean `{kind}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn parse_nickel_assignment(line: &str) -> Option<(&str, &str)> {
+    let (lhs, rhs) = line.split_once('=')?;
+    if lhs.contains('|') {
+        return None;
+    }
+    let key = lhs.trim();
+    if key.is_empty() || !key.chars().all(is_ident_char) {
+        return None;
+    }
+    let value = rhs.trim().trim_end_matches(',').trim();
+    Some((key, value))
+}
+
+fn count_braces_outside_strings(line: &str) -> (usize, usize) {
+    let mut opens = 0usize;
+    let mut closes = 0usize;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '{' => opens = opens.saturating_add(1),
+                '}' => closes = closes.saturating_add(1),
+                _ => {}
+            }
+        }
+    }
+    (opens, closes)
+}
+
+fn check_required_mantle_assignments(
+    mantle_ncl: &str,
+    required: &[(&str, &str)],
+) -> Result<(), ConformanceError> {
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for raw_line in mantle_ncl.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((key, value)) = parse_nickel_assignment(line)
+            && let Some((_, expected)) = required.iter().find(|(req_key, _)| *req_key == key)
+        {
+            if value == *expected {
+                seen.insert(key);
+            } else {
+                return Err(ConformanceError::InvariantViolation(format!(
+                    "mantle.ncl `{key}` must equal {expected}, found {value}"
+                )));
+            }
+        }
+    }
+    for &(key, expected) in required {
+        if !seen.contains(key) {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "mantle.ncl is missing required `{key} = {expected}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Verify `mantle.ncl` declares all required Mantle-native and Rising-Tide Mandate invariants.
+pub fn check_mantle_ncl_invariants(mantle_ncl: &str) -> Result<(), ConformanceError> {
+    let mut seen_top_level: BTreeSet<&str> = BTreeSet::new();
+    let mut seen_rising_tide: BTreeSet<&str> = BTreeSet::new();
+    let mut saw_rising_tide_block = false;
+    let mut rising_tide_depth: Option<usize> = None;
+
+    for raw_line in mantle_ncl.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(depth) = rising_tide_depth {
+            rising_tide_depth = scan_rising_tide_line(line, depth, &mut seen_rising_tide)?;
+            continue;
+        }
+        scan_mantle_top_level_line(
+            line,
+            &mut seen_top_level,
+            &mut saw_rising_tide_block,
+            &mut rising_tide_depth,
+        )?;
+    }
+
+    verify_mantle_completeness(&seen_top_level, saw_rising_tide_block, &seen_rising_tide)
+}
+
+fn scan_rising_tide_line<'a>(
+    line: &'a str,
+    depth: usize,
+    seen_rising_tide: &mut BTreeSet<&'a str>,
+) -> Result<Option<usize>, ConformanceError> {
+    if let Some((key, value)) = parse_nickel_assignment(line)
+        && let Some((_, expected)) = REQUIRED_RISING_TIDE_MANDATE_ASSIGNMENTS
+            .iter()
+            .find(|(req_key, _)| *req_key == key)
+    {
+        if value == *expected {
+            seen_rising_tide.insert(key);
+        } else {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "mantle.ncl rising_tide_mandate.{key} must equal {expected}, found {value}"
+            )));
+        }
+    }
+    let (opens, closes) = count_braces_outside_strings(line);
+    let next_depth = depth.saturating_add(opens).saturating_sub(closes);
+    Ok((next_depth > 0).then_some(next_depth))
+}
+
+fn scan_mantle_top_level_line<'a>(
+    line: &'a str,
+    seen_top_level: &mut BTreeSet<&'a str>,
+    saw_rising_tide_block: &mut bool,
+    rising_tide_depth: &mut Option<usize>,
+) -> Result<(), ConformanceError> {
+    let Some((key, value)) = parse_nickel_assignment(line) else {
+        return Ok(());
+    };
+    if key == "rising_tide_mandate" && value.starts_with('{') {
+        *saw_rising_tide_block = true;
+        let (opens, closes) = count_braces_outside_strings(value);
+        let next_depth = opens.saturating_sub(closes);
+        if next_depth > 0 {
+            *rising_tide_depth = Some(next_depth);
+        }
+        return Ok(());
+    }
+    if let Some((_, expected)) = REQUIRED_MANTLE_TOP_LEVEL_ASSIGNMENTS
+        .iter()
+        .find(|(req_key, _)| *req_key == key)
+    {
+        if value == *expected {
+            seen_top_level.insert(key);
+        } else {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "mantle.ncl {key} must equal {expected}, found {value}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn verify_mantle_completeness(
+    seen_top_level: &BTreeSet<&str>,
+    saw_rising_tide_block: bool,
+    seen_rising_tide: &BTreeSet<&str>,
+) -> Result<(), ConformanceError> {
+    for (key, expected) in REQUIRED_MANTLE_TOP_LEVEL_ASSIGNMENTS {
+        if !seen_top_level.contains(key) {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "mantle.ncl is missing required `{key} = {expected}`"
+            )));
+        }
+    }
+    if !saw_rising_tide_block {
+        return Err(ConformanceError::InvariantViolation(
+            "mantle.ncl is missing required `rising_tide_mandate = { ... }` block".to_string(),
+        ));
+    }
+    for (key, expected) in REQUIRED_RISING_TIDE_MANDATE_ASSIGNMENTS {
+        if !seen_rising_tide.contains(key) {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "mantle.ncl rising_tide_mandate is missing required `{key} = {expected}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Verify `mantle.ncl` exists at `root` and satisfies all Mantle-native and Rising-Tide invariants.
+pub fn verify_mantle_native_manifest(root: &Path) -> Result<(), ConformanceError> {
+    let path = root.join("mantle.ncl");
+    if !path.is_file() {
+        return Err(ConformanceError::InvariantViolation(
+            "missing required Mantle-native manifest: mantle.ncl".to_string(),
+        ));
+    }
+    let text = read_text(&path)?;
+    check_mantle_ncl_invariants(&text)
+}
+
+/// Validate Aspen (Molten)-native runtime invariants in `aspen.ncl`.
+pub fn check_aspen_ncl_invariants(aspen_ncl: &str) -> Result<(), ConformanceError> {
+    let mut seen = BTreeSet::new();
+    for raw_line in aspen_ncl.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || raw_line.starts_with("    ") {
+            continue;
+        }
+        let cleaned = trimmed.trim_end_matches(',').trim();
+        if let Some((lhs, rhs)) = cleaned.split_once('=') {
+            let key = lhs.trim();
+            let val = rhs.trim();
+            for (req_key, req_val) in REQUIRED_ASPEN_TOP_LEVEL_ASSIGNMENTS {
+                if key == req_key {
+                    if val != req_val {
+                        return Err(ConformanceError::InvariantViolation(format!(
+                            "aspen.ncl `{req_key}` must be `{req_val}`, found `{val}`"
+                        )));
+                    }
+                    seen.insert(req_key);
+                }
+            }
+        }
+    }
+    for (req_key, req_val) in REQUIRED_ASPEN_TOP_LEVEL_ASSIGNMENTS {
+        if !seen.contains(req_key) {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "aspen.ncl missing required `{req_key} = {req_val}`"
+            )));
+        }
+    }
+    for part in REQUIRED_ASPEN_PARTITIONS {
+        let needle = format!("name = \"{part}\"");
+        if !aspen_ncl.contains(&needle) {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "aspen.ncl missing required Multi-Raft partition `{part}`"
+            )));
+        }
+    }
+    if !aspen_ncl.contains("non_claims = [") {
+        return Err(ConformanceError::InvariantViolation(
+            "aspen.ncl missing required `non_claims` list".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Verify `aspen.ncl` and root `Cargo.toml` satisfy Aspen (Molten)-native invariants.
+pub fn verify_aspen_native_manifest(root: &Path) -> Result<(), ConformanceError> {
+    let path = root.join("aspen.ncl");
+    if !path.is_file() {
+        return Err(ConformanceError::InvariantViolation(
+            "missing required Aspen (Molten)-native manifest: aspen.ncl".to_string(),
+        ));
+    }
+    let text = read_text(&path)?;
+    check_aspen_ncl_invariants(&text)?;
+    let cargo_toml = read_text(&root.join("Cargo.toml"))?;
+    for crate_name in REQUIRED_ASPEN_CRATES {
+        let dep_needle = format!("{crate_name} =");
+        if !cargo_toml.contains(&dep_needle) {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "root Cargo.toml missing required Aspen crate `{crate_name}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Verify `mantle.ncl` declares all required 16 KiB Bao/CAS and Cairn-native invariants.
+pub fn check_bao_cas_and_cairn_mantle_invariants(mantle_ncl: &str) -> Result<(), ConformanceError> {
+    check_required_mantle_assignments(mantle_ncl, &REQUIRED_BAO_CAS_CAIRN_MANTLE_ASSIGNMENTS)
+}
+
+/// Verify `docs/architecture.mneme` is non-empty and declares `scope project:kiln2-architecture`.
+pub fn check_architecture_mneme_invariants(content: &str) -> Result<(), ConformanceError> {
+    if content.trim().is_empty() {
+        return Err(ConformanceError::InvariantViolation(format!(
+            "empty Mneme architecture contract: {REQUIRED_ARCHITECTURE_MNEME}"
+        )));
+    }
+    let has_scope = content
+        .lines()
+        .map(strip_toml_comment)
+        .any(|line| line.trim() == REQUIRED_ARCHITECTURE_MNEME_SCOPE);
+    if !has_scope {
+        return Err(ConformanceError::InvariantViolation(format!(
+            "{REQUIRED_ARCHITECTURE_MNEME} is missing required `{REQUIRED_ARCHITECTURE_MNEME_SCOPE}`"
+        )));
+    }
+    Ok(())
+}
+
+/// Verify `mantle.ncl` declares all required Kamacite, Mneme, and Anti-Goodhart RSI invariants.
+pub fn check_kamacite_mneme_rsi_mantle_invariants(
+    mantle_ncl: &str,
+) -> Result<(), ConformanceError> {
+    check_required_mantle_assignments(mantle_ncl, &REQUIRED_KAMACITE_MNEME_RSI_MANTLE_ASSIGNMENTS)
+}
+
+/// Verify Mantle, Pijul, 1-way Git mirror, Lattice pre-commit, and agent-doc scaffolding.
+pub fn verify_repo_scaffolding(root: &Path) -> Result<(), ConformanceError> {
+    for &rel_dir in &REQUIRED_REPO_DIRS {
+        if !root.join(rel_dir).is_dir() {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "missing required repository directory: {rel_dir}/"
+            )));
+        }
+    }
+
+    for &rel_file in &REQUIRED_REPO_FILES {
+        let path = root.join(rel_file);
+        if !path.is_file() {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "missing required repository artifact: {rel_file}"
+            )));
+        }
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        {
+            let text = read_text(&path)?;
+            let _: serde_json::Value =
+                serde_json::from_str(&text).map_err(|err| ConformanceError::Parse {
+                    path,
+                    message: err.to_string(),
+                })?;
+        }
+    }
+
+    for &forbidden in &FORBIDDEN_REPO_FILES {
+        if root.join(forbidden).exists() {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "forbidden repository file exists: {forbidden}"
+            )));
+        }
+    }
+
+    Ok(())
+}

@@ -67,7 +67,7 @@ nu -c '
     {
       id = "octet_pure_core",
       label = "octet-pure-core-guard",
-      rule = "crates/kiln-domain/:.rs,crates/kiln-aspen-actors/:.rs,scripts/vein_octet_precommit.nu",
+      rule = "crates/kiln-domain/:.rs,crates/kiln-aspen-actors/:.rs,crates/kiln-lattice-compiler/:.rs,crates/kiln-projections/:.rs,scripts/vein_octet_precommit.nu",
       timeout_secs = 90,
       command = "# lattice:index-only\nnu scripts/vein_octet_precommit.nu octet-guard --mode pure-core --staged",
     },
@@ -102,7 +102,7 @@ nu -c '
     {
       id = "vein_drift",
       label = "vein-semantic-and-nickel-drift",
-      rule = "crates/:.rs,*.ncl,workflows/:.ncl,scripts/vein_octet_precommit.nu",
+      rule = "crates/:.rs,*.ncl,workflows/:.ncl,contracts/cockpit-gui-dto/,verification/vermilion/,scripts/vein_octet_precommit.nu",
       timeout_secs = 90,
       command = "nu scripts/vein_octet_precommit.nu vein-drift",
     },

@@ -6,8 +6,8 @@
 //! commands, and protocol envelopes with fail-closed anti-aliasing and
 //! revision-scoped fencing.
 
+use core::net::IpAddr;
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
 use std::str::FromStr;
 
 pub use host_control_core::profiles::{

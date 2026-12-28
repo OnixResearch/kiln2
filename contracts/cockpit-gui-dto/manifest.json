@@ -5,7 +5,7 @@
   "consumer_repo": "OnixResearch/kiln-cockpit-gui",
   "schema_blake3": "d9be856e779e574092b4d610464f10381e4b4be93838b34119eb46d898a3611d",
   "dts_file": "index.d.ts",
-  "dts_blake3": "178603c7b2a28082ccacc03ec693b08d7e1e6a3f66bc61b15d998ee07ad53007",
+  "dts_blake3": "bd7188c7efabdf5f9e1cde436ff8bbb502322ed419b1b1bc655772897423d7b1",
   "exported_types": [
     "VerificationClass",
     "ReceiptVerdict",

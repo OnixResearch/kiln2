@@ -121,25 +121,8 @@ pub struct RadicleIngressEvent {
 
 /// Screen an untrusted text value against `secret-screen-core` without echoing the secret.
 pub fn screen_untrusted_text(field: &'static str, value: &str) -> Result<(), RadicleForgeError> {
-    if secret_screen_core::is_secret_value(value) {
+    if kiln_domain::contains_secret_token(value) {
         return Err(RadicleForgeError::SecretScreenViolation { field });
-    }
-    for token in value.split(|ch: char| {
-        ch.is_whitespace()
-            || matches!(
-                ch,
-                '=' | ':' | ',' | ';' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
-            )
-    }) {
-        if token.is_empty() {
-            continue;
-        }
-        let trimmed = token.trim_end_matches(['.', '!', '?']);
-        if secret_screen_core::is_secret_value(token)
-            || (!trimmed.is_empty() && secret_screen_core::is_secret_value(trimmed))
-        {
-            return Err(RadicleForgeError::SecretScreenViolation { field });
-        }
     }
     Ok(())
 }
@@ -171,8 +154,7 @@ pub(crate) fn validate_rid(field: &'static str, rid: &str) -> Result<(), Radicle
 }
 
 pub(crate) fn validate_hex_oid(field: &'static str, oid: &str) -> Result<(), RadicleForgeError> {
-    let valid_len = oid.len() == 40 || oid.len() == 64;
-    if !valid_len || !oid.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if !kiln_domain::is_lowercase_git_oid(oid) {
         return Err(RadicleForgeError::InvalidField {
             field,
             reason: "OID must be 40 or 64 lowercase hexadecimal characters",
@@ -230,28 +212,13 @@ pub(crate) fn validate_clean_text(
     value: &str,
     allow_empty: bool,
 ) -> Result<(), RadicleForgeError> {
-    if !allow_empty && value.trim().is_empty() {
-        return Err(RadicleForgeError::InvalidField {
-            field,
-            reason: "must not be empty",
-        });
-    }
-    if value
-        .chars()
-        .any(kiln_domain::capabilities::is_control_or_nul)
-    {
-        return Err(RadicleForgeError::InvalidField {
-            field,
-            reason: "contains forbidden control or NUL characters",
-        });
-    }
+    let checked = if allow_empty {
+        kiln_domain::check_text_no_control(value)
+    } else {
+        kiln_domain::check_non_empty_text(value)
+    };
+    checked.map_err(|reason| RadicleForgeError::InvalidField { field, reason })?;
     screen_untrusted_text(field, value)
-}
-
-fn has_forbidden_control_byte(bytes: &[u8]) -> bool {
-    bytes
-        .iter()
-        .any(|&byte| matches!(byte, 0x00..=0x08 | 0x0B..=0x0C | 0x0E..=0x1F | 0x7F))
 }
 
 pub(crate) fn hash_to_blake3_hex64(
@@ -261,7 +228,7 @@ pub(crate) fn hash_to_blake3_hex64(
     Blake3Hex64::parse(hex.as_str()).map_err(|_| RadicleForgeError::DigestEncoding)
 }
 
-fn feed_field(hasher: &mut blake3::Hasher, tag: &[u8], value: &[u8]) {
+pub(crate) fn feed_field(hasher: &mut blake3::Hasher, tag: &[u8], value: &[u8]) {
     let tag_len = u64::try_from(tag.len()).unwrap_or(u64::MAX);
     let val_len = u64::try_from(value.len()).unwrap_or(u64::MAX);
     hasher.update(&tag_len.to_le_bytes());
@@ -302,18 +269,18 @@ fn translate_patch(patch: &RadiclePatchEvent) -> Result<RadicleIngressEvent, Rad
     };
 
     let mut hasher = blake3::Hasher::new();
-    feed_field(&mut hasher, b"domain", b"kiln2.forge.radicle.ingress.v1");
-    feed_field(
-        &mut hasher,
-        b"kind",
-        RadicleEventKind::Patch.as_str().as_bytes(),
-    );
-    feed_field(&mut hasher, b"rid", patch.rid.as_bytes());
-    feed_field(&mut hasher, b"patch_id", patch.patch_id.as_bytes());
-    feed_field(&mut hasher, b"revision_id", patch.revision_id.as_bytes());
-    feed_field(&mut hasher, b"head_oid", patch.head_oid.as_bytes());
-    feed_field(&mut hasher, b"action", patch.action.as_bytes());
-    feed_field(&mut hasher, b"title", patch.title.as_bytes());
+    for (tag, val) in [
+        (&b"domain"[..], &b"kiln2.forge.radicle.ingress.v1"[..]),
+        (b"kind", RadicleEventKind::Patch.as_str().as_bytes()),
+        (b"rid", patch.rid.as_bytes()),
+        (b"patch_id", patch.patch_id.as_bytes()),
+        (b"revision_id", patch.revision_id.as_bytes()),
+        (b"head_oid", patch.head_oid.as_bytes()),
+        (b"action", patch.action.as_bytes()),
+        (b"title", patch.title.as_bytes()),
+    ] {
+        feed_field(&mut hasher, tag, val);
+    }
     if let Some(description) = patch.description.as_deref() {
         feed_field(&mut hasher, b"description", description.as_bytes());
     }
@@ -359,18 +326,18 @@ fn translate_cob(cob: &RadicleCobEvent) -> Result<RadicleIngressEvent, RadicleFo
     };
 
     let mut hasher = blake3::Hasher::new();
-    feed_field(&mut hasher, b"domain", b"kiln2.forge.radicle.ingress.v1");
-    feed_field(
-        &mut hasher,
-        b"kind",
-        RadicleEventKind::Cob.as_str().as_bytes(),
-    );
-    feed_field(&mut hasher, b"rid", cob.rid.as_bytes());
-    feed_field(&mut hasher, b"cob_type", cob.cob_type.as_bytes());
-    feed_field(&mut hasher, b"object_id", cob.object_id.as_bytes());
-    feed_field(&mut hasher, b"head_oid", cob.head_oid.as_bytes());
-    feed_field(&mut hasher, b"action", cob.action.as_bytes());
-    feed_field(&mut hasher, b"summary", cob.summary.as_bytes());
+    for (tag, val) in [
+        (&b"domain"[..], &b"kiln2.forge.radicle.ingress.v1"[..]),
+        (b"kind", RadicleEventKind::Cob.as_str().as_bytes()),
+        (b"rid", cob.rid.as_bytes()),
+        (b"cob_type", cob.cob_type.as_bytes()),
+        (b"object_id", cob.object_id.as_bytes()),
+        (b"head_oid", cob.head_oid.as_bytes()),
+        (b"action", cob.action.as_bytes()),
+        (b"summary", cob.summary.as_bytes()),
+    ] {
+        feed_field(&mut hasher, tag, val);
+    }
     if let Some(body) = cob.body.as_deref() {
         feed_field(&mut hasher, b"body", body.as_bytes());
     }
@@ -411,7 +378,7 @@ pub fn translate_radicle_json(payload: &[u8]) -> Result<RadicleIngressEvent, Rad
             max: MAX_RADICLE_PAYLOAD_BYTES,
         });
     }
-    if has_forbidden_control_byte(payload) {
+    if kiln_domain::has_forbidden_control_byte(payload) {
         return Err(RadicleForgeError::ControlCharactersInPayload);
     }
     let parsed: RadicleEventPayload =

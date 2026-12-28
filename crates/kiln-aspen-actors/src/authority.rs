@@ -167,7 +167,7 @@ impl SdlcProductionAuthority {
         node_id: &str,
         now_epoch: u64,
     ) -> Result<JoinTokenRedemption, AuthorityBridgeError> {
-        Ok(self.join_ledger.redeem(token, node_id, now_epoch)?)
+        redeem_join_token_checked(&mut self.join_ledger, token, node_id, now_epoch)
     }
 
     pub fn is_join_token_redeemed(&self, token_id: &str) -> bool {
@@ -235,7 +235,7 @@ impl SdlcDevAuthority {
         node_id: &str,
         now_epoch: u64,
     ) -> Result<JoinTokenRedemption, AuthorityBridgeError> {
-        Ok(self.join_ledger.redeem(token, node_id, now_epoch)?)
+        redeem_join_token_checked(&mut self.join_ledger, token, node_id, now_epoch)
     }
 
     pub fn is_join_token_redeemed(&self, token_id: &str) -> bool {
@@ -245,6 +245,15 @@ impl SdlcDevAuthority {
     pub fn redeemed_join_token_count(&self) -> u64 {
         self.join_ledger.redeemed_count()
     }
+}
+
+fn redeem_join_token_checked(
+    join_ledger: &mut JoinTokenLedger,
+    token: &ClusterJoinToken,
+    node_id: &str,
+    now_epoch: u64,
+) -> Result<JoinTokenRedemption, AuthorityBridgeError> {
+    Ok(join_ledger.redeem(token, node_id, now_epoch)?)
 }
 
 /// Deterministic serializable receipt emitted after admitting a WASM Cairn Operation Pack.

@@ -19,18 +19,18 @@ inductive ClaimState where
   | Expired
   deriving DecidableEq, Repr
 
-/-- Target/path claim scope. -/
+/-- Target/unit claim scope mirroring `kiln_domain::claims::ClaimScope`. -/
 structure ClaimScope where
   target : String
-  path : String
+  unit : String
   deriving DecidableEq, Repr
 
-/-- Pure scope overlap predicate: same target and equal or prefix/whole-repo (`.`) path. -/
-def pathOverlaps (a b : String) : Bool :=
+/-- Pure scope overlap predicate: same target and equal or prefix/whole-target (`.`) unit. -/
+def unitOverlaps (a b : String) : Bool :=
   a == b || a == "." || b == "." || a.startsWith (b ++ "/") || b.startsWith (a ++ "/")
 
 def scopesOverlap (s1 s2 : ClaimScope) : Bool :=
-  s1.target == s2.target && pathOverlaps s1.path s2.path
+  s1.target == s2.target && unitOverlaps s1.unit s2.unit
 
 /-- Mirror of `kiln_fleet_core::claims::FleetClaim`. -/
 structure FleetClaim where
@@ -57,9 +57,9 @@ def hasConflict (claims : List FleetClaim) (session : String) (scope : ClaimScop
     c.session != session &&
     scopesOverlap c.scope scope)
 
-/-- Symmetry of `pathOverlaps`. -/
-theorem pathOverlaps_symm (a b : String) : pathOverlaps a b = pathOverlaps b a := by
-  unfold pathOverlaps
+/-- Symmetry of `unitOverlaps`. -/
+theorem unitOverlaps_symm (a b : String) : unitOverlaps a b = unitOverlaps b a := by
+  unfold unitOverlaps
   by_cases h1 : a = b
   · subst h1; simp
   · have h1' : b ≠ a := Ne.symm h1
@@ -78,7 +78,7 @@ theorem scopesOverlap_symm (s1 s2 : ClaimScope) :
     scopesOverlap s1 s2 = scopesOverlap s2 s1 := by
   unfold scopesOverlap
   by_cases ht : s1.target = s2.target
-  · simp [ht, pathOverlaps_symm]
+  · simp [ht, unitOverlaps_symm]
   · have ht' : s2.target ≠ s1.target := Ne.symm ht
     have h1 : (s1.target == s2.target) = false := beq_false_of_ne ht
     have h2 : (s2.target == s1.target) = false := beq_false_of_ne ht'

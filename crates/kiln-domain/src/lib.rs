@@ -18,7 +18,7 @@ pub mod rsi;
 pub use authority::{
     AdmittedHostControlTarget, ConsumeOnceReplayLedger, HostControlAdmissionError,
     HostControlTargetDescriptor, ReplayConsumptionInput, ReplayGuardError, ReplayNamespace,
-    RevocationGuardError, RevocationPolicyGuard, admit_host_control_label,
+    RevocationGuardError, RevocationPolicyGuard, ScopedReplayGuard, admit_host_control_label,
     admit_host_control_target, admit_host_topology_snapshot,
 };
 
@@ -29,7 +29,8 @@ pub use bao_cas::{
 };
 pub use capabilities::{
     ArgvSafe, Blake3Hex64, CapabilityError, DirectLanIrohUri, PinnedTrustRoot, SafeAbsPath,
-    StorePath,
+    StorePath, check_non_empty_text, check_text_no_control, contains_secret_token,
+    has_forbidden_control_byte, is_lowercase_git_oid,
 };
 pub use claims::{
     ClaimError, ClaimId, ClaimLease, ClaimRegistry, ClaimRequest, ClaimScope, ClaimTransferOutcome,

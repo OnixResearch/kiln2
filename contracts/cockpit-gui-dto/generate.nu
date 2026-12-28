@@ -18,7 +18,12 @@ def render_type [entry: record] {
   } else if $entry.kind == "interface" {
     let lines = ($entry.fields | each {|f|
       let opt = if $f.optional { "?" } else { "" }
-      $"  readonly ($f.name)($opt): ($f.ts);"
+      let ts_type = if ($f.ts == "string") and ($f.name | str ends-with "_digest") {
+        "Blake3Hex64"
+      } else {
+        $f.ts
+      }
+      $"  readonly ($f.name)($opt): ($ts_type);"
     } | str join "\n")
     $"($doc)export interface ($entry.name) {\n($lines)\n}\n"
   } else if $entry.kind == "external_tagged_enum" {
@@ -53,6 +58,9 @@ def render_dts [schema: record, schema_blake3: string] {
     $"export const COCKPIT_DTO_CONTRACT_SCHEMA = \"($schema.schema)\" as const;"
     $"export const COCKPIT_DTO_IDENTITY_SCHEME = \"($schema.identity_scheme)\" as const;"
     $"export const COCKPIT_DTO_SCHEMA_BLAKE3 = \"($schema_blake3)\" as const;"
+    ""
+    "/** Kamacite DTO alias from `kiln_domain::Blake3Hex64` (64-char lowercase hex BLAKE3 digest) */"
+    "export type Blake3Hex64 = string;"
     ""
   ] | str join "\n"
   let body = ($schema.types | each {|t| render_type $t } | str join "\n")

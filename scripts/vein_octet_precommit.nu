@@ -8,11 +8,11 @@
 const PURE_CORE_PREFIXES = [
   "crates/kiln-domain/src/"
   "crates/kiln-aspen-actors/src/"
+  "crates/kiln-lattice-compiler/src/"
+  "crates/kiln-projections/src/"
 ]
 
 const WORKSPACE_SHIPPED_PREFIXES = [
-  "crates/kiln-lattice-compiler/src/"
-  "crates/kiln-projections/src/"
   "crates/kiln-forge-github/src/"
   "crates/kiln-forge-radicle/src/"
   "crates/kiln-cli/src/"
@@ -204,6 +204,8 @@ def "main vein-precommit" [] {
       --repo .
       --pure-scope crates/kiln-domain/src
       --pure-scope crates/kiln-aspen-actors/src
+      --pure-scope crates/kiln-lattice-compiler/src
+      --pure-scope crates/kiln-projections/src
       --json
     | complete
   )
@@ -228,6 +230,7 @@ def "main vein-drift" [] {
     { name: "semantic-drift", args: ["--include-same-repo", "--find-semantic-drift", "--fail-on-weaker-drift"] }
     { name: "nickel-drift", args: ["--include-same-repo", "--find-nickel-drift", "--fail-on-weaker-drift"] }
     { name: "rust-nickel-drift", args: ["--include-same-repo", "--check-rust-nickel-drift", "--fail-on-weaker-rust-nickel-drift"] }
+    { name: "schema-drift", args: ["--include-same-repo", "--check-schema-drift", "--fail-on-schema-drift"] }
   ]
 
   for chk in $checks {
@@ -243,7 +246,7 @@ def "main vein-drift" [] {
       exit 1
     }
   }
-  print "vein-drift: PASS (semantic-drift=0, nickel-drift=0, rust-nickel-drift=0)"
+  print "vein-drift: PASS (semantic-drift=0, nickel-drift=0, rust-nickel-drift=0, schema-drift=0)"
 }
 
 # Run the entire full-repo Vein + Octet verification suite (for CI and audits).

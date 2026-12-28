@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::RadicleForgeError;
 use crate::ingress::{
-    hash_to_blake3_hex64, validate_clean_text, validate_cob_type, validate_hex_oid, validate_rid,
+    feed_field, hash_to_blake3_hex64, validate_clean_text, validate_cob_type, validate_hex_oid,
+    validate_rid,
 };
 
 /// Explicit operator authorization required for any Radicle mutation or publication command.
@@ -119,32 +120,20 @@ impl AuthorizedPublicationReceipt {
     }
 }
 
-fn feed_field(hasher: &mut blake3::Hasher, tag: &[u8], value: &[u8]) {
-    let tag_len = u64::try_from(tag.len()).unwrap_or(u64::MAX);
-    let val_len = u64::try_from(value.len()).unwrap_or(u64::MAX);
-    hasher.update(&tag_len.to_le_bytes());
-    hasher.update(tag);
-    hasher.update(&val_len.to_le_bytes());
-    hasher.update(value);
-}
-
 fn validate_command(command: &RadicleMutationCommand) -> Result<(), RadicleForgeError> {
+    validate_rid("command.rid", command.rid())?;
     match command {
         RadicleMutationCommand::PublishPatch {
-            rid,
             patch_id,
             revision_id,
+            ..
         } => {
-            validate_rid("command.rid", rid)?;
             validate_hex_oid("command.patch_id", patch_id)?;
             validate_hex_oid("command.revision_id", revision_id)?;
         }
         RadicleMutationCommand::PostPatchVerdict {
-            rid,
-            patch_id,
-            verdict,
+            patch_id, verdict, ..
         } => {
-            validate_rid("command.rid", rid)?;
             validate_hex_oid("command.patch_id", patch_id)?;
             validate_clean_text("command.verdict.change_id", &verdict.change_id, false)?;
             for reason in &verdict.reasons {
@@ -152,23 +141,17 @@ fn validate_command(command: &RadicleMutationCommand) -> Result<(), RadicleForge
             }
         }
         RadicleMutationCommand::MergePatch {
-            rid,
-            patch_id,
-            head_oid,
+            patch_id, head_oid, ..
         } => {
-            validate_rid("command.rid", rid)?;
             validate_hex_oid("command.patch_id", patch_id)?;
             validate_hex_oid("command.head_oid", head_oid)?;
         }
-        RadicleMutationCommand::SyncSeedNode { rid } => {
-            validate_rid("command.rid", rid)?;
-        }
+        RadicleMutationCommand::SyncSeedNode { .. } => {}
         RadicleMutationCommand::UpdateCob {
-            rid,
             cob_type,
             object_id,
+            ..
         } => {
-            validate_rid("command.rid", rid)?;
             validate_cob_type("command.cob_type", cob_type)?;
             validate_hex_oid("command.object_id", object_id)?;
         }
@@ -178,22 +161,19 @@ fn validate_command(command: &RadicleMutationCommand) -> Result<(), RadicleForge
 
 fn hash_command(hasher: &mut blake3::Hasher, command: &RadicleMutationCommand) {
     feed_field(hasher, b"command_kind", command.kind_str().as_bytes());
+    feed_field(hasher, b"rid", command.rid().as_bytes());
     match command {
         RadicleMutationCommand::PublishPatch {
-            rid,
             patch_id,
             revision_id,
+            ..
         } => {
-            feed_field(hasher, b"rid", rid.as_bytes());
             feed_field(hasher, b"patch_id", patch_id.as_bytes());
             feed_field(hasher, b"revision_id", revision_id.as_bytes());
         }
         RadicleMutationCommand::PostPatchVerdict {
-            rid,
-            patch_id,
-            verdict,
+            patch_id, verdict, ..
         } => {
-            feed_field(hasher, b"rid", rid.as_bytes());
             feed_field(hasher, b"patch_id", patch_id.as_bytes());
             feed_field(hasher, b"change_id", verdict.change_id.as_bytes());
             feed_field(hasher, b"admitted", &[u8::from(verdict.admitted)]);
@@ -203,23 +183,17 @@ fn hash_command(hasher: &mut blake3::Hasher, command: &RadicleMutationCommand) {
             }
         }
         RadicleMutationCommand::MergePatch {
-            rid,
-            patch_id,
-            head_oid,
+            patch_id, head_oid, ..
         } => {
-            feed_field(hasher, b"rid", rid.as_bytes());
             feed_field(hasher, b"patch_id", patch_id.as_bytes());
             feed_field(hasher, b"head_oid", head_oid.as_bytes());
         }
-        RadicleMutationCommand::SyncSeedNode { rid } => {
-            feed_field(hasher, b"rid", rid.as_bytes());
-        }
+        RadicleMutationCommand::SyncSeedNode { .. } => {}
         RadicleMutationCommand::UpdateCob {
-            rid,
             cob_type,
             object_id,
+            ..
         } => {
-            feed_field(hasher, b"rid", rid.as_bytes());
             feed_field(hasher, b"cob_type", cob_type.as_bytes());
             feed_field(hasher, b"object_id", object_id.as_bytes());
         }

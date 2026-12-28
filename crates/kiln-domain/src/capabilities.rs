@@ -60,6 +60,53 @@ pub const fn is_control_or_nul(ch: char) -> bool {
     matches!(ch as u32, 0x00..=0x1F | 0x7F..=0x9F)
 }
 
+/// Returns `true` if `bytes` contains any ASCII control byte other than `\t`, `\n`, or `\r`.
+pub fn has_forbidden_control_byte(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .any(|&b| b.is_ascii_control() && !matches!(b, b'\t' | b'\n' | b'\r'))
+}
+
+/// Returns `true` if `raw` is a 40- or 64-character lowercase hexadecimal Git/COB object ID.
+pub fn is_lowercase_git_oid(raw: &str) -> bool {
+    matches!(raw.len(), 40 | 64) && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Validate that `value` contains no control or NUL characters.
+pub fn check_text_no_control(value: &str) -> Result<(), &'static str> {
+    if value.chars().any(is_control_or_nul) {
+        return Err("contains forbidden control or NUL characters");
+    }
+    Ok(())
+}
+
+/// Validate that `value` is non-blank and contains no control or NUL characters.
+pub fn check_non_empty_text(value: &str) -> Result<(), &'static str> {
+    if value.trim().is_empty() {
+        return Err("must not be empty");
+    }
+    check_text_no_control(value)
+}
+
+const SECRET_TOKEN_DELIMS: &[char] = &[
+    '=', ':', ',', ';', '"', '\'', '(', ')', '[', ']', '{', '}', '<', '>',
+];
+
+/// Returns `true` if `value` or any delimited token inside it trips `secret-screen-core`.
+pub fn contains_secret_token(value: &str) -> bool {
+    if secret_screen_core::is_secret_value(value) {
+        return true;
+    }
+    value
+        .split(|ch: char| ch.is_whitespace() || SECRET_TOKEN_DELIMS.contains(&ch))
+        .filter(|token| !token.is_empty())
+        .any(|token| {
+            let trimmed = token.trim_end_matches(['.', '!', '?']);
+            secret_screen_core::is_secret_value(token)
+                || (!trimmed.is_empty() && secret_screen_core::is_secret_value(trimmed))
+        })
+}
+
 /// Returns `true` if `ch` is ASCII/Unicode whitespace or an invisible format/bidi character.
 pub const fn is_forbidden_whitespace_or_format(ch: char) -> bool {
     if ch.is_whitespace() {
@@ -105,6 +152,49 @@ fn is_rfc1918_ipv4(ip: Ipv4Addr) -> bool {
     a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
 }
 
+fn check_bounded_token(raw: &str, max: usize) -> Result<(), CapabilityError> {
+    if raw.is_empty() {
+        return Err(CapabilityError::Empty);
+    }
+    if raw.len() > max {
+        return Err(CapabilityError::TooLong {
+            len: raw.len(),
+            max,
+        });
+    }
+    if raw.chars().any(is_control_or_nul) {
+        return Err(CapabilityError::ControlOrNul);
+    }
+    if raw.chars().any(is_forbidden_whitespace_or_format) {
+        return Err(CapabilityError::WhitespaceOrFormat);
+    }
+    Ok(())
+}
+
+macro_rules! impl_string_deserialize {
+    ($($ty:ty => |$s:ident| $expr:expr),+ $(,)?) => {
+        $(
+            impl fmt::Display for $ty {
+                fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    let $s = self;
+                    f.write_str($expr)
+                }
+            }
+            impl Serialize for $ty {
+                fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                    let $s = self;
+                    serializer.serialize_str($expr)
+                }
+            }
+            impl<'de> Deserialize<'de> for $ty {
+                fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                    Self::parse(&String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+                }
+            }
+        )+
+    };
+}
+
 /// Canonical absolute POSIX path validated at construction and deserialization.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct SafeAbsPath(String);
@@ -112,21 +202,7 @@ pub struct SafeAbsPath(String);
 impl SafeAbsPath {
     /// Parse and validate a canonical absolute path.
     pub fn parse(raw: &str) -> Result<Self, CapabilityError> {
-        if raw.is_empty() {
-            return Err(CapabilityError::Empty);
-        }
-        if raw.len() > MAX_SAFE_ABS_PATH_BYTES {
-            return Err(CapabilityError::TooLong {
-                len: raw.len(),
-                max: MAX_SAFE_ABS_PATH_BYTES,
-            });
-        }
-        if raw.chars().any(is_control_or_nul) {
-            return Err(CapabilityError::ControlOrNul);
-        }
-        if raw.chars().any(is_forbidden_whitespace_or_format) {
-            return Err(CapabilityError::WhitespaceOrFormat);
-        }
+        check_bounded_token(raw, MAX_SAFE_ABS_PATH_BYTES)?;
         if raw.contains('\\') {
             return Err(CapabilityError::Backslash);
         }
@@ -150,25 +226,6 @@ impl SafeAbsPath {
 
     pub fn as_str(&self) -> &str {
         &self.0
-    }
-}
-
-impl fmt::Display for SafeAbsPath {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl Serialize for SafeAbsPath {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.0)
-    }
-}
-
-impl<'de> Deserialize<'de> for SafeAbsPath {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = String::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(serde::de::Error::custom)
     }
 }
 
@@ -205,25 +262,6 @@ impl Blake3Hex64 {
     /// Return canonical `b3:<64-lowercase-hex>` wire form.
     pub fn to_wire(&self) -> String {
         format!("{B3_WIRE_PREFIX}{}", self.to_hex())
-    }
-}
-
-impl fmt::Display for Blake3Hex64 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_wire())
-    }
-}
-
-impl Serialize for Blake3Hex64 {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.to_wire())
-    }
-}
-
-impl<'de> Deserialize<'de> for Blake3Hex64 {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = String::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(serde::de::Error::custom)
     }
 }
 
@@ -298,73 +336,21 @@ impl DirectLanIrohUri {
     }
 }
 
-impl fmt::Display for DirectLanIrohUri {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_canonical_uri())
-    }
-}
-
-impl Serialize for DirectLanIrohUri {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.to_canonical_uri())
-    }
-}
-
-impl<'de> Deserialize<'de> for DirectLanIrohUri {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = String::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(serde::de::Error::custom)
-    }
-}
-
 /// Flag-injection-safe positional/value argv token rejecting leading `-`, NUL, controls, and whitespace.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ArgvSafe(String);
 
 impl ArgvSafe {
     pub fn parse(raw: &str) -> Result<Self, CapabilityError> {
-        if raw.is_empty() {
-            return Err(CapabilityError::Empty);
-        }
-        if raw.len() > MAX_ARGV_SAFE_BYTES {
-            return Err(CapabilityError::TooLong {
-                len: raw.len(),
-                max: MAX_ARGV_SAFE_BYTES,
-            });
-        }
+        check_bounded_token(raw, MAX_ARGV_SAFE_BYTES)?;
         if raw.starts_with('-') {
             return Err(CapabilityError::LeadingDash);
-        }
-        if raw.chars().any(is_control_or_nul) {
-            return Err(CapabilityError::ControlOrNul);
-        }
-        if raw.chars().any(is_forbidden_whitespace_or_format) {
-            return Err(CapabilityError::WhitespaceOrFormat);
         }
         Ok(Self(raw.to_string()))
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
-    }
-}
-
-impl fmt::Display for ArgvSafe {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl Serialize for ArgvSafe {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.0)
-    }
-}
-
-impl<'de> Deserialize<'de> for ArgvSafe {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = String::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(serde::de::Error::custom)
     }
 }
 
@@ -393,7 +379,7 @@ impl PinnedTrustRoot {
     }
 
     pub fn to_hex(&self) -> String {
-        encode_hex_32(&self.0)
+        Blake3Hex64(self.0).to_hex()
     }
 }
 
@@ -449,21 +435,10 @@ impl StorePath {
     }
 }
 
-impl fmt::Display for StorePath {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl Serialize for StorePath {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.0)
-    }
-}
-
-impl<'de> Deserialize<'de> for StorePath {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = String::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(serde::de::Error::custom)
-    }
-}
+impl_string_deserialize!(
+    SafeAbsPath => |s| &s.0,
+    Blake3Hex64 => |s| &s.to_wire(),
+    DirectLanIrohUri => |s| &s.to_canonical_uri(),
+    ArgvSafe => |s| &s.0,
+    StorePath => |s| &s.0,
+);

@@ -67,12 +67,7 @@ impl MandateAuthBindingMode {
 }
 
 /// Optional authentic `artifact-auth-core` policy and signature evidence for a mandate projection.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MandateAuthEvidence {
-    pub policy: AuthenticationPolicy,
-    pub evidence: Vec<SignatureEvidence>,
-}
+pub type MandateAuthEvidence = kiln_lattice_compiler::MandateAuthAttestation;
 
 /// Deterministic `artifact-auth-core` subject/policy binding attached to a mandate projection.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

@@ -1,47 +1,17 @@
 //! Consume-once GitHub webhook delivery replay guard backed by `replay-ledger-core`.
 
-use kiln_domain::{ConsumeOnceReplayLedger, ReplayGuardError};
-use replay_ledger_core::{QuarantineReason, ReplayReceipt, ReplayStateClass};
+use kiln_domain::ReplayNamespace;
+use replay_ledger_core::ReplayReceipt;
 
 use crate::error::GithubForgeError;
 use crate::ingress::{GithubIngressEvent, GithubWebhookRequest, ingest_webhook};
 
-/// Pure consume-once GitHub webhook delivery replay guard backed by `replay-ledger-core`.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct GithubWebhookReplayGuard {
-    ledger: ConsumeOnceReplayLedger,
-    last_receipt: Option<ReplayReceipt>,
-}
+kiln_domain::define_scoped_replay_guard!(
+    /// Pure consume-once GitHub webhook delivery replay guard backed by `replay-ledger-core`.
+    pub struct GithubWebhookReplayGuard(GithubReplayDomain, ReplayNamespace::GithubWebhookDelivery);
+);
 
 impl GithubWebhookReplayGuard {
-    /// Create a fresh, open webhook delivery replay guard.
-    pub const fn new() -> Self {
-        Self {
-            ledger: ConsumeOnceReplayLedger::new(),
-            last_receipt: None,
-        }
-    }
-
-    /// Return the number of unique deliveries admitted so far.
-    pub fn consumed_count(&self) -> usize {
-        self.ledger.len()
-    }
-
-    /// Return `true` when no webhook deliveries have been admitted.
-    pub fn is_empty(&self) -> bool {
-        self.ledger.is_empty()
-    }
-
-    /// Return the most recent `replay-ledger-core` [`ReplayReceipt`] recorded by this guard.
-    pub const fn last_receipt(&self) -> Option<ReplayReceipt> {
-        self.last_receipt
-    }
-
-    /// Quarantine the underlying replay ledger so all subsequent deliveries fail closed.
-    pub fn quarantine(&mut self, reason: QuarantineReason) {
-        self.ledger.quarantine(reason);
-    }
-
     /// Enforce consume-once admission for one `X-GitHub-Delivery` identifier and body.
     pub fn admit_delivery(
         &mut self,
@@ -49,21 +19,19 @@ impl GithubWebhookReplayGuard {
         delivery_id: &str,
         body: &[u8],
     ) -> Result<ReplayReceipt, GithubForgeError> {
-        let receipt = self
-            .ledger
-            .consume_webhook_delivery(event_name, delivery_id, body)
+        self.0
+            .record(
+                "github",
+                "webhook-ingress",
+                event_name,
+                delivery_id,
+                body,
+                1,
+            )
             .map_err(|reason| GithubForgeError::ReplayRejected {
                 delivery_id: delivery_id.to_string(),
                 reason,
-            })?;
-        if receipt.state != ReplayStateClass::Committed {
-            return Err(GithubForgeError::ReplayRejected {
-                delivery_id: delivery_id.to_string(),
-                reason: ReplayGuardError::UncertainState,
-            });
-        }
-        self.last_receipt = Some(receipt);
-        Ok(receipt)
+            })
     }
 }
 

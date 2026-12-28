@@ -4,7 +4,8 @@ use clap::ValueEnum;
 use kiln_aspen_actors::SdlcDataspaceActor;
 use kiln_domain::{
     Blake3Hex64, FleetDisruptionBudget, HostDrainPlan, HostDrainRequest, MergeTrainEntry,
-    MergeTrainInput, evaluate_merge_gate,
+    MergeTrainInput, OUROBOROS_CONSTITUTION_SCHEMA, OuroborosCandidate, OuroborosError,
+    OuroborosVerdict, TcbApprovalAttestation, evaluate_merge_gate, evaluate_ouroboros_proposal,
 };
 use kiln_lattice_compiler::{
     CompiledWorkflow, DEFAULT_WORKFLOW_PLATFORM, HostDrainCompileOptions,
@@ -37,6 +38,10 @@ pub enum CliError {
     Mandate(#[from] MandateProjectionError),
     #[error("invalid rising-tide-check argument: {0}")]
     InvalidRisingTideArg(String),
+    #[error("Ouroboros constitutional error: {0}")]
+    Ouroboros(#[from] OuroborosError),
+    #[error("invalid ouroboros-check argument: {0}")]
+    InvalidOuroborosArg(String),
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -308,6 +313,72 @@ pub fn run_rising_tide_check(
     )?)
 }
 
+/// TCB approval attestation flag for `kiln2 ouroboros-check`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+pub enum TcbApprovalArg {
+    #[default]
+    #[value(name = "none")]
+    None,
+    #[value(name = "human-only", alias = "human_only")]
+    HumanOnly,
+    #[value(name = "human-with-ban5", alias = "human_with_ban5")]
+    HumanWithBan5,
+}
+
+impl TcbApprovalArg {
+    pub const fn into_attestation(self) -> TcbApprovalAttestation {
+        match self {
+            Self::None => TcbApprovalAttestation::None,
+            Self::HumanOnly => TcbApprovalAttestation::HumanOnly,
+            Self::HumanWithBan5 => TcbApprovalAttestation::HumanWithBan5NegativeDeny,
+        }
+    }
+}
+
+/// Parameters for [`run_ouroboros_check`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OuroborosCheckArgs {
+    pub incident_fingerprint: Option<String>,
+    pub channel: String,
+    pub trusted_gen: String,
+    pub candidate_gen: String,
+    pub changed_files: Vec<String>,
+    pub prior_attempts: u32,
+    pub differential_parity_passed: bool,
+    pub rising_tide_promoted: bool,
+    pub tcb_approval: TcbApprovalArg,
+}
+
+fn parse_ouroboros_digest(field: &str, raw: &str) -> Result<Blake3Hex64, CliError> {
+    Blake3Hex64::parse(raw.trim()).map_err(|err| {
+        CliError::InvalidOuroborosArg(format!(
+            "{field} `{raw}` is not a valid BLAKE3 digest: {err}"
+        ))
+    })
+}
+
+/// Evaluate all 5 Ouroboros constitutional brakes fail-closed via [`evaluate_ouroboros_proposal`].
+pub fn run_ouroboros_check(args: OuroborosCheckArgs) -> Result<OuroborosVerdict, CliError> {
+    let incident_fingerprint = match args.incident_fingerprint.as_deref() {
+        Some(raw) => parse_ouroboros_digest("incident-fingerprint", raw)?,
+        None => Blake3Hex64::hash_bytes(b"kiln2.ouroboros.no-incident"),
+    };
+    let trusted_verifier_gen = parse_ouroboros_digest("trusted-gen", &args.trusted_gen)?;
+    let candidate_gen = parse_ouroboros_digest("candidate-gen", &args.candidate_gen)?;
+    let candidate = OuroborosCandidate {
+        incident_fingerprint,
+        channel_name: args.channel,
+        trusted_verifier_gen,
+        candidate_gen,
+        changed_files: args.changed_files,
+        prior_attempts: args.prior_attempts,
+        differential_parity_passed: args.differential_parity_passed,
+        rising_tide_promoted: args.rising_tide_promoted,
+        tcb_approval: args.tcb_approval.into_attestation(),
+    };
+    Ok(evaluate_ouroboros_proposal(&candidate)?)
+}
+
 /// Emit the pinned Cockpit GUI DTO projection envelope.
 pub fn run_cockpit_envelope(cluster_id: &str) -> Result<CockpitSnapshotEnvelope, CliError> {
     let actor = baseline_actor(cluster_id)?;
@@ -359,6 +430,9 @@ pub fn run_triad_status(cluster_id: &str) -> Result<TriadStatusReport, CliError>
             "workflows/pre-commit.ncl".to_owned(),
             "workflows/ci-verify.ncl".to_owned(),
             "workflows/host-drain-evacuate.ncl".to_owned(),
+            "workflows/ouroboros-bootstrap.ncl".to_owned(),
+            "workflows/ouroboros-self-heal.ncl".to_owned(),
+            "workflows/ouroboros-rollout.ncl".to_owned(),
         ],
         rising_tide_mandate_enforced: true,
         dataspace_state_digest: snapshot.state_digest,
@@ -424,6 +498,15 @@ pub fn describe_mcp_surface() -> McpSurfaceDescriptor {
                 description: "Emit Mantle + Lattice + Aspen (Molten) native triad status"
                     .to_owned(),
             },
+            McpToolDescriptor {
+                name: "kiln2_ouroboros_check".to_owned(),
+                read_only: true,
+                backed_by: format!(
+                    "kiln-domain::evaluate_ouroboros_proposal ({OUROBOROS_CONSTITUTION_SCHEMA})"
+                ),
+                description: "Evaluate fail-closed Ouroboros constitutional brakes and previous-generation verifier law"
+                    .to_owned(),
+            },
         ],
     }
 }
@@ -432,6 +515,7 @@ pub fn describe_mcp_surface() -> McpSurfaceDescriptor {
 mod tests {
     use std::error::Error;
 
+    use kiln_domain::OuroborosDecision;
     use kiln_projections::RisingTideViolationCode;
 
     use super::*;
@@ -475,10 +559,28 @@ mod tests {
         assert_eq!(triad.lattice, NativeLayerStatus::Native);
         assert_eq!(triad.aspen_molten, NativeLayerStatus::Native);
         assert_eq!(triad.aspen_partitions.len(), 4);
-        assert_eq!(triad.lattice_workflows.len(), 3);
+        assert_eq!(triad.lattice_workflows.len(), 6);
+        assert!(
+            triad
+                .lattice_workflows
+                .iter()
+                .any(|w| w == "workflows/ouroboros-bootstrap.ncl")
+        );
+        assert!(
+            triad
+                .lattice_workflows
+                .iter()
+                .any(|w| w == "workflows/ouroboros-self-heal.ncl")
+        );
+        assert!(
+            triad
+                .lattice_workflows
+                .iter()
+                .any(|w| w == "workflows/ouroboros-rollout.ncl")
+        );
 
         let mcp = describe_mcp_surface();
-        assert_eq!(mcp.tools.len(), 7);
+        assert_eq!(mcp.tools.len(), 8);
         assert!(mcp.tools.iter().all(|t| t.read_only));
         assert!(
             mcp.tools
@@ -486,6 +588,7 @@ mod tests {
                 .any(|t| t.name == "kiln2_rising_tide_check")
         );
         assert!(mcp.tools.iter().any(|t| t.name == "kiln2_triad_status"));
+        assert!(mcp.tools.iter().any(|t| t.name == "kiln2_ouroboros_check"));
         Ok(())
     }
 
@@ -553,6 +656,97 @@ mod tests {
                 .verdict
                 .has_violation(RisingTideViolationCode::ShellGlueForbidden)
         );
+        Ok(())
+    }
+
+    fn clean_ouroboros_args() -> OuroborosCheckArgs {
+        OuroborosCheckArgs {
+            incident_fingerprint: None,
+            channel: "ouroboros/fix-1".to_owned(),
+            trusted_gen: Blake3Hex64::hash_bytes(b"gen-1").to_wire(),
+            candidate_gen: Blake3Hex64::hash_bytes(b"gen-2").to_wire(),
+            changed_files: vec!["crates/kiln-projections/src/views.rs".to_owned()],
+            prior_attempts: 0,
+            differential_parity_passed: true,
+            rising_tide_promoted: true,
+            tcb_approval: TcbApprovalArg::None,
+        }
+    }
+
+    #[test]
+    fn ouroboros_check_admits_clean_candidate_and_freezes_tcb_until_human_with_ban5() -> TestResult
+    {
+        let admitted = run_ouroboros_check(clean_ouroboros_args())?;
+        assert_eq!(admitted.schema, OUROBOROS_CONSTITUTION_SCHEMA);
+        assert_eq!(
+            admitted.decision,
+            OuroborosDecision::AutonomousMergeAdmitted
+        );
+        assert!(admitted.decision.is_autonomous_admitted());
+
+        let mut tcb = clean_ouroboros_args();
+        tcb.changed_files = vec![
+            "deny.toml".to_owned(),
+            "crates/kiln-conformance/tests/repo_invariants.rs".to_owned(),
+        ];
+        let blocked = run_ouroboros_check(tcb.clone())?;
+        assert!(!blocked.decision.is_autonomous_admitted());
+        assert!(matches!(
+            blocked.decision,
+            OuroborosDecision::HumanApprovalRequired { .. }
+        ));
+
+        tcb.tcb_approval = TcbApprovalArg::HumanOnly;
+        let still_blocked = run_ouroboros_check(tcb.clone())?;
+        assert!(matches!(
+            still_blocked.decision,
+            OuroborosDecision::HumanApprovalRequired { .. }
+        ));
+
+        tcb.tcb_approval = TcbApprovalArg::HumanWithBan5;
+        let released = run_ouroboros_check(tcb)?;
+        assert_eq!(
+            released.decision,
+            OuroborosDecision::AutonomousMergeAdmitted
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ouroboros_check_fails_closed_on_main_self_attestation_circuit_and_bad_digest() -> TestResult
+    {
+        let mut on_main = clean_ouroboros_args();
+        on_main.channel = "main".to_owned();
+        let main_verdict = run_ouroboros_check(on_main)?;
+        assert!(matches!(
+            main_verdict.decision,
+            OuroborosDecision::Rejected { .. }
+        ));
+
+        let mut self_attest = clean_ouroboros_args();
+        self_attest
+            .candidate_gen
+            .clone_from(&self_attest.trusted_gen);
+        let self_verdict = run_ouroboros_check(self_attest)?;
+        assert!(matches!(
+            self_verdict.decision,
+            OuroborosDecision::Rejected { .. }
+        ));
+
+        let mut circuit_open = clean_ouroboros_args();
+        circuit_open.prior_attempts = 2;
+        let circuit_verdict = run_ouroboros_check(circuit_open)?;
+        assert!(matches!(
+            circuit_verdict.decision,
+            OuroborosDecision::CircuitOpenEscalation { .. }
+        ));
+
+        let mut bad_digest = clean_ouroboros_args();
+        bad_digest.candidate_gen = "not-a-blake3-digest".to_owned();
+        assert!(matches!(
+            run_ouroboros_check(bad_digest),
+            Err(CliError::InvalidOuroborosArg(_))
+        ));
         Ok(())
     }
 }

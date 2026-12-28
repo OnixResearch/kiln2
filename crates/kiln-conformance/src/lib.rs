@@ -99,6 +99,13 @@ pub const REQUIRED_ASPEN_CRATES: [&str; 5] = [
 /// Required Lattice workspace crates wired in root `Cargo.toml`.
 pub const REQUIRED_LATTICE_CRATES: [&str; 2] = ["lattice-workflow-contract", "lattice-core"];
 
+/// Required Lattice-native Ouroboros self-hosting and self-healing workflow DAGs.
+pub const REQUIRED_OUROBOROS_WORKFLOWS: [&str; 3] = [
+    "workflows/ouroboros-bootstrap.ncl",
+    "workflows/ouroboros-self-heal.ncl",
+    "workflows/ouroboros-rollout.ncl",
+];
+
 /// Files strictly forbidden from existing at the repository root.
 pub const FORBIDDEN_REPO_FILES: [&str; 1] = ["GEMINI.md"];
 
@@ -1562,6 +1569,63 @@ pub fn verify_lattice_native_workflows(root: &Path) -> Result<(), ConformanceErr
     Ok(())
 }
 
+/// Scan a Lattice Nickel workflow file for forbidden shell-glue executables (`bash`, `python3`,
+/// `#!/bin/sh`, etc.).
+pub fn find_forbidden_shell_glue_in_workflow(workflow_ncl: &str) -> Vec<(usize, &'static str)> {
+    let mut hits = Vec::new();
+    for (idx, raw_line) in workflow_ncl.lines().enumerate() {
+        let line_no = idx.saturating_add(1);
+        for shebang in [
+            "#!/bin/sh",
+            "#!/bin/bash",
+            "#!/usr/bin/env sh",
+            "#!/usr/bin/env bash",
+            "#!/usr/bin/env python",
+            "#!/usr/bin/env python3",
+        ] {
+            if raw_line.contains(shebang) {
+                hits.push((line_no, shebang));
+            }
+        }
+        let code = strip_toml_comment(raw_line);
+        if code.contains("/bin/sh") {
+            hits.push((line_no, "/bin/sh"));
+        }
+        for token in ["bash", "python3", "python"] {
+            if contains_standalone_ident(code, token) {
+                hits.push((line_no, token));
+            }
+        }
+    }
+    hits
+}
+
+/// Verify all required Ouroboros Lattice workflows exist, are non-empty, and contain zero
+/// forbidden shell-glue executables (`bash`, `python3`, `#!/bin/sh`).
+pub fn verify_ouroboros_workflows(root: &Path) -> Result<(), ConformanceError> {
+    for &rel in &REQUIRED_OUROBOROS_WORKFLOWS {
+        let path = root.join(rel);
+        if !path.is_file() {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "missing required Ouroboros Lattice workflow: {rel}"
+            )));
+        }
+        let text = read_text(&path)?;
+        if text.trim().is_empty() {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "empty Ouroboros Lattice workflow: {rel}"
+            )));
+        }
+        let glue = find_forbidden_shell_glue_in_workflow(&text);
+        if let Some((line, token)) = glue.first() {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "{rel}:{line} contains forbidden shell-glue executable `{token}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Verify Mantle, Pijul, 1-way Git mirror, Lattice pre-commit, and agent-doc scaffolding.
 pub fn verify_repo_scaffolding(root: &Path) -> Result<(), ConformanceError> {
     for &rel_dir in &REQUIRED_REPO_DIRS {
@@ -1685,6 +1749,7 @@ pub fn audit_workspace(root: &Path) -> Result<WorkspaceAuditReport, ConformanceE
     verify_mantle_native_manifest(root)?;
     verify_aspen_native_manifest(root)?;
     verify_lattice_native_workflows(root)?;
+    verify_ouroboros_workflows(root)?;
     verify_repo_scaffolding(root)?;
 
     Ok(WorkspaceAuditReport {
@@ -1827,5 +1892,28 @@ theorem hole : False := by sorry
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn ouroboros_workflow_shell_glue_scanner_fails_closed() {
+        let clean = "\
+# comment mentioning bash and python3 is ignored
+let prelude = import \"./pre-commit-prelude.ncl\" in
+{
+  configs = [
+    prelude.shell_cfg 1 60 \"kiln2 status\",
+    prelude.shell_cfg 2 60 \"nu scripts/mantle_shell.nu --check\",
+  ],
+}
+";
+        assert!(find_forbidden_shell_glue_in_workflow(clean).is_empty());
+
+        let dirty = "\
+#!/bin/sh
+prelude.shell_cfg 1 60 \"bash -c 'echo bad'\"
+prelude.shell_cfg 2 60 \"python3 heal.py\"
+";
+        let hits = find_forbidden_shell_glue_in_workflow(dirty);
+        assert_eq!(hits, vec![(1, "#!/bin/sh"), (2, "bash"), (3, "python3")]);
     }
 }

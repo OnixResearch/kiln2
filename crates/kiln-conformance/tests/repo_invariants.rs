@@ -11,10 +11,11 @@ use kiln_conformance::{
     check_aspen_ncl_invariants, check_deny_toml_zero_ignores, check_mantle_ncl_invariants,
     collect_production_rust_files, count_workspace_production_loc, discover_workspace_root,
     find_forbidden_crates_in_lockfile, find_forbidden_crates_in_manifest, find_forbidden_nix_files,
-    find_forbidden_script_files, find_lean_proof_holes, find_ssh_urls_in_lockfile,
-    parse_workspace_members, scan_production_rust_hygiene, verify_aspen_native_manifest,
-    verify_cockpit_gui_dto_contract, verify_dylint_and_clippy_configs,
-    verify_lattice_native_workflows, verify_mantle_native_manifest, verify_repo_scaffolding,
+    find_forbidden_script_files, find_forbidden_shell_glue_in_workflow, find_lean_proof_holes,
+    find_ssh_urls_in_lockfile, parse_workspace_members, scan_production_rust_hygiene,
+    verify_aspen_native_manifest, verify_cockpit_gui_dto_contract,
+    verify_dylint_and_clippy_configs, verify_lattice_native_workflows,
+    verify_mantle_native_manifest, verify_ouroboros_workflows, verify_repo_scaffolding,
     verify_vermilion_lean_proofs,
 };
 
@@ -208,6 +209,45 @@ fn aspen_ncl_and_molten_spine_are_aspen_native() -> Result<(), ConformanceError>
 fn workflows_and_lattice_spine_are_lattice_native() -> Result<(), ConformanceError> {
     let root = workspace_root()?;
     verify_lattice_native_workflows(&root)
+}
+
+#[test]
+fn ouroboros_workflows_exist_and_contain_zero_shell_glue() -> Result<(), ConformanceError> {
+    let root = workspace_root()?;
+    verify_ouroboros_workflows(&root)
+}
+
+#[test]
+fn negative_deny_ouroboros_workflow_shell_glue_is_rejected() {
+    let clean = "\
+# comment mentioning bash and python3 is ignored
+let prelude = import \"./pre-commit-prelude.ncl\" in
+{
+  configs = [
+    prelude.shell_cfg 1 60 \"kiln2 status\",
+    prelude.shell_cfg 2 60 \"nu scripts/mantle_shell.nu --check\",
+  ],
+}
+";
+    assert!(find_forbidden_shell_glue_in_workflow(clean).is_empty());
+
+    let with_bash = "prelude.shell_cfg 1 60 \"bash -c 'kiln2 status'\"";
+    assert_eq!(
+        find_forbidden_shell_glue_in_workflow(with_bash),
+        vec![(1, "bash")]
+    );
+
+    let with_python = "prelude.shell_cfg 1 60 \"python3 scripts/heal.py\"";
+    assert_eq!(
+        find_forbidden_shell_glue_in_workflow(with_python),
+        vec![(1, "python3")]
+    );
+
+    let with_shebang = "#!/bin/sh\nkiln2 status\n";
+    assert_eq!(
+        find_forbidden_shell_glue_in_workflow(with_shebang),
+        vec![(1, "#!/bin/sh")]
+    );
 }
 
 #[test]

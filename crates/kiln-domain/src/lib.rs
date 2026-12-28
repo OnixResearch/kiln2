@@ -24,6 +24,7 @@ pub mod capabilities;
 pub mod claims;
 pub mod drain;
 pub mod merge_train;
+pub mod ouroboros;
 pub mod preserves;
 
 pub use authority::{
@@ -48,5 +49,11 @@ pub use drain::{
 pub use merge_train::{
     MergeGateVerdict, MergeTrainEntry, MergeTrainError, MergeTrainInput, NegativeDenyReceipt,
     ProofCertReceipt, STRICT_LEAN_AXIOMS, VeinDriftFinding, evaluate_merge_gate,
+};
+pub use ouroboros::{
+    CONSTITUTIONAL_TCB_FILES, CONSTITUTIONAL_TCB_PREFIXES, MAX_AUTONOMOUS_ATTEMPTS_PER_FINGERPRINT,
+    OUROBOROS_CHANNEL_PREFIX, OUROBOROS_CONSTITUTION_SCHEMA, OuroborosCandidate, OuroborosDecision,
+    OuroborosError, OuroborosVerdict, TcbApprovalAttestation, evaluate_ouroboros_proposal,
+    is_constitutional_tcb_path,
 };
 pub use preserves::{DomainIdentity, encode_claim_preserves, encode_merge_verdict_preserves};

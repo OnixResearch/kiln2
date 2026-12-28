@@ -8,11 +8,13 @@ mod commands;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use serde::Serialize;
 
 use crate::commands::{
-    CliError, DrainPlanArgs, RisingTideCheckArgs, RisingTideProfileArg, StageProvenanceArg,
-    describe_mcp_surface, run_claims, run_cockpit_envelope, run_drain_plan, run_rising_tide_check,
-    run_status, run_train_compile, run_triad_status,
+    CliError, DrainPlanArgs, OuroborosCheckArgs, RisingTideCheckArgs, RisingTideProfileArg,
+    StageProvenanceArg, TcbApprovalArg, describe_mcp_surface, run_claims, run_cockpit_envelope,
+    run_drain_plan, run_ouroboros_check, run_rising_tide_check, run_status, run_train_compile,
+    run_triad_status,
 };
 
 #[derive(Debug, Parser)]
@@ -81,6 +83,27 @@ enum Command {
         #[arg(long = "executable", value_name = "BIN")]
         executables: Vec<String>,
     },
+    /// Evaluate fail-closed Ouroboros constitutional brakes and exit non-zero unless admitted
+    OuroborosCheck {
+        #[arg(long, value_name = "CHANNEL")]
+        channel: String,
+        #[arg(long = "trusted-gen", value_name = "B3_HEX")]
+        trusted_gen: String,
+        #[arg(long = "candidate-gen", value_name = "B3_HEX")]
+        candidate_gen: String,
+        #[arg(long = "incident-fingerprint", value_name = "B3_HEX")]
+        incident_fingerprint: Option<String>,
+        #[arg(long = "changed", value_name = "PATH")]
+        changed_files: Vec<String>,
+        #[arg(long = "prior-attempts", default_value_t = 0)]
+        prior_attempts: u32,
+        #[arg(long = "differential-parity-passed")]
+        differential_parity_passed: bool,
+        #[arg(long = "rising-tide-promoted")]
+        rising_tide_promoted: bool,
+        #[arg(long = "tcb-approval", value_enum, default_value_t = TcbApprovalArg::None)]
+        tcb_approval: TcbApprovalArg,
+    },
     /// Emit Mantle + Lattice + Aspen (Molten) native triad status attestation
     TriadStatus,
     /// Describe the read-only MCP tool surface
@@ -93,16 +116,17 @@ struct DispatchOutput {
     exit_code: ExitCode,
 }
 
+fn json_output<T: Serialize>(value: &T, exit_code: ExitCode) -> Result<DispatchOutput, CliError> {
+    Ok(DispatchOutput {
+        stdout: serde_json::to_string_pretty(value)?,
+        exit_code,
+    })
+}
+
 fn dispatch(cli: Cli) -> Result<DispatchOutput, CliError> {
     match cli.command {
-        Command::Status => Ok(DispatchOutput {
-            stdout: serde_json::to_string_pretty(&run_status(&cli.cluster)?)?,
-            exit_code: ExitCode::SUCCESS,
-        }),
-        Command::Claims => Ok(DispatchOutput {
-            stdout: serde_json::to_string_pretty(&run_claims(&cli.cluster)?)?,
-            exit_code: ExitCode::SUCCESS,
-        }),
+        Command::Status => json_output(&run_status(&cli.cluster)?, ExitCode::SUCCESS),
+        Command::Claims => json_output(&run_claims(&cli.cluster)?, ExitCode::SUCCESS),
         Command::DrainPlan {
             host,
             dest,
@@ -121,10 +145,7 @@ fn dispatch(cli: Cli) -> Result<DispatchOutput, CliError> {
                 movable_guest_ids: guests,
                 now_ms,
             })?;
-            Ok(DispatchOutput {
-                stdout: serde_json::to_string_pretty(&bundle)?,
-                exit_code: ExitCode::SUCCESS,
-            })
+            json_output(&bundle, ExitCode::SUCCESS)
         }
         Command::TrainCompile {
             batch_id,
@@ -133,17 +154,10 @@ fn dispatch(cli: Cli) -> Result<DispatchOutput, CliError> {
             revision,
         } => {
             let bundle = run_train_compile(batch_id, repo, change_id, revision)?;
-            Ok(DispatchOutput {
-                stdout: serde_json::to_string_pretty(&bundle)?,
-                exit_code: ExitCode::SUCCESS,
-            })
+            json_output(&bundle, ExitCode::SUCCESS)
         }
         Command::CockpitContract => {
-            let env = run_cockpit_envelope(&cli.cluster)?;
-            Ok(DispatchOutput {
-                stdout: serde_json::to_string_pretty(&env)?,
-                exit_code: ExitCode::SUCCESS,
-            })
+            json_output(&run_cockpit_envelope(&cli.cluster)?, ExitCode::SUCCESS)
         }
         Command::RisingTideCheck {
             profile,
@@ -167,19 +181,39 @@ fn dispatch(cli: Cli) -> Result<DispatchOutput, CliError> {
             } else {
                 ExitCode::FAILURE
             };
-            Ok(DispatchOutput {
-                stdout: serde_json::to_string_pretty(&projection)?,
-                exit_code,
-            })
+            json_output(&projection, exit_code)
         }
-        Command::TriadStatus => Ok(DispatchOutput {
-            stdout: serde_json::to_string_pretty(&run_triad_status(&cli.cluster)?)?,
-            exit_code: ExitCode::SUCCESS,
-        }),
-        Command::McpDescribe => Ok(DispatchOutput {
-            stdout: serde_json::to_string_pretty(&describe_mcp_surface())?,
-            exit_code: ExitCode::SUCCESS,
-        }),
+        Command::OuroborosCheck {
+            channel,
+            trusted_gen,
+            candidate_gen,
+            incident_fingerprint,
+            changed_files,
+            prior_attempts,
+            differential_parity_passed,
+            rising_tide_promoted,
+            tcb_approval,
+        } => {
+            let verdict = run_ouroboros_check(OuroborosCheckArgs {
+                incident_fingerprint,
+                channel,
+                trusted_gen,
+                candidate_gen,
+                changed_files,
+                prior_attempts,
+                differential_parity_passed,
+                rising_tide_promoted,
+                tcb_approval,
+            })?;
+            let exit_code = if verdict.decision.is_autonomous_admitted() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+            json_output(&verdict, exit_code)
+        }
+        Command::TriadStatus => json_output(&run_triad_status(&cli.cluster)?, ExitCode::SUCCESS),
+        Command::McpDescribe => json_output(&describe_mcp_surface(), ExitCode::SUCCESS),
     }
 }
 
@@ -201,6 +235,7 @@ fn main() -> ExitCode {
 mod tests {
     use std::error::Error;
 
+    use kiln_domain::{Blake3Hex64, OuroborosDecision, OuroborosVerdict};
     use kiln_projections::RisingTideMandateProjection;
 
     use super::*;
@@ -289,6 +324,145 @@ mod tests {
         let parsed: RisingTideMandateProjection = serde_json::from_str(&output.stdout)?;
         assert!(!parsed.promoted);
         assert!(!parsed.mantle_native);
+        Ok(())
+    }
+
+    #[test]
+    fn cli_ouroboros_check_admits_clean_candidate_and_exits_zero() -> TestResult {
+        let trusted = Blake3Hex64::hash_bytes(b"kiln2-gen-1").to_wire();
+        let candidate = Blake3Hex64::hash_bytes(b"kiln2-gen-2").to_wire();
+        let cli = Cli::try_parse_from([
+            "kiln2",
+            "ouroboros-check",
+            "--channel",
+            "ouroboros/fix-1",
+            "--trusted-gen",
+            &trusted,
+            "--candidate-gen",
+            &candidate,
+            "--changed",
+            "crates/kiln-projections/src/views.rs",
+            "--differential-parity-passed",
+            "--rising-tide-promoted",
+        ])?;
+        let output = dispatch(cli)?;
+        assert_eq!(output.exit_code, ExitCode::SUCCESS);
+        let parsed: OuroborosVerdict = serde_json::from_str(&output.stdout)?;
+        assert_eq!(parsed.decision, OuroborosDecision::AutonomousMergeAdmitted);
+        Ok(())
+    }
+
+    #[test]
+    fn cli_ouroboros_check_blocks_tcb_without_human_and_ban5_and_exits_nonzero() -> TestResult {
+        let trusted = Blake3Hex64::hash_bytes(b"kiln2-gen-1").to_wire();
+        let candidate = Blake3Hex64::hash_bytes(b"kiln2-gen-2").to_wire();
+        let blocked_cli = Cli::try_parse_from([
+            "kiln2",
+            "ouroboros-check",
+            "--channel",
+            "ouroboros/fix-1",
+            "--trusted-gen",
+            &trusted,
+            "--candidate-gen",
+            &candidate,
+            "--changed",
+            "deny.toml",
+            "--changed",
+            "crates/kiln-conformance/tests/repo_invariants.rs",
+            "--differential-parity-passed",
+            "--rising-tide-promoted",
+        ])?;
+        let blocked = dispatch(blocked_cli)?;
+        assert_eq!(blocked.exit_code, ExitCode::FAILURE);
+        let parsed: OuroborosVerdict = serde_json::from_str(&blocked.stdout)?;
+        assert!(matches!(
+            parsed.decision,
+            OuroborosDecision::HumanApprovalRequired { .. }
+        ));
+
+        let admitted_cli = Cli::try_parse_from([
+            "kiln2",
+            "ouroboros-check",
+            "--channel",
+            "ouroboros/fix-1",
+            "--trusted-gen",
+            &trusted,
+            "--candidate-gen",
+            &candidate,
+            "--changed",
+            "deny.toml",
+            "--differential-parity-passed",
+            "--rising-tide-promoted",
+            "--tcb-approval",
+            "human-with-ban5",
+        ])?;
+        let admitted = dispatch(admitted_cli)?;
+        assert_eq!(admitted.exit_code, ExitCode::SUCCESS);
+        Ok(())
+    }
+
+    #[test]
+    fn cli_ouroboros_check_rejects_main_self_attestation_and_circuit_breaker() -> TestResult {
+        let trusted = Blake3Hex64::hash_bytes(b"kiln2-gen-1").to_wire();
+        let candidate = Blake3Hex64::hash_bytes(b"kiln2-gen-2").to_wire();
+
+        let main_cli = Cli::try_parse_from([
+            "kiln2",
+            "ouroboros-check",
+            "--channel",
+            "main",
+            "--trusted-gen",
+            &trusted,
+            "--candidate-gen",
+            &candidate,
+            "--changed",
+            "crates/kiln-projections/src/views.rs",
+            "--differential-parity-passed",
+            "--rising-tide-promoted",
+        ])?;
+        let main_out = dispatch(main_cli)?;
+        assert_eq!(main_out.exit_code, ExitCode::FAILURE);
+
+        let self_cli = Cli::try_parse_from([
+            "kiln2",
+            "ouroboros-check",
+            "--channel",
+            "ouroboros/fix-1",
+            "--trusted-gen",
+            &trusted,
+            "--candidate-gen",
+            &trusted,
+            "--changed",
+            "crates/kiln-projections/src/views.rs",
+            "--differential-parity-passed",
+            "--rising-tide-promoted",
+        ])?;
+        let self_out = dispatch(self_cli)?;
+        assert_eq!(self_out.exit_code, ExitCode::FAILURE);
+
+        let circuit_cli = Cli::try_parse_from([
+            "kiln2",
+            "ouroboros-check",
+            "--channel",
+            "ouroboros/fix-1",
+            "--trusted-gen",
+            &trusted,
+            "--candidate-gen",
+            &candidate,
+            "--changed",
+            "crates/kiln-projections/src/views.rs",
+            "--prior-attempts",
+            "2",
+            "--differential-parity-passed",
+            "--rising-tide-promoted",
+        ])?;
+        let circuit_out = dispatch(circuit_cli)?;
+        assert_eq!(circuit_out.exit_code, ExitCode::FAILURE);
+        let parsed: OuroborosVerdict = serde_json::from_str(&circuit_out.stdout)?;
+        assert!(matches!(
+            parsed.decision,
+            OuroborosDecision::CircuitOpenEscalation { .. }
+        ));
         Ok(())
     }
 }

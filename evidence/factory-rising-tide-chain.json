@@ -1,0 +1,242 @@
+{
+  "schema": "kiln2.factory-rising-tide-chain.v1",
+  "recorded_utc": "2026-12-29T18:58:15Z",
+  "repository": "OnixResearch/kiln2",
+  "change_id": "factory-rising-tide-hil-and-chaoscontrol-stage",
+  "deploy_backend": "mantle",
+  "nix_invocations": 0,
+  "posix_shell_invocations": 0,
+  "python_invocations": 0,
+  "local_sqlite_detected": false,
+  "non_substitutable_dual_track_enforced": true,
+  "cairn_and_contracts": {
+    "cairn_validate_valid": true,
+    "cairn_validate_findings": 0,
+    "cairn_specs_validated": 7,
+    "cairn_changes_count": 3,
+    "cairn_policy_blake3": "b3:80c48ae02a5c9ff0c00c9481ec96257ca70c82ecb05c2997b5c92c02b65bef6c",
+    "cairn_receipt_hash": "b3:c82f788339163ad6b1c8208383a6d147fa3e79dcb2007af71c5d33ca226c161f",
+    "canary_manifest": {
+      "path": "deploy/factory-hil-canary.ncl",
+      "file_blake3": "b3:21cc1a21850a893d1fec34d0a931baae580f51eebe95d17c1d8a35572068ad16",
+      "mantle_eval_passed": true
+    },
+    "hil_pipeline": {
+      "path": "deploy/factory-hil-pipeline.ncl",
+      "file_blake3": "b3:498c483941bff46465cc981445038a527273e1fc35e737db0775c961b55b0522",
+      "mantle_eval_passed": true,
+      "lattice_orchestration_diagnostics": 0,
+      "lattice_workflow_diagnostics": 0
+    },
+    "ouroboros_orchestration": {
+      "path": "deploy/ouroboros-orchestration.ncl",
+      "file_blake3": "b3:aa7e50f12b7862046e05478a3e48a35063d060795162e562d212f1583fcf4993",
+      "mantle_eval_passed": true,
+      "lattice_orchestration_diagnostics": 0,
+      "lattice_workflow_diagnostics": 0
+    },
+    "bound_workflow": {
+      "path": "workflows/cairn-self-build.ncl",
+      "workflow_name": "kiln2-cairn-self-build",
+      "content_hash": "9ee8a0cb8f43d9947df4fef6bb0f99786b61c4c17ae9f340cfa76903e018e90a",
+      "file_blake3": "b3:c29d84d6a3bd9d8bfcad118966804572af09210d2161044a8c504cc988f6a929"
+    }
+  },
+  "track_a_deterministic_chaoscontrol_vm": {
+    "provenance_class": "deterministic_chaoscontrol_vm",
+    "substitutable_with_track_b": false,
+    "passed": true,
+    "executed_live_on_kvm": true,
+    "kvm_device_present": true,
+    "source_receipt": "evidence/staging-drill-and-chaoscontrol-receipt.json",
+    "source_receipt_file_blake3": "b3:41d1b5c1a55f96ef3278017a6a3cf34dd609c9aaf6ffdf102057a0c97357e4a8",
+    "source_receipt_digest": "b3:1ef02432577d088e4688d9a616a7e455142ba8e05fe1f683c51e72c815e028c4",
+    "guest_crate": "chaoscontrol-raft-guest",
+    "guest_bin_blake3": "b3:d7f2bdc4aedf4b92a9fd0fc0ec42cf07b6423275fbb41fce677e644984cc08ca",
+    "kernel_blake3": "b3:0541ff0ebd3529045c63bd108cacb6af9b06b721caae5228331a31c2281d07ca",
+    "initrd_blake3": "b3:8a9e5c67e7d133d0ab7a6ea594fa24d725d303fae3f9118128da81aaf37685df",
+    "candidate_identity_digest": "b3:b623f639c2c2d0267bdd04bb050d37604d83abb4be3d3f84797a1a933424e257",
+    "run_summary_digest": "b3:8fd2baeba647f64526be64addea9a8a42c997b81e8963dc66870b5013043bc6e",
+    "outcome": "clean",
+    "exit_code": 0,
+    "bugs_found": 0,
+    "distinct_failing_assertions": 0,
+    "liveness_gaps_count": 0,
+    "assertion_catalog_status": "accepted",
+    "rising_tide_check": {
+      "profile": "chaos-control-vm",
+      "stage_provenance": "deterministic_chaos_control_vm",
+      "exit_code": 0,
+      "promoted": true,
+      "violation_count": 0,
+      "projection_digest": "b3:7dbac305e6877fbded78a1e5679333900b63193fb6180988e3eca98a0db6ded6",
+      "scope_statement_blake3": "b3:432318dc8718e0cf2554187e988957a84fa087a17a92e418fb0a2b1a120d226a"
+    }
+  },
+  "track_b_physical_hil_canary": {
+    "provenance_class": "fresh_physical_host",
+    "substitutable_with_track_a": false,
+    "passed": false,
+    "admitted": false,
+    "required_distinct_physical_hosts": 2,
+    "observed_distinct_physical_hosts": 2,
+    "observed_healthy_active_canary_hosts": 1,
+    "hil_canary_receipt_path": "evidence/factory-hil-canary-receipt.json",
+    "hil_canary_receipt_file_blake3": "b3:1c3c866ab894c4b8a6b8341062653f2cd6f75cb22dd80e7854d130a6aca51abf",
+    "hil_canary_receipt_digest": "b3:8a7c834b6d078b5e9623146068869d5d73f22c845408a7f27cac45d5e18bf924",
+    "phase2_qualification_receipt_path": "evidence/phase2-dual-track-qualification.json",
+    "phase2_qualification_file_blake3": "b3:83f5d04ccf2fcc36504f89e2a54ecd5061db2bd73aa38991cfad67cc5c9f7bac",
+    "phase2_qualification_digest": "b3:bb6f03de8909905dccd2940296a571991faf87ca16474ddbaa4eed1f08cec518",
+    "live_five_domain_parity_receipt_path": "evidence/phase2-live-five-domain-parity.json",
+    "live_five_domain_parity_file_blake3": "b3:0f0b0deab898d84b53b12cdbfd6888992f3848b76b97ce25dedaed28b988f434",
+    "live_five_domain_parity_digest": "b3:3c1e2887a3e0f60917ac14b2e91fc49d46e4970353e7dd9a2f75b522c3d46d4b",
+    "staging_rollback_rehearsal_digest": "b3:d7926c3075ca26bc72697a235f70aec60c5b127cff16a0eea248df03f3aa38ef",
+    "live_host_blockers": [
+      "britton-desktop: molten.service crash-looping (activating/auto-restart, n_restarts=72552, /nix/store ExecStart) on missing clean shutdown receipt; molten-fabric.service and aspen-vault.service inactive/not-found; /mantle/store absent",
+      "aspen3: molten.service, molten-fabric.service, and kiln2.service/kiln2-shadow inactive (aspen-vault.service active)"
+    ]
+  },
+  "gate_verifications": {
+    "rising_tide_check_honest_live": {
+      "profile": "fleet-multi-host",
+      "min_hosts": 2,
+      "stage_provenance": "fresh_physical_host",
+      "exit_code": 1,
+      "promoted": false,
+      "violation_codes": [
+        "E_RT_SAME_HOST_SUBSTITUTION"
+      ],
+      "projection_digest": "b3:0ed989089d9bb9cd8aa4ff2d593a1e774a3a6a21959b0c09b7ed5043ca3342a7",
+      "scope_statement_blake3": "b3:a1676f7ac8d1db7a5ad445f560f4c065c6e65155efb8ece0ac110aeddf183134"
+    },
+    "cutover_gate_honest_live": {
+      "exit_code": 1,
+      "admitted": false,
+      "violation_codes": [
+        "shadow_parity_not_admitted",
+        "fresh_physical_hosts_below_minimum",
+        "legacy_writer_not_revoked",
+        "legacy_forge_tokens_not_revoked"
+      ],
+      "verdict_digest": "b3:e5507b87e4eb87b685f4e36700ef3bd120f3a118746be486cde1ada10c8c817a"
+    },
+    "negative_deny_rising_tide": [
+      {
+        "case": "cassette_replay_substitution",
+        "exit_code": 1,
+        "promoted": false,
+        "violation_codes": [
+          "E_RT_CASSETTE_REPLAY_NOT_FRESH"
+        ],
+        "projection_digest": "b3:959d59511942ff7d4cfac7668aff889becd9914195d3f0bfd32098f7f0a147de"
+      },
+      {
+        "case": "hermetic_local_vm_substitution",
+        "exit_code": 1,
+        "promoted": false,
+        "violation_codes": [
+          "E_RT_PROVENANCE_SUBSTITUTION"
+        ],
+        "projection_digest": "b3:6522102921be32345e029e1677efe2dace0f62addf231083f1dfe7976c95daad"
+      },
+      {
+        "case": "single_host_collapse",
+        "exit_code": 1,
+        "promoted": false,
+        "violation_codes": [
+          "E_RT_SAME_HOST_SUBSTITUTION"
+        ],
+        "projection_digest": "b3:c86e4f9b3aa8860124d501eef9ef037cd1cd8bba6ba9bc7656ecbf1145494f82"
+      },
+      {
+        "case": "forbidden_shell_glue",
+        "exit_code": 1,
+        "promoted": false,
+        "violation_codes": [
+          "E_RT_SHELL_GLUE_FORBIDDEN"
+        ],
+        "projection_digest": "b3:b3b1367d2a8a2f48000a3d909eb926d592a615a279305fb2d9261450ff566184"
+      },
+      {
+        "case": "empty_non_claims",
+        "exit_code": 1,
+        "promoted": false,
+        "violation_codes": [
+          "E_RT_MISSING_NON_CLAIMS"
+        ],
+        "projection_digest": "b3:19adfe5c110174de2902dad4448ad2251434b46b237552fbf5a869803b621e73"
+      }
+    ],
+    "negative_deny_cutover_gate": [
+      {
+        "case": "placeholder_repeated_hex_digest",
+        "exit_code": 1,
+        "admitted": false,
+        "violation_codes": [
+          "shadow_parity_digest_invalid"
+        ],
+        "verdict_digest": "b3:d7c5729b0df7d10ff9ac5a00d1309b0efa19053dc7595e65b1e033a035860243"
+      },
+      {
+        "case": "single_host_collapse",
+        "exit_code": 1,
+        "admitted": false,
+        "violation_codes": [
+          "fresh_physical_hosts_below_minimum"
+        ],
+        "verdict_digest": "b3:9e25e46d955f6c469dc9f54d48fa81257cd01c64f67220eb6c4227c74ab8709c"
+      },
+      {
+        "case": "missing_rollback_and_reordered_steps",
+        "exit_code": 1,
+        "admitted": false,
+        "violation_codes": [
+          "rollback_drill_sequence_invalid",
+          "prev_gen_rollback_disabled"
+        ],
+        "verdict_digest": "b3:6d2a65289f2aba1df1408ad8a4e505bc2b3ed1d72f8a773a5575d5799b45bdc1"
+      },
+      {
+        "case": "empty_non_claims",
+        "exit_code": 1,
+        "admitted": false,
+        "violation_codes": [
+          "non_claims_missing_or_blank"
+        ],
+        "verdict_digest": "b3:27eb559f5bd96f3c2c83d4562cb66e170c1e87a3d9f66a97405590307e128bea"
+      },
+      {
+        "case": "non_onix_deploy_tool",
+        "exit_code": 1,
+        "admitted": false,
+        "violation_codes": [
+          "deploy_tool_not_onix_deploy"
+        ],
+        "verdict_digest": "b3:7f49be3d5fb611b4dc9266e8783a01e52c9912a354f33744ed525979c7e86900"
+      }
+    ]
+  },
+  "workspace_invariants": {
+    "mneme_strict_consistent": true,
+    "mneme_diagnostics_count": 0,
+    "mneme_statements": 80,
+    "mneme_assertions": 51,
+    "mneme_rules": 8,
+    "cargo_deny_advisories_ok": true,
+    "cargo_deny_bans_ok": true,
+    "vein_octet_precommit_all_passed": true,
+    "octet_pure_core_findings": 0,
+    "vein_drift_findings": 0,
+    "schema_drift_findings": 0
+  },
+  "track_a_passed": true,
+  "track_b_passed": false,
+  "admitted": false,
+  "promoted": false,
+  "non_claims": [
+    "Track A deterministic_chaoscontrol_vm passed live on /dev/kvm (bugs_found=0, exit_code=0), but Track A never substitutes for Track B >= 2 physical hosts.",
+    "Track B fresh_physical_host HIL canary is honestly blocked (admitted=false, promoted=false) due to real live service blockers on britton-desktop and aspen3 recorded in live_host_blockers.",
+    "Fail-closed negative-DENY verification through kiln2 rising-tide-check and kiln2 cutover-gate proves rejection behavior only and does not substitute for live multi-host canary soak or production single-writer cutover."
+  ],
+  "chain_digest": "b3:36c0b10fc111459835d356a1b767dc8e1ddbb2b7f829ae17493d8644e511e5c4"
+}

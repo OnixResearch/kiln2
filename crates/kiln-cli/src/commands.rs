@@ -73,6 +73,8 @@ cli_args! {
     CutoverDeployArgs { #[arg(long, default_value = "")] deploy_tool: String, #[arg(long, default_value = "")] deploy_branch: String, #[arg(long, default_value_t = 0)] system_claim_minutes: u64, #[arg(long)] prev_gen_rollback_enabled: bool }
     CutoverArchivalArgs { #[arg(long)] archival_requested: bool, #[arg(long, default_value_t = 0)] soak_days: u64, #[arg(long, default_value_t = 0)] rollback_triggers: u64, #[arg(long)] archive_bao_root: Option<String> }
     CutoverGateArgs { #[command(flatten)] qual: CutoverQualificationArgs, #[command(flatten)] auth: CutoverAuthorityArgs, #[command(flatten)] deploy: CutoverDeployArgs, #[command(flatten)] archival: CutoverArchivalArgs, #[arg(long = "rollback-step")] rollback_drill_steps: Vec<String>, #[arg(long = "non-claim")] non_claims: Vec<String> }
+    EpistemicCockpitArgs { #[arg(long)] factory_json: Option<String>, #[arg(long)] factory_path: Option<String> }
+    CockpitSteerArgs { #[arg(long)] request_json: Option<String>, #[arg(long)] request_path: Option<String>, #[arg(long)] shadow_readonly: bool, #[arg(long)] dev_domain: bool, #[arg(long, default_value_t = 1)] now_secs: u64 }
 }
 def_fns! {
     pub(crate) fn b3(bytes: &[u8]) -> Blake3Hex64 { Blake3Hex64::hash_bytes(bytes) }
@@ -133,6 +135,8 @@ def_fns! {
     pub fn run_cas_plan(a: CasPlanArgs) -> Res<dom::BaoCasPlan> { let p = a.store_path.map(|s| dom::StorePath::parse(&s)).transpose()?; let spec = mk! { dom::BaoCasObjectSpec { bao_root: parse_b3(&a.bao_root)?, total_bytes: a.total_bytes, mantle_store_path: p, aspen_lease_ttl_secs: a.ttl_secs, require_signed_pull: !a.allow_unsigned_pull } }; Ok(dom::plan_bao_cas_object(&spec, &a.pull_source)?) }
     pub fn run_cairn_build_gate(a: CairnBuildGateArgs) -> Res<dom::CairnSelfBuildVerdict> { let cand = a.common.into_cand(b3(a.change_id.as_bytes()), a.prior_attempts, dom::TcbApprovalAttestation::None)?; let auth = mk! { dom::CairnChangeAuthorization { change_id: a.change_id, cairn_receipt_hash: parse_b3(&a.cairn_receipt)?, declared_footprint: a.footprint, merge_safety_passed: a.merge_safety_passed, contracts_verified: a.contracts_verified } }; Ok(dom::evaluate_cairn_only_self_build(&cand, &auth)?) }
     pub fn triad_status_from_snap(s: &SdlcDataspaceSnapshot) -> TriadStatusReport { let (n, p, wfs) = (NativeLayerStatus::Native, "claims host-drains merge-train cairn-changes", "pre-commit ci-verify host-drain-evacuate ouroboros-bootstrap ouroboros-self-heal ouroboros-rollout mantle-cas-bao rsi-campaign cairn-self-build"); mk! { TriadStatusReport { schema: "kiln2.triad-native-status.v1".into(), cluster_id: s.cluster_id.clone(), mantle: n, lattice: n, aspen_molten: n, bao_cas: n, cairn: n, kamacite: n, mneme: n, bao_chunk_bytes: BAO_CHUNK_BYTES, store_prefix: "/mantle/store".into(), aspen_partitions: p.split_whitespace().map(str::to_owned).collect(), lattice_workflows: wfs.split_whitespace().map(|w| format!("workflows/{w}.ncl")).collect(), rising_tide_mandate_enforced: true, dataspace_state_digest: s.state_digest } } }
+    pub fn run_epistemic_cockpit(s: &SdlcDataspaceSnapshot, a: &EpistemicCockpitArgs) -> Res<proj::EpistemicCockpitFrame> { let inp = map_match! { (a.factory_json.as_deref(), a.factory_path.as_deref()) => { (Some(j), _) => serde_json::from_str::<proj::FactoryEpistemicInput>(j)?, (_, Some(p)) => serde_json::from_str::<proj::FactoryEpistemicInput>(&fs::read_to_string(p).map_err(|e| CliError::Transport(e.to_string()))?)?, _ => proj::default_factory_epistemic_input(s) } }; let ef = proj::project_epistemic_cockpit_frame(None, proj::StreamResumeMode::FullResync, s, &[], &[], &[], &inp)?; proj::verify_epistemic_cockpit_frame(&ef, None)?; Ok(ef) }
+    pub fn run_cockpit_steer(cluster: &str, a: &CockpitSteerArgs) -> Res<crate::server::OperatorSteeringDecision> { let raw = map_match! { (a.request_json.as_deref(), a.request_path.as_deref()) => { (Some(j), _) => j.to_owned(), (_, Some(p)) => fs::read_to_string(p).map_err(|e| CliError::Transport(e.to_string()))?, _ => return Err(CliError::Transport("--request-json or --request-path required".into())) } }; let req: crate::server::OperatorSteeringRequest = serde_json::from_str(&raw)?; let dom = map_match! { a.dev_domain => { true => crate::mcp::McpTrustDomain::DevEphemeral, false => crate::mcp::McpTrustDomain::Production } }; crate::server::evaluate_operator_steering(a.shadow_readonly, cluster, dom, a.now_secs, &req) }
 }
 pub fn run_rsi_gate(a: RsiGateArgs) -> Res<dom::RsiPromotionVerdict> {
     let mv = |shipped_prod_loc, eval_p95_micros| mk! { dom::RsiMetricsVector { shipped_prod_loc, vein_duplicate_groups: 0, eval_p95_micros, preserves_wire_bytes: 512 } };
@@ -221,7 +225,7 @@ pub fn describe_mcp_surface() -> McpSurfaceDescriptor {
     let rows = mcp_rows! {
         ("kiln2_status", "project_fleet_status", "Status"), ("kiln2_claims", "project_claims", "Claims"),
         ("kiln2_drain_plan", "compile_host_drain", "Drain"), ("kiln2_train_compile", "compile_merge_train", "Train"),
-        ("kiln2_cockpit_envelope", proj::COCKPIT_DTO_CONTRACT_SCHEMA, "Cockpit DTO"), ("kiln2_rising_tide_check", proj::RISING_TIDE_MANDATE_VIEW_SCHEMA, "Rising-Tide"),
+        ("kiln2_cockpit_envelope", proj::COCKPIT_DTO_CONTRACT_SCHEMA, "Cockpit DTO"), ("kiln2_epistemic_cockpit", proj::EPISTEMIC_COCKPIT_FRAME_SCHEMA, "Factory epistemic cockpit"), ("kiln2_rising_tide_check", proj::RISING_TIDE_MANDATE_VIEW_SCHEMA, "Rising-Tide"),
         ("kiln2_triad_status", "triad-native-status", "7 pillars"), ("kiln2_ouroboros_check", dom::OUROBOROS_CONSTITUTION_SCHEMA, "Ouroboros"),
         ("kiln2_cas_plan", dom::BAO_CAS_PLAN_SCHEMA, "16 KiB Bao CAS"), ("kiln2_rsi_gate", dom::RSI_PROMOTION_SCHEMA, "Anti-Goodhart RSI"),
         ("kiln2_cairn_build_gate", dom::CAIRN_ONLY_SELF_BUILD_SCHEMA, "Cairn self-build"),
@@ -303,7 +307,7 @@ mod tests {
         assert_eq!(triad.aspen_partitions.len(), 4);
         assert_eq!(triad.lattice_workflows.len(), 9);
         let mcp = describe_mcp_surface();
-        assert_eq!(mcp.tools.len(), 14);
+        assert_eq!(mcp.tools.len(), 15);
         assert!(mcp.tools.iter().all(|t| t.read_only));
         Ok(())
     }

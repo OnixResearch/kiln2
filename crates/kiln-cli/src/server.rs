@@ -1,6 +1,8 @@
 //! Durable Aspen Multi-Raft (`molten-raft-runtime`) & mutual-authenticated Iroh QUIC (`molten-fabric-transport`) edge.
 // r[impl kiln2.triad_native.live_fleet_cli_transport]
 // r[impl kiln2.triad_native.live_molten_raft_and_fabric_edge]
+// r[impl kiln2.triad_native.epistemic_cockpit_factory_projection]
+// r[impl kiln2.triad_native.single_operator_tcb_steering_surface]
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpListener};
@@ -14,21 +16,53 @@ use serde::{Deserialize, Serialize};
 
 use crate::commands::{
     CliError, aliases, cgetters, cli_args, consts, copy_enum, def_fns, dto, getters, guard_all,
-    map_match, mk, plain_struct,
+    map_match, mk, parse_b3, plain_struct,
 };
-use crate::mcp::has_secret;
+use crate::mcp::{McpTrustDomain, has_secret, verify_scoped_cap_token};
 
 type Res<T> = Result<T, CliError>;
 aliases! { Snap = asp::SdlcDataspaceSnapshot, Env = RedbRaftSnapshotEnvelope, Rtr = asp::SdlcPartitionRouter, PFrame = asp::PartitionTransportFrame, Stream = proj::CockpitProjectionStream, SFrame = proj::CockpitStreamFrame, Cfg = FleetServerConfig, Eps = LiveEndpoints }
 consts! {
     pub MAX_FLEET_HTTP_BYTES: u64 = 262_144, pub MOLTEN_RAFT_RUNTIME_SCHEMA: &str = "molten-raft-runtime.edge.v1",
     pub MOLTEN_FABRIC_TRANSPORT_SCHEMA: &str = "molten-fabric-transport.iroh-quic.v1",
+    pub OPERATOR_STEERING_SCHEMA: &str = "kiln2.operator-steering-receipt.v1",
+    pub SCOPE_LATTICE_APPROVALS: &str = "steering:lattice_approvals_decide",
+    pub SCOPE_LATTICE_ORCH: &str = "steering:lattice_orchestration_approve",
+    pub SCOPE_MANTLE_ROLLBACK: &str = "steering:mantle_generation_rollback",
     RUNTIME_NC: &str = "verified Redb Multi-Raft projection does not grant write authority",
 }
 copy_enum! {
     pub RaftStorageBackend { Redb, Sqlite, InMemoryEphemeral }
     pub QuorumStatus { Healthy, Lost }
     pub PeerTransportProtocol { IrohQuicMutualAuth, RawTcp, Unauthenticated }
+    pub ApprovalDecision { Approve, Reject }
+}
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OperatorSteeringAction {
+    LatticeApprovalDecide {
+        approval_id: String,
+        #[serde(alias = "proposal_blake3")]
+        proposal_wire: String,
+        #[serde(alias = "expected_proposal_blake3")]
+        expected_proposal_wire: String,
+        decision: ApprovalDecision,
+    },
+    LatticeOrchestrationApprove {
+        instance_id: String,
+        round: u32,
+        #[serde(alias = "event_head_blake3")]
+        event_head_wire: String,
+        #[serde(alias = "expected_event_head_blake3")]
+        expected_event_head_wire: String,
+    },
+    MantleGenerationRollback {
+        host: String,
+        #[serde(alias = "previous_generation_blake3")]
+        previous_generation_wire: String,
+        #[serde(alias = "expected_generation_blake3")]
+        expected_generation_wire: String,
+    },
 }
 cli_args! {
     LiveEndpoints { #[arg(long, global = true)] aspen_endpoint: Option<String>, #[arg(long, global = true)] lattice_endpoint: Option<String>, #[arg(long, global = true)] fabric_peer: Option<String>, #[arg(long, global = true)] authority_response_path: Option<String> }
@@ -44,6 +78,8 @@ dto! {
     pub MoltenFabricPeerConfig { pub protocol: PeerTransportProtocol, pub peer_uri: String, pub peer_trust_root_hex: String, pub local_node_id_hex: String }
     pub VerifiedRuntimeReceipt { pub schema: String, pub cluster_id: String, pub generation: u64, pub term: u64, pub commit_index: u64, pub leader_node_id: String, pub state_digest: Blake3Hex64, pub snapshot_blake3: Blake3Hex64, pub schema_blake3: String, pub non_claims: Vec<String> }
     pub LiveAuthorityResponse { pub generation: u64, pub schema_blake3: String, pub snapshot: Snap, pub frame: proj::CockpitStreamFrame, pub non_claims: Vec<String> }
+    pub OperatorSteeringRequest { pub capability_token: String, pub capability_scope: String, pub target_cluster: String, pub action: OperatorSteeringAction, #[serde(default)] pub ambient_write_requested: bool, #[serde(default, skip_serializing_if = "Option::is_none")] pub requested_executable: Option<String>, pub non_claims: Vec<String> }
+    pub OperatorSteeringDecision { pub schema: String, pub admitted: bool, pub cluster_id: String, pub trust_domain: McpTrustDomain, pub capability_scope: String, pub bound_digest: Blake3Hex64, pub command_argv: Vec<String>, pub nix_invocations: u8, pub external_write_count: u8, pub receipt_digest: Blake3Hex64, pub non_claims: Vec<String> }
 }
 plain_struct! {
     pub MoltenRaftRuntimeEdge { cluster_id: String, min_generation: u64, last_term: u64, last_commit_index: u64, leader_node_id: Option<String>, fabric_peers: Vec<DirectLanIrohUri> }
@@ -56,6 +92,33 @@ def_fns! {
     fn check_nc(nc: &[String]) -> Res<()> { guard_all! { te; (!nc.is_empty() && nc.iter().all(|s| !s.trim().is_empty() && !has_secret(s)), "non_claims missing or secret-bearing") }; Ok(()) }
     pub fn compute_redb_snapshot_blake3(snap: &Snap) -> Res<Blake3Hex64> { Ok(Blake3Hex64::hash_bytes(&serde_json::to_vec(snap)?)) }
     fn http_tok(h: &str) -> Option<&str> { h.lines().next()?.split_whitespace().nth(1) }
+    fn has_forbidden_cmd(s: &str) -> bool { let l = s.to_ascii_lowercase(); matches!(l.trim(), "nix" | "sh" | "bash" | "python" | "python3") || ["nix-env", "nix-build", "nixos-rebuild", "switch-to-configuration", "/nix/store", "sqlite", "rusqlite", "libsqlite", "/bin/sh", "bash", "python3"].iter().any(|p| l.contains(p)) }
+    fn check_steer_field(s: &str, m: &str) -> Res<String> { guard_all! { te; (!has_secret(s), "secret-bearing steering input rejected"), (!has_forbidden_cmd(s), "forbidden Nix, SQLite, or shell command rejected"), (!s.trim().is_empty(), m) }; Ok(s.trim().into()) }
+    pub fn evaluate_operator_steering(shadow_readonly: bool, cluster_id: &str, trust_domain: McpTrustDomain, now_secs: u64, req: &OperatorSteeringRequest) -> Res<OperatorSteeringDecision> {
+        guard_all! { te; (!shadow_readonly, "shadow_readonly forbids operator steering mutations"), (!req.ambient_write_requested, "ambient write authority forbidden") };
+        guard_all! { te; (!has_secret(&req.capability_token) && !has_secret(&req.capability_scope) && !has_secret(&req.target_cluster), "secret-bearing steering input rejected") };
+        if let Some(ex) = req.requested_executable.as_deref() { check_steer_field(ex, "empty requested_executable")?; }
+        check_nc(&req.non_claims)?;
+        guard_all! { te; (!cluster_id.trim().is_empty() && req.target_cluster == cluster_id, "steering target_cluster mismatch") };
+        let (need_scope, need_exe, bound_digest, command_argv) = map_match! { &req.action => {
+            OperatorSteeringAction::LatticeApprovalDecide { approval_id, proposal_wire, expected_proposal_wire, decision } => { let id = check_steer_field(approval_id, "empty approval_id")?; let (a, b) = (parse_b3(proposal_wire)?, parse_b3(expected_proposal_wire)?); guard_all! { te; (a == b, "proposal digest mismatch") }; let dec_s = map_match! { decision => { ApprovalDecision::Approve => "approve", ApprovalDecision::Reject => "reject" } }; (SCOPE_LATTICE_APPROVALS, "lattice", a, vec!["lattice".into(), "approvals".into(), "decide".into(), "--approval-id".into(), id, "--proposal-blake3".into(), a.to_wire(), "--decision".into(), dec_s.into()]) },
+            OperatorSteeringAction::LatticeOrchestrationApprove { instance_id, round, event_head_wire, expected_event_head_wire } => { let id = check_steer_field(instance_id, "empty instance_id")?; guard_all! { te; (*round >= 1, "orchestration round must be >= 1") }; let (a, b) = (parse_b3(event_head_wire)?, parse_b3(expected_event_head_wire)?); guard_all! { te; (a == b, "event_head digest mismatch") }; (SCOPE_LATTICE_ORCH, "lattice", a, vec!["lattice".into(), "orchestration".into(), "approve".into(), "--instance-id".into(), id, "--round".into(), round.to_string(), "--event-head".into(), a.to_wire()]) },
+            OperatorSteeringAction::MantleGenerationRollback { host, previous_generation_wire, expected_generation_wire } => { let h = check_steer_field(host, "empty rollback host")?; let (a, b) = (parse_b3(previous_generation_wire)?, parse_b3(expected_generation_wire)?); guard_all! { te; (a == b, "rollback generation digest mismatch") }; (SCOPE_MANTLE_ROLLBACK, "onix", a, vec!["onix".into(), "activate".into(), "--rollback".into(), "--host".into(), h, "--generation-blake3".into(), a.to_wire()]) },
+        } };
+        guard_all! { te; (req.requested_executable.as_deref().is_none_or(|e| e == need_exe), "forbidden or non-canonical steering executable"), (req.capability_scope == need_scope, "capability_scope does not match steering action") };
+        verify_scoped_cap_token(&req.capability_token, trust_domain, cluster_id, now_secs, need_scope)?;
+        let payload = serde_json::json!([OPERATOR_STEERING_SCHEMA, cluster_id, trust_domain, need_scope, bound_digest, &command_argv, &req.non_claims]);
+        let receipt_digest = Blake3Hex64::hash_bytes(&serde_json::to_vec(&payload)?);
+        Ok(mk! { OperatorSteeringDecision { schema: OPERATOR_STEERING_SCHEMA.into(), admitted: true, cluster_id: cluster_id.into(), trust_domain, capability_scope: need_scope.into(), bound_digest, command_argv, nix_invocations: 0, external_write_count: 0, receipt_digest, non_claims: req.non_claims.clone() } })
+    }
+    pub fn run_fleet_steering_request(shadow_readonly: bool, cluster_id: &str, trust_domain: McpTrustDomain, now_secs: u64, raw_body: &[u8]) -> Res<(u16, String)> {
+        guard_all! { te; (!shadow_readonly, "shadow_readonly forbids operator steering mutations"), (u64::try_from(raw_body.len()).unwrap_or(u64::MAX) <= MAX_FLEET_HTTP_BYTES, "steering request exceeds MAX_FLEET_HTTP_BYTES") };
+        let req: OperatorSteeringRequest = serde_json::from_slice(raw_body)?;
+        let dec = evaluate_operator_steering(shadow_readonly, cluster_id, trust_domain, now_secs, &req)?;
+        let body = serde_json::to_string(&dec)?;
+        guard_all! { te; (u64::try_from(body.len()).unwrap_or(u64::MAX) <= MAX_FLEET_HTTP_BYTES, "steering response exceeds MAX_FLEET_HTTP_BYTES") };
+        Ok((200, body))
+    }
 }
 impl MoltenRaftRuntimeEdge {
     pub fn new(cluster_id: &str, min_generation: u64) -> Res<Self> {
@@ -193,6 +256,7 @@ pub fn run_fleet_serve_request(
         .is_some_and(|c| c.sequence == snap.sequence && c.state_digest == snap.state_digest);
     let mut fresh = Stream::new();
     let (stream, md) = map_match! { (same, st.cursor().is_some()) => { (true, _) => (&mut fresh, proj::StreamResumeMode::FullResync), (false, true) => (st, proj::StreamResumeMode::Incremental), (false, false) => (st, proj::StreamResumeMode::FullResync) } };
+    let prev_cur = stream.cursor().cloned();
     let pf = validate_aspen_frame_and_project(r, f, mg, snap, stream, md)?;
     let (sch, nc) = (
         proj::COCKPIT_DTO_SCHEMA_BLAKE3.to_owned(),
@@ -202,9 +266,12 @@ pub fn run_fleet_serve_request(
         "/v1/health" => serde_json::to_string(&serde_json::json!({ "status": "ok", "mode": "read_only_shadow", "runtime": MOLTEN_RAFT_RUNTIME_SCHEMA, "transport": MOLTEN_FABRIC_TRANSPORT_SCHEMA, "cluster": snap.cluster_id, "schema_blake3": sch, "non_claims": nc }))?,
         "/v1/snapshot" => serde_json::to_string(&mk! { LiveAuthorityResponse { generation: f.generation, schema_blake3: sch, snapshot: snap.clone(), frame: pf, non_claims: nc } })?,
         "/v1/status" => serde_json::to_string(&pf.envelope.fleet)?, "/v1/cockpit/stream" => serde_json::to_string(&pf)?,
-        "/v1/cockpit/contract" => serde_json::to_string(&pf.envelope)?, "/v1/claims" => serde_json::to_string(&proj::project_claims(snap))?,
+        "/v1/cockpit/contract" => serde_json::to_string(&pf.envelope)?,
+        "/v1/cockpit/factory" => { let inp = proj::default_factory_epistemic_input(snap); let ef = proj::project_epistemic_cockpit_frame(prev_cur.as_ref(), md, snap, &[], &[], &[], &inp)?; proj::verify_epistemic_cockpit_frame(&ef, prev_cur.as_ref())?; serde_json::to_string(&ef)? },
+        "/v1/claims" => serde_json::to_string(&proj::project_claims(snap))?,
         _ => return Err(te("unknown fleet-serve route"))
     } };
+    guard_all! { te; (u64::try_from(body.len()).unwrap_or(u64::MAX) <= MAX_FLEET_HTTP_BYTES, "fleet-serve response exceeds MAX_FLEET_HTTP_BYTES") };
     Ok((200, body))
 }
 pub fn load_verified_redb_snapshot(
@@ -253,8 +320,33 @@ pub fn serve_fleet_http(cfg: &Cfg, eps: &Eps, cl: &str) -> Res<serde_json::Value
         let rd = sock.read(&mut buf).map_err(ioe)?;
         let hd = std::str::from_utf8(buf.get(..rd).unwrap_or(&[])).unwrap_or("");
         let path = http_tok(hd).unwrap_or("");
-        let res = run_fleet_serve_request(path, rt, &fr, cfg.generation, &snap, &mut st);
-        let (code, body) = res.unwrap_or_else(|e| (400, format!(r#"{{"error":"{e}"}}"#)));
+        let res = if path == "/v1/cockpit/steer" {
+            let req_body = hd
+                .split_once("\r\n\r\n")
+                .map_or(&b""[..], |(_, b)| b.as_bytes());
+            run_fleet_steering_request(
+                cfg.shadow_readonly,
+                cl,
+                McpTrustDomain::Production,
+                cfg.generation,
+                req_body,
+            )
+        } else {
+            run_fleet_serve_request(path, rt, &fr, cfg.generation, &snap, &mut st)
+        };
+        let (code, body) = res.unwrap_or_else(|e| {
+            let status = if path == "/v1/cockpit/steer" {
+                403
+            } else {
+                400
+            };
+            let msg = if has_secret(&e.to_string()) {
+                "redacted error".to_owned()
+            } else {
+                e.to_string()
+            };
+            (status, format!(r#"{{"error":"{msg}"}}"#))
+        });
         let (len, ct) = (body.len(), "Content-Type: application/json");
         let resp = format!("HTTP/1.1 {code} OK\r\n{ct}\r\nContent-Length: {len}\r\n\r\n{body}");
         sock.write_all(resp.as_bytes()).map_err(ioe)?;
@@ -630,7 +722,7 @@ mod tests {
         let cfg = FleetServerConfig {
             bind: addr.to_string(),
             generation: 1,
-            max_requests: 2,
+            max_requests: 4,
             shadow_readonly: true,
             redb_snapshot_path: Some(snap_path.to_string_lossy().into_owned()),
             peer_trust_root: Some(peer_cfg.peer_trust_root_hex),
@@ -667,13 +759,23 @@ mod tests {
         assert_eq!(fleet.cluster_id, "shadow-onix-prod");
         assert_eq!(fleet.active_claim_count, 1);
 
+        let (factory_code, factory_body) = loopback_http_get(addr, "/v1/cockpit/factory")?;
+        assert_eq!(factory_code, 200);
+        let ef: proj::EpistemicCockpitFrame = serde_json::from_str(&factory_body)?;
+        proj::verify_epistemic_cockpit_frame(&ef, None)?;
+        assert_eq!(ef.factory.shadow_parity_diffs.len(), 5);
+
+        let (steer_code, steer_body) = loopback_http_get(addr, "/v1/cockpit/steer")?;
+        assert_eq!(steer_code, 403);
+        assert!(steer_body.contains("shadow_readonly"));
+
         let summary = handle
             .join()
             .map_err(|_| te("shadow-readonly loopback server thread panicked"))??;
         let _ = fs::remove_file(&snap_path);
         assert_eq!(
             summary.get("served").and_then(serde_json::Value::as_u64),
-            Some(2)
+            Some(4)
         );
         assert!(
             summary
@@ -681,6 +783,208 @@ mod tests {
                 .and_then(serde_json::Value::as_array)
                 .is_some_and(|a| !a.is_empty())
         );
+        Ok(())
+    }
+
+    fn steer_token(prefix: &str, cluster: &str, exp: u64, scope: &str) -> String {
+        let r1 = format!(
+            "blake3:{}",
+            Blake3Hex64::hash_bytes(b"fleet-steer-n1").to_hex()
+        );
+        let r2 = format!(
+            "blake3:{}",
+            Blake3Hex64::hash_bytes(b"fleet-steer-d2").to_hex()
+        );
+        format!("{prefix}{cluster}|{exp}|{r1}|{r2}|{scope}")
+    }
+
+    #[test]
+    fn fleet_serve_factory_route_and_all_three_steering_actions_succeed() -> TestResult {
+        let (actor, frame) = seeded_actor_and_frame("onix-prod")?;
+        let snap = actor.snapshot();
+        let mut stream = proj::CockpitProjectionStream::new();
+
+        let (code, body) = run_fleet_serve_request(
+            "/v1/cockpit/factory",
+            actor.partitions(),
+            &frame,
+            1,
+            &snap,
+            &mut stream,
+        )?;
+        assert_eq!(code, 200);
+        assert!(u64::try_from(body.len()).unwrap_or(u64::MAX) <= MAX_FLEET_HTTP_BYTES);
+        let ef: proj::EpistemicCockpitFrame = serde_json::from_str(&body)?;
+        proj::verify_epistemic_cockpit_frame(&ef, None)?;
+        assert_eq!(ef.factory.shadow_parity_diffs.len(), 5);
+        assert_eq!(ef.schema_blake3, proj::COCKPIT_DTO_SCHEMA_BLAKE3);
+
+        let d1 = Blake3Hex64::hash_bytes(b"approval-prop-1").to_wire();
+        let d2 = Blake3Hex64::hash_bytes(b"orch-head-2").to_wire();
+        let d3 = Blake3Hex64::hash_bytes(b"mantle-gen-3").to_wire();
+        let cases = [
+            (
+                SCOPE_LATTICE_APPROVALS,
+                OperatorSteeringAction::LatticeApprovalDecide {
+                    approval_id: "appr-1".to_owned(),
+                    proposal_wire: d1.clone(),
+                    expected_proposal_wire: d1,
+                    decision: ApprovalDecision::Approve,
+                },
+                "lattice",
+            ),
+            (
+                SCOPE_LATTICE_ORCH,
+                OperatorSteeringAction::LatticeOrchestrationApprove {
+                    instance_id: "orch-1".to_owned(),
+                    round: 3,
+                    event_head_wire: d2.clone(),
+                    expected_event_head_wire: d2,
+                },
+                "lattice",
+            ),
+            (
+                SCOPE_MANTLE_ROLLBACK,
+                OperatorSteeringAction::MantleGenerationRollback {
+                    host: "aspen3".to_owned(),
+                    previous_generation_wire: d3.clone(),
+                    expected_generation_wire: d3,
+                },
+                "onix",
+            ),
+        ];
+        for (scope, action, expected_bin) in cases {
+            let req = OperatorSteeringRequest {
+                capability_token: steer_token(
+                    "aspen.trust.production.v1:",
+                    "onix-prod",
+                    5_000,
+                    scope,
+                ),
+                capability_scope: scope.to_owned(),
+                target_cluster: "onix-prod".to_owned(),
+                action,
+                ambient_write_requested: false,
+                requested_executable: Some(expected_bin.to_owned()),
+                non_claims: vec![
+                    "steering decision verifies capability & digest binding only".to_owned(),
+                ],
+            };
+            let raw = serde_json::to_vec(&req)?;
+            let (sc, resp_body) = run_fleet_steering_request(
+                false,
+                "onix-prod",
+                McpTrustDomain::Production,
+                1_000,
+                &raw,
+            )?;
+            assert_eq!(sc, 200);
+            let dec: OperatorSteeringDecision = serde_json::from_str(&resp_body)?;
+            assert!(dec.admitted);
+            assert_eq!(dec.nix_invocations, 0);
+            assert_eq!(dec.external_write_count, 0);
+            assert_eq!(
+                dec.command_argv.first().map(String::as_str),
+                Some(expected_bin)
+            );
+            assert!(!dec.non_claims.is_empty());
+            // Deterministic receipt digest check.
+            let dec2 = evaluate_operator_steering(
+                false,
+                "onix-prod",
+                McpTrustDomain::Production,
+                1_000,
+                &req,
+            )?;
+            assert_eq!(dec.receipt_digest, dec2.receipt_digest);
+        }
+        Ok(())
+    }
+
+    fn sample_rollback_steering_req() -> OperatorSteeringRequest {
+        let dig = Blake3Hex64::hash_bytes(b"rollback-gen-prev").to_wire();
+        OperatorSteeringRequest {
+            capability_token: steer_token(
+                "aspen.trust.production.v1:",
+                "onix-prod",
+                5_000,
+                SCOPE_MANTLE_ROLLBACK,
+            ),
+            capability_scope: SCOPE_MANTLE_ROLLBACK.to_owned(),
+            target_cluster: "onix-prod".to_owned(),
+            action: OperatorSteeringAction::MantleGenerationRollback {
+                host: "aspen3".to_owned(),
+                previous_generation_wire: dig.clone(),
+                expected_generation_wire: dig,
+            },
+            ambient_write_requested: false,
+            requested_executable: None,
+            non_claims: vec!["operator steering does not run Nix or SQLite".to_owned()],
+        }
+    }
+
+    #[test]
+    fn negative_deny_fleet_steering_rejects_shadow_ambient_oversized_secrets_and_forbidden_cmds()
+    -> TestResult {
+        let base = sample_rollback_steering_req();
+        let eval = |shadow: bool, r: &OperatorSteeringRequest| {
+            evaluate_operator_steering(shadow, "onix-prod", McpTrustDomain::Production, 1_000, r)
+        };
+        assert!(eval(true, &base).is_err());
+        let raw_valid = serde_json::to_vec(&base)?;
+        assert!(
+            run_fleet_steering_request(
+                true,
+                "onix-prod",
+                McpTrustDomain::Production,
+                1_000,
+                &raw_valid,
+            )
+            .is_err()
+        );
+        let oversized = vec![b' '; usize::try_from(MAX_FLEET_HTTP_BYTES).unwrap_or(262_144) + 1];
+        assert!(
+            run_fleet_steering_request(
+                false,
+                "onix-prod",
+                McpTrustDomain::Production,
+                1_000,
+                &oversized,
+            )
+            .is_err()
+        );
+
+        let mut ambient = base.clone();
+        ambient.ambient_write_requested = true;
+        assert!(eval(false, &ambient).is_err());
+
+        let mut secret = base.clone();
+        secret.non_claims = vec!["ghp_1234567890abcdef1234567890abcdef1234".to_owned()];
+        assert!(eval(false, &secret).is_err());
+
+        let mut no_nc = base.clone();
+        no_nc.non_claims.clear();
+        assert!(eval(false, &no_nc).is_err());
+
+        for bad_exe in [
+            "nix",
+            "nixos-rebuild",
+            "switch-to-configuration",
+            "sqlite3",
+            "bash",
+        ] {
+            let mut bad = base.clone();
+            bad.requested_executable = Some(bad_exe.to_owned());
+            assert!(eval(false, &bad).is_err(), "expected denial for {bad_exe}");
+        }
+        let ph = format!("b3:{}", "a".repeat(64));
+        let mut bad_ph = base;
+        bad_ph.action = OperatorSteeringAction::MantleGenerationRollback {
+            host: "aspen3".to_owned(),
+            previous_generation_wire: ph.clone(),
+            expected_generation_wire: ph,
+        };
+        assert!(eval(false, &bad_ph).is_err());
         Ok(())
     }
 }

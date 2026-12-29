@@ -1,24 +1,27 @@
 //! Cockpit GUI DTO contract projection pinned to `contracts/cockpit-gui-dto/schema.json`.
+// r[impl kiln2.triad_native.epistemic_cockpit_factory_projection]
 use kiln_aspen_actors::SdlcDataspaceSnapshot;
 use kiln_domain::Blake3Hex64;
 use kiln_lattice_compiler::{CompiledWorkflow, MnemeIncidentSignal};
 use serde::{Deserialize, Serialize};
 
 use crate::views::{
-    ClaimsSummaryView, DrainStatusView, FleetStatusView, MergeTrainStatusView, ProjectionError,
-    project_claims, project_drains, project_fleet_status, project_merge_train,
-    project_snapshot_prolly_root,
+    ClaimsSummaryView, DrainStatusView, FactoryEpistemicInput, FactoryEpistemicProjection,
+    FleetStatusView, MergeTrainStatusView, ProjectionError, check_clean_text, check_non_claims,
+    parse_wire_b3, project_claims, project_drains, project_factory_epistemic, project_fleet_status,
+    project_merge_train, project_snapshot_prolly_root, verify_factory_epistemic_projection,
 };
 use crate::world_prolly::{
     OuroborosWorldChannelView, ProllyMerkleDiffProof, ProllyStateRoot, WorldProllyProjectionError,
     diff_prolly_roots, verify_prolly_merkle_diff_proof,
 };
-use crate::{hash_domain, hash_nul, hash_tag, hash_usize};
+use crate::{def_fns, dto, guard_err, hash_domain, hash_nul, hash_tag, hash_usize, mk};
 
 pub const COCKPIT_DTO_CONTRACT_SCHEMA: &str = "kamacite.cockpit-gui-dto-contract.v1";
 pub const COCKPIT_DTO_IDENTITY_SCHEME: &str = "kamacite-preserves-packed-canonical-v2";
 pub const COCKPIT_DTO_SCHEMA_BLAKE3: &str =
     "f021d99e7fff8c90dbca3d987b07e1d21528955afa0a2a6eb0560eab2e48f8f0";
+pub const EPISTEMIC_COCKPIT_FRAME_SCHEMA: &str = "kiln2.epistemic-cockpit-frame.v1";
 pub const MAX_WATCH_RING_EVENTS: usize = 4096;
 pub type CockpitStreamError = ProjectionError;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -105,6 +108,10 @@ pub struct CockpitStreamFrame {
     pub drains: DrainStatusView,
     pub delta: CockpitStreamDelta,
 }
+dto! {
+    pub CockpitProllyFrame { pub frame: CockpitStreamFrame, pub prolly_root: ProllyStateRoot, #[serde(skip_serializing_if = "Option::is_none")] pub prolly_diff: Option<ProllyMerkleDiffProof>, #[serde(skip_serializing_if = "Option::is_none")] pub world_channel: Option<OuroborosWorldChannelView> }
+    pub EpistemicCockpitFrame { pub schema: String, pub contract_schema: String, pub identity_scheme: String, pub schema_blake3: String, pub frame: CockpitStreamFrame, pub factory: FactoryEpistemicProjection, pub epistemic_frame_digest: Blake3Hex64, pub non_claims: Vec<String> }
+}
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CockpitProjectionStream {
@@ -116,10 +123,9 @@ impl CockpitProjectionStream {
     }
     pub fn resume(cursor: CockpitStreamCursor) -> Result<Self, CockpitStreamError> {
         check_step(None, &cursor, StreamResumeMode::Incremental)?;
-        let s = Self {
+        Ok(Self {
             cursor: Some(cursor),
-        };
-        Ok(s)
+        })
     }
     pub const fn cursor(&self) -> Option<&CockpitStreamCursor> {
         self.cursor.as_ref()
@@ -136,215 +142,40 @@ impl CockpitProjectionStream {
         self.cursor = Some(f.cursor.clone());
         Ok(f)
     }
+    pub fn advance_epistemic(
+        &mut self,
+        mode: StreamResumeMode,
+        snap: &SdlcDataspaceSnapshot,
+        wfs: &[CompiledWorkflow],
+        incs: &[MnemeIncidentSignal],
+        rcpts: &[RisingTideReceiptSummary],
+        factory_inp: &FactoryEpistemicInput,
+    ) -> Result<EpistemicCockpitFrame, CockpitStreamError> {
+        let f = project_epistemic_cockpit_frame(
+            self.cursor.as_ref(),
+            mode,
+            snap,
+            wfs,
+            incs,
+            rcpts,
+            factory_inp,
+        )?;
+        self.cursor = Some(f.frame.cursor.clone());
+        Ok(f)
+    }
 }
-fn envelope_digest(env: &CockpitSnapshotEnvelope) -> Blake3Hex64 {
-    hash_domain(b"kiln2.cockpit-envelope.v1\0", |h| {
-        hash_nul(h, COCKPIT_DTO_SCHEMA_BLAKE3);
-        h.update(env.fleet.state_digest.as_bytes());
-        let it = env
-            .workflow_identities
-            .iter()
-            .chain(&env.incident_fingerprints);
-        for s in it {
-            hash_tag(h, b"\0", s.as_bytes());
-        }
-    })
-}
-fn frame_digest(f: &CockpitStreamFrame) -> Blake3Hex64 {
-    hash_domain(b"kiln2.cockpit-stream-frame.v1\0", |h| {
-        let c = &f.cursor;
-        hash_nul(h, COCKPIT_DTO_SCHEMA_BLAKE3);
-        hash_nul(h, &c.cluster_id);
-        hash_tag(h, &c.epoch.to_le_bytes(), &f.sequence.to_le_bytes());
-        hash_usize(h, f.drains.drains.len());
-        h.update(c.state_digest.as_bytes());
-        h.update(&[u8::from(f.prev_state_digest.is_some())]);
-        if let Some(p) = f.prev_state_digest {
-            h.update(p.as_bytes());
-        }
-        if let CockpitStreamDelta::Delta { events_advanced } = f.delta {
-            hash_tag(h, b"delta", &events_advanced.to_le_bytes());
-        } else {
-            h.update(b"full");
-        }
-        h.update(f.envelope.envelope_digest.as_bytes());
-        h.update(f.drains.state_digest.as_bytes());
-    })
-}
-fn check_step(
-    prev: Option<&CockpitStreamCursor>,
-    next: &CockpitStreamCursor,
-    mode: StreamResumeMode,
-) -> Result<(Option<Blake3Hex64>, u64), CockpitStreamError> {
-    use ProjectionError as E;
-    if next.cluster_id.trim().is_empty() {
-        return Err(E::EmptyClusterId);
-    }
-    let Some(c) = prev else { return Ok((None, 0)) };
-    if c.cluster_id != next.cluster_id {
-        return Err(E::ClusterMismatch);
-    }
-    if next.epoch < c.epoch {
-        return Err(E::EpochRegression(c.epoch, next.epoch));
-    }
-    if next.sequence <= c.sequence {
-        return Err(E::NonMonotonicSequence(c.sequence, next.sequence));
-    }
-    let (gap, max) = (next.sequence - c.sequence, MAX_WATCH_RING_EVENTS as u64);
-    if mode == StreamResumeMode::Incremental && gap > max {
-        return Err(E::CursorGapExceeded(gap, max));
-    }
-    Ok((Some(c.state_digest), gap))
-}
-pub fn project_cockpit_envelope(
-    snap: &SdlcDataspaceSnapshot,
-    wfs: &[CompiledWorkflow],
-    incs: &[MnemeIncidentSignal],
-    rcpts: &[RisingTideReceiptSummary],
-) -> CockpitSnapshotEnvelope {
-    let mut wids = wfs
-        .iter()
-        .map(|w| w.request_identity.as_str().to_owned())
-        .collect::<Vec<_>>();
-    wids.sort();
-    let mut fps: Vec<String> = incs.iter().map(|i| i.fingerprint.to_wire()).collect();
-    fps.sort();
-    let mut env = CockpitSnapshotEnvelope {
-        contract_schema: COCKPIT_DTO_CONTRACT_SCHEMA.to_owned(),
-        identity_scheme: COCKPIT_DTO_IDENTITY_SCHEME.to_owned(),
-        schema_blake3: COCKPIT_DTO_SCHEMA_BLAKE3.to_owned(),
-        envelope_digest: snap.state_digest,
-        fleet: project_fleet_status(snap, wfs, incs),
-        workflow_identities: wids,
-        incident_fingerprints: fps,
-        rising_tide_receipts: rcpts.to_vec(),
-    };
-    env.envelope_digest = envelope_digest(&env);
-    env
-}
-pub fn project_cockpit_stream_frame(
-    prev: Option<&CockpitStreamCursor>,
-    mode: StreamResumeMode,
-    snap: &SdlcDataspaceSnapshot,
-    wfs: &[CompiledWorkflow],
-    incs: &[MnemeIncidentSignal],
-    rcpts: &[RisingTideReceiptSummary],
-) -> Result<CockpitStreamFrame, CockpitStreamError> {
-    use CockpitStreamDelta as D;
-    let cursor = CockpitStreamCursor {
-        cluster_id: snap.cluster_id.clone(),
-        epoch: snap.current_fence,
-        sequence: snap.sequence,
-        state_digest: snap.state_digest,
-    };
-    let (prev_state_digest, gap) = check_step(prev, &cursor, mode)?;
-    let delta = if prev.is_none() || mode == StreamResumeMode::FullResync {
-        D::FullSnapshot {
-            claims: project_claims(snap),
-            merge_train: project_merge_train(snap),
-        }
-    } else {
-        D::Delta {
-            events_advanced: gap,
-        }
-    };
-    let envelope = project_cockpit_envelope(snap, wfs, incs, rcpts);
-    let mut frame = CockpitStreamFrame {
-        contract_schema: envelope.contract_schema.clone(),
-        identity_scheme: envelope.identity_scheme.clone(),
-        schema_blake3: envelope.schema_blake3.clone(),
-        sequence: snap.sequence,
-        prev_state_digest,
-        frame_digest: snap.state_digest,
-        cursor,
-        envelope,
-        drains: project_drains(snap),
-        delta,
-    };
-    frame.frame_digest = frame_digest(&frame);
-    Ok(frame)
-}
-pub fn verify_cockpit_stream_frame(
-    f: &CockpitStreamFrame,
-    prev: Option<&CockpitStreamCursor>,
-) -> Result<(), CockpitStreamError> {
-    use CockpitStreamDelta as D;
-    use ProjectionError as E;
-    use StreamResumeMode as M;
-    if f.contract_schema != COCKPIT_DTO_CONTRACT_SCHEMA
-        || f.identity_scheme != COCKPIT_DTO_IDENTITY_SCHEME
-        || f.schema_blake3 != COCKPIT_DTO_SCHEMA_BLAKE3
-    {
-        return Err(E::ContractMetadataMismatch);
-    }
-    let (mode, adv) = match f.delta {
-        D::FullSnapshot { .. } => (M::FullResync, None),
-        D::Delta { events_advanced: a } => (M::Incremental, Some(a)),
-    };
-    let (c, env) = (&f.cursor, &f.envelope);
-    let (exp_prev, gap) = check_step(prev, c, mode)?;
-    if f.prev_state_digest != exp_prev
-        || env.fleet.state_digest != c.state_digest
-        || f.drains.state_digest != c.state_digest
-    {
-        return Err(E::StateDigestChainMismatch);
-    }
-    if adv.is_some_and(|a| prev.is_none() || a != gap)
-        || f.sequence != c.sequence
-        || env.fleet.sequence != c.sequence
-    {
-        let pseq = prev.map_or(c.sequence, |p| p.sequence);
-        return Err(E::NonMonotonicSequence(pseq, env.fleet.sequence));
-    }
-    if env.fleet.cluster_id != c.cluster_id {
-        return Err(E::ClusterMismatch);
-    }
-    if env.fleet.current_fence != c.epoch {
-        return Err(E::EpochRegression(c.epoch, env.fleet.current_fence));
-    }
-    if env.envelope_digest != envelope_digest(env) {
-        return Err(E::EnvelopeDigestMismatch);
-    }
-    if f.frame_digest != frame_digest(f) {
-        return Err(E::FrameDigestMismatch);
-    }
-    Ok(())
-}
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CockpitProllyFrame {
-    pub frame: CockpitStreamFrame,
-    pub prolly_root: ProllyStateRoot,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prolly_diff: Option<ProllyMerkleDiffProof>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub world_channel: Option<OuroborosWorldChannelView>,
-}
-pub fn project_cockpit_prolly_frame(
-    prev: Option<&CockpitStreamCursor>,
-    prior_root: Option<&ProllyStateRoot>,
-    mode: StreamResumeMode,
-    snap: &SdlcDataspaceSnapshot,
-    wfs: &[CompiledWorkflow],
-    incs: &[MnemeIncidentSignal],
-    rcpts: &[RisingTideReceiptSummary],
-) -> Result<CockpitProllyFrame, WorldProllyProjectionError> {
-    let frame = project_cockpit_stream_frame(prev, mode, snap, wfs, incs, rcpts)?;
-    let prolly_root = project_snapshot_prolly_root(snap);
-    let prolly_diff = match prior_root {
-        Some(prior) => {
-            let diff = diff_prolly_roots(prior, &prolly_root, Vec::new())?;
-            verify_prolly_merkle_diff_proof(prior, &prolly_root, &diff)?;
-            Some(diff)
-        }
-        None => None,
-    };
-    Ok(CockpitProllyFrame {
-        frame,
-        prolly_root,
-        prolly_diff,
-        world_channel: None,
-    })
+def_fns! {
+    fn envelope_digest(env: &CockpitSnapshotEnvelope) -> Blake3Hex64 { hash_domain(b"kiln2.cockpit-envelope.v1\0", |h| { hash_nul(h, COCKPIT_DTO_SCHEMA_BLAKE3); h.update(env.fleet.state_digest.as_bytes()); for s in env.workflow_identities.iter().chain(&env.incident_fingerprints) { hash_tag(h, b"\0", s.as_bytes()); } }) }
+    fn frame_digest(f: &CockpitStreamFrame) -> Blake3Hex64 { hash_domain(b"kiln2.cockpit-stream-frame.v1\0", |h| { let c = &f.cursor; hash_nul(h, COCKPIT_DTO_SCHEMA_BLAKE3); hash_nul(h, &c.cluster_id); hash_tag(h, &c.epoch.to_le_bytes(), &f.sequence.to_le_bytes()); hash_usize(h, f.drains.drains.len()); h.update(c.state_digest.as_bytes()); h.update(&[u8::from(f.prev_state_digest.is_some())]); if let Some(p) = f.prev_state_digest { h.update(p.as_bytes()); } match f.delta { CockpitStreamDelta::Delta { events_advanced } => hash_tag(h, b"delta", &events_advanced.to_le_bytes()), CockpitStreamDelta::FullSnapshot { .. } => { h.update(b"full"); } } h.update(f.envelope.envelope_digest.as_bytes()); h.update(f.drains.state_digest.as_bytes()); }) }
+    fn epistemic_digest(ef: &EpistemicCockpitFrame) -> Blake3Hex64 { hash_domain(b"kiln2.epistemic-cockpit-frame.v1\0", |h| { hash_nul(h, &ef.schema); hash_nul(h, &ef.contract_schema); hash_nul(h, &ef.identity_scheme); hash_nul(h, &ef.schema_blake3); h.update(ef.frame.frame_digest.as_bytes()); h.update(ef.factory.projection_digest.as_bytes()); hash_usize(h, ef.non_claims.len()); for nc in &ef.non_claims { hash_nul(h, nc); } }) }
+    fn check_step(prev: Option<&CockpitStreamCursor>, next: &CockpitStreamCursor, mode: StreamResumeMode) -> Result<(Option<Blake3Hex64>, u64), CockpitStreamError> { use ProjectionError as E; guard_err! { (!next.cluster_id.trim().is_empty(), E::EmptyClusterId) }; let Some(c) = prev else { return Ok((None, 0)); }; guard_err! { (c.cluster_id == next.cluster_id, E::ClusterMismatch), (next.epoch >= c.epoch, E::EpochRegression(c.epoch, next.epoch)), (next.sequence > c.sequence, E::NonMonotonicSequence(c.sequence, next.sequence)) }; let (gap, max) = (next.sequence - c.sequence, MAX_WATCH_RING_EVENTS as u64); guard_err! { (mode != StreamResumeMode::Incremental || gap <= max, E::CursorGapExceeded(gap, max)) }; Ok((Some(c.state_digest), gap)) }
+    fn check_receipts(rcpts: &[RisingTideReceiptSummary]) -> Result<(), CockpitStreamError> { for r in rcpts { parse_wire_b3(&r.receipt_blake3, "rising_tide.receipt")?; parse_wire_b3(&r.generation_blake3, "rising_tide.generation")?; check_non_claims(&r.non_claims)?; r.host.as_deref().map(|h| check_clean_text(h, "rising_tide.host")).transpose()?; r.aspen_uri.as_deref().map(|u| check_clean_text(u, "rising_tide.aspen_uri")).transpose()?; } Ok(()) }
+    pub fn project_cockpit_envelope(snap: &SdlcDataspaceSnapshot, wfs: &[CompiledWorkflow], incs: &[MnemeIncidentSignal], rcpts: &[RisingTideReceiptSummary]) -> CockpitSnapshotEnvelope { let mut wids: Vec<String> = wfs.iter().map(|w| w.request_identity.as_str().to_owned()).collect(); wids.sort(); let mut fps: Vec<String> = incs.iter().map(|i| i.fingerprint.to_wire()).collect(); fps.sort(); let mut env = mk! { CockpitSnapshotEnvelope { contract_schema: COCKPIT_DTO_CONTRACT_SCHEMA.into(), identity_scheme: COCKPIT_DTO_IDENTITY_SCHEME.into(), schema_blake3: COCKPIT_DTO_SCHEMA_BLAKE3.into(), envelope_digest: snap.state_digest, fleet: project_fleet_status(snap, wfs, incs), workflow_identities: wids, incident_fingerprints: fps, rising_tide_receipts: rcpts.to_vec() } }; env.envelope_digest = envelope_digest(&env); env }
+    pub fn project_cockpit_stream_frame(prev: Option<&CockpitStreamCursor>, mode: StreamResumeMode, snap: &SdlcDataspaceSnapshot, wfs: &[CompiledWorkflow], incs: &[MnemeIncidentSignal], rcpts: &[RisingTideReceiptSummary]) -> Result<CockpitStreamFrame, CockpitStreamError> { use CockpitStreamDelta as D; let cursor = mk! { CockpitStreamCursor { cluster_id: snap.cluster_id.clone(), epoch: snap.current_fence, sequence: snap.sequence, state_digest: snap.state_digest } }; let (prev_state_digest, gap) = check_step(prev, &cursor, mode)?; let delta = if prev.is_none() || mode == StreamResumeMode::FullResync { D::FullSnapshot { claims: project_claims(snap), merge_train: project_merge_train(snap) } } else { D::Delta { events_advanced: gap } }; let envelope = project_cockpit_envelope(snap, wfs, incs, rcpts); let mut frame = mk! { CockpitStreamFrame { contract_schema: envelope.contract_schema.clone(), identity_scheme: envelope.identity_scheme.clone(), schema_blake3: envelope.schema_blake3.clone(), sequence: snap.sequence, prev_state_digest, frame_digest: snap.state_digest, cursor, envelope, drains: project_drains(snap), delta } }; frame.frame_digest = frame_digest(&frame); Ok(frame) }
+    pub fn verify_cockpit_stream_frame(f: &CockpitStreamFrame, prev: Option<&CockpitStreamCursor>) -> Result<(), CockpitStreamError> { use CockpitStreamDelta as D; use ProjectionError as E; use StreamResumeMode as M; guard_err! { (f.contract_schema == COCKPIT_DTO_CONTRACT_SCHEMA && f.identity_scheme == COCKPIT_DTO_IDENTITY_SCHEME && f.schema_blake3 == COCKPIT_DTO_SCHEMA_BLAKE3, E::ContractMetadataMismatch) }; let (mode, adv) = match f.delta { D::FullSnapshot { .. } => (M::FullResync, None), D::Delta { events_advanced: a } => (M::Incremental, Some(a)) }; let (c, env) = (&f.cursor, &f.envelope); let (exp_prev, gap) = check_step(prev, c, mode)?; guard_err! { (f.prev_state_digest == exp_prev && env.fleet.state_digest == c.state_digest && f.drains.state_digest == c.state_digest, E::StateDigestChainMismatch), (!(adv.is_some_and(|a| prev.is_none() || a != gap) || f.sequence != c.sequence || env.fleet.sequence != c.sequence), E::NonMonotonicSequence(prev.map_or(c.sequence, |p| p.sequence), env.fleet.sequence)), (env.fleet.cluster_id == c.cluster_id, E::ClusterMismatch), (env.fleet.current_fence == c.epoch, E::EpochRegression(c.epoch, env.fleet.current_fence)), (env.envelope_digest == envelope_digest(env), E::EnvelopeDigestMismatch), (f.frame_digest == frame_digest(f), E::FrameDigestMismatch) }; Ok(()) }
+    pub fn project_cockpit_prolly_frame(prev: Option<&CockpitStreamCursor>, prior_root: Option<&ProllyStateRoot>, mode: StreamResumeMode, snap: &SdlcDataspaceSnapshot, wfs: &[CompiledWorkflow], incs: &[MnemeIncidentSignal], rcpts: &[RisingTideReceiptSummary]) -> Result<CockpitProllyFrame, WorldProllyProjectionError> { let frame = project_cockpit_stream_frame(prev, mode, snap, wfs, incs, rcpts)?; let prolly_root = project_snapshot_prolly_root(snap); let prolly_diff = match prior_root { Some(prior) => { let diff = diff_prolly_roots(prior, &prolly_root, Vec::new())?; verify_prolly_merkle_diff_proof(prior, &prolly_root, &diff)?; Some(diff) } None => None }; Ok(mk! { CockpitProllyFrame { frame, prolly_root, prolly_diff, world_channel: None } }) }
+    pub fn project_epistemic_cockpit_frame(prev: Option<&CockpitStreamCursor>, mode: StreamResumeMode, snap: &SdlcDataspaceSnapshot, wfs: &[CompiledWorkflow], incs: &[MnemeIncidentSignal], rcpts: &[RisingTideReceiptSummary], factory_inp: &FactoryEpistemicInput) -> Result<EpistemicCockpitFrame, CockpitStreamError> { check_receipts(rcpts)?; let frame = project_cockpit_stream_frame(prev, mode, snap, wfs, incs, rcpts)?; let factory = project_factory_epistemic(factory_inp)?; let non_claims = factory.non_claims.clone(); let mut out = mk! { EpistemicCockpitFrame { schema: EPISTEMIC_COCKPIT_FRAME_SCHEMA.into(), contract_schema: frame.contract_schema.clone(), identity_scheme: frame.identity_scheme.clone(), schema_blake3: frame.schema_blake3.clone(), frame, factory, epistemic_frame_digest: snap.state_digest, non_claims } }; out.epistemic_frame_digest = epistemic_digest(&out); Ok(out) }
+    pub fn verify_epistemic_cockpit_frame(ef: &EpistemicCockpitFrame, prev: Option<&CockpitStreamCursor>) -> Result<(), CockpitStreamError> { if ef.schema != EPISTEMIC_COCKPIT_FRAME_SCHEMA || ef.contract_schema != COCKPIT_DTO_CONTRACT_SCHEMA || ef.identity_scheme != COCKPIT_DTO_IDENTITY_SCHEME || ef.schema_blake3 != COCKPIT_DTO_SCHEMA_BLAKE3 { return Err(ProjectionError::ContractMetadataMismatch); } verify_cockpit_stream_frame(&ef.frame, prev)?; check_receipts(&ef.frame.envelope.rising_tide_receipts)?; verify_factory_epistemic_projection(&ef.factory)?; check_non_claims(&ef.non_claims)?; if ef.epistemic_frame_digest != epistemic_digest(ef) { return Err(ProjectionError::FrameDigestMismatch); } Ok(()) }
 }
 
 #[cfg(test)]
@@ -676,6 +507,282 @@ mod tests {
             verify_cockpit_stream_frame(&f2, None),
             Err(ProjectionError::StateDigestChainMismatch)
         ));
+        Ok(())
+    }
+
+    fn sample_factory_input() -> FactoryEpistemicInput {
+        use crate::views::{
+            CairnWaveInput, CairnWaveState, LatticeRoundInput, MnemeEpistemicInput,
+            REQUIRED_SHADOW_PARITY_DOMAINS, ShadowParityDiffInput, ShadowParityDomain,
+            TcbApprovalQueueInput,
+        };
+        let mut diffs = Vec::new();
+        for domain in REQUIRED_SHADOW_PARITY_DOMAINS {
+            let d1 = Blake3Hex64::hash_bytes(&[b'p', domain as u8]).to_wire();
+            let (d2, keys) = if domain == ShadowParityDomain::MergeTrain {
+                (
+                    Blake3Hex64::hash_bytes(&[b'q', domain as u8]).to_wire(),
+                    vec!["merge/chg-stream-01".to_owned()],
+                )
+            } else {
+                (d1.clone(), Vec::new())
+            };
+            diffs.push(ShadowParityDiffInput {
+                domain,
+                primary_host: "britton-desktop".to_owned(),
+                secondary_host: "aspen3".to_owned(),
+                primary_wire: d1,
+                secondary_wire: d2,
+                divergent_keys: keys,
+            });
+        }
+        FactoryEpistemicInput {
+            cairn_waves: vec![
+                CairnWaveInput {
+                    wave_id: "wave-11".to_owned(),
+                    change_id: "factory-single-pane-epistemic-cockpit".to_owned(),
+                    status: CairnWaveState::Active,
+                    dependencies_ready: true,
+                    receipt_wire: Blake3Hex64::hash_bytes(b"wave-11-rcpt").to_wire(),
+                },
+                CairnWaveInput {
+                    wave_id: "wave-10".to_owned(),
+                    change_id: "factory-overnight-subtractive-rsi-and-mneme-guards".to_owned(),
+                    status: CairnWaveState::Landed,
+                    dependencies_ready: true,
+                    receipt_wire: Blake3Hex64::hash_bytes(b"wave-10-rcpt").to_wire(),
+                },
+            ],
+            lattice_rounds: vec![LatticeRoundInput {
+                instance_id: "lattice-onix-prod".to_owned(),
+                round: 2,
+                max_observed_failure_retries: 1,
+                budget_spent_units: 3,
+                budget_limit_units: 10,
+                event_head_wire: Blake3Hex64::hash_bytes(b"round-2-head").to_wire(),
+            }],
+            tcb_approvals: vec![TcbApprovalQueueInput {
+                approval_id: "appr-tcb-1".to_owned(),
+                change_id: "tcb-policy-update".to_owned(),
+                proposal_wire: Blake3Hex64::hash_bytes(b"tcb-proposal-1").to_wire(),
+                attestation_required: "human_with_ban5_negative_deny".to_owned(),
+                tcb_paths: vec![
+                    "deny.toml".to_owned(),
+                    "crates/kiln-conformance/".to_owned(),
+                ],
+                pending: true,
+            }],
+            shadow_parity_diffs: diffs,
+            mneme: MnemeEpistemicInput {
+                scope: "project:kiln2-architecture".to_owned(),
+                consistent: true,
+                active_compiled_guards: 5,
+                diagnostic_count: 0,
+                snapshot_wire: Blake3Hex64::hash_bytes(b"mneme-snap-1").to_wire(),
+            },
+            non_claims: vec![
+                "epistemic cockpit projection does not grant ambient write authority".to_owned(),
+            ],
+        }
+    }
+
+    #[test]
+    fn epistemic_cockpit_frame_is_cross_host_deterministic_and_cursor_resync_verified() -> TestResult
+    {
+        let snaps = seed_actor_snapshots()?;
+        let [s1, s2, ..] = snaps.as_slice() else {
+            return Err("expected snapshots".into());
+        };
+        let receipt = sample_receipt();
+        let rcpts = std::slice::from_ref(&receipt);
+        let inp_host_a = sample_factory_input();
+        let mut inp_host_b = sample_factory_input();
+        inp_host_b.cairn_waves.reverse();
+        inp_host_b.shadow_parity_diffs.reverse();
+
+        let mut stream_a = CockpitProjectionStream::new();
+        let mut stream_b = CockpitProjectionStream::new();
+        let ef1_a = stream_a.advance_epistemic(
+            StreamResumeMode::Incremental,
+            s1,
+            &[],
+            &[],
+            rcpts,
+            &inp_host_a,
+        )?;
+        let ef1_b = stream_b.advance_epistemic(
+            StreamResumeMode::Incremental,
+            s1,
+            &[],
+            &[],
+            rcpts,
+            &inp_host_b,
+        )?;
+        assert_eq!(ef1_a, ef1_b);
+        assert_eq!(ef1_a.epistemic_frame_digest, ef1_b.epistemic_frame_digest);
+        assert_eq!(
+            ef1_a.factory.projection_digest,
+            ef1_b.factory.projection_digest
+        );
+        assert_eq!(ef1_a.factory.divergent_domain_count, 1);
+        assert_eq!(ef1_a.schema, EPISTEMIC_COCKPIT_FRAME_SCHEMA);
+        assert_eq!(ef1_a.schema_blake3, COCKPIT_DTO_SCHEMA_BLAKE3);
+        verify_epistemic_cockpit_frame(&ef1_a, None)?;
+
+        let ef2 = stream_a.advance_epistemic(
+            StreamResumeMode::Incremental,
+            s2,
+            &[],
+            &[],
+            rcpts,
+            &inp_host_a,
+        )?;
+        assert_eq!(
+            ef2.frame.delta,
+            CockpitStreamDelta::Delta { events_advanced: 1 }
+        );
+        verify_epistemic_cockpit_frame(&ef2, Some(&ef1_a.frame.cursor))?;
+
+        let mut over = s2.clone();
+        over.sequence = s2.sequence + MAX_WATCH_RING_EVENTS as u64 + 1;
+        assert!(matches!(
+            stream_a.advance_epistemic(
+                StreamResumeMode::Incremental,
+                &over,
+                &[],
+                &[],
+                rcpts,
+                &inp_host_a
+            ),
+            Err(ProjectionError::CursorGapExceeded(_, _))
+        ));
+        let resync = stream_a.advance_epistemic(
+            StreamResumeMode::FullResync,
+            &over,
+            &[],
+            &[],
+            rcpts,
+            &inp_host_a,
+        )?;
+        verify_epistemic_cockpit_frame(&resync, Some(&ef2.frame.cursor))?;
+
+        let wire = serde_json::to_string(&resync)?;
+        let decoded: EpistemicCockpitFrame = serde_json::from_str(&wire)?;
+        assert_eq!(decoded, resync);
+        verify_epistemic_cockpit_frame(&decoded, Some(&ef2.frame.cursor))?;
+        Ok(())
+    }
+
+    #[test]
+    fn negative_deny_epistemic_projection_rejects_placeholders_secrets_masked_parity_and_unknown_fields()
+    -> TestResult {
+        let snaps = seed_actor_snapshots()?;
+        let [s1, ..] = snaps.as_slice() else {
+            return Err("expected snapshot".into());
+        };
+        let placeholder = format!("b3:{}", "a".repeat(64));
+
+        // Placeholder digest in factory wave receipt fails closed.
+        let mut ph_wave = sample_factory_input();
+        if let Some(w) = ph_wave.cairn_waves.first_mut() {
+            w.receipt_wire = placeholder.clone();
+        }
+        assert!(matches!(
+            project_epistemic_cockpit_frame(
+                None,
+                StreamResumeMode::FullResync,
+                s1,
+                &[],
+                &[],
+                &[],
+                &ph_wave
+            ),
+            Err(ProjectionError::InvalidDigest(_))
+        ));
+
+        // Placeholder digest in RisingTideReceiptSummary fails closed.
+        let mut ph_rcpt = sample_receipt();
+        ph_rcpt.receipt_blake3 = placeholder;
+        assert!(matches!(
+            project_epistemic_cockpit_frame(
+                None,
+                StreamResumeMode::FullResync,
+                s1,
+                &[],
+                &[],
+                &[ph_rcpt],
+                &sample_factory_input(),
+            ),
+            Err(ProjectionError::InvalidDigest(_))
+        ));
+
+        // Empty non_claims fails closed.
+        let mut no_nc = sample_factory_input();
+        no_nc.non_claims.clear();
+        assert_eq!(
+            project_factory_epistemic(&no_nc),
+            Err(ProjectionError::EmptyNonClaims)
+        );
+
+        // Secret-bearing text fails closed.
+        let mut secret_inp = sample_factory_input();
+        secret_inp.mneme.scope = "ghp_1234567890abcdef1234567890abcdef1234".to_owned();
+        assert_eq!(
+            project_factory_epistemic(&secret_inp),
+            Err(ProjectionError::SecretDetected)
+        );
+
+        // Masked parity divergence (differing digests with empty divergent_keys) fails closed.
+        let mut masked = sample_factory_input();
+        for d in &mut masked.shadow_parity_diffs {
+            d.divergent_keys.clear();
+        }
+        assert!(matches!(
+            project_factory_epistemic(&masked),
+            Err(ProjectionError::MaskedParityDivergence(_))
+        ));
+
+        // Missing 5th shadow-parity domain fails closed.
+        let mut four_domains = sample_factory_input();
+        four_domains.shadow_parity_diffs.pop();
+        assert!(matches!(
+            project_factory_epistemic(&four_domains),
+            Err(ProjectionError::MaskedParityDivergence(_))
+        ));
+
+        // Lattice circuit breaker retry > 2 fails closed.
+        let mut over_retry = sample_factory_input();
+        if let Some(r) = over_retry.lattice_rounds.first_mut() {
+            r.max_observed_failure_retries = 3;
+        }
+        assert!(matches!(
+            project_factory_epistemic(&over_retry),
+            Err(ProjectionError::InvalidFactoryTelemetry(_))
+        ));
+
+        // Unknown wire field rejected by #[serde(deny_unknown_fields)].
+        let valid = project_epistemic_cockpit_frame(
+            None,
+            StreamResumeMode::FullResync,
+            s1,
+            &[],
+            &[],
+            &[],
+            &sample_factory_input(),
+        )?;
+        let mut val = serde_json::to_value(&valid)?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("rogue_field".to_owned(), serde_json::json!(true));
+        }
+        assert!(serde_json::from_value::<EpistemicCockpitFrame>(val).is_err());
+
+        // Tampered projection digest fails closed.
+        let mut tampered = valid;
+        tampered.factory.projection_digest = Blake3Hex64::hash_bytes(b"tampered-factory");
+        assert_eq!(
+            verify_epistemic_cockpit_frame(&tampered, None),
+            Err(ProjectionError::ProjectionDigestMismatch)
+        );
         Ok(())
     }
 }

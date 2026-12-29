@@ -18,7 +18,7 @@ consts! {
     pub MAX_MCP_FRAME_BYTES: usize = 262_144, PROD_WIRE_PREFIX: &str = "aspen.trust.production.v1:",
     DEV_WIRE_PREFIX: &str = "aspen.trust.dev-ephemeral.v1:", OVER_MSG: &str = "MCP frame exceeds MAX_MCP_FRAME_BYTES",
 }
-copy_enum! { pub McpTrustDomain { Production, DevEphemeral } }
+copy_enum! { pub McpTrustDomain { Production, DevEphemeral } pub McpWriteMode { ReadWrite, ShadowReadOnly } }
 dto! {
     pub McpRequest { pub jsonrpc: String, #[serde(default)] pub id: Value, pub method: String, #[serde(default)] pub params: Value }
     pub McpErrorBody { pub code: i32, pub message: String }
@@ -27,7 +27,7 @@ dto! {
     ApplyCommandArgs { capability_token: String, group_id: String, profile: String, generation: u64, group_binding_ref: String, command: SdlcCommand }
 }
 plain_struct! {
-    pub McpServerState { pub actor: SdlcDataspaceActor, pub trust_domain: McpTrustDomain, pub now_secs: u64 }
+    pub McpServerState { pub actor: SdlcDataspaceActor, pub trust_domain: McpTrustDomain, pub now_secs: u64, pub shadow_readonly: bool }
 }
 type RpcRes<T = Value> = Result<T, (i32, String)>;
 def_fns! {
@@ -36,13 +36,23 @@ def_fns! {
     fn resp(id: Value, r: RpcRes) -> McpResponse { map_match! { r => { Ok(v) => mk! { McpResponse { jsonrpc: "2.0".into(), id, result: Some(v), error: None } }, Err((code, msg)) => mk! { McpResponse { jsonrpc: "2.0".into(), id, result: None, error: Some(McpErrorBody { code, message: if has_secret(&msg) { "redacted error".into() } else { msg } }) } } } } }
     fn screen_secrets(v: &Value) -> RpcRes<()> { map_match! { v => { Value::String(s) => chk(!has_secret(s), -32003, "secret-bearing arg rejected"), Value::Array(xs) => xs.iter().try_for_each(screen_secrets), Value::Object(m) => m.values().try_for_each(screen_secrets), _ => Ok(()) } } }
     fn parse_arg<T: for<'de> Deserialize<'de>>(a: Value) -> RpcRes<T> { serde_json::from_value(map_match! { a.is_null() => { true => json!({}), false => a } }).map_err(|_| (-32602, "invalid tool arguments".into())) }
-    fn to_json<T: Serialize>(r: Result<T, CliError>) -> RpcRes { serde_json::to_value(r.map_err(|e| (-32000, e.to_string()))?).map_err(|e| (-32603, e.to_string())) }
+    fn to_json<T: Serialize>(r: Result<T, CliError>) -> RpcRes { let v = serde_json::to_value(r.map_err(|e| (-32000, e.to_string()))?).map_err(|e| (-32603, e.to_string()))?; let n = serde_json::to_vec(&v).map_err(|e| (-32603, e.to_string()))?.len(); chk(n <= MAX_MCP_FRAME_BYTES, -32600, OVER_MSG)?; Ok(v) }
     fn e2<E: std::fmt::Display>(e: E) -> (i32, String) { (-32002, e.to_string()) }
+    pub(crate) fn verify_scoped_cap_token(raw: &str, trust_domain: McpTrustDomain, cluster_id: &str, now_secs: u64, expected_scope: &str) -> Result<(), CliError> { let (want, other) = map_match! { trust_domain => { McpTrustDomain::Production => (PROD_WIRE_PREFIX, DEV_WIRE_PREFIX), McpTrustDomain::DevEphemeral => (DEV_WIRE_PREFIX, PROD_WIRE_PREFIX) } }; let msg = map_match! { raw.starts_with(other) => { true => "cross-domain capability token rejected", false => "missing or invalid capability token" } }; let body = raw.strip_prefix(want).ok_or_else(|| CliError::Transport(msg.into()))?; let ps: Vec<_> = body.split('|').collect(); let [cl, exp_s, n, d, sc] = ps.as_slice() else { return Err(CliError::Transport("malformed scoped capability token".into())); }; let exp = exp_s.parse::<u64>().unwrap_or(0); let ok = *cl == cluster_id && exp >= now_secs && exp > 0 && !expected_scope.is_empty() && *sc == expected_scope && aspen_ref_to_blake3(n).is_ok_and(|b| !b.is_repeated_byte_placeholder()) && aspen_ref_to_blake3(d).is_ok_and(|b| !b.is_repeated_byte_placeholder()); if !ok { return Err(CliError::Transport("capability token scope, expiry, or digest denied".into())); } Ok(()) }
 }
 impl McpServerState {
     pub fn new(c: &str, trust_domain: McpTrustDomain, now_secs: u64) -> Result<Self, CliError> {
+        Self::new_with_mode(c, trust_domain, now_secs, McpWriteMode::ReadWrite)
+    }
+    pub fn new_with_mode(
+        c: &str,
+        trust_domain: McpTrustDomain,
+        now_secs: u64,
+        mode: McpWriteMode,
+    ) -> Result<Self, CliError> {
         let actor = SdlcDataspaceActor::new(c, "kiln2-mcp", 1)?;
-        Ok(mk! { Self { actor, trust_domain, now_secs } })
+        let shadow_readonly = mode == McpWriteMode::ShadowReadOnly;
+        Ok(mk! { Self { actor, trust_domain, now_secs, shadow_readonly } })
     }
     getters! { fn cid(&self) -> &str { self.actor.partitions().cluster_id() } }
     fn snap_for(&self, args: &Value) -> RpcRes<kiln_aspen_actors::SdlcDataspaceSnapshot> {
@@ -72,6 +82,11 @@ fn verify_cap_token(raw: &str, st: &McpServerState) -> RpcRes<()> {
     chk(ok, -32001, "capability token denied")
 }
 fn apply_mutation(arg: ApplyCommandArgs, st: &mut McpServerState) -> RpcRes {
+    chk(
+        !st.shadow_readonly,
+        -32001,
+        "shadow_readonly forbids mutations",
+    )?;
     verify_cap_token(&arg.capability_token, st)?;
     let part = arg.command.partition();
     chk(
@@ -92,12 +107,17 @@ fn apply_mutation(arg: ApplyCommandArgs, st: &mut McpServerState) -> RpcRes {
     let val = json!({ "partition": part.as_str(), "group_id": frame.group_id.as_label(), "profile": frame.profile.as_str(), "generation": frame.generation, "group_binding_ref": frame.group_binding_ref, "frame_digest": frame.frame_digest, "state_digest": rcpt.state_digest, "sequence": rcpt.sequence, "preserves_bytes_len": frame.encode_preserves_bytes().len(), "outcome": rcpt.outcome });
     Ok(val)
 }
+def_fns! {
+    fn epistemic_cockpit_tool(a: Value, st: &McpServerState) -> RpcRes { let (cl, finp) = map_match! { a => { Value::Null => (None, None), Value::Object(mut m) if m.keys().all(|k| matches!(k.as_str(), "cluster" | "factory")) => (m.remove("cluster").and_then(|v| v.as_str().map(str::to_owned)), m.remove("factory").map(parse_arg::<proj::FactoryEpistemicInput>).transpose()?), _ => return Err((-32602, "invalid tool arguments".into())) } }; let snap = map_match! { cl.as_deref() => { Some(c) if c != st.cid() => SdlcDataspaceActor::new(c, "kiln2-mcp", 1).map_err(|e| (-32000, e.to_string()))?.snapshot(), _ => st.actor.snapshot() } }; let inp = finp.unwrap_or_else(|| proj::default_factory_epistemic_input(&snap)); let ef = proj::project_epistemic_cockpit_frame(None, proj::StreamResumeMode::FullResync, &snap, &[], &[], &[], &inp).map_err(|e| (-32000, e.to_string()))?; proj::verify_epistemic_cockpit_frame(&ef, None).map_err(|e| (-32000, e.to_string()))?; to_json(Ok(ef)) }
+    fn cockpit_steer_tool(a: Value, st: &McpServerState) -> RpcRes { chk(!st.shadow_readonly, -32001, "shadow_readonly forbids operator steering mutations")?; let req: crate::server::OperatorSteeringRequest = parse_arg(a)?; let dec = crate::server::evaluate_operator_steering(st.shadow_readonly, st.cid(), st.trust_domain, st.now_secs, &req).map_err(|e| (-32001, e.to_string()))?; to_json(Ok(dec)) }
+}
 fn dispatch_tool(c: ToolCallParams, st: &mut McpServerState) -> RpcRes {
     let a = c.arguments;
     map_match! { c.name.as_str() => {
         "kiln2_status" => to_json(Ok(proj::project_fleet_status(&st.snap_for(&a)?, &[], &[]))),
         "kiln2_claims" => to_json(Ok(proj::project_claims(&st.snap_for(&a)?))),
         "kiln2_cockpit_envelope" => to_json(Ok(proj::project_cockpit_envelope(&st.snap_for(&a)?, &[], &[], &[]))),
+        "kiln2_epistemic_cockpit" => epistemic_cockpit_tool(a, st),
         "kiln2_triad_status" => to_json(Ok(cmd::triad_status_from_snap(&st.snap_for(&a)?))),
         "kiln2_drain_plan" => to_json(cmd::run_drain_plan(parse_arg(a)?)),
         "kiln2_train_compile" => to_json(cmd::run_train_compile(parse_arg(a)?)),
@@ -106,6 +126,7 @@ fn dispatch_tool(c: ToolCallParams, st: &mut McpServerState) -> RpcRes {
         "kiln2_cas_plan" => to_json(cmd::run_cas_plan(parse_arg(a)?)),
         "kiln2_rsi_gate" => to_json(cmd::run_rsi_gate(parse_arg(a)?)),
         "kiln2_cairn_build_gate" => to_json(cmd::run_cairn_build_gate(parse_arg(a)?)),
+        "kiln2_cockpit_steer" => cockpit_steer_tool(a, st),
         "kiln2_apply_command" => apply_mutation(parse_arg(a)?, st),
         _ => Err((-32601, "unknown MCP tool".into())),
     } }
@@ -115,7 +136,7 @@ fn eval_mcp(req: McpRequest, st: &mut McpServerState) -> RpcRes {
     screen_secrets(&req.params)?;
     map_match! { req.method.as_str() => {
         "initialize" => Ok(json!({"protocolVersion":"2024-11-05","serverInfo":{"name":"kiln2","version":"0.1.0"},"capabilities":{"tools":{}}})),
-        "tools/list" => { let mut tools = cmd::describe_mcp_surface().tools; tools.push(mk! { McpToolDescriptor { name: "kiln2_apply_command".into(), read_only: false, backed_by: "aspen.sdlc_command.v1".into(), description: "Aspen SdlcCommand".into() } }); Ok(json!({ "tools": tools })) },
+        "tools/list" => { let mut tools = cmd::describe_mcp_surface().tools; tools.push(mk! { McpToolDescriptor { name: "kiln2_cockpit_steer".into(), read_only: false, backed_by: crate::server::OPERATOR_STEERING_SCHEMA.into(), description: "Capability-verified TCB steering".into() } }); tools.push(mk! { McpToolDescriptor { name: "kiln2_apply_command".into(), read_only: false, backed_by: "aspen.sdlc_command.v1".into(), description: "Aspen SdlcCommand".into() } }); Ok(json!({ "tools": tools })) },
         "tools/call" => dispatch_tool(parse_arg(req.params)?, st),
         _ => Err((-32601, "unknown JSON-RPC method".into())),
     } }
@@ -237,10 +258,13 @@ mod tests {
             .ok_or("missing tools")?;
         let tools: Vec<McpToolDescriptor> = serde_json::from_value(tools_val.clone())?;
         let canonical = cmd::describe_mcp_surface().tools;
-        assert_eq!(tools.len(), canonical.len() + 1);
+        assert_eq!(tools.len(), canonical.len() + 2);
         for (i, expected) in canonical.iter().enumerate() {
             assert_eq!(tools.get(i), Some(expected));
         }
+        let steer_tool = tools.get(canonical.len()).ok_or("missing steering tool")?;
+        assert_eq!(steer_tool.name, "kiln2_cockpit_steer");
+        assert!(!steer_tool.read_only);
         let mut_tool = tools.last().ok_or("missing mutation tool")?;
         assert_eq!(mut_tool.name, "kiln2_apply_command");
         assert!(!mut_tool.read_only);
@@ -368,6 +392,152 @@ mod tests {
         let mut out = Vec::new();
         let handled = run_mcp_stdio_loop(Cursor::new(input.as_bytes()), &mut out, &mut state)?;
         assert_eq!(handled, 2);
+        Ok(())
+    }
+
+    fn scoped_token(prefix: &str, cluster: &str, expires: u64, scope: &str) -> String {
+        let r1 = format!(
+            "blake3:{}",
+            Blake3Hex64::hash_bytes(b"steer-nonce-1").to_hex()
+        );
+        let r2 = format!(
+            "blake3:{}",
+            Blake3Hex64::hash_bytes(b"steer-digest-2").to_hex()
+        );
+        format!("{prefix}{cluster}|{expires}|{r1}|{r2}|{scope}")
+    }
+
+    #[test]
+    fn mcp_epistemic_cockpit_and_capability_verified_steering_succeed() -> TestResult {
+        let mut state = McpServerState::new("onix-prod", McpTrustDomain::Production, 1_000)?;
+        let before = state.actor.snapshot().state_digest;
+
+        let proj_resp = handle_mcp_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"kiln2_epistemic_cockpit","arguments":{}}}"#,
+            &mut state,
+        );
+        assert!(proj_resp.error.is_none(), "err: {:?}", proj_resp.error);
+        let ef: proj::EpistemicCockpitFrame =
+            serde_json::from_value(proj_resp.result.ok_or("missing epistemic frame")?)?;
+        proj::verify_epistemic_cockpit_frame(&ef, None)?;
+        assert_eq!(ef.factory.shadow_parity_diffs.len(), 5);
+        assert_eq!(state.actor.snapshot().state_digest, before);
+
+        let dig = Blake3Hex64::hash_bytes(b"tcb-approval-proposal-1").to_wire();
+        let steer_req = json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "kiln2_cockpit_steer",
+                "arguments": {
+                    "capability_token": scoped_token(PROD_WIRE_PREFIX, "onix-prod", 2_000, crate::server::SCOPE_LATTICE_APPROVALS),
+                    "capability_scope": crate::server::SCOPE_LATTICE_APPROVALS,
+                    "target_cluster": "onix-prod",
+                    "action": {
+                        "action": "lattice_approval_decide",
+                        "approval_id": "appr-42",
+                        "proposal_wire": dig,
+                        "expected_proposal_wire": dig,
+                        "decision": "approve"
+                    },
+                    "non_claims": ["steering receipt verifies capability binding only"]
+                }
+            }
+        });
+        let steer_resp = handle_mcp_jsonrpc_line(&steer_req.to_string(), &mut state);
+        assert!(steer_resp.error.is_none(), "err: {:?}", steer_resp.error);
+        let dec: crate::server::OperatorSteeringDecision =
+            serde_json::from_value(steer_resp.result.ok_or("missing decision")?)?;
+        assert!(dec.admitted);
+        assert_eq!(dec.nix_invocations, 0);
+        assert_eq!(dec.external_write_count, 0);
+        assert_eq!(
+            dec.command_argv.first().map(String::as_str),
+            Some("lattice")
+        );
+        Ok(())
+    }
+
+    fn rollback_steer_rpc(
+        tok: &str,
+        scope: &str,
+        dig_a: &str,
+        dig_b: &str,
+        exe: Option<&str>,
+    ) -> String {
+        let mut obj = json!({
+            "capability_token": tok,
+            "capability_scope": scope,
+            "target_cluster": "onix-prod",
+            "action": {
+                "action": "mantle_generation_rollback",
+                "host": "aspen3",
+                "previous_generation_wire": dig_a,
+                "expected_generation_wire": dig_b
+            },
+            "non_claims": ["rollback steering receipt does not mutate remote host directly"]
+        });
+        if let (Some(e), Some(m)) = (exe, obj.as_object_mut()) {
+            m.insert("requested_executable".to_owned(), json!(e));
+        }
+        json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": { "name": "kiln2_cockpit_steer", "arguments": obj }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn negative_deny_mcp_steering_rejects_shadow_expired_wrong_scope_placeholder_and_nix()
+    -> TestResult {
+        use crate::server::{SCOPE_LATTICE_APPROVALS, SCOPE_MANTLE_ROLLBACK};
+        let dig = Blake3Hex64::hash_bytes(b"mantle-prev-gen-7").to_wire();
+        let tok = scoped_token(PROD_WIRE_PREFIX, "onix-prod", 5_000, SCOPE_MANTLE_ROLLBACK);
+
+        let mut shadow = McpServerState::new_with_mode(
+            "onix-prod",
+            McpTrustDomain::Production,
+            1_000,
+            McpWriteMode::ShadowReadOnly,
+        )?;
+        let shadow_rpc = rollback_steer_rpc(&tok, SCOPE_MANTLE_ROLLBACK, &dig, &dig, None);
+        assert!(
+            handle_mcp_jsonrpc_line(&shadow_rpc, &mut shadow)
+                .error
+                .is_some()
+        );
+
+        let mut live = McpServerState::new("onix-prod", McpTrustDomain::Production, 1_000)?;
+        let ph = format!("b3:{}", "f".repeat(64));
+        let other = Blake3Hex64::hash_bytes(b"wrong-gen").to_wire();
+        let exp = scoped_token(PROD_WIRE_PREFIX, "onix-prod", 999, SCOPE_MANTLE_ROLLBACK);
+        let cross = scoped_token(DEV_WIRE_PREFIX, "onix-prod", 5_000, SCOPE_MANTLE_ROLLBACK);
+        let wrong = scoped_token(
+            PROD_WIRE_PREFIX,
+            "onix-prod",
+            5_000,
+            SCOPE_LATTICE_APPROVALS,
+        );
+        for bad in [
+            rollback_steer_rpc(&exp, SCOPE_MANTLE_ROLLBACK, &dig, &dig, None),
+            rollback_steer_rpc(&cross, SCOPE_MANTLE_ROLLBACK, &dig, &dig, None),
+            rollback_steer_rpc(&wrong, SCOPE_LATTICE_APPROVALS, &dig, &dig, None),
+            rollback_steer_rpc(&tok, SCOPE_MANTLE_ROLLBACK, &ph, &ph, None),
+            rollback_steer_rpc(&tok, SCOPE_MANTLE_ROLLBACK, &dig, &other, None),
+            rollback_steer_rpc(
+                &tok,
+                SCOPE_MANTLE_ROLLBACK,
+                &dig,
+                &dig,
+                Some("nixos-rebuild"),
+            ),
+            rollback_steer_rpc(&tok, SCOPE_MANTLE_ROLLBACK, &dig, &dig, Some("sqlite3")),
+        ] {
+            assert!(handle_mcp_jsonrpc_line(&bad, &mut live).error.is_some());
+        }
         Ok(())
     }
 }

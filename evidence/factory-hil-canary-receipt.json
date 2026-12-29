@@ -1,0 +1,131 @@
+{
+  "schema": "kiln2.factory-hil-canary-receipt.v1",
+  "recorded_utc": "2026-12-29T18:57:30Z",
+  "repository": "OnixResearch/kiln2",
+  "change_id": "factory-rising-tide-hil-and-chaoscontrol-stage",
+  "deploy_backend": "mantle",
+  "nix_invocations": 0,
+  "posix_shell_invocations": 0,
+  "python_invocations": 0,
+  "local_sqlite_detected": false,
+  "store_prefix": "/mantle/store",
+  "binary_target": "x86_64-unknown-linux-musl",
+  "shadow_readonly": true,
+  "write_credentials_attached": false,
+  "canary_contract": {
+    "manifest_path": "deploy/factory-hil-canary.ncl",
+    "manifest_blake3": "b3:21cc1a21850a893d1fec34d0a931baae580f51eebe95d17c1d8a35572068ad16",
+    "mantle_eval_passed": true,
+    "pipeline_path": "deploy/factory-hil-pipeline.ncl",
+    "pipeline_blake3": "b3:498c483941bff46465cc981445038a527273e1fc35e737db0775c961b55b0522",
+    "lattice_orchestration_diagnostics": 0,
+    "lattice_workflow_diagnostics": 0,
+    "orchestration_path": "deploy/ouroboros-orchestration.ncl",
+    "orchestration_blake3": "b3:aa7e50f12b7862046e05478a3e48a35063d060795162e562d212f1583fcf4993",
+    "workflow_name": "kiln2-cairn-self-build",
+    "workflow_content_hash": "9ee8a0cb8f43d9947df4fef6bb0f99786b61c4c17ae9f340cfa76903e018e90a"
+  },
+  "track_b_physical_hosts": {
+    "provenance_class": "fresh_physical_host",
+    "required_distinct_physical_hosts": 2,
+    "observed_distinct_physical_hosts": 2,
+    "observed_healthy_active_canary_hosts": 1,
+    "source_qualification_receipt": "evidence/phase2-dual-track-qualification.json",
+    "source_qualification_file_blake3": "b3:83f5d04ccf2fcc36504f89e2a54ecd5061db2bd73aa38991cfad67cc5c9f7bac",
+    "source_qualification_digest": "b3:bb6f03de8909905dccd2940296a571991faf87ca16474ddbaa4eed1f08cec518",
+    "source_parity_probe_receipt": "evidence/phase2-live-five-domain-parity.json",
+    "source_parity_probe_file_blake3": "b3:0f0b0deab898d84b53b12cdbfd6888992f3848b76b97ce25dedaed28b988f434",
+    "source_parity_probe_digest": "b3:3c1e2887a3e0f60917ac14b2e91fc49d46e4970353e7dd9a2f75b522c3d46d4b",
+    "hosts": [
+      {
+        "host_id": "britton-desktop",
+        "routable_address": "100.110.43.11",
+        "provenance_class": "fresh_physical_host",
+        "mantle_store_present": false,
+        "kiln2_binary_path": "~/.local/share/mantle/user-store/25dd4072673a6ccdd475471c754e0065-kiln2/bin/kiln2",
+        "kiln2_binary_blake3": "b3:4e427ae42e0a0184dbb040ef383a77d5a4c229251270ac6739958829c322c3ab",
+        "static_musl": true,
+        "nix_store_elf_refs_remaining": 0,
+        "kiln2_shadow_active": true,
+        "kiln2_shadow_n_restarts": 0,
+        "external_write_count": 0,
+        "molten_service_state": "activating/auto-restart",
+        "molten_service_n_restarts": 72552,
+        "molten_fabric_state": "inactive/not-found",
+        "aspen_vault_state": "inactive/not-found",
+        "canary_ready": false
+      },
+      {
+        "host_id": "aspen3",
+        "routable_address": "100.108.13.4",
+        "provenance_class": "fresh_physical_host",
+        "mantle_store_present": true,
+        "kiln2_binary_path": "/mantle/store/15e3851f1c4f14edd089f837008ace33-kiln2/bin/kiln2",
+        "kiln2_binary_blake3": "b3:1a8be2b745ba7285fa080e16068cdd477647adfc047c6e5f78eae38785031de3",
+        "static_musl": true,
+        "nix_store_elf_refs_remaining": 0,
+        "kiln2_shadow_active": false,
+        "kiln2_shadow_n_restarts": 0,
+        "external_write_count": 0,
+        "molten_service_state": "inactive/not-found",
+        "molten_service_n_restarts": 0,
+        "molten_fabric_state": "inactive/dead",
+        "aspen_vault_state": "active/running",
+        "canary_ready": false
+      }
+    ],
+    "five_domain_parity": {
+      "required_domains": [
+        "claims",
+        "host_drains",
+        "merge_train",
+        "cockpit_gui_dtos",
+        "cairn_lifecycle"
+      ],
+      "required_matched_count": 5,
+      "live_five_domain_all_match": false,
+      "baseline_shadow_probe_matched_domains": [
+        "claims",
+        "merge_train",
+        "cockpit_gui_dtos"
+      ],
+      "baseline_shadow_probe_diverged_domains": [
+        "host_drains",
+        "cairn_lifecycle"
+      ],
+      "greenfield_functional_passed_count": 0,
+      "probe_receipt_digest": "b3:3c1e2887a3e0f60917ac14b2e91fc49d46e4970353e7dd9a2f75b522c3d46d4b",
+      "functional_receipt_digest": "b3:b83d8a9c3b195d4e441e1c5b6248067e1ed519a03759c1f237a19032d0d0ef8a"
+    }
+  },
+  "rollback_verification": {
+    "rollback_command": "onix activate --rollback",
+    "rollback_generation_retention_declared": true,
+    "staging_rollback_drill_source": "evidence/staging-drill-and-chaoscontrol-receipt.json",
+    "staging_rollback_drill_file_blake3": "b3:41d1b5c1a55f96ef3278017a6a3cf34dd609c9aaf6ffdf102057a0c97357e4a8",
+    "staging_ordered_steps_verified": true,
+    "staging_executed_steps": [
+      "revoke_kiln2_write_credentials",
+      "switch_kiln2_read_only_shadow",
+      "reconcile_journal",
+      "restore_legacy_kiln_single_writer"
+    ],
+    "staging_rehearsal_verdict_digest": "b3:d7926c3075ca26bc72697a235f70aec60c5b127cff16a0eea248df03f3aa38ef",
+    "negative_deny_reordered_steps_verdict_digest": "b3:9df7c8822cb822397acf79803c475b187450c1d8f4b016609266d51f43a95be7",
+    "live_two_host_merkle_rollback_executed": false,
+    "live_two_host_merkle_rollback_status": "blocked_on_live_host_services"
+  },
+  "live_host_blockers": [
+    "britton-desktop: molten.service is crash-looping (activating/auto-restart, n_restarts=72552, /nix/store ExecStart) on missing clean shutdown receipt; molten-fabric.service and aspen-vault.service are inactive/not-found; /mantle/store is absent (using user-store fallback)",
+    "aspen3: molten.service, molten-fabric.service, and kiln2.service/kiln2-shadow are inactive (aspen-vault.service is active/running)",
+    "Track B 2-host live canary rollout, 5/5 cross-host parity convergence, and live 2-host onix activate --rollback generation equality verification cannot honestly pass until both hosts run healthy Mantle-native services"
+  ],
+  "admitted": false,
+  "promoted": false,
+  "non_claims": [
+    "Honest live Track B state: admitted is false and promoted is false because britton-desktop and aspen3 do not yet run healthy active molten, molten-fabric, aspen-vault, and /mantle/store kiln2-shadow services across both hosts.",
+    "Staging rollback rehearsal in evidence/staging-drill-and-chaoscontrol-receipt.json proves ordered rollback schema and negative-DENY rejection on a single host only; it does not substitute for live two-host onix activate --rollback generation equality verification.",
+    "No live host services were mutated during receipt assembly, and no production single-writer cutover or legacy write-token revocation is authorized."
+  ],
+  "receipt_digest": "b3:8a7c834b6d078b5e9623146068869d5d73f22c845408a7f27cac45d5e18bf924"
+}

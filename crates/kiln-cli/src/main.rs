@@ -33,7 +33,7 @@ subcmd! {
         RisingTideCheck(cmd::RisingTideCheckArgs), OuroborosCheck(cmd::OuroborosCheckArgs), CasPlan(cmd::CasPlanArgs),
         RsiGate(cmd::RsiGateArgs), CairnBuildGate(cmd::CairnBuildGateArgs), OuroborosDaemon(ouroboros_daemon::OuroborosDaemonArgs),
         ReviewInversionGate(ouroboros_daemon::ReviewInversionGateArgs),
-        CutoverGate(cmd::CutoverGateArgs), TriadStatus, McpDescribe, McpServe { #[arg(long)] dev_domain: bool }, FleetServe(server::FleetServerConfig), VaultVerify(vault::VaultVerifyArgs),
+        CutoverGate(cmd::CutoverGateArgs), EpistemicCockpit(cmd::EpistemicCockpitArgs), CockpitSteer(cmd::CockpitSteerArgs), TriadStatus, McpDescribe, McpServe { #[arg(long)] dev_domain: bool, #[arg(long)] shadow_readonly: bool }, FleetServe(server::FleetServerConfig), VaultVerify(vault::VaultVerifyArgs),
     }
 }
 cmd::plain_struct! { DispatchOutput { stdout: String, exit_code: ExitCode } }
@@ -59,8 +59,10 @@ fn dispatch(cli: Cli) -> Result<DispatchOutput, cmd::CliError> {
         Command::OuroborosDaemon(a) => { let r = ouroboros_daemon::run_ouroboros_daemon_cycle(a)?; out(&r, r.admitted()) },
         Command::ReviewInversionGate(a) => { let r = ouroboros_daemon::run_review_inversion_gate(a)?; out(&r, r.admitted()) },
         Command::CutoverGate(a) => { let v = cmd::run_cutover_gate(a); out(&v, v.admitted) },
+        Command::EpistemicCockpit(a) => out(&cmd::run_epistemic_cockpit(&snap(&l, &c)?, &a)?, true),
+        Command::CockpitSteer(a) => { let dec = cmd::run_cockpit_steer(&c, &a)?; out(&dec, dec.admitted) },
         Command::McpDescribe => out(&cmd::describe_mcp_surface(), true),
-        Command::McpServe { dev_domain } => { if l.is_live() { server::FleetTransportClient::new(l, 1)?.fetch_snapshot(&c)?; } let d = map_match! { dev_domain => { true => DevEphemeral, false => Production } }; let mut st = mcp::McpServerState::new(&c, d, 1)?; let n = mcp::run_mcp_stdio_loop(io::stdin().lock(), &mut io::stdout().lock(), &mut st)?; out(&serde_json::json!({ "handled": n }), true) },
+        Command::McpServe { dev_domain, shadow_readonly } => { if l.is_live() { server::FleetTransportClient::new(l, 1)?.fetch_snapshot(&c)?; } let dom = map_match! { dev_domain => { true => DevEphemeral, false => Production } }; let mut st = map_match! { shadow_readonly => { false => mcp::McpServerState::new(&c, dom, 1)?, true => mcp::McpServerState::new_with_mode(&c, dom, 1, mcp::McpWriteMode::ShadowReadOnly)? } }; let handled = mcp::run_mcp_stdio_loop(io::stdin().lock(), &mut io::stdout().lock(), &mut st)?; out(&serde_json::json!({ "handled": handled }), true) },
         Command::FleetServe(cfg) => out(&server::serve_fleet_http(&cfg, &l, &c)?, true),
         Command::VaultVerify(a) => out(&vault::run_vault_verify(&a)?, true),
     } }
@@ -241,7 +243,7 @@ mod tests {
         let mcp_out = dispatch(Cli::try_parse_from(["kiln2", "mcp-describe"])?)?;
         assert_eq!(mcp_out.exit_code, ExitCode::SUCCESS);
         let mcp: cmd::McpSurfaceDescriptor = serde_json::from_str(&mcp_out.stdout)?;
-        assert_eq!(mcp.tools.len(), 14);
+        assert_eq!(mcp.tools.len(), 15);
         assert!(mcp.tools.iter().all(|t| t.read_only));
         Ok(())
     }
@@ -595,6 +597,62 @@ mod tests {
             serde_json::from_str(&tcb_ok.stdout)?;
         assert!(parsed_tcb.admitted());
         assert!(parsed_tcb.tcb_approval_binding.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn cli_epistemic_cockpit_and_cockpit_steer_enforce_capability_and_shadow_gate() -> TestResult {
+        let ep_out = dispatch(Cli::try_parse_from(["kiln2", "epistemic-cockpit"])?)?;
+        assert_eq!(ep_out.exit_code, ExitCode::SUCCESS);
+        let ef: proj::EpistemicCockpitFrame = serde_json::from_str(&ep_out.stdout)?;
+        proj::verify_epistemic_cockpit_frame(&ef, None)?;
+        assert_eq!(ef.factory.shadow_parity_diffs.len(), 5);
+
+        let dig = Blake3Hex64::hash_bytes(b"cli-orch-head-1").to_wire();
+        let n1 = format!("blake3:{}", Blake3Hex64::hash_bytes(b"cli-n1").to_hex());
+        let d2 = format!("blake3:{}", Blake3Hex64::hash_bytes(b"cli-d2").to_hex());
+        let tok = format!(
+            "aspen.trust.production.v1:onix-prod|5000|{n1}|{d2}|{}",
+            server::SCOPE_LATTICE_ORCH
+        );
+        let req_json = serde_json::json!({
+            "capability_token": tok,
+            "capability_scope": server::SCOPE_LATTICE_ORCH,
+            "target_cluster": "onix-prod",
+            "action": {
+                "action": "lattice_orchestration_approve",
+                "instance_id": "orch-wave11",
+                "round": 2,
+                "event_head_wire": dig,
+                "expected_event_head_wire": dig
+            },
+            "non_claims": ["cli steering receipt verifies capability binding only"]
+        })
+        .to_string();
+
+        let ok = dispatch(Cli::try_parse_from([
+            "kiln2",
+            "cockpit-steer",
+            "--now-secs",
+            "1000",
+            "--request-json",
+            &req_json,
+        ])?)?;
+        assert_eq!(ok.exit_code, ExitCode::SUCCESS);
+        let dec: server::OperatorSteeringDecision = serde_json::from_str(&ok.stdout)?;
+        assert!(dec.admitted);
+        assert_eq!(dec.nix_invocations, 0);
+
+        let denied_shadow = dispatch(Cli::try_parse_from([
+            "kiln2",
+            "cockpit-steer",
+            "--shadow-readonly",
+            "--now-secs",
+            "1000",
+            "--request-json",
+            &req_json,
+        ])?);
+        assert!(denied_shadow.is_err());
         Ok(())
     }
 }

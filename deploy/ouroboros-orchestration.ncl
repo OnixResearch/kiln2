@@ -76,7 +76,7 @@ let OrchestrationDefinition = {
   objective = "Execute OnixResearch/kiln2 Cairn-only Aspen-native self-build Waves 6-8 through Lattice durable DAGs, fleet queues, and hash-bound TCB approval gates.",
   workflow = {
     workflow_name = "kiln2-cairn-self-build",
-    content_hash = "976fae467fe5a3ae5549d07cac05795506cf318c1190c77aa38aa000e64ac566",
+    content_hash = "9ee8a0cb8f43d9947df4fef6bb0f99786b61c4c17ae9f340cfa76903e018e90a",
   },
   completion = "await_proposal",
   retry = {

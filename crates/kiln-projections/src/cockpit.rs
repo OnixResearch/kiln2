@@ -7,6 +7,11 @@ use serde::{Deserialize, Serialize};
 use crate::views::{
     ClaimsSummaryView, DrainStatusView, FleetStatusView, MergeTrainStatusView, ProjectionError,
     project_claims, project_drains, project_fleet_status, project_merge_train,
+    project_snapshot_prolly_root,
+};
+use crate::world_prolly::{
+    OuroborosWorldChannelView, ProllyMerkleDiffProof, ProllyStateRoot, WorldProllyProjectionError,
+    diff_prolly_roots, verify_prolly_merkle_diff_proof,
 };
 use crate::{hash_domain, hash_nul, hash_tag, hash_usize};
 
@@ -304,6 +309,42 @@ pub fn verify_cockpit_stream_frame(
         return Err(E::FrameDigestMismatch);
     }
     Ok(())
+}
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CockpitProllyFrame {
+    pub frame: CockpitStreamFrame,
+    pub prolly_root: ProllyStateRoot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prolly_diff: Option<ProllyMerkleDiffProof>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub world_channel: Option<OuroborosWorldChannelView>,
+}
+pub fn project_cockpit_prolly_frame(
+    prev: Option<&CockpitStreamCursor>,
+    prior_root: Option<&ProllyStateRoot>,
+    mode: StreamResumeMode,
+    snap: &SdlcDataspaceSnapshot,
+    wfs: &[CompiledWorkflow],
+    incs: &[MnemeIncidentSignal],
+    rcpts: &[RisingTideReceiptSummary],
+) -> Result<CockpitProllyFrame, WorldProllyProjectionError> {
+    let frame = project_cockpit_stream_frame(prev, mode, snap, wfs, incs, rcpts)?;
+    let prolly_root = project_snapshot_prolly_root(snap);
+    let prolly_diff = match prior_root {
+        Some(prior) => {
+            let diff = diff_prolly_roots(prior, &prolly_root, Vec::new())?;
+            verify_prolly_merkle_diff_proof(prior, &prolly_root, &diff)?;
+            Some(diff)
+        }
+        None => None,
+    };
+    Ok(CockpitProllyFrame {
+        frame,
+        prolly_root,
+        prolly_diff,
+        world_channel: None,
+    })
 }
 
 #[cfg(test)]

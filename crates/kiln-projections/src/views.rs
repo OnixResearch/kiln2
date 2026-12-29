@@ -7,6 +7,11 @@ use kiln_lattice_compiler::{CompiledWorkflow, MnemeIncidentSignal};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::world_prolly::{
+    ProllyStateRoot, WorldBranchHeadProjection, WorldProllyProjectionError,
+    build_prolly_state_root, project_world_branch_head,
+};
+
 #[derive(Clone, Debug, Eq, PartialEq, Error)]
 pub enum ProjectionError {
     #[error("snapshot cluster_id must not be empty")]
@@ -191,6 +196,52 @@ pub fn project_merge_train(s: &SdlcDataspaceSnapshot) -> MergeTrainStatusView {
         rejected_count: verdicts.len().saturating_sub(admitted_count),
         verdicts,
     }
+}
+pub fn project_snapshot_prolly_root(s: &SdlcDataspaceSnapshot) -> ProllyStateRoot {
+    let mut entries = BTreeMap::new();
+    for l in &s.active_claims {
+        let key = format!("claim/{}", l.id.0);
+        let val = format!(
+            "{}:{}:{}:{}",
+            l.holder.host, l.holder.session_id, l.fence, l.expires_at_ms
+        );
+        entries.insert(key, val);
+    }
+    for d in s.host_drains.values() {
+        let key = format!("drain/{}", d.plan.host);
+        let val = format!(
+            "{}:{:?}:{}",
+            d.plan.destination_host,
+            d.outcome,
+            d.ready_for_maintenance()
+        );
+        entries.insert(key, val);
+    }
+    for v in s.merge_verdicts.values() {
+        let key = format!("merge/{}", v.change_id);
+        let val = format!("{}:{}", v.admitted, v.gate_digest);
+        entries.insert(key, val);
+    }
+    build_prolly_state_root(&format!("sdlc/{}", s.cluster_id), &entries)
+}
+pub fn project_merge_train_prolly_batch(
+    s: &SdlcDataspaceSnapshot,
+    batch_branch: &str,
+    generation: u64,
+    proposer_id: &str,
+    prior: Option<&WorldBranchHeadProjection>,
+) -> Result<WorldBranchHeadProjection, WorldProllyProjectionError> {
+    let root = project_snapshot_prolly_root(s);
+    let merge_parents: Vec<Blake3Hex64> =
+        s.merge_verdicts.values().map(|v| v.gate_digest).collect();
+    project_world_branch_head(
+        prior,
+        batch_branch,
+        generation,
+        proposer_id,
+        &merge_parents,
+        root,
+    )
 }
 
 #[cfg(test)]

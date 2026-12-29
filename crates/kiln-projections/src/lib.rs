@@ -3,12 +3,14 @@
 pub mod cockpit;
 pub mod mandate;
 pub mod views;
+pub mod world_prolly;
 pub use cockpit::{
     COCKPIT_DTO_CONTRACT_SCHEMA, COCKPIT_DTO_IDENTITY_SCHEME, COCKPIT_DTO_SCHEMA_BLAKE3,
-    CockpitProjectionStream, CockpitSnapshotEnvelope, CockpitStreamCursor, CockpitStreamDelta,
-    CockpitStreamError, CockpitStreamFrame, MAX_WATCH_RING_EVENTS, ReceiptVerdict,
-    RisingTideReceiptSummary, StreamResumeMode, VerificationClass, project_cockpit_envelope,
-    project_cockpit_stream_frame, verify_cockpit_stream_frame,
+    CockpitProjectionStream, CockpitProllyFrame, CockpitSnapshotEnvelope, CockpitStreamCursor,
+    CockpitStreamDelta, CockpitStreamError, CockpitStreamFrame, MAX_WATCH_RING_EVENTS,
+    ReceiptVerdict, RisingTideReceiptSummary, StreamResumeMode, VerificationClass,
+    project_cockpit_envelope, project_cockpit_prolly_frame, project_cockpit_stream_frame,
+    verify_cockpit_stream_frame,
 };
 pub use mandate::{
     EvidenceProvenanceClass, HostEndpointObservation, MandateAuthBinding, MandateAuthBindingMode,
@@ -21,7 +23,20 @@ pub use mandate::{
 pub use views::{
     ClaimProjectionRow, ClaimsSummaryView, DrainProjectionRow, DrainStatusView, FleetStatusView,
     MergeTrainRow, MergeTrainStatusView, ProjectionError, project_claims, project_drains,
-    project_fleet_status, project_merge_train,
+    project_fleet_status, project_merge_train, project_merge_train_prolly_batch,
+    project_snapshot_prolly_root,
+};
+pub use world_prolly::{
+    CanonicalWorldProllyPort, MERGE_TRAIN_BRANCH_PREFIX, OUROBOROS_BRANCH_PREFIX,
+    OUROBOROS_WORLD_CHANNEL_SCHEMA, OuroborosWorldChannelView, PROLLY_DIFF_PROOF_SCHEMA,
+    PROLLY_IDENTITY_SCHEME, PROLLY_STATE_ROOT_SCHEMA, ProllyChunkNode, ProllyMerkleDiffProof,
+    ProllyStateRoot, WORLD_COMMIT_MERGE_SCHEMA, WORLD_HEAD_CLAIM_SCHEMA,
+    WORLD_PROMOTION_RECEIPT_SCHEMA, WitnessSignatureStatus, WorldBranchClass,
+    WorldBranchHeadProjection, WorldCommitMergeLink, WorldProllyProjectionError,
+    WorldProllyProjectionPort, WorldWitnessPromotionReceipt, admit_world_promotion_projection,
+    build_prolly_state_root, build_witness_promotion_receipt, default_world_prolly_non_claims,
+    diff_prolly_roots, parse_isolated_branch, project_world_branch_head,
+    verify_prolly_merkle_diff_proof, verify_prolly_state_root,
 };
 pub(crate) fn hash_domain(
     domain: &[u8],

@@ -15,6 +15,7 @@ mod rust_lexer;
 mod supply_chain;
 mod types;
 mod workflows;
+pub mod world_playback;
 
 use std::path::Path;
 
@@ -53,6 +54,7 @@ pub use workflows::{
     verify_cairn_only_self_build, verify_kamacite_mneme_and_rsi_native,
     verify_lattice_native_workflows, verify_ouroboros_workflows,
 };
+pub use world_playback::*;
 
 use rust_lexer::is_conformance_harness_file;
 use types::read_text;

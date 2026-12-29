@@ -7,11 +7,17 @@
 # Usage:
 #   nu scripts/mantle_adopt_kiln2.nu adopt [--dest-store <DIR>] [--sbom-out <PATH>] [--target-dir <DIR>] [--trusted-pubkey <HEX>] [--keep-target] [--json]
 #   nu scripts/mantle_adopt_kiln2.nu sbom [--format cyclonedx|spdx] [--output <PATH>] [--dest-store <DIR>] [--json]
+#   nu scripts/mantle_adopt_kiln2.nu sync-plan [--artifact <PATH>] [--kind binary|artifact-dag|cow-vcs-workspace] [--lease-ttl-secs <INT>] [--json]
 
 const NIX_INVOCATIONS = 0
 const DEFAULT_TARGET_DIR = "/tmp/kiln2-mantle-adopt"
 const CARGO_PACKAGE = "kiln-cli"
 const BINARY_NAME = "kiln2"
+const BAO_CHUNK_BYTES = 16384
+const CANONICAL_STORE_PREFIX = "/mantle/store"
+const MIN_ASPEN_LEASE_TTL_SECS = 1
+const DEFAULT_ASPEN_LEASE_TTL_SECS = 86400
+const MAX_ASPEN_LEASE_TTL_SECS = 2592000
 
 def resolve-repo-root []: nothing -> string {
     let cwd = (pwd)
@@ -230,7 +236,22 @@ def "main adopt" [
                     valid_trusted_signers: ($ver.valid_trusted_signers? | default [])
                     failure_reasons: ($ver.failure_reasons? | default [])
                 }
+                aspen_dag_sync: {
+                    transport: "iroh-quic"
+                    subsystems: ["molten-dag-sync", "molten-artifacts"]
+                    vcs_gateway_service: "aspen-vcs-gateway.service"
+                    sync_script: "scripts/aspen_dag_sync.nu"
+                    bao_chunk_bytes: $BAO_CHUNK_BYTES
+                    target_store_prefix: $CANONICAL_STORE_PREFIX
+                    aspen_lease_ttl_secs: $DEFAULT_ASPEN_LEASE_TTL_SECS
+                    require_ed25519_signature: true
+                    ad_hoc_scp_forbidden: true
+                }
                 sbom: $sbom_summary
+                non_claims: [
+                    "local user-store adoption and SLSA-4 ELF verification do not prove multi-host /mantle/store/ replication"
+                    "cross-host binary distribution must use signed Iroh QUIC molten-dag-sync via scripts/aspen_dag_sync.nu and never ad-hoc scp"
+                ]
             }
         }
     } catch {|err|
@@ -269,11 +290,67 @@ def "main sbom" [
         deploy_backend: "mantle"
         nix_invocations: $NIX_INVOCATIONS
         sbom: $sbom_summary
+        non_claims: [
+            "SBOM generation from Cargo.lock does not prove runtime binary provenance or remote host replication"
+        ]
     }
     print ($report | to json --indent 2)
 }
 
+# Plan cross-host binary or workspace replication strictly via Aspen Iroh QUIC DAG sync (zero scp).
+def "main sync-plan" [
+    --artifact: string = "Cargo.lock"
+    --kind: string = "binary"
+    --store-path: string = ""
+    --lease-ttl-secs: int = 86400
+    --trusted-pubkey: string = ""
+    --json
+] {
+    let _ = $json
+    if ($lease_ttl_secs < $MIN_ASPEN_LEASE_TTL_SECS) or ($lease_ttl_secs > $MAX_ASPEN_LEASE_TTL_SECS) {
+        error make { msg: $"aspen_lease_ttl_secs ($lease_ttl_secs) outside bounded ($MIN_ASPEN_LEASE_TTL_SECS)..=($MAX_ASPEN_LEASE_TTL_SECS)" }
+    }
+    let repo_root = (resolve-repo-root)
+    let dag_sync_script = ($repo_root | path join "scripts" "aspen_dag_sync.nu")
+    if not ($dag_sync_script | path exists) {
+        error make { msg: $"missing required Aspen DAG sync script at ($dag_sync_script)" }
+    }
+    mut args = [
+        $dag_sync_script
+        "plan-sync"
+        "--artifact"
+        $artifact
+        "--kind"
+        $kind
+        "--lease-ttl-secs"
+        ($lease_ttl_secs | into string)
+        "--json"
+    ]
+    if ($store_path | str trim | is-not-empty) {
+        $args = ($args | append ["--store-path", $store_path])
+    }
+    if ($trusted_pubkey | str trim | is-not-empty) {
+        $args = ($args | append ["--trusted-pubkey", $trusted_pubkey])
+    }
+    let out = (^nu ...$args | complete)
+    if ($out.stdout | str trim | is-not-empty) {
+        print -n $out.stdout
+        if not ($out.stdout | str ends-with "\n") {
+            print ""
+        }
+    }
+    if ($out.stderr | str trim | is-not-empty) {
+        print -e -n $out.stderr
+        if not ($out.stderr | str ends-with "\n") {
+            print -e ""
+        }
+    }
+    if $out.exit_code != 0 {
+        exit $out.exit_code
+    }
+}
+
 def main [] {
-    print "usage: nu scripts/mantle_adopt_kiln2.nu (adopt | sbom) [--dest-store <DIR>] [--sbom-out <PATH>] [--json]"
+    print "usage: nu scripts/mantle_adopt_kiln2.nu (adopt | sbom | sync-plan) [--dest-store <DIR>] [--sbom-out <PATH>] [--json]"
     exit 2
 }

@@ -263,9 +263,21 @@ def "main cycle" [
   --candidate-gen: string = ""
   --prior-attempts: int = 0
   --tcb-approval: string = "none"
+  --offers-file: string = ""
+  --reservation-ttl-secs: int = 1800
+  --static-host: string = ""
   --bao-attestation-verified
 ] {
   require-tool "cairn"
+
+  if ($static_host | str trim | is-not-empty) {
+    print -e $"cairn-self-build cycle [FAIL]: STATIC_HOST_BYPASS_DENIED: static host '($static_host)' cannot bypass live aspen-compute-agent.service capacity offers"
+    exit 1
+  }
+  if ($reservation_ttl_secs < 1) or ($reservation_ttl_secs > 86400) {
+    print -e $"cairn-self-build cycle [FAIL]: reservation TTL ($reservation_ttl_secs) outside bounded 1..=86400 seconds"
+    exit 1
+  }
 
   let resolved_channel = (assert-cairn-channel $change $channel)
   if $prior_attempts >= $MAX_AUTONOMOUS_ATTEMPTS {
@@ -294,6 +306,26 @@ def "main cycle" [
     exit 1
   }
 
+  let placement_info = if ($offers_file | str trim | is-not-empty) {
+    let place_res = (^nu scripts/aspen_compute_placement.nu plan-reservation --profile cairn_self_build --offers-file $offers_file --ttl-secs ($reservation_ttl_secs | into string) --consumer $"kiln2-cairn-($change)" | complete)
+    if $place_res.exit_code != 0 {
+      emit-output $place_res
+      print -e $"cairn-self-build cycle [FAIL]: Aspen Liquid Compute placement denied \(exit=($place_res.exit_code)\)"
+      exit $place_res.exit_code
+    }
+    ($place_res.stdout | from json)
+  } else {
+    {
+      placement_script: "scripts/aspen_compute_placement.nu"
+      capacity_manifest: "deploy/aspen-compute-capacity.ncl"
+      agent_service: "aspen-compute-agent.service"
+      profile: "cairn_self_build"
+      isolation_mode: "cgroup-v2"
+      reservation_ttl_secs: $reservation_ttl_secs
+      static_host_fallback_allowed: false
+    }
+  }
+
   print ({
     schema: "kiln2.ouroboros-daemon-cycle-script.v1"
     change_id: $change
@@ -303,15 +335,56 @@ def "main cycle" [
     tcb_approval: $tcb_approval
     claim_units: ($claims.exclusive_units? | default [])
     kiln_scopes: ($claims.kiln_scopes? | default [])
+    compute_placement: $placement_info
     bao_attestation_verified: true
     claim_released: true
     outcome: "landed_ready"
     land_command: $"cairn land ($change) --today --execute"
     non_claims: [
       "script preflight verifies Cairn merge-safety, narrow footprints, and distinct generations, not remote host availability"
-      "cycle preflight does not execute cairn land until land-verified --execute is invoked"
+      "cycle preflight binds Aspen Liquid Compute cgroup v2 placement policy and does not execute cairn land until land-verified --execute is invoked"
     ]
   } | to json --indent 2)
+}
+
+# Select a verified self-build worker host from live Aspen Liquid Compute capacity offers.
+def "main select-worker" [
+  --offers-file: string = ""
+  --ttl-secs: int = 1800
+  --static-host: string = ""
+  --consumer: string = "kiln2-cairn-self-build"
+  --execute
+] {
+  require-tool "nu"
+  require-tool "mantle"
+  require-tool "molten"
+
+  mut args = [
+    "scripts/aspen_compute_placement.nu"
+    "plan-reservation"
+    "--profile"
+    "cairn_self_build"
+    "--ttl-secs"
+    ($ttl_secs | into string)
+    "--consumer"
+    $consumer
+  ]
+  if ($offers_file | str trim | is-not-empty) {
+    $args = ($args | append ["--offers-file", $offers_file])
+  }
+  if ($static_host | str trim | is-not-empty) {
+    $args = ($args | append ["--static-host", $static_host])
+  }
+  if $execute {
+    $args = ($args | append ["--execute"])
+  }
+
+  let res = (^nu ...$args | complete)
+  emit-output $res
+  if $res.exit_code != 0 {
+    print -e $"cairn-self-build select-worker [FAIL]: Aspen Liquid Compute placement failed \(exit=($res.exit_code)\)"
+    exit $res.exit_code
+  }
 }
 
 # Land a verified Cairn change strictly via `cairn land <slug> --today --execute`.
@@ -620,6 +693,6 @@ def "main live-gate" [mode: string] {
 }
 
 def main [] {
-  print "Usage: nu scripts/cairn_self_build.nu <next|check-precommit|verify-change <change>|plan <change>|cycle <change>|land-verified <change>|escalate-tcb <change>|live-gate <cairn-build-gate|ouroboros-daemon|rsi-gate>>"
+  print "Usage: nu scripts/cairn_self_build.nu <next|check-precommit|verify-change <change>|plan <change>|select-worker|cycle <change>|land-verified <change>|escalate-tcb <change>|live-gate <cairn-build-gate|ouroboros-daemon|rsi-gate>>"
   exit 1
 }

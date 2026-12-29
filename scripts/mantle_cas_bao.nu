@@ -59,6 +59,12 @@ def compute-bao-plan [path: string]: nothing -> record {
     {
         schema: "kiln2.mantle-cas-bao-plan.v1"
         path: $path
+        store_prefix: "/mantle/store"
+        nix_invocations_allowed: 0
+        transport: "iroh-quic"
+        subsystems: ["molten-dag-sync", "molten-artifacts"]
+        vcs_gateway_service: "aspen-vcs-gateway.service"
+        ad_hoc_scp_forbidden: true
         bao_chunk_bytes: $BAO_CHUNK_BYTES
         total_bytes: $total_bytes
         chunk_count: $chunk_count
@@ -72,7 +78,7 @@ def compute-bao-plan [path: string]: nothing -> record {
         }
         non_claims: [
             "local 16 KiB Bao geometry and BLAKE3 root calculation does not prove remote /mantle/store ingestion"
-            "offline plan output does not substitute for Ed25519-signed cas-pull verification"
+            "offline plan output does not substitute for Ed25519-signed Iroh QUIC cas-pull verification"
         ]
     }
 }
@@ -256,7 +262,14 @@ def "main verify-cas-envelope" [--json] {
         (check-cli-help "mantle" ["pull", "--help"])
         (check-cli-help "lattice" ["pre-commit", "cas-share", "--help"])
         (check-cli-help "lattice" ["pre-commit", "cas-pull", "--help"])
+        (check-cli-help "molten" ["mantle-coord", "lease-pin", "--help"])
+        (check-cli-help "molten" ["world-distribution", "sync-plan", "--help"])
     ]
+
+    let dag_sync_script = ($root | path join "scripts" "aspen_dag_sync.nu")
+    if not ($dag_sync_script | path exists) {
+        error make { msg: $"missing required Aspen native DAG sync script at ($dag_sync_script)" }
+    }
 
     let roundtrip = (run-live-roundtrip-checks)
 
@@ -268,19 +281,32 @@ def "main verify-cas-envelope" [--json] {
         nix_invocations_allowed: $manifest.nix_invocations_allowed
         bao_chunk_bytes: $ca_store.bao_chunk_bytes
         bao_verified_streaming: $ca_store.bao_verified_streaming
+        aspen_dag_sync: {
+            transport: "iroh-quic"
+            subsystems: ["molten-dag-sync", "molten-artifacts"]
+            vcs_gateway_service: "aspen-vcs-gateway.service"
+            sync_script: "scripts/aspen_dag_sync.nu"
+            ad_hoc_scp_forbidden: true
+            aspen_lease_ttl_bounds_secs: {
+                min: $MIN_ASPEN_LEASE_TTL_SECS
+                default: $DEFAULT_ASPEN_LEASE_TTL_SECS
+                max: $MAX_ASPEN_LEASE_TTL_SECS
+            }
+        }
         cli_surfaces: $cli_checks
         roundtrip: $roundtrip
         non_claims: [
             "local signed cas-share/cas-pull roundtrip does not prove multi-host WAN Iroh QUIC transport"
             "ephemeral temp artifact tamper verification does not substitute for fresh_physical_host /mantle/store ingestion"
+            "local Aspen CLI surface checks do not prove remote aspen-vcs-gateway.service liveness"
         ]
     }
 
     if $json {
         print ($report | to json --indent 2)
     } else {
-        print $"PASS: Mantle CAS / 16 KiB Bao envelope verified \(store_prefix=($report.store_prefix), bao_chunk_bytes=($report.bao_chunk_bytes), bao_verified_streaming=($report.bao_verified_streaming), nix_invocations_allowed=($report.nix_invocations_allowed)\)"
-        print $"  CLI surfaces: mantle share/pull + lattice pre-commit cas-share/cas-pull available"
+        print $"PASS: Mantle CAS / 16 KiB Bao envelope verified \(store_prefix=($report.store_prefix), bao_chunk_bytes=($report.bao_chunk_bytes), bao_verified_streaming=($report.bao_verified_streaming), nix_invocations_allowed=($report.nix_invocations_allowed), transport=iroh-quic, ad_hoc_scp_forbidden=true\)"
+        print $"  CLI surfaces: mantle share/pull + lattice pre-commit cas-share/cas-pull + molten mantle-coord/world-distribution available"
         print $"  Live signed cas-share/cas-pull: bao_verified=true, signature_verified=true, 1-byte tamper rejected, mismatched root rejected"
         print $"  48 KiB 3-chunk boundary check: aligned_16kib=true, 1-byte chunk-boundary tamper rejected"
     }

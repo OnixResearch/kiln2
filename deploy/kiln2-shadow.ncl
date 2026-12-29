@@ -33,6 +33,12 @@ let AtLeast = fun min =>
   )
 in
 
+let BoundedInt = fun min max =>
+  std.contract.from_predicate (fun n =>
+    std.is_number n && (n % 1 == 0) && n >= min && n <= max
+  )
+in
+
 let MantleShadowDeploy = {
   schema | std.contract.Equal "kiln2.mantle-shadow-deploy.v1",
   deploy_backend | std.contract.Equal "mantle",
@@ -63,6 +69,27 @@ let MantleShadowDeploy = {
     max_requests | std.contract.Equal 0,
     mode | std.contract.Equal "longrun",
     restart | std.contract.Equal "always",
+  },
+  compute_capacity_binding | {
+    capacity_manifest | std.contract.Equal "deploy/aspen-compute-capacity.ncl",
+    agent_service | std.contract.Equal "aspen-compute-agent.service",
+    offer_schema | std.contract.Equal "molten.compute.offer.v1",
+    placement_script | std.contract.Equal "scripts/aspen_compute_placement.nu",
+    static_host_fallback_allowed | std.contract.Equal false,
+    cgroup_v2_delegation_required | std.contract.Equal true,
+    min_free_cpu_cores | AtLeast 2,
+    min_free_memory_mib | AtLeast 1024,
+    min_free_storage_mib | AtLeast 2048,
+    reservation_ttl_secs | BoundedInt 1 86400,
+  },
+  dag_sync_binding | {
+    transport | std.contract.Equal "iroh-quic",
+    vcs_gateway_service | std.contract.Equal "aspen-vcs-gateway.service",
+    sync_script | std.contract.Equal "scripts/aspen_dag_sync.nu",
+    bao_chunk_bytes | std.contract.Equal 16384,
+    require_ed25519_signature | std.contract.Equal true,
+    aspen_lease_ttl_secs | BoundedInt 1 2592000,
+    ad_hoc_scp_forbidden | std.contract.Equal true,
   },
   non_claims | NonEmptyStringArray,
 }
@@ -99,9 +126,31 @@ in
     mode = "longrun",
     restart = "always",
   },
+  compute_capacity_binding = {
+    capacity_manifest = "deploy/aspen-compute-capacity.ncl",
+    agent_service = "aspen-compute-agent.service",
+    offer_schema = "molten.compute.offer.v1",
+    placement_script = "scripts/aspen_compute_placement.nu",
+    static_host_fallback_allowed = false,
+    cgroup_v2_delegation_required = true,
+    min_free_cpu_cores = 2,
+    min_free_memory_mib = 1024,
+    min_free_storage_mib = 2048,
+    reservation_ttl_secs = 1800,
+  },
+  dag_sync_binding = {
+    transport = "iroh-quic",
+    vcs_gateway_service = "aspen-vcs-gateway.service",
+    sync_script = "scripts/aspen_dag_sync.nu",
+    bao_chunk_bytes = 16384,
+    require_ed25519_signature = true,
+    aspen_lease_ttl_secs = 86400,
+    ad_hoc_scp_forbidden = true,
+  },
   non_claims = [
     "declarative Mantle shadow manifest evaluation does not prove live physical-host activation or 72-hour soak completion",
     "read-only shadow deployment with zero write credentials does not authorize production single-writer cutover or legacy kiln decommission",
     "local user-store adoption via mantle adopt does not substitute for multi-host signed /mantle/store distribution across at least two physical hosts",
+    "declared Aspen Liquid Compute capacity and Iroh QUIC DAG sync bindings do not prove live aspen-compute-agent.service or aspen-vcs-gateway.service reachability",
   ],
 } | MantleShadowDeploy

@@ -353,7 +353,7 @@ fn validate_shadow_header(
     }
 }
 
-fn is_valid_shadow_namespace(namespace: &str) -> bool {
+pub(crate) fn is_valid_shadow_namespace(namespace: &str) -> bool {
     let Some(suffix) = namespace.strip_prefix(SHADOW_NAMESPACE_PREFIX) else {
         return false;
     };
@@ -699,7 +699,7 @@ fn collect_mandate_violations(
     }
 }
 
-fn has_non_empty_non_claims(non_claims: &[String]) -> bool {
+pub(crate) fn has_non_empty_non_claims(non_claims: &[String]) -> bool {
     !non_claims.is_empty() && non_claims.iter().all(|entry| !entry.trim().is_empty())
 }
 
@@ -787,38 +787,38 @@ const fn surface_label(surface: MismatchSurface) -> &'static str {
     }
 }
 
-struct DigestBuf(Vec<u8>);
+pub(crate) struct DigestBuf(Vec<u8>);
 
 impl DigestBuf {
-    fn new(domain: &[u8]) -> Self {
+    pub(crate) fn new(domain: &[u8]) -> Self {
         let mut bytes = Vec::with_capacity(domain.len().saturating_add(256));
         bytes.extend_from_slice(domain);
         Self(bytes)
     }
 
-    fn push_bytes(&mut self, data: &[u8]) {
+    pub(crate) fn push_bytes(&mut self, data: &[u8]) {
         let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
         self.0.extend_from_slice(&len.to_le_bytes());
         self.0.extend_from_slice(data);
     }
 
-    fn push_str(&mut self, text: &str) {
+    pub(crate) fn push_str(&mut self, text: &str) {
         self.push_bytes(text.as_bytes());
     }
 
-    fn push_u64(&mut self, value: u64) {
+    pub(crate) fn push_u64(&mut self, value: u64) {
         self.0.extend_from_slice(&value.to_le_bytes());
     }
 
-    fn push_usize(&mut self, value: usize) {
+    pub(crate) fn push_usize(&mut self, value: usize) {
         self.push_u64(u64::try_from(value).unwrap_or(u64::MAX));
     }
 
-    fn push_bool(&mut self, value: bool) {
+    pub(crate) fn push_bool(&mut self, value: bool) {
         self.0.push(u8::from(value));
     }
 
-    fn push_mismatch(&mut self, mismatch: Option<MismatchPath>) {
+    pub(crate) fn push_mismatch(&mut self, mismatch: Option<MismatchPath>) {
         match mismatch {
             None => self.0.push(0),
             Some(path) => {
@@ -835,14 +835,14 @@ impl DigestBuf {
         }
     }
 
-    fn push_strings(&mut self, items: &[String]) {
+    pub(crate) fn push_strings(&mut self, items: &[String]) {
         self.push_usize(items.len());
         for item in items {
             self.push_str(item);
         }
     }
 
-    fn push_sorted_trimmed(&mut self, items: &[String]) {
+    pub(crate) fn push_sorted_trimmed(&mut self, items: &[String]) {
         let mut sorted: Vec<&str> = items.iter().map(|s| s.trim()).collect();
         sorted.sort_unstable();
         self.push_usize(sorted.len());
@@ -851,7 +851,7 @@ impl DigestBuf {
         }
     }
 
-    fn finish(self) -> Blake3Hex64 {
+    pub(crate) fn finish(self) -> Blake3Hex64 {
         Blake3Hex64::hash_bytes(&self.0)
     }
 }
@@ -1108,4 +1108,45 @@ fn compute_cutover_digest(
     buf.push_strings(violation_codes);
     buf.push_sorted_trimmed(&input.non_claims);
     buf.finish()
+}
+
+/// Combined Phase 2 shadow-parity qualification + deterministic five-domain World Replay report.
+///
+/// Replay evidence is strictly tagged `EvidenceProvenanceClass::CassetteReplay` and supplements—
+/// never replaces—Track A (`ChaosControlVm`) or Track B (`FleetMultiHost`) Rising-Tide evidence.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShadowParityReplayQualificationReport {
+    pub shadow_parity: ShadowParityQualificationReport,
+    pub world_replay: crate::world_playback::FiveDomainReplayReport,
+    pub admitted: bool,
+    pub combined_digest: Blake3Hex64,
+}
+
+impl ShadowParityReplayQualificationReport {
+    /// Returns `true` only when both shadow parity and sealed five-domain replay succeeded.
+    pub fn is_admitted(&self) -> bool {
+        self.admitted && self.shadow_parity.is_admitted() && self.world_replay.is_admitted()
+    }
+}
+
+/// Evaluate Phase 2 shadow-parity qualification together with a sealed five-domain World Replay journal.
+pub fn evaluate_shadow_parity_with_world_replay(
+    input: &ShadowParityQualificationInput,
+    journal: &crate::world_playback::WorldReplayJournal,
+) -> ShadowParityReplayQualificationReport {
+    let shadow_parity = evaluate_shadow_parity_qualification(input);
+    let world_replay = crate::world_playback::replay_five_domain_world_journal(journal);
+    let admitted = shadow_parity.is_admitted() && world_replay.is_admitted();
+    let mut buf = DigestBuf::new(b"kiln2.shadow-parity-with-world-replay.v1\0");
+    buf.push_bytes(shadow_parity.qualification_digest.as_bytes());
+    buf.push_bytes(world_replay.receipt_digest.as_bytes());
+    buf.push_bool(admitted);
+    let combined_digest = buf.finish();
+    ShadowParityReplayQualificationReport {
+        shadow_parity,
+        world_replay,
+        admitted,
+        combined_digest,
+    }
 }

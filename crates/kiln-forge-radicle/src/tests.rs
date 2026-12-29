@@ -2,10 +2,14 @@ use kiln_domain::{Blake3Hex64, MergeGateVerdict, ReplayGuardError};
 use replay_ledger_core::{QuarantineReason, ReplayStateClass};
 
 use crate::{
-    MAX_RADICLE_PAYLOAD_BYTES, OperatorPublicationGuard, PublicationAuthorization, RadicleCobEvent,
-    RadicleEventKind, RadicleEventPayload, RadicleEventReplayGuard, RadicleForgeError,
-    RadicleMutationCommand, RadiclePatchEvent, authorize_publication, translate_radicle_event,
-    translate_radicle_event_once, translate_radicle_json, translate_radicle_json_once,
+    BoundedLoopbackRadiclePublicationTransport, BoundedLoopbackRadicleStream,
+    MAX_RADICLE_PAYLOAD_BYTES, OperatorAuthorityAttestation, OperatorPublicationGuard,
+    PublicationAuthorization, RADICLE_CLI_BINARY, RadicleCobEvent, RadicleEventKind,
+    RadicleEventPayload, RadicleEventReplayGuard, RadicleForgeError, RadicleMutationCommand,
+    RadiclePatchEvent, authorize_publication, build_authorized_radicle_egress_plan,
+    dispatch_authorized_publication, ingest_radicle_frame_once, ingest_radicle_stream_once,
+    translate_radicle_event, translate_radicle_event_once, translate_radicle_json,
+    translate_radicle_json_once,
 };
 
 const TEST_RID: &str = "rad:z3gqcJUoA1n9HaHKufZs5FCSGgv5";
@@ -399,5 +403,197 @@ fn radicle_replay_guard_rejects_conflicting_payload_and_quarantine() -> Result<(
             ..
         })
     ));
+    Ok(())
+}
+
+#[test]
+fn live_radicle_frame_and_stream_ingestion_admit_fresh_and_reject_replayed_or_tainted()
+-> Result<(), RadicleForgeError> {
+    let mut guard = RadicleEventReplayGuard::new();
+    let patch_payload = RadicleEventPayload::Patch(sample_patch_event(
+        "Live framed patch",
+        Some("NDJSON stream delivery"),
+    ));
+    let cob_payload = RadicleEventPayload::Cob(RadicleCobEvent {
+        rid: TEST_RID.to_string(),
+        cob_type: "xyz.radicle.review".to_string(),
+        object_id: TEST_PATCH_ID.to_string(),
+        head_oid: TEST_HEAD_OID.to_string(),
+        action: "comment".to_string(),
+        summary: "Framed COB event".to_string(),
+        body: Some("Clean review".to_string()),
+        author_did: TEST_DID.to_string(),
+    });
+
+    let mut frame_patch =
+        serde_json::to_vec(&patch_payload).map_err(|e| RadicleForgeError::InvalidJsonPayload {
+            message: e.to_string(),
+        })?;
+    frame_patch.push(b'\n');
+    let mut frame_cob =
+        serde_json::to_vec(&cob_payload).map_err(|e| RadicleForgeError::InvalidJsonPayload {
+            message: e.to_string(),
+        })?;
+    frame_cob.extend_from_slice(b"\r\n");
+
+    let mut stream = BoundedLoopbackRadicleStream::from_frames([frame_patch, frame_cob.clone()]);
+    let admitted = ingest_radicle_stream_once(&mut guard, &mut stream, 8)?;
+    assert_eq!(admitted.len(), 2);
+    assert_eq!(guard.consumed_count(), 2);
+
+    // Duplicate COB frame fails closed with ReplayRejected.
+    assert!(matches!(
+        ingest_radicle_frame_once(&mut guard, &frame_cob),
+        Err(RadicleForgeError::ReplayRejected {
+            reason: ReplayGuardError::DuplicateConsumption,
+            ..
+        })
+    ));
+
+    // Empty, oversized, and control-tainted frames fail closed.
+    assert!(matches!(
+        ingest_radicle_frame_once(&mut guard, b"   \r\n "),
+        Err(RadicleForgeError::InvalidField { field: "frame", .. })
+    ));
+    let oversized = vec![b' '; MAX_RADICLE_PAYLOAD_BYTES + 1];
+    assert_eq!(
+        ingest_radicle_frame_once(&mut guard, &oversized),
+        Err(RadicleForgeError::PayloadTooLarge {
+            len: MAX_RADICLE_PAYLOAD_BYTES + 1,
+            max: MAX_RADICLE_PAYLOAD_BYTES,
+        })
+    );
+    assert_eq!(
+        ingest_radicle_frame_once(&mut guard, b"{\"kind\":\"cob\"}\0\n"),
+        Err(RadicleForgeError::ControlCharactersInPayload)
+    );
+    Ok(())
+}
+
+#[test]
+fn authorized_radicle_egress_plan_emits_direct_rad_argv_for_all_variants_and_dispatches()
+-> Result<(), RadicleForgeError> {
+    let auth = OperatorAuthorityAttestation {
+        explicit_operator_authority: true,
+        operator_attestation: "Operator approved direct non-shell rad publication".to_string(),
+        operator_id: Some("britton".to_string()),
+    };
+    let verdict = MergeGateVerdict {
+        change_id: format!("{TEST_RID}#patch-{TEST_PATCH_ID}"),
+        admitted: true,
+        reasons: Vec::new(),
+        gate_digest: Blake3Hex64::hash_bytes(b"radicle-live-egress"),
+    };
+    let commands = [
+        RadicleMutationCommand::PublishPatch {
+            rid: TEST_RID.to_string(),
+            patch_id: TEST_PATCH_ID.to_string(),
+            revision_id: TEST_REV_ID.to_string(),
+        },
+        RadicleMutationCommand::PostPatchVerdict {
+            rid: TEST_RID.to_string(),
+            patch_id: TEST_PATCH_ID.to_string(),
+            verdict,
+        },
+        RadicleMutationCommand::MergePatch {
+            rid: TEST_RID.to_string(),
+            patch_id: TEST_PATCH_ID.to_string(),
+            head_oid: TEST_HEAD_OID.to_string(),
+        },
+        RadicleMutationCommand::SyncSeedNode {
+            rid: TEST_RID.to_string(),
+        },
+        RadicleMutationCommand::UpdateCob {
+            rid: TEST_RID.to_string(),
+            cob_type: "xyz.radicle.review".to_string(),
+            object_id: TEST_PATCH_ID.to_string(),
+        },
+    ];
+    let mut transport = BoundedLoopbackRadiclePublicationTransport::default();
+    for cmd in &commands {
+        let receipt = authorize_publication(&auth, cmd)?;
+        let plan = dispatch_authorized_publication(&mut transport, &receipt, cmd)?;
+        assert_eq!(plan.binary(), RADICLE_CLI_BINARY);
+        assert_eq!(plan.rid(), TEST_RID);
+        assert_eq!(plan.authorization_digest(), receipt.authorization_digest());
+        assert!(!plan.argv().is_empty());
+    }
+    assert_eq!(transport.dispatched().len(), 5);
+    assert_eq!(
+        transport
+            .dispatched()
+            .get(3)
+            .map(crate::RadicleEgressCommandPlan::argv),
+        Some(
+            &[
+                "sync".to_string(),
+                "--announce".to_string(),
+                TEST_RID.to_string()
+            ][..]
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn authorized_radicle_egress_plan_rejects_mismatched_receipt_and_shell_metachars()
+-> Result<(), RadicleForgeError> {
+    let auth = OperatorAuthorityAttestation {
+        explicit_operator_authority: true,
+        operator_attestation: "Operator approved sync only".to_string(),
+        operator_id: Some("britton".to_string()),
+    };
+    let sync_cmd = RadicleMutationCommand::SyncSeedNode {
+        rid: TEST_RID.to_string(),
+    };
+    let sync_receipt = authorize_publication(&auth, &sync_cmd)?;
+
+    // Receipt minted for SyncSeedNode cannot authorize PublishPatch.
+    let publish_cmd = RadicleMutationCommand::PublishPatch {
+        rid: TEST_RID.to_string(),
+        patch_id: TEST_PATCH_ID.to_string(),
+        revision_id: TEST_REV_ID.to_string(),
+    };
+    assert!(matches!(
+        build_authorized_radicle_egress_plan(&sync_receipt, &publish_cmd),
+        Err(RadicleForgeError::InvalidField {
+            field: "receipt.authorization_digest",
+            ..
+        })
+    ));
+
+    // Receipt minted for one RID cannot authorize another RID.
+    let other_rid_cmd = RadicleMutationCommand::SyncSeedNode {
+        rid: "rad:z42hL2jL4XNk6K8oHQaSWfMgCL7ji".to_string(),
+    };
+    assert!(matches!(
+        build_authorized_radicle_egress_plan(&sync_receipt, &other_rid_cmd),
+        Err(RadicleForgeError::InvalidField {
+            field: "receipt.authorization_digest",
+            ..
+        })
+    ));
+
+    // Shell metacharacters in verdict payload fail closed before emitting any argv.
+    let shell_cmd = RadicleMutationCommand::PostPatchVerdict {
+        rid: TEST_RID.to_string(),
+        patch_id: TEST_PATCH_ID.to_string(),
+        verdict: MergeGateVerdict {
+            change_id: format!("{TEST_RID}#patch-{TEST_PATCH_ID};rm -rf /"),
+            admitted: false,
+            reasons: vec!["blocked $(id)".to_string()],
+            gate_digest: Blake3Hex64::hash_bytes(b"shell-injection"),
+        },
+    };
+    let shell_receipt = authorize_publication(&auth, &shell_cmd)?;
+    let mut transport = BoundedLoopbackRadiclePublicationTransport::default();
+    assert!(matches!(
+        dispatch_authorized_publication(&mut transport, &shell_receipt, &shell_cmd),
+        Err(RadicleForgeError::InvalidField {
+            field: "command.verdict.change_id",
+            ..
+        })
+    ));
+    assert!(transport.dispatched().is_empty());
     Ok(())
 }

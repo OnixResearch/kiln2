@@ -1,16 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Thin, stateless single-writer GitHub forge translator for `OnixResearch/kiln2`.
-//!
-//! Performs zero network I/O, zero local database persistence, and zero OS-specific syscalls.
-//! Responsibilities:
-//! - [`signature`]: Constant-time HMAC-SHA256 `X-Hub-Signature-256` (`sha256=<64-hex>`) verification.
-//! - [`ingress`]: `bounded-http-core` webhook framing/bounds validation and pure JSON translation
-//!   into [`kiln_domain::MergeTrainEntry`] + [`GithubIngressEvent`], with `secret-screen-core`
-//!   hygiene on all untrusted fields.
-//! - [`replay`]: Consume-once webhook delivery replay guard backed by `replay-ledger-core`.
-//! - [`egress`]: Pure single-writer projection of [`kiln_domain::MergeGateVerdict`] into outbound
-//!   GitHub commit-status and check-run JSON DTOs.
+//! Thin, stateless single-writer GitHub forge translator over `bounded-http-core`.
 
 pub mod egress;
 pub mod error;
@@ -22,9 +12,13 @@ pub mod signature;
 mod tests;
 
 pub use egress::{
-    GithubCheckRunConclusion, GithubCheckRunEgress, GithubCheckRunOutput, GithubCheckRunStatus,
-    GithubCommitState, GithubCommitStatusEgress, MAX_COMMIT_STATUS_DESCRIPTION_CHARS,
-    project_check_run, project_commit_status, render_check_run_json, render_commit_status_json,
+    BoundedLoopbackGithubTransport, DEFAULT_GITHUB_API_BASE_URL, DEFAULT_GITHUB_API_HOST,
+    DEFAULT_GITHUB_CREDENTIAL_SLOT, DEFAULT_MAX_EGRESS_BODY_BYTES, GithubCheckRunConclusion,
+    GithubCheckRunEgress, GithubCheckRunOutput, GithubCheckRunStatus, GithubCommitState,
+    GithubCommitStatusEgress, GithubEgressClient, GithubEgressResponse, GithubEgressTarget,
+    GithubTransportAdapter, MAX_COMMIT_STATUS_DESCRIPTION_CHARS, build_check_run_request,
+    build_commit_status_request, project_check_run, project_commit_status, render_check_run_json,
+    render_commit_status_json,
 };
 pub use error::GithubForgeError;
 pub use ingress::{

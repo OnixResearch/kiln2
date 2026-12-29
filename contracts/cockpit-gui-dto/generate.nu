@@ -112,6 +112,12 @@ def main [
       print -e $"FAIL: ($manifest_path) drifted from generated BLAKE3 manifest"
       exit 1
     }
+    let cockpit_rs = ($repo_root | path join "crates/kiln-projections/src/cockpit.rs")
+    if not ($cockpit_rs | path exists) { print -e $"FAIL: missing ($cockpit_rs)"; exit 1 }
+    if not ((open --raw $cockpit_rs) | str contains $schema_blake3) {
+      print -e $"FAIL: COCKPIT_DTO_SCHEMA_BLAKE3 in ($cockpit_rs) drifted from schema.json BLAKE3 ($schema_blake3)"
+      exit 1
+    }
     print $"PASS: cockpit-gui-dto matches Kamacite schema byte-for-byte \(types=($rendered.exported_types | length), dts_blake3=($dts_blake3)\)"
   } else {
     $rendered_dts | save --force $dts_path

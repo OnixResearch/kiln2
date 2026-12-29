@@ -1,20 +1,20 @@
-//! Consume-once Radicle patch and COB event replay guard backed by `replay-ledger-core`.
+//! Consume-once Radicle patch/COB replay guard and bounded live frame stream ingestion.
+
+use std::collections::VecDeque;
 
 use kiln_domain::ReplayNamespace;
 use replay_ledger_core::ReplayReceipt;
 
 use crate::error::RadicleForgeError;
 use crate::ingress::{
-    RadicleEventPayload, RadicleIngressEvent, translate_radicle_event, translate_radicle_json,
+    RadicleEventPayload, RadicleIngressEvent, check_raw_payload, invalid_field,
+    translate_radicle_event, translate_radicle_json,
 };
 
 kiln_domain::define_scoped_replay_guard!(
-    /// Pure consume-once Radicle event-receipt replay guard backed by `replay-ledger-core`.
     pub struct RadicleEventReplayGuard(RadicleReplayDomain, ReplayNamespace::RadicleCobEvent);
 );
-
 impl RadicleEventReplayGuard {
-    /// Enforce consume-once admission for one event identifier/receipt and payload bytes.
     pub fn admit_event_receipt(
         &mut self,
         rid: &str,
@@ -30,43 +30,76 @@ impl RadicleEventReplayGuard {
                 reason,
             })
     }
-
-    /// Enforce consume-once admission for a translated [`RadicleIngressEvent`].
     pub fn admit_event(
         &mut self,
-        event: &RadicleIngressEvent,
+        ev: &RadicleIngressEvent,
     ) -> Result<ReplayReceipt, RadicleForgeError> {
-        let receipt_hex = event.event_receipt.to_hex();
+        let hex = ev.event_receipt.to_hex();
         self.admit_event_receipt(
-            &event.rid,
-            &event.author_did,
-            event.kind.as_str(),
-            &receipt_hex,
-            event.event_receipt.as_bytes(),
+            &ev.rid,
+            &ev.author_did,
+            ev.kind.as_str(),
+            &hex,
+            ev.event_receipt.as_bytes(),
         )
     }
 }
-
-/// Purely translate a structured Radicle patch or COB event and enforce consume-once
-/// event-receipt admission via `replay-ledger-core`.
-///
-/// Duplicate COB/patch events fail closed with [`RadicleForgeError::ReplayRejected`].
+fn commit_event(
+    guard: &mut RadicleEventReplayGuard,
+    ev: RadicleIngressEvent,
+) -> Result<RadicleIngressEvent, RadicleForgeError> {
+    guard.admit_event(&ev)?;
+    Ok(ev)
+}
 pub fn translate_radicle_event_once(
     guard: &mut RadicleEventReplayGuard,
     payload: &RadicleEventPayload,
 ) -> Result<RadicleIngressEvent, RadicleForgeError> {
-    let event = translate_radicle_event(payload)?;
-    guard.admit_event(&event)?;
-    Ok(event)
+    commit_event(guard, translate_radicle_event(payload)?)
 }
-
-/// Parse, validate, secret-screen, and translate raw Radicle event JSON bytes with consume-once
-/// event-receipt replay enforcement via `replay-ledger-core`.
 pub fn translate_radicle_json_once(
     guard: &mut RadicleEventReplayGuard,
     payload: &[u8],
 ) -> Result<RadicleIngressEvent, RadicleForgeError> {
-    let event = translate_radicle_json(payload)?;
-    guard.admit_event(&event)?;
-    Ok(event)
+    commit_event(guard, translate_radicle_json(payload)?)
+}
+pub fn ingest_radicle_frame_once(
+    guard: &mut RadicleEventReplayGuard,
+    frame: &[u8],
+) -> Result<RadicleIngressEvent, RadicleForgeError> {
+    check_raw_payload(frame)?;
+    let trimmed = frame.trim_ascii();
+    if trimmed.is_empty() {
+        return invalid_field("frame", "Radicle event frame must not be empty");
+    }
+    translate_radicle_json_once(guard, trimmed)
+}
+pub trait RadicleStreamTransport {
+    fn next_frame(&mut self) -> Result<Option<Vec<u8>>, RadicleForgeError>;
+}
+#[derive(Clone, Debug, Default)]
+pub struct BoundedLoopbackRadicleStream(VecDeque<Vec<u8>>);
+impl BoundedLoopbackRadicleStream {
+    pub fn from_frames<I: IntoIterator<Item = Vec<u8>>>(frames: I) -> Self {
+        Self(frames.into_iter().collect())
+    }
+}
+impl RadicleStreamTransport for BoundedLoopbackRadicleStream {
+    fn next_frame(&mut self) -> Result<Option<Vec<u8>>, RadicleForgeError> {
+        Ok(self.0.pop_front())
+    }
+}
+pub fn ingest_radicle_stream_once<T: RadicleStreamTransport>(
+    guard: &mut RadicleEventReplayGuard,
+    stream: &mut T,
+    max_frames: usize,
+) -> Result<Vec<RadicleIngressEvent>, RadicleForgeError> {
+    let mut events = Vec::new();
+    for _ in 0..max_frames {
+        let Some(frame) = stream.next_frame()? else {
+            break;
+        };
+        events.push(ingest_radicle_frame_once(guard, &frame)?);
+    }
+    Ok(events)
 }

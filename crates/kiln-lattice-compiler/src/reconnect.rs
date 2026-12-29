@@ -228,28 +228,28 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     diff == 0
 }
 
-fn compute_drain_receipt_digest(
-    pending: &PendingDrainReconnect,
-    binding: &GuestSessionBinding,
-) -> Blake3Hex64 {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"kiln2.drain-guest-reconnect-receipt.v1\0");
-    hasher.update(pending.plan_id.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(pending.source_host.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(binding.host_label.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(binding.guest_id.as_bytes());
-    hasher.update(&pending.previous_epoch.to_le_bytes());
-    hasher.update(&pending.previous_placement_fence.to_le_bytes());
-    hasher.update(&binding.epoch.to_le_bytes());
-    hasher.update(&binding.placement_fence.to_le_bytes());
-    hasher.update(b"\0");
-    hasher.update(pending.previous_epoch_receipt.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(binding.epoch_receipt.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(pending.handoff_token.as_bytes());
-    Blake3Hex64::hash_bytes(hasher.finalize().as_bytes())
+fn compute_drain_receipt_digest(p: &PendingDrainReconnect, b: &GuestSessionBinding) -> Blake3Hex64 {
+    let hdr = [
+        p.plan_id.as_bytes(),
+        p.source_host.as_bytes(),
+        b.host_label.as_bytes(),
+        b.guest_id.as_bytes(),
+    ];
+    let mut h = crate::b3_init(b"kiln2.drain-guest-reconnect-receipt.v1\0", &hdr);
+    for v in [
+        p.previous_epoch,
+        p.previous_placement_fence,
+        b.epoch,
+        b.placement_fence,
+    ] {
+        h.update(&v.to_le_bytes());
+    }
+    h.update(b"\0");
+    let tail = [
+        p.previous_epoch_receipt.as_bytes(),
+        b.epoch_receipt.as_bytes(),
+        p.handoff_token.as_bytes(),
+    ];
+    crate::b3_sep(&mut h, b"\0", &tail);
+    crate::b3_done(&h)
 }

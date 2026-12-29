@@ -121,49 +121,46 @@ pub fn evaluate_sdlc_promotion(
 /// Enforce fail-closed promotion gating: returns `Ok(())` only if `assessment.verdict.is_promoted()`.
 pub fn require_promoted(assessment: &SdlcPromotionAssessment) -> Result<(), PromotionError> {
     if assessment.verdict.is_promoted() {
-        Ok(())
-    } else {
-        Err(PromotionError::GateRefused {
-            candidate_id: assessment.candidate_id.clone(),
-            violations: assessment.verdict.violations.clone(),
-        })
+        return Ok(());
     }
+    Err(PromotionError::GateRefused {
+        candidate_id: assessment.candidate_id.clone(),
+        violations: assessment.verdict.violations.clone(),
+    })
 }
 
 fn compute_assessment_digest(
-    candidate_id: &str,
-    workflow_identity: &Identity,
+    cid: &str,
+    wf_id: &Identity,
     gate: &RisingTidePromotionGate,
     verdict: &RisingTideGateVerdict,
 ) -> Blake3Hex64 {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"kiln2.rising-tide.assessment.v1\0");
-    hasher.update(RISING_TIDE_GATE_SCHEMA.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(candidate_id.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(workflow_identity.as_str().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(gate.required_provenance.as_str().as_bytes());
-    hasher.update(&gate.min_distinct_physical_hosts.to_le_bytes());
-    hasher.update(&[
+    let hdr = [
+        RISING_TIDE_GATE_SCHEMA.as_bytes(),
+        cid.as_bytes(),
+        wf_id.as_str().as_bytes(),
+        gate.required_provenance.as_str().as_bytes(),
+    ];
+    let mut h = crate::b3_init(b"kiln2.rising-tide.assessment.v1\0", &hdr);
+    h.update(&gate.min_distinct_physical_hosts.to_le_bytes());
+    h.update(&[
         u8::from(gate.forbid_shell_glue),
         u8::from(gate.require_non_claims),
         u8::from(gate.fail_closed_on_stage_error),
         u8::from(verdict.promoted),
     ]);
-    hasher.update(&verdict.observed_stage_count.to_le_bytes());
-    hasher.update(&verdict.distinct_physical_host_count.to_le_bytes());
-    hasher.update(&verdict.distinct_routable_address_count.to_le_bytes());
-    for violation in &verdict.violations {
-        hasher.update(b"\x1f");
-        hasher.update(violation.code.as_code().as_bytes());
-        if let Some(stage_id) = &violation.stage_id {
-            hasher.update(b":");
-            hasher.update(stage_id.as_bytes());
+    h.update(&verdict.observed_stage_count.to_le_bytes());
+    h.update(&verdict.distinct_physical_host_count.to_le_bytes());
+    h.update(&verdict.distinct_routable_address_count.to_le_bytes());
+    for v in &verdict.violations {
+        h.update(b"\x1f");
+        h.update(v.code.as_code().as_bytes());
+        if let Some(sid) = &v.stage_id {
+            h.update(b":");
+            h.update(sid.as_bytes());
         }
-        hasher.update(b":");
-        hasher.update(violation.detail.as_bytes());
+        h.update(b":");
+        h.update(v.detail.as_bytes());
     }
-    Blake3Hex64::hash_bytes(hasher.finalize().as_bytes())
+    crate::b3_done(&h)
 }

@@ -113,6 +113,70 @@
       ]
     },
     {
+      "name": "DrainStage",
+      "module": "kiln_domain::drain",
+      "rust_source": "crates/kiln-domain/src/drain.rs",
+      "kind": "string_enum",
+      "variants": [
+        { "rust": "CordonHost", "wire": "cordon_host" },
+        { "rust": "TransferRaftLeaders", "wire": "transfer_raft_leaders" },
+        { "rust": "EvacuateGuests", "wire": "evacuate_guests" },
+        { "rust": "TransferAgentClaims", "wire": "transfer_agent_claims" },
+        { "rust": "StopPinnedWorkloads", "wire": "stop_pinned_workloads" },
+        { "rust": "VerifyEvacuation", "wire": "verify_evacuation" }
+      ]
+    },
+    {
+      "name": "DrainStageStatus",
+      "module": "kiln_domain::drain",
+      "rust_source": "crates/kiln-domain/src/drain.rs",
+      "kind": "string_enum",
+      "variants": [
+        { "rust": "Pending", "wire": "pending" },
+        { "rust": "InProgress", "wire": "in_progress" },
+        { "rust": "Completed", "wire": "completed" },
+        { "rust": "Uncertain", "wire": "uncertain" },
+        { "rust": "Failed", "wire": "failed" }
+      ]
+    },
+    {
+      "name": "DrainOutcome",
+      "module": "kiln_domain::drain",
+      "rust_source": "crates/kiln-domain/src/drain.rs",
+      "kind": "string_enum",
+      "variants": [
+        { "rust": "InProgress", "wire": "in_progress" },
+        { "rust": "EvacuatedReadyForMaintenance", "wire": "evacuated_ready_for_maintenance" },
+        { "rust": "HaltedUncertain", "wire": "halted_uncertain" },
+        { "rust": "Failed", "wire": "failed" }
+      ]
+    },
+    {
+      "name": "DrainProjectionRow",
+      "module": "kiln_projections::views",
+      "rust_source": "crates/kiln-projections/src/views.rs",
+      "kind": "interface",
+      "fields": [
+        { "name": "host", "ts": "string", "optional": false },
+        { "name": "destination_host", "ts": "string", "optional": false },
+        { "name": "plan_id", "ts": "Blake3Hex64", "optional": false },
+        { "name": "outcome", "ts": "DrainOutcome", "optional": false },
+        { "name": "ready_for_maintenance", "ts": "boolean", "optional": false },
+        { "name": "stage_status", "ts": "Record<DrainStage, DrainStageStatus>", "optional": false }
+      ]
+    },
+    {
+      "name": "DrainStatusView",
+      "module": "kiln_projections::views",
+      "rust_source": "crates/kiln-projections/src/views.rs",
+      "kind": "interface",
+      "fields": [
+        { "name": "schema", "ts": "string", "optional": false },
+        { "name": "state_digest", "ts": "string", "optional": false },
+        { "name": "drains", "ts": "readonly DrainProjectionRow[]", "optional": false }
+      ]
+    },
+    {
       "name": "MergeTrainRow",
       "module": "kiln_projections::views",
       "rust_source": "crates/kiln-projections/src/views.rs",
@@ -135,6 +199,60 @@
         { "name": "admitted_count", "ts": "number", "optional": false },
         { "name": "rejected_count", "ts": "number", "optional": false },
         { "name": "verdicts", "ts": "readonly MergeTrainRow[]", "optional": false }
+      ]
+    },
+    {
+      "name": "CockpitStreamCursor",
+      "module": "kiln_projections::cockpit",
+      "rust_source": "crates/kiln-projections/src/cockpit.rs",
+      "kind": "interface",
+      "fields": [
+        { "name": "cluster_id", "ts": "string", "optional": false },
+        { "name": "epoch", "ts": "number", "optional": false },
+        { "name": "sequence", "ts": "number", "optional": false },
+        { "name": "state_digest", "ts": "string", "optional": false }
+      ]
+    },
+    {
+      "name": "CockpitStreamDelta",
+      "module": "kiln_projections::cockpit",
+      "rust_source": "crates/kiln-projections/src/cockpit.rs",
+      "kind": "internal_tagged_enum",
+      "tag": "kind",
+      "variants": [
+        {
+          "rust": "FullSnapshot",
+          "wire": "full_snapshot",
+          "fields": [
+            { "name": "claims", "ts": "ClaimsSummaryView" },
+            { "name": "merge_train", "ts": "MergeTrainStatusView" }
+          ]
+        },
+        {
+          "rust": "Delta",
+          "wire": "delta",
+          "fields": [
+            { "name": "events_advanced", "ts": "number" }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "CockpitStreamFrame",
+      "module": "kiln_projections::cockpit",
+      "rust_source": "crates/kiln-projections/src/cockpit.rs",
+      "kind": "interface",
+      "fields": [
+        { "name": "contract_schema", "ts": "string", "optional": false },
+        { "name": "identity_scheme", "ts": "string", "optional": false },
+        { "name": "schema_blake3", "ts": "string", "optional": false },
+        { "name": "sequence", "ts": "number", "optional": false },
+        { "name": "prev_state_digest", "ts": "string", "optional": true },
+        { "name": "frame_digest", "ts": "string", "optional": false },
+        { "name": "cursor", "ts": "CockpitStreamCursor", "optional": false },
+        { "name": "envelope", "ts": "CockpitSnapshotEnvelope", "optional": false },
+        { "name": "drains", "ts": "DrainStatusView", "optional": false },
+        { "name": "delta", "ts": "CockpitStreamDelta", "optional": false }
       ]
     }
   ]

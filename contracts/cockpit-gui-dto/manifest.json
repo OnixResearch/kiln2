@@ -3,9 +3,9 @@
   "identity_scheme": "kamacite-preserves-packed-canonical-v2",
   "producer_repo": "OnixResearch/kiln2",
   "consumer_repo": "OnixResearch/kiln-cockpit-gui",
-  "schema_blake3": "d9be856e779e574092b4d610464f10381e4b4be93838b34119eb46d898a3611d",
+  "schema_blake3": "f021d99e7fff8c90dbca3d987b07e1d21528955afa0a2a6eb0560eab2e48f8f0",
   "dts_file": "index.d.ts",
-  "dts_blake3": "bd7188c7efabdf5f9e1cde436ff8bbb502322ed419b1b1bc655772897423d7b1",
+  "dts_blake3": "3e844c529b4d9ce845cf097e5008c164ef0e15fa00cb2b74aef2e3750fadaadd",
   "exported_types": [
     "VerificationClass",
     "ReceiptVerdict",
@@ -14,7 +14,15 @@
     "CockpitSnapshotEnvelope",
     "ClaimProjectionRow",
     "ClaimsSummaryView",
+    "DrainStage",
+    "DrainStageStatus",
+    "DrainOutcome",
+    "DrainProjectionRow",
+    "DrainStatusView",
     "MergeTrainRow",
-    "MergeTrainStatusView"
+    "MergeTrainStatusView",
+    "CockpitStreamCursor",
+    "CockpitStreamDelta",
+    "CockpitStreamFrame"
   ]
 }

@@ -32,8 +32,9 @@ pub use authority::{
 };
 pub use partitions::{
     CAIRN_CHANGES_GROUP_ID, CLAIMS_GROUP_ID, HOST_DRAINS_GROUP_ID, MERGE_TRAIN_GROUP_ID,
-    PartitionError, PartitionSummary, SDLC_PARTITION_BINDING_DOMAIN, SdlcPartition,
-    SdlcPartitionRouter,
+    PARTITION_TRANSPORT_FRAME_SCHEMA, PartitionError, PartitionSummary, PartitionTransportFrame,
+    SDLC_PARTITION_BINDING_DOMAIN, SdlcPartition, SdlcPartitionRouter,
+    encode_partition_transport_frame, validate_partition_transport_frame,
 };
 
 #[cfg(test)]
@@ -774,6 +775,123 @@ mod tests {
             }),
             Err(ActorError::Drain(DrainError::DrainHalted))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn multiraft_transport_frame_encodes_and_validates_for_all_partitions() -> Result<(), ActorError>
+    {
+        let mut actor = SdlcDataspaceActor::new("kiln-prod", "sdlc-transport", 99)?;
+        let router = SdlcPartitionRouter::new("kiln-prod", RaftEngineProfile::Dynamic, 3)?;
+
+        for partition in SdlcPartition::ALL {
+            let payload = alloc::format!("canonical-payload:{}", partition.as_str());
+            let frame_a = encode_partition_transport_frame(&router, partition, payload.as_bytes())?;
+            let frame_b = encode_partition_transport_frame(&router, partition, payload.as_bytes())?;
+            assert_eq!(frame_a, frame_b);
+            assert_eq!(
+                frame_a.encode_preserves_bytes(),
+                frame_b.encode_preserves_bytes()
+            );
+            assert_eq!(frame_a.group_id, partition.group_id());
+            assert_eq!(frame_a.profile, RaftEngineProfile::Dynamic);
+            assert_eq!(frame_a.generation, 3);
+            validate_partition_transport_frame(&router, &frame_a)?;
+        }
+
+        let mut scope = BTreeSet::new();
+        scope.insert(ClaimScope {
+            target: "OnixResearch/kiln2".to_string(),
+            unit: "crates/kiln-aspen-actors".to_string(),
+        });
+        let receipt = actor.apply(SdlcCommand::AcquireClaim(ClaimRequest {
+            holder: HolderId {
+                session_id: "sess-transport".to_string(),
+                host: "aspen1".to_string(),
+            },
+            scopes: scope,
+            purpose: "wire aspen raft transport".to_string(),
+            lease_ms: 60_000,
+            now_ms: 1_000,
+            force_whole: false,
+            whole_reason: None,
+        }))?;
+        let frame = actor.encode_receipt_transport_frame(&receipt)?;
+        assert_eq!(frame.partition, SdlcPartition::Claims);
+        assert_eq!(frame.group_id, CLAIMS_GROUP_ID);
+        actor.validate_transport_frame(&frame)?;
+        Ok(())
+    }
+
+    #[test]
+    fn multiraft_transport_frame_rejects_mismatched_binding_stale_generation_and_tampering()
+    -> Result<(), PartitionError> {
+        let router = SdlcPartitionRouter::new("kiln-prod", RaftEngineProfile::Dynamic, 4)?;
+        let frame =
+            encode_partition_transport_frame(&router, SdlcPartition::CairnChanges, b"preserves")?;
+
+        // Empty payload fails closed on encode and validate.
+        assert_eq!(
+            encode_partition_transport_frame(&router, SdlcPartition::Claims, b""),
+            Err(PartitionError::EmptyTransportPayload(SdlcPartition::Claims))
+        );
+        let mut empty_payload = frame.clone();
+        empty_payload.payload_bytes.clear();
+        assert_eq!(
+            validate_partition_transport_frame(&router, &empty_payload),
+            Err(PartitionError::EmptyTransportPayload(
+                SdlcPartition::CairnChanges
+            ))
+        );
+
+        // Mismatched group_id fails closed.
+        let mut wrong_group = frame.clone();
+        wrong_group.group_id = CLAIMS_GROUP_ID;
+        assert!(matches!(
+            validate_partition_transport_frame(&router, &wrong_group),
+            Err(PartitionError::CrossPartitionRoutingMismatch { .. })
+        ));
+
+        // Mismatched profile fails closed.
+        let mut wrong_profile = frame.clone();
+        wrong_profile.profile = RaftEngineProfile::Static(StaticVoterCount::Three);
+        assert!(matches!(
+            validate_partition_transport_frame(&router, &wrong_profile),
+            Err(PartitionError::MultiRaft(_))
+        ));
+
+        // Stale generation fails closed.
+        let mut stale_gen = frame.clone();
+        stale_gen.generation = 3;
+        assert!(matches!(
+            validate_partition_transport_frame(&router, &stale_gen),
+            Err(PartitionError::MultiRaft(_))
+        ));
+
+        // Mismatched group_binding_ref fails closed.
+        let mut wrong_binding = frame.clone();
+        wrong_binding.group_binding_ref =
+            router.group_binding_ref(SdlcPartition::Claims)?.to_string();
+        assert!(matches!(
+            validate_partition_transport_frame(&router, &wrong_binding),
+            Err(PartitionError::GroupBindingMismatch { .. })
+        ));
+
+        // Tampered payload fails closed on digest verification.
+        let mut tampered_payload = frame.clone();
+        tampered_payload.payload_bytes.push(0xff);
+        assert!(matches!(
+            validate_partition_transport_frame(&router, &tampered_payload),
+            Err(PartitionError::TransportFrameDigestMismatch { .. })
+        ));
+
+        // Tampered frame digest fails closed.
+        let mut tampered_digest = frame;
+        tampered_digest.frame_digest = Blake3Hex64::hash_bytes(b"forged-digest");
+        assert!(matches!(
+            validate_partition_transport_frame(&router, &tampered_digest),
+            Err(PartitionError::TransportFrameDigestMismatch { .. })
+        ));
         Ok(())
     }
 }

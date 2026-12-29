@@ -1,5 +1,4 @@
 //! Stateless read-only operator projection views over Aspen & Lattice state.
-
 use std::collections::BTreeMap;
 
 use kiln_aspen_actors::SdlcDataspaceSnapshot;
@@ -8,14 +7,27 @@ use kiln_lattice_compiler::{CompiledWorkflow, MnemeIncidentSignal};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Typed error for projection boundary validation.
 #[derive(Clone, Debug, Eq, PartialEq, Error)]
 pub enum ProjectionError {
     #[error("snapshot cluster_id must not be empty")]
     EmptyClusterId,
+    #[error("stream cluster_id mismatch")]
+    ClusterMismatch,
+    #[error("stream epoch regressed: previous={0}, next={1}")]
+    EpochRegression(u64, u64),
+    #[error("stream sequence must strictly increase: previous={0}, next={1}")]
+    NonMonotonicSequence(u64, u64),
+    #[error("stream state_digest chain mismatch")]
+    StateDigestChainMismatch,
+    #[error("envelope_digest mismatch")]
+    EnvelopeDigestMismatch,
+    #[error("frame_digest mismatch")]
+    FrameDigestMismatch,
+    #[error("stream cursor gap {0} exceeds watch-ring bound {1}")]
+    CursorGapExceeded(u64, u64),
+    #[error("stream contract metadata mismatch")]
+    ContractMetadataMismatch,
 }
-
-/// Top-level fleet status view (`kiln2 status`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FleetStatusView {
@@ -35,8 +47,6 @@ pub struct FleetStatusView {
     pub compiled_workflow_count: usize,
     pub incident_count: usize,
 }
-
-/// Projected claim row.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClaimProjectionRow {
@@ -50,8 +60,6 @@ pub struct ClaimProjectionRow {
     pub touched_units: Vec<String>,
     pub purpose: String,
 }
-
-/// Projected claims summary grouped deterministically by host.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClaimsSummaryView {
@@ -61,8 +69,6 @@ pub struct ClaimsSummaryView {
     pub by_host_counts: BTreeMap<String, usize>,
     pub claims: Vec<ClaimProjectionRow>,
 }
-
-/// Projected host drain row.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DrainProjectionRow {
@@ -73,8 +79,6 @@ pub struct DrainProjectionRow {
     pub ready_for_maintenance: bool,
     pub stage_status: BTreeMap<DrainStage, DrainStageStatus>,
 }
-
-/// Projected drains view.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DrainStatusView {
@@ -82,8 +86,6 @@ pub struct DrainStatusView {
     pub state_digest: Blake3Hex64,
     pub drains: Vec<DrainProjectionRow>,
 }
-
-/// Projected merge-train verdict row.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MergeTrainRow {
@@ -92,8 +94,6 @@ pub struct MergeTrainRow {
     pub gate_digest: Blake3Hex64,
     pub reasons: Vec<String>,
 }
-
-/// Projected merge-train status view.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MergeTrainStatusView {
@@ -103,130 +103,92 @@ pub struct MergeTrainStatusView {
     pub rejected_count: usize,
     pub verdicts: Vec<MergeTrainRow>,
 }
-
-/// Project top-level fleet status from an authoritative Aspen snapshot + Lattice streams.
 pub fn project_fleet_status(
-    snapshot: &SdlcDataspaceSnapshot,
-    workflows: &[CompiledWorkflow],
-    incidents: &[MnemeIncidentSignal],
+    s: &SdlcDataspaceSnapshot,
+    wfs: &[CompiledWorkflow],
+    incs: &[MnemeIncidentSignal],
 ) -> FleetStatusView {
-    let admitted_merge_count = snapshot
-        .merge_verdicts
-        .values()
-        .filter(|v| v.admitted)
-        .count();
-    let rejected_merge_count = snapshot
-        .merge_verdicts
-        .len()
-        .saturating_sub(admitted_merge_count);
-
+    let admitted = s.merge_verdicts.values().filter(|v| v.admitted).count();
     FleetStatusView {
         schema: "kiln2.fleet-status.v1".to_owned(),
-        cluster_id: snapshot.cluster_id.clone(),
-        actor_id: snapshot.actor_id.clone(),
-        sequence: snapshot.sequence,
-        current_fence: snapshot.current_fence,
-        state_digest: snapshot.state_digest,
-        dataspace_snapshot_ref: snapshot.dataspace_snapshot_ref.clone(),
-        assertion_count: snapshot.assertion_count,
-        active_claim_count: snapshot.active_claims.len(),
-        active_drain_count: snapshot.host_drains.len(),
-        merge_verdict_count: snapshot.merge_verdicts.len(),
-        admitted_merge_count,
-        rejected_merge_count,
-        compiled_workflow_count: workflows.len(),
-        incident_count: incidents.len(),
+        cluster_id: s.cluster_id.clone(),
+        actor_id: s.actor_id.clone(),
+        sequence: s.sequence,
+        current_fence: s.current_fence,
+        state_digest: s.state_digest,
+        dataspace_snapshot_ref: s.dataspace_snapshot_ref.clone(),
+        assertion_count: s.assertion_count,
+        active_claim_count: s.active_claims.len(),
+        active_drain_count: s.host_drains.len(),
+        merge_verdict_count: s.merge_verdicts.len(),
+        admitted_merge_count: admitted,
+        rejected_merge_count: s.merge_verdicts.len().saturating_sub(admitted),
+        compiled_workflow_count: wfs.len(),
+        incident_count: incs.len(),
     }
 }
-
-/// Project active claims in deterministic order with per-host counts.
-pub fn project_claims(snapshot: &SdlcDataspaceSnapshot) -> ClaimsSummaryView {
+pub fn project_claims(s: &SdlcDataspaceSnapshot) -> ClaimsSummaryView {
     let mut by_host_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut claims = Vec::with_capacity(snapshot.active_claims.len());
-
-    for lease in &snapshot.active_claims {
-        let count = by_host_counts.entry(lease.holder.host.clone()).or_insert(0);
+    let mut claims = Vec::with_capacity(s.active_claims.len());
+    let fmt = |c: &kiln_domain::ClaimScope| format!("{} {}", c.target, c.unit);
+    for l in &s.active_claims {
+        let count = by_host_counts.entry(l.holder.host.clone()).or_insert(0);
         *count = count.saturating_add(1);
-        let scopes = lease
-            .scopes
-            .iter()
-            .map(|s| format!("{} {}", s.target, s.unit))
-            .collect();
-        let touched_units = lease
-            .touched_units
-            .iter()
-            .map(|s| format!("{} {}", s.target, s.unit))
-            .collect();
         claims.push(ClaimProjectionRow {
-            claim_id: lease.id.0.clone(),
-            session_id: lease.holder.session_id.clone(),
-            host: lease.holder.host.clone(),
-            fence: lease.fence,
-            renewals: lease.renewals,
-            expires_at_ms: lease.expires_at_ms,
-            scopes,
-            touched_units,
-            purpose: lease.purpose.clone(),
+            claim_id: l.id.0.clone(),
+            session_id: l.holder.session_id.clone(),
+            host: l.holder.host.clone(),
+            fence: l.fence,
+            renewals: l.renewals,
+            expires_at_ms: l.expires_at_ms,
+            scopes: l.scopes.iter().map(fmt).collect(),
+            touched_units: l.touched_units.iter().map(fmt).collect(),
+            purpose: l.purpose.clone(),
         });
     }
     claims.sort_by(|a, b| a.claim_id.cmp(&b.claim_id));
-
     ClaimsSummaryView {
         schema: "kiln2.claims-summary.v1".to_owned(),
-        state_digest: snapshot.state_digest,
+        state_digest: s.state_digest,
         total_active: claims.len(),
         by_host_counts,
         claims,
     }
 }
-
-/// Project all active or completed host drains in deterministic host order.
-pub fn project_drains(snapshot: &SdlcDataspaceSnapshot) -> DrainStatusView {
-    let drains = snapshot
-        .host_drains
-        .values()
-        .map(|d| DrainProjectionRow {
+pub fn project_drains(s: &SdlcDataspaceSnapshot) -> DrainStatusView {
+    let mut drains = Vec::with_capacity(s.host_drains.len());
+    for d in s.host_drains.values() {
+        drains.push(DrainProjectionRow {
             host: d.plan.host.clone(),
             destination_host: d.plan.destination_host.clone(),
             plan_id: d.plan.plan_id,
             outcome: d.outcome,
             ready_for_maintenance: d.ready_for_maintenance(),
             stage_status: d.stage_status.clone(),
-        })
-        .collect();
-
+        });
+    }
     DrainStatusView {
         schema: "kiln2.drain-status.v1".to_owned(),
-        state_digest: snapshot.state_digest,
+        state_digest: s.state_digest,
         drains,
     }
 }
-
-/// Project merge-train gate verdicts in deterministic change-ID order.
-pub fn project_merge_train(snapshot: &SdlcDataspaceSnapshot) -> MergeTrainStatusView {
-    let mut verdicts = Vec::with_capacity(snapshot.merge_verdicts.len());
-    let mut admitted_count = 0usize;
-    let mut rejected_count = 0usize;
-
-    for verdict in snapshot.merge_verdicts.values() {
-        if verdict.admitted {
-            admitted_count = admitted_count.saturating_add(1);
-        } else {
-            rejected_count = rejected_count.saturating_add(1);
-        }
+pub fn project_merge_train(s: &SdlcDataspaceSnapshot) -> MergeTrainStatusView {
+    let mut verdicts = Vec::with_capacity(s.merge_verdicts.len());
+    for v in s.merge_verdicts.values() {
         verdicts.push(MergeTrainRow {
-            change_id: verdict.change_id.clone(),
-            admitted: verdict.admitted,
-            gate_digest: verdict.gate_digest,
-            reasons: verdict.reasons.clone(),
+            change_id: v.change_id.clone(),
+            admitted: v.admitted,
+            gate_digest: v.gate_digest,
+            reasons: v.reasons.clone(),
         });
     }
-
+    let admitted_count = verdicts.iter().filter(|v| v.admitted).count();
     MergeTrainStatusView {
         schema: "kiln2.merge-train-status.v1".to_owned(),
-        state_digest: snapshot.state_digest,
+        state_digest: s.state_digest,
         admitted_count,
-        rejected_count,
+        rejected_count: verdicts.len().saturating_sub(admitted_count),
         verdicts,
     }
 }

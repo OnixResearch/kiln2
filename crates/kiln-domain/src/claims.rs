@@ -257,13 +257,11 @@ impl ClaimRegistry {
         Ok(lease)
     }
 
-    /// Record touched units for an active claim.
-    pub fn record_touched(
+    fn require_fenced_claim_mut(
         &mut self,
         id: &ClaimId,
         expected_fence: u64,
-        units: impl IntoIterator<Item = ClaimScope>,
-    ) -> Result<&ClaimLease, ClaimError> {
+    ) -> Result<&mut ClaimLease, ClaimError> {
         let lease = self
             .claims
             .get_mut(id)
@@ -274,6 +272,17 @@ impl ClaimRegistry {
                 got: expected_fence,
             });
         }
+        Ok(lease)
+    }
+
+    /// Record touched units for an active claim.
+    pub fn record_touched(
+        &mut self,
+        id: &ClaimId,
+        expected_fence: u64,
+        units: impl IntoIterator<Item = ClaimScope>,
+    ) -> Result<&ClaimLease, ClaimError> {
+        let lease = self.require_fenced_claim_mut(id, expected_fence)?;
         for u in units {
             lease.touched_units.insert(u);
         }
@@ -289,16 +298,8 @@ impl ClaimRegistry {
         now_ms: u64,
     ) -> Result<ClaimLease, ClaimError> {
         self.expire_stale(now_ms);
-        let lease = self
-            .claims
-            .get_mut(id)
-            .ok_or_else(|| ClaimError::NotFound(id.0.clone()))?;
-        if lease.fence != expected_fence {
-            return Err(ClaimError::StaleFence {
-                expected: lease.fence,
-                got: expected_fence,
-            });
-        }
+        let next_fence = self.global_fence.saturating_add(1);
+        let lease = self.require_fenced_claim_mut(id, expected_fence)?;
         let is_whole = lease.scopes.iter().any(ClaimScope::is_whole_target);
         if is_whole {
             if lease.renewals >= MAX_WHOLE_REPO_RENEWALS {
@@ -323,11 +324,12 @@ impl ClaimRegistry {
                 max_ms: MAX_NARROW_LEASE_MS,
             });
         }
-        self.global_fence = self.global_fence.saturating_add(1);
-        lease.fence = self.global_fence;
+        lease.fence = next_fence;
         lease.renewals = lease.renewals.saturating_add(1);
         lease.expires_at_ms = now_ms.saturating_add(extend_ms);
-        Ok(lease.clone())
+        let updated = lease.clone();
+        self.global_fence = next_fence;
+        Ok(updated)
     }
 
     /// Atomically transfer a live claim's `holder.host` without releasing its scope fences,
@@ -342,30 +344,22 @@ impl ClaimRegistry {
         if dest.is_empty() {
             return Err(ClaimError::InvalidHostTransfer);
         }
-        let lease = self
-            .claims
-            .get_mut(id)
-            .ok_or_else(|| ClaimError::NotFound(id.0.clone()))?;
-        if lease.fence != expected_fence {
-            return Err(ClaimError::StaleFence {
-                expected: lease.fence,
-                got: expected_fence,
-            });
-        }
+        let next_fence = self.global_fence.saturating_add(1);
+        let lease = self.require_fenced_claim_mut(id, expected_fence)?;
         if lease.holder.host == dest {
             return Err(ClaimError::InvalidHostTransfer);
         }
         let previous_host = lease.holder.host.clone();
         let previous_fence = lease.fence;
-        self.global_fence = self.global_fence.saturating_add(1);
         lease.holder.host = dest.to_string();
-        lease.fence = self.global_fence;
+        lease.fence = next_fence;
+        self.global_fence = next_fence;
         Ok(ClaimTransferOutcome {
             claim_id: id.clone(),
             previous_host,
             destination_host: dest.to_string(),
             previous_fence,
-            new_fence: lease.fence,
+            new_fence: next_fence,
         })
     }
 

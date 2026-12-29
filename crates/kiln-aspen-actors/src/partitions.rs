@@ -7,20 +7,27 @@
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 
+use kiln_domain::Blake3Hex64;
+use molten_preserves_core::build::{record, string, u64_value};
 use molten_preserves_core::identity::domain_ref;
+use molten_preserves_core::model::PackedValue;
+use molten_preserves_core::writer::encode_canonical;
 use molten_raft_core::model::RaftEngineProfile;
 use molten_raft_core::multiraft::{MultiRaftError, MultiRaftGroupId, MultiRaftRoutingKey};
 use molten_raft_core::reconfig::{
-    ConfigChange, DynamicMembershipState, MembershipTransition, NodeId, PendingConfigChange,
-    ProposeConfigRequest, ReconfigError,
+    ConfigChange, DEFAULT_MIN_SAFE_VOTERS, DynamicMembershipState, MembershipTransition, NodeId,
+    PendingConfigChange, ProposeConfigRequest, ReconfigError,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Domain separation context for computing deterministic SDLC partition group binding references.
 pub const SDLC_PARTITION_BINDING_DOMAIN: &str = "kiln2.aspen.multiraft.group-binding.v1";
+/// Canonical Preserves record schema for Multi-Raft partition transport frames.
+pub const PARTITION_TRANSPORT_FRAME_SCHEMA: &str = "kiln2.aspen.multiraft-transport-frame.v1";
 
 /// Built-in Aspen Multi-Raft group hosting exclusive SDLC claim leases.
 pub const CLAIMS_GROUP_ID: MultiRaftGroupId = MultiRaftGroupId::KilnFleet;
@@ -127,11 +134,10 @@ impl SdlcPartition {
     ) -> Result<String, PartitionError> {
         validate_cluster_id(cluster_id)?;
         if generation == 0 {
-            return Err(PartitionError::MultiRaft(
-                MultiRaftError::InvalidGeneration {
-                    group_id: self.group_id(),
-                },
-            ));
+            return Err(MultiRaftError::InvalidGeneration {
+                group_id: self.group_id(),
+            }
+            .into());
         }
         let payload = format!("{cluster_id}\0{}\0g{generation}", self.as_str());
         Ok(domain_ref(SDLC_PARTITION_BINDING_DOMAIN, payload.as_bytes()).into_string())
@@ -173,10 +179,97 @@ pub enum PartitionError {
     },
     #[error("proposed membership transition violated Raft §4.1 quorum intersection for `{0:?}`")]
     QuorumIntersectionViolated(SdlcPartition),
+    #[error("transport frame payload for `{0:?}` must not be empty")]
+    EmptyTransportPayload(SdlcPartition),
+    #[error(
+        "transport frame digest mismatch for `{partition:?}`: expected `{expected}`, got `{actual}`"
+    )]
+    TransportFrameDigestMismatch {
+        partition: SdlcPartition,
+        expected: Blake3Hex64,
+        actual: Blake3Hex64,
+    },
     #[error("Aspen Multi-Raft error: {0}")]
     MultiRaft(#[from] MultiRaftError),
     #[error("Aspen Raft reconfiguration error: {0}")]
     Reconfig(#[from] ReconfigError),
+}
+
+/// Deterministic Preserves-packed Multi-Raft transport frame bound to one SDLC partition.
+// r[impl kiln2.triad_native.live_aspen_lattice_dispatch]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PartitionTransportFrame {
+    pub partition: SdlcPartition,
+    pub group_id: MultiRaftGroupId,
+    pub profile: RaftEngineProfile,
+    pub generation: u64,
+    pub group_binding_ref: String,
+    pub payload_bytes: Vec<u8>,
+    pub frame_digest: Blake3Hex64,
+}
+
+impl PartitionTransportFrame {
+    /// Encode this transport frame into canonical packed Preserves bytes.
+    pub fn encode_preserves_bytes(&self) -> Vec<u8> {
+        encode_canonical(&record(
+            PARTITION_TRANSPORT_FRAME_SCHEMA,
+            vec![
+                string(self.partition.as_str()),
+                string(self.group_id.as_label()),
+                string(self.profile.as_str()),
+                u64_value(self.generation),
+                string(&self.group_binding_ref),
+                PackedValue::ByteString(self.payload_bytes.clone()),
+            ],
+        ))
+    }
+}
+
+/// Encode a canonical Preserves-packed Multi-Raft transport frame for `partition`.
+// r[impl kiln2.triad_native.live_aspen_lattice_dispatch]
+pub fn encode_partition_transport_frame(
+    router: &SdlcPartitionRouter,
+    partition: SdlcPartition,
+    payload_bytes: &[u8],
+) -> Result<PartitionTransportFrame, PartitionError> {
+    if payload_bytes.is_empty() {
+        return Err(PartitionError::EmptyTransportPayload(partition));
+    }
+    let slot = router.slot(partition)?;
+    let key = slot.routing_key;
+    let mut frame = PartitionTransportFrame {
+        partition,
+        group_id: key.group_id,
+        profile: key.profile,
+        generation: key.generation,
+        group_binding_ref: slot.group_binding_ref.clone(),
+        payload_bytes: payload_bytes.to_vec(),
+        frame_digest: Blake3Hex64::hash_bytes(&[]),
+    };
+    frame.frame_digest = Blake3Hex64::hash_bytes(&frame.encode_preserves_bytes());
+    Ok(frame)
+}
+
+/// Validate an incoming [`PartitionTransportFrame`] fail-closed against `router`.
+// r[impl kiln2.triad_native.live_aspen_lattice_dispatch]
+pub fn validate_partition_transport_frame(
+    router: &SdlcPartitionRouter,
+    frame: &PartitionTransportFrame,
+) -> Result<(), PartitionError> {
+    if frame.payload_bytes.is_empty() {
+        return Err(PartitionError::EmptyTransportPayload(frame.partition));
+    }
+    let key = MultiRaftRoutingKey::new(frame.group_id, frame.profile, frame.generation)?;
+    router.validate_envelope(frame.partition, &key, &frame.group_binding_ref)?;
+    let expected = Blake3Hex64::hash_bytes(&frame.encode_preserves_bytes());
+    if frame.frame_digest != expected {
+        return Err(PartitionError::TransportFrameDigestMismatch {
+            partition: frame.partition,
+            expected,
+            actual: frame.frame_digest,
+        });
+    }
+    Ok(())
 }
 
 /// Read-only summary of one SDLC Multi-Raft partition binding for projections and diagnostics.
@@ -286,27 +379,28 @@ impl SdlcPartitionRouter {
         incoming_binding_ref: &str,
     ) -> Result<(), PartitionError> {
         let slot = self.slot(expected_partition)?;
-        if incoming_key.group_id != slot.routing_key.group_id {
+        let exp = slot.routing_key;
+        if incoming_key.group_id != exp.group_id {
             return Err(PartitionError::CrossPartitionRoutingMismatch {
                 expected: expected_partition,
                 actual_group: incoming_key.group_id,
             });
         }
-        if incoming_key.profile != slot.routing_key.profile {
-            return Err(PartitionError::MultiRaft(MultiRaftError::ProfileMismatch {
-                group_id: slot.routing_key.group_id,
-                expected_profile: slot.routing_key.profile,
+        if incoming_key.profile != exp.profile {
+            return Err(MultiRaftError::ProfileMismatch {
+                group_id: exp.group_id,
+                expected_profile: exp.profile,
                 actual_profile: incoming_key.profile,
-            }));
+            }
+            .into());
         }
-        if incoming_key.generation != slot.routing_key.generation {
-            return Err(PartitionError::MultiRaft(
-                MultiRaftError::GenerationMismatch {
-                    group_id: slot.routing_key.group_id,
-                    expected_generation: slot.routing_key.generation,
-                    actual_generation: incoming_key.generation,
-                },
-            ));
+        if incoming_key.generation != exp.generation {
+            return Err(MultiRaftError::GenerationMismatch {
+                group_id: exp.group_id,
+                expected_generation: exp.generation,
+                actual_generation: incoming_key.generation,
+            }
+            .into());
         }
         if incoming_binding_ref != slot.group_binding_ref {
             return Err(PartitionError::GroupBindingMismatch {
@@ -327,18 +421,13 @@ impl SdlcPartitionRouter {
         witnesses: impl IntoIterator<Item = NodeId>,
         learners: impl IntoIterator<Item = NodeId>,
     ) -> Result<&DynamicMembershipState, PartitionError> {
-        if self.profile.is_static() {
-            return Err(PartitionError::StaticProfileForbidsDynamicMembership {
-                partition,
-                profile: self.profile,
-            });
-        }
-        let state = DynamicMembershipState::new_ha(voters, witnesses, learners)?;
-        let slot = self.slot_mut(partition)?;
-        slot.dynamic_membership = Some(state);
-        slot.dynamic_membership
-            .as_ref()
-            .ok_or(PartitionError::DynamicMembershipNotAttached(partition))
+        self.attach_membership_with_min_voters(
+            partition,
+            voters,
+            witnesses,
+            learners,
+            DEFAULT_MIN_SAFE_VOTERS,
+        )
     }
 
     /// Attach a Raft §4.1 [`DynamicMembershipState`] with an explicit `min_safe_voters` floor.
@@ -350,12 +439,7 @@ impl SdlcPartitionRouter {
         learners: impl IntoIterator<Item = NodeId>,
         min_safe_voters: usize,
     ) -> Result<&DynamicMembershipState, PartitionError> {
-        if self.profile.is_static() {
-            return Err(PartitionError::StaticProfileForbidsDynamicMembership {
-                partition,
-                profile: self.profile,
-            });
-        }
+        self.require_dynamic(partition)?;
         let state = DynamicMembershipState::new(voters, witnesses, learners, min_safe_voters)?;
         let slot = self.slot_mut(partition)?;
         slot.dynamic_membership = Some(state);
@@ -376,14 +460,9 @@ impl SdlcPartitionRouter {
         &mut self,
         partition: SdlcPartition,
     ) -> Result<&mut DynamicMembershipState, PartitionError> {
-        if self.profile.is_static() {
-            return Err(PartitionError::StaticProfileForbidsDynamicMembership {
-                partition,
-                profile: self.profile,
-            });
-        }
-        let slot = self.slot_mut(partition)?;
-        slot.dynamic_membership
+        self.require_dynamic(partition)?;
+        self.slot_mut(partition)?
+            .dynamic_membership
             .as_mut()
             .ok_or(PartitionError::DynamicMembershipNotAttached(partition))
     }
@@ -396,16 +475,7 @@ impl SdlcPartitionRouter {
         partition: SdlcPartition,
         request: &ProposeConfigRequest,
     ) -> Result<MembershipTransition, PartitionError> {
-        if self.profile.is_static() {
-            return Err(PartitionError::StaticProfileForbidsDynamicMembership {
-                partition,
-                profile: self.profile,
-            });
-        }
-        let mut preview = self
-            .membership(partition)
-            .ok_or(PartitionError::DynamicMembershipNotAttached(partition))?
-            .clone();
+        let mut preview = self.dynamic_membership(partition)?.clone();
         let transition = preview.propose_with_barrier(request.clone())?;
         if !preview.quorum_intersects_committed() {
             return Err(PartitionError::QuorumIntersectionViolated(partition));
@@ -420,8 +490,9 @@ impl SdlcPartitionRouter {
         request: ProposeConfigRequest,
     ) -> Result<MembershipTransition, PartitionError> {
         self.validate_membership_change(partition, &request)?;
-        let membership = self.membership_mut(partition)?;
-        Ok(membership.propose_with_barrier(request)?)
+        Ok(self
+            .membership_mut(partition)?
+            .propose_with_barrier(request)?)
     }
 
     /// Commit a pending Raft §4.1 configuration change once `commit_index` reaches it.
@@ -430,8 +501,7 @@ impl SdlcPartitionRouter {
         partition: SdlcPartition,
         commit_index: u64,
     ) -> Result<Option<PendingConfigChange>, PartitionError> {
-        let membership = self.membership_mut(partition)?;
-        Ok(membership.commit(commit_index)?)
+        Ok(self.membership_mut(partition)?.commit(commit_index)?)
     }
 
     /// Plan a zero-downtime single-server voter handoff (`AddLearner` -> `PromoteVoter` ->
@@ -442,21 +512,15 @@ impl SdlcPartitionRouter {
         from_voter: &str,
         to_node: &str,
     ) -> Result<Vec<ConfigChange>, PartitionError> {
-        if self.profile.is_static() {
-            return Err(PartitionError::StaticProfileForbidsDynamicMembership {
-                partition,
-                profile: self.profile,
-            });
-        }
-        let membership = self
-            .membership(partition)
-            .ok_or(PartitionError::DynamicMembershipNotAttached(partition))?;
-        Ok(membership.plan_voter_handoff(from_voter, to_node)?)
+        Ok(self
+            .dynamic_membership(partition)?
+            .plan_voter_handoff(from_voter, to_node)?)
     }
 
     /// Produce a read-only summary for one partition.
     pub fn summary(&self, partition: SdlcPartition) -> Result<PartitionSummary, PartitionError> {
         let slot = self.slot(partition)?;
+        let mem = slot.dynamic_membership.as_ref();
         Ok(PartitionSummary {
             partition,
             group_label: slot.routing_key.group_id.as_label(),
@@ -464,34 +528,38 @@ impl SdlcPartitionRouter {
             generation: slot.routing_key.generation,
             table_namespace: slot.routing_key.redb_table_namespace(),
             group_binding_ref: slot.group_binding_ref.clone(),
-            config_epoch: slot
-                .dynamic_membership
-                .as_ref()
-                .map(DynamicMembershipState::config_epoch),
-            config_ref: slot
-                .dynamic_membership
-                .as_ref()
-                .map(|m| m.config_ref().to_string()),
-            voting_count: slot
-                .dynamic_membership
-                .as_ref()
-                .map(DynamicMembershipState::voting_count),
-            quorum_count: slot
-                .dynamic_membership
-                .as_ref()
-                .map(DynamicMembershipState::quorum_count),
+            config_epoch: mem.map(DynamicMembershipState::config_epoch),
+            config_ref: mem.map(|m| m.config_ref().to_string()),
+            voting_count: mem.map(DynamicMembershipState::voting_count),
+            quorum_count: mem.map(DynamicMembershipState::quorum_count),
         })
     }
 
     /// Produce deterministic read-only summaries for all registered partitions.
     pub fn summaries(&self) -> BTreeMap<SdlcPartition, PartitionSummary> {
-        let mut out = BTreeMap::new();
-        for &partition in self.slots.keys() {
-            if let Ok(summary) = self.summary(partition) {
-                out.insert(partition, summary);
-            }
+        self.slots
+            .keys()
+            .filter_map(|&p| self.summary(p).ok().map(|s| (p, s)))
+            .collect()
+    }
+
+    fn require_dynamic(&self, partition: SdlcPartition) -> Result<(), PartitionError> {
+        if self.profile.is_static() {
+            return Err(PartitionError::StaticProfileForbidsDynamicMembership {
+                partition,
+                profile: self.profile,
+            });
         }
-        out
+        Ok(())
+    }
+
+    fn dynamic_membership(
+        &self,
+        partition: SdlcPartition,
+    ) -> Result<&DynamicMembershipState, PartitionError> {
+        self.require_dynamic(partition)?;
+        self.membership(partition)
+            .ok_or(PartitionError::DynamicMembershipNotAttached(partition))
     }
 
     fn slot(&self, partition: SdlcPartition) -> Result<&PartitionSlot, PartitionError> {

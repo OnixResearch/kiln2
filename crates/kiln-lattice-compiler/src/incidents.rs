@@ -106,23 +106,20 @@ pub fn default_sdlc_retry_policy() -> RetryPolicy {
 /// The fingerprint binds `(workflow_kind, failed_node_id, normalized_error_code, repo, host)`
 /// and deliberately excludes per-attempt IDs and timestamps so repeated occurrences of the
 /// same failure mode aggregate under one stable Mneme key.
-pub fn compute_incident_fingerprint(incident: &LatticeRunIncident) -> Blake3Hex64 {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"kiln2.mneme.incident-fingerprint.v1\0");
-    hasher.update(incident.workflow_kind.as_str().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(incident.failed_node_id.as_str().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(incident.error_code.trim().as_bytes());
-    hasher.update(b"\0");
-    if let Some(repo) = &incident.repo {
-        hasher.update(repo.trim().as_bytes());
-    }
-    hasher.update(b"\0");
-    if let Some(host) = &incident.host {
-        hasher.update(host.trim().as_bytes());
-    }
-    Blake3Hex64::hash_bytes(hasher.finalize().as_bytes())
+pub fn compute_incident_fingerprint(inc: &LatticeRunIncident) -> Blake3Hex64 {
+    let repo = inc.repo.as_deref().map_or("", str::trim);
+    let host = inc.host.as_deref().map_or("", str::trim);
+    let pts = [
+        inc.workflow_kind.as_str().as_bytes(),
+        inc.failed_node_id.as_str().as_bytes(),
+        inc.error_code.trim().as_bytes(),
+        repo.as_bytes(),
+        host.as_bytes(),
+    ];
+    crate::b3_done(&crate::b3_init(
+        b"kiln2.mneme.incident-fingerprint.v1\0",
+        &pts,
+    ))
 }
 
 /// Ingest a failed Lattice workflow run incident into a deterministic [`MnemeIncidentSignal`],
@@ -188,23 +185,21 @@ fn sanitize_summary(raw: &str) -> String {
 }
 
 fn compute_occurrence_digest(
-    incident: &LatticeRunIncident,
-    fingerprint: &Blake3Hex64,
-    normalized_error_code: &str,
+    inc: &LatticeRunIncident,
+    fp: &Blake3Hex64,
+    code: &str,
 ) -> Blake3Hex64 {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"kiln2.mneme.incident-occurrence.v1\0");
-    hasher.update(fingerprint.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(incident.request_identity.as_str().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(incident.execution_identity.as_str().as_bytes());
-    hasher.update(&incident.attempt_number.to_le_bytes());
-    hasher.update(&incident.observed_at_ms.to_le_bytes());
-    hasher.update(&[u8::from(incident.effect_uncertain)]);
-    hasher.update(b"\0");
-    hasher.update(normalized_error_code.as_bytes());
-    Blake3Hex64::hash_bytes(hasher.finalize().as_bytes())
+    let pts = [
+        fp.as_bytes(),
+        inc.request_identity.as_str().as_bytes(),
+        inc.execution_identity.as_str().as_bytes(),
+    ];
+    let mut h = crate::b3_init(b"kiln2.mneme.incident-occurrence.v1\0", &pts);
+    h.update(&inc.attempt_number.to_le_bytes());
+    h.update(&inc.observed_at_ms.to_le_bytes());
+    h.update(&[u8::from(inc.effect_uncertain), 0]);
+    h.update(code.as_bytes());
+    crate::b3_done(&h)
 }
 
 const fn seed_from_digest(digest: &Blake3Hex64) -> u64 {

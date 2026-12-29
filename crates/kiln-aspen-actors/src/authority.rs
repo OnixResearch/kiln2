@@ -32,18 +32,7 @@ use molten_wasm_policy_core::component::model::{
     DeterminismProfile, EvidenceScope, FeatureCohort, ProfileExport, ResourceLimits,
     RuntimeProfile, ToolchainCohort, WitCohort,
 };
-use molten_wasm_policy_core::component::profile::{
-    COMPONENT_FIXED_GROWTH, COMPONENT_FUEL_LIMIT, COMPONENT_MAX_BYTES, COMPONENT_MAX_CONCURRENCY,
-    COMPONENT_MAX_EXPORTS, COMPONENT_MAX_HOSTCALL_BYTES, COMPONENT_MAX_IMPORTS,
-    COMPONENT_MAX_INSTANCES, COMPONENT_MAX_MEMORIES, COMPONENT_MAX_MEMORY_BYTES,
-    COMPONENT_MAX_RESULT_BYTES, COMPONENT_MAX_STACK_BYTES, COMPONENT_MAX_TABLE_ELEMENTS,
-    COMPONENT_MAX_TABLES, COMPONENT_MAX_WIT_BYTES, COMPONENT_NON_CLAIMS, COMPONENT_PROFILE_ID,
-    COMPONENT_RECORDED_HOST_INPUTS, COMPONENT_RUNTIME_STRATEGY, COMPONENT_WASI_PACKAGE_VERSION,
-    COMPONENT_WASM_TOOLS_VERSION, COMPONENT_WASMPARSER_VERSION, COMPONENT_WASMTIME_VERSION,
-    COMPONENT_WASMTIME_WASI_VERSION, COMPONENT_WIT_BINDGEN_VERSION, COMPONENT_WIT_PACKAGE,
-    COMPONENT_WIT_SOURCE_REF, COMPONENT_WIT_WORLD, HOST_PROFILE_ID, HOST_REQUEST_IMPORT,
-    HOST_WIT_PACKAGE, HOST_WIT_SOURCE_REF, HOST_WIT_WORLD, admit_export, validate_runtime,
-};
+use molten_wasm_policy_core::component::profile as wp;
 use molten_wasm_policy_core::component::verdict::Denial as WasmDenial;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -110,6 +99,36 @@ pub struct SdlcProductionAuthority {
     join_ledger: JoinTokenLedger,
 }
 
+macro_rules! impl_join_ledger_methods {
+    () => {
+        pub fn cluster_id(&self) -> &str {
+            self.anchor.cluster_id()
+        }
+        /// Issue an authenticated wire token scoped to this authority's trust domain.
+        pub fn issue_wire_token(
+            &self,
+            input: &TrustTokenIssueInput<'_>,
+        ) -> Result<String, AuthorityBridgeError> {
+            Ok(self.anchor.issue_wire_token(input)?)
+        }
+        /// Redeem a single-use [`ClusterJoinToken`], rejecting expiry, tampering, or replay.
+        pub fn redeem_join_token(
+            &mut self,
+            token: &ClusterJoinToken,
+            node_id: &str,
+            now_epoch: u64,
+        ) -> Result<JoinTokenRedemption, AuthorityBridgeError> {
+            Ok(self.join_ledger.redeem(token, node_id, now_epoch)?)
+        }
+        pub fn is_join_token_redeemed(&self, token_id: &str) -> bool {
+            self.join_ledger.is_redeemed(token_id)
+        }
+        pub fn redeemed_join_token_count(&self) -> u64 {
+            self.join_ledger.redeemed_count()
+        }
+    };
+}
+
 impl SdlcProductionAuthority {
     /// Verify signed production inputs and mint an isolated [`SdlcProductionAuthority`].
     pub fn verify_and_mint(
@@ -134,17 +153,7 @@ impl SdlcProductionAuthority {
         self.pinned_root
     }
 
-    pub fn cluster_id(&self) -> &str {
-        self.anchor.cluster_id()
-    }
-
-    /// Issue a production-domain authenticated wire token.
-    pub fn issue_wire_token(
-        &self,
-        input: &TrustTokenIssueInput<'_>,
-    ) -> Result<String, AuthorityBridgeError> {
-        Ok(self.anchor.issue_wire_token(input)?)
-    }
+    impl_join_ledger_methods!();
 
     /// Admit a wire token strictly against the verified [`ProductionTrustAnchor`].
     pub fn admit_wire_token(
@@ -158,31 +167,10 @@ impl SdlcProductionAuthority {
             request,
         )?)
     }
-
-    /// Redeem a single-use [`ClusterJoinToken`], rejecting expiry, tampering, wrong cluster, or
-    /// token-ID/nonce replay fail-closed.
-    pub fn redeem_join_token(
-        &mut self,
-        token: &ClusterJoinToken,
-        node_id: &str,
-        now_epoch: u64,
-    ) -> Result<JoinTokenRedemption, AuthorityBridgeError> {
-        redeem_join_token_checked(&mut self.join_ledger, token, node_id, now_epoch)
-    }
-
-    pub fn is_join_token_redeemed(&self, token_id: &str) -> bool {
-        self.join_ledger.is_redeemed(token_id)
-    }
-
-    pub fn redeemed_join_token_count(&self) -> u64 {
-        self.join_ledger.redeemed_count()
-    }
 }
 
 /// Verified dev-ephemeral trust-domain authority pairing Aspen's [`DevTrustAnchor`] with a
-/// single-use [`JoinTokenLedger`].
-///
-/// Intentionally non-interconvertible with [`SdlcProductionAuthority`].
+/// single-use [`JoinTokenLedger`]. Non-interconvertible with [`SdlcProductionAuthority`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SdlcDevAuthority {
     anchor: DevTrustAnchor,
@@ -207,17 +195,7 @@ impl SdlcDevAuthority {
         &self.anchor
     }
 
-    pub fn cluster_id(&self) -> &str {
-        self.anchor.cluster_id()
-    }
-
-    /// Issue a dev-ephemeral-domain authenticated wire token.
-    pub fn issue_wire_token(
-        &self,
-        input: &TrustTokenIssueInput<'_>,
-    ) -> Result<String, AuthorityBridgeError> {
-        Ok(self.anchor.issue_wire_token(input)?)
-    }
+    impl_join_ledger_methods!();
 
     /// Admit a wire token strictly against the verified [`DevTrustAnchor`].
     pub fn admit_wire_token(
@@ -227,33 +205,6 @@ impl SdlcDevAuthority {
     ) -> Result<DevAdmissionReceipt, AuthorityBridgeError> {
         Ok(admit_dev_wire_token(&self.anchor, wire_token, request)?)
     }
-
-    /// Redeem a single-use [`ClusterJoinToken`] against this dev cluster ledger.
-    pub fn redeem_join_token(
-        &mut self,
-        token: &ClusterJoinToken,
-        node_id: &str,
-        now_epoch: u64,
-    ) -> Result<JoinTokenRedemption, AuthorityBridgeError> {
-        redeem_join_token_checked(&mut self.join_ledger, token, node_id, now_epoch)
-    }
-
-    pub fn is_join_token_redeemed(&self, token_id: &str) -> bool {
-        self.join_ledger.is_redeemed(token_id)
-    }
-
-    pub fn redeemed_join_token_count(&self) -> u64 {
-        self.join_ledger.redeemed_count()
-    }
-}
-
-fn redeem_join_token_checked(
-    join_ledger: &mut JoinTokenLedger,
-    token: &ClusterJoinToken,
-    node_id: &str,
-    now_epoch: u64,
-) -> Result<JoinTokenRedemption, AuthorityBridgeError> {
-    Ok(join_ledger.redeem(token, node_id, now_epoch)?)
 }
 
 /// Deterministic serializable receipt emitted after admitting a WASM Cairn Operation Pack.
@@ -274,10 +225,10 @@ pub struct CairnPackAdmissionReceipt {
 /// Operation Packs (`molten.wasm.component.v1`).
 pub fn reviewed_cairn_component_profile() -> RuntimeProfile {
     build_reviewed_profile(
-        COMPONENT_PROFILE_ID,
-        COMPONENT_WIT_PACKAGE,
-        COMPONENT_WIT_WORLD,
-        COMPONENT_WIT_SOURCE_REF,
+        wp::COMPONENT_PROFILE_ID,
+        wp::COMPONENT_WIT_PACKAGE,
+        wp::COMPONENT_WIT_WORLD,
+        wp::COMPONENT_WIT_SOURCE_REF,
         Vec::new(),
     )
 }
@@ -286,11 +237,11 @@ pub fn reviewed_cairn_component_profile() -> RuntimeProfile {
 /// capability-gated Cairn Operation Packs (`molten.wasm.component.effects.v1`).
 pub fn reviewed_cairn_effects_profile() -> RuntimeProfile {
     build_reviewed_profile(
-        HOST_PROFILE_ID,
-        HOST_WIT_PACKAGE,
-        HOST_WIT_WORLD,
-        HOST_WIT_SOURCE_REF,
-        vec![HOST_REQUEST_IMPORT.to_string()],
+        wp::HOST_PROFILE_ID,
+        wp::HOST_WIT_PACKAGE,
+        wp::HOST_WIT_WORLD,
+        wp::HOST_WIT_SOURCE_REF,
+        vec![wp::HOST_REQUEST_IMPORT.to_string()],
     )
 }
 
@@ -326,14 +277,14 @@ fn build_reviewed_profile(
     RuntimeProfile {
         profile_id: profile_id.to_string(),
         evidence_scope: EvidenceScope::Production,
-        runtime_strategy: COMPONENT_RUNTIME_STRATEGY.to_string(),
+        runtime_strategy: wp::COMPONENT_RUNTIME_STRATEGY.to_string(),
         toolchain: ToolchainCohort {
-            wasmtime: COMPONENT_WASMTIME_VERSION.to_string(),
-            wasm_tools: COMPONENT_WASM_TOOLS_VERSION.to_string(),
-            wasmparser: COMPONENT_WASMPARSER_VERSION.to_string(),
-            wit_bindgen: COMPONENT_WIT_BINDGEN_VERSION.to_string(),
-            wasmtime_wasi: COMPONENT_WASMTIME_WASI_VERSION.to_string(),
-            wasi_package: COMPONENT_WASI_PACKAGE_VERSION.to_string(),
+            wasmtime: wp::COMPONENT_WASMTIME_VERSION.to_string(),
+            wasm_tools: wp::COMPONENT_WASM_TOOLS_VERSION.to_string(),
+            wasmparser: wp::COMPONENT_WASMPARSER_VERSION.to_string(),
+            wit_bindgen: wp::COMPONENT_WIT_BINDGEN_VERSION.to_string(),
+            wasmtime_wasi: wp::COMPONENT_WASMTIME_WASI_VERSION.to_string(),
+            wasi_package: wp::COMPONENT_WASI_PACKAGE_VERSION.to_string(),
         },
         wit: WitCohort {
             package: wit_package.to_string(),
@@ -345,32 +296,32 @@ fn build_reviewed_profile(
             fuel_interruption: true,
             nan_canonicalization: true,
             relaxed_simd_deterministic: true,
-            memory_growth: COMPONENT_FIXED_GROWTH.to_string(),
-            table_growth: COMPONENT_FIXED_GROWTH.to_string(),
-            host_inputs: COMPONENT_RECORDED_HOST_INPUTS.to_string(),
+            memory_growth: wp::COMPONENT_FIXED_GROWTH.to_string(),
+            table_growth: wp::COMPONENT_FIXED_GROWTH.to_string(),
+            host_inputs: wp::COMPONENT_RECORDED_HOST_INPUTS.to_string(),
         },
         resources: ResourceLimits {
-            fuel: COMPONENT_FUEL_LIMIT,
-            max_component_bytes: COMPONENT_MAX_BYTES,
-            max_wit_bytes: COMPONENT_MAX_WIT_BYTES,
-            max_memory_bytes: COMPONENT_MAX_MEMORY_BYTES,
-            max_table_elements: COMPONENT_MAX_TABLE_ELEMENTS,
-            max_instances: COMPONENT_MAX_INSTANCES,
-            max_memories: COMPONENT_MAX_MEMORIES,
-            max_tables: COMPONENT_MAX_TABLES,
-            max_stack_bytes: COMPONENT_MAX_STACK_BYTES,
-            max_hostcall_bytes: COMPONENT_MAX_HOSTCALL_BYTES,
-            max_result_bytes: COMPONENT_MAX_RESULT_BYTES,
-            max_concurrency: COMPONENT_MAX_CONCURRENCY,
-            max_imports: COMPONENT_MAX_IMPORTS,
-            max_exports: COMPONENT_MAX_EXPORTS,
+            fuel: wp::COMPONENT_FUEL_LIMIT,
+            max_component_bytes: wp::COMPONENT_MAX_BYTES,
+            max_wit_bytes: wp::COMPONENT_MAX_WIT_BYTES,
+            max_memory_bytes: wp::COMPONENT_MAX_MEMORY_BYTES,
+            max_table_elements: wp::COMPONENT_MAX_TABLE_ELEMENTS,
+            max_instances: wp::COMPONENT_MAX_INSTANCES,
+            max_memories: wp::COMPONENT_MAX_MEMORIES,
+            max_tables: wp::COMPONENT_MAX_TABLES,
+            max_stack_bytes: wp::COMPONENT_MAX_STACK_BYTES,
+            max_hostcall_bytes: wp::COMPONENT_MAX_HOSTCALL_BYTES,
+            max_result_bytes: wp::COMPONENT_MAX_RESULT_BYTES,
+            max_concurrency: wp::COMPONENT_MAX_CONCURRENCY,
+            max_imports: wp::COMPONENT_MAX_IMPORTS,
+            max_exports: wp::COMPONENT_MAX_EXPORTS,
         },
         slicing: None,
         allowed_imports,
         allowed_wasi_interfaces: Vec::new(),
-        non_claims: COMPONENT_NON_CLAIMS
+        non_claims: wp::COMPONENT_NON_CLAIMS
             .iter()
-            .map(|entry| (*entry).to_string())
+            .map(|e| (*e).to_string())
             .collect(),
     }
 }
@@ -379,14 +330,11 @@ fn build_reviewed_profile(
 pub fn admit_cairn_profile_export(
     exported: ProfileExport,
 ) -> Result<RuntimeProfile, AuthorityBridgeError> {
-    Ok(admit_export(exported)?)
+    Ok(wp::admit_export(exported)?)
 }
 
 /// Deterministically validate a WASM Cairn Operation Pack against a reviewed [`RuntimeProfile`],
 /// materialization facts, parsed [`ArtifactFacts`], and explicit per-import [`ImportGrant`]s.
-///
-/// Denies ambient WASI imports, non-fixed memory/table growth, ungranted imports, core modules,
-/// and stale cohort bindings fail-closed via [`molten_wasm_policy_core::component::admission::plan_execution`].
 pub fn admit_cairn_operation_pack<F>(
     pack_id: &str,
     profile: &RuntimeProfile,
@@ -406,7 +354,7 @@ where
     if trimmed_id.is_empty() {
         return Err(AuthorityBridgeError::EmptyPackId);
     }
-    validate_runtime(profile)?;
+    wp::validate_runtime(profile)?;
     let plan = plan_execution(
         profile,
         materialization,
@@ -414,19 +362,18 @@ where
         grants,
         admit_declared_surface,
     )?;
-
     let mut hasher = blake3::Hasher::new_derive_key(CAIRN_PACK_ADMISSION_DOMAIN);
     hasher.update(trimmed_id.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(plan.component_ref.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(plan.wit_ref.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(plan.profile_ref.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(plan.runtime_configuration_ref.as_bytes());
+    for f in [
+        &plan.component_ref,
+        &plan.wit_ref,
+        &plan.profile_ref,
+        &plan.runtime_configuration_ref,
+    ] {
+        hasher.update(b"\0");
+        hasher.update(f.as_bytes());
+    }
     let admission_digest = Blake3Hex64::hash_bytes(hasher.finalize().as_bytes());
-
     let receipt = CairnPackAdmissionReceipt {
         pack_id: trimmed_id.to_string(),
         component_ref: plan.component_ref.clone(),

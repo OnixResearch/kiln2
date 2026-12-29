@@ -205,18 +205,23 @@ impl HostDrainState {
         }
     }
 
-    /// Record an observed status for a stage. Any `Uncertain` status immediately halts the drain.
-    pub fn observe_stage(
-        &mut self,
-        stage: DrainStage,
-        status: DrainStageStatus,
-    ) -> Result<(), DrainError> {
+    const fn ensure_not_halted(&self) -> Result<(), DrainError> {
         if matches!(
             self.outcome,
             DrainOutcome::HaltedUncertain | DrainOutcome::Failed
         ) {
             return Err(DrainError::DrainHalted);
         }
+        Ok(())
+    }
+
+    /// Record an observed status for a stage. Any `Uncertain` status immediately halts the drain.
+    pub fn observe_stage(
+        &mut self,
+        stage: DrainStage,
+        status: DrainStageStatus,
+    ) -> Result<(), DrainError> {
+        self.ensure_not_halted()?;
         self.stage_status.insert(stage, status);
         match status {
             DrainStageStatus::Uncertain => {
@@ -237,12 +242,7 @@ impl HostDrainState {
         &mut self,
         registry: &mut ClaimRegistry,
     ) -> Result<usize, DrainError> {
-        if matches!(
-            self.outcome,
-            DrainOutcome::HaltedUncertain | DrainOutcome::Failed
-        ) {
-            return Err(DrainError::DrainHalted);
-        }
+        self.ensure_not_halted()?;
         let targets: Vec<(ClaimId, u64)> = registry
             .claims_on_host(&self.plan.host)
             .into_iter()
@@ -260,12 +260,7 @@ impl HostDrainState {
 
     /// Final fail-closed verification against live [`ClaimRegistry`] before permitting maintenance.
     pub fn verify_evacuation(&mut self, registry: &ClaimRegistry) -> Result<(), DrainError> {
-        if matches!(
-            self.outcome,
-            DrainOutcome::HaltedUncertain | DrainOutcome::Failed
-        ) {
-            return Err(DrainError::DrainHalted);
-        }
+        self.ensure_not_halted()?;
         let remaining = registry.claims_on_host(&self.plan.host).len();
         if remaining > 0 {
             return Err(DrainError::HostClaimsStillActive { remaining });

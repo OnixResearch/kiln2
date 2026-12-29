@@ -1,8 +1,4 @@
-//! Fail-closed Rising-Tide Mandate projection combining `lattice-workflow-contract::rising_tide`
-//! promotion gates with `artifact-auth-core` canonical policy/subject binding.
-//!
-//! Performs zero persistence, zero network I/O, and zero clock access.
-
+//! Fail-closed Rising-Tide Mandate projection with `artifact-auth-core` binding.
 use std::collections::BTreeSet;
 
 pub use artifact_auth_core::{
@@ -26,50 +22,25 @@ pub use lattice_workflow_contract::rising_tide::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Canonical wire schema identifier for [`RisingTideMandateProjection`].
-pub const RISING_TIDE_MANDATE_VIEW_SCHEMA: &str = "kiln2.rising-tide-mandate-view.v1";
-/// Canonical `artifact-auth-core` signature domain for Rising-Tide mandate bindings.
-pub const MANDATE_AUTH_DOMAIN: &str = "kiln2.rising-tide-mandate.v1";
-/// Canonical `artifact-auth-core` purpose for Rising-Tide mandate bindings.
-pub const MANDATE_AUTH_PURPOSE: &str = "rising-tide-promotion-gate";
-/// Canonical `artifact-auth-core` profile identifier for Rising-Tide mandate bindings.
-pub const MANDATE_AUTH_PROFILE_ID: &str = "kiln2.rising-tide-mandate-auth.v1";
-/// Canonical `ArtifactRef` profile for the projected Rising-Tide verdict subject.
-pub const MANDATE_SUBJECT_PROFILE: &str = "kiln2.rising-tide-verdict.v1";
-/// Canonical `ArtifactRef` profile for the Rising-Tide gate policy parent reference.
-pub const MANDATE_GATE_PARENT_PROFILE: &str = "kiln2.rising-tide-gate-policy.v1";
-/// Canonical `ArtifactRef` profile for the verifier context reference.
-pub const MANDATE_VERIFIER_CONTEXT_PROFILE: &str = "kiln2.rising-tide-verifier-context.v1";
+use crate::{hash_domain, hash_nul, hash_tag, hash_usize};
 
+pub const RISING_TIDE_MANDATE_VIEW_SCHEMA: &str = "kiln2.rising-tide-mandate-view.v1";
+pub const MANDATE_AUTH_DOMAIN: &str = "kiln2.rising-tide-mandate.v1";
+pub const MANDATE_AUTH_PURPOSE: &str = "rising-tide-promotion-gate";
+pub const MANDATE_AUTH_PROFILE_ID: &str = "kiln2.rising-tide-mandate-auth.v1";
+pub const MANDATE_SUBJECT_PROFILE: &str = "kiln2.rising-tide-verdict.v1";
+pub const MANDATE_GATE_PARENT_PROFILE: &str = "kiln2.rising-tide-gate-policy.v1";
+pub const MANDATE_VERIFIER_CONTEXT_PROFILE: &str = "kiln2.rising-tide-verifier-context.v1";
 const UNBOUND_NON_CLAIM: &str =
     "operator-projection-without-signatures-does-not-prove-cryptographic-auth";
-
-/// Authentication binding outcome produced via `artifact-auth-core`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MandateAuthBindingMode {
-    /// Canonical `artifact-auth-core` scope/subject identity computed without signature evidence.
     SubjectBoundUnverified,
-    /// Supplied `artifact-auth-core` policy and signature threshold verified cleanly.
     Authenticated,
-    /// Supplied `artifact-auth-core` policy or signature evidence failed fail-closed verification.
     AuthenticationDenied,
 }
-
-impl MandateAuthBindingMode {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::SubjectBoundUnverified => "subject_bound_unverified",
-            Self::Authenticated => "authenticated",
-            Self::AuthenticationDenied => "authentication_denied",
-        }
-    }
-}
-
-/// Optional authentic `artifact-auth-core` policy and signature evidence for a mandate projection.
 pub type MandateAuthEvidence = kiln_lattice_compiler::MandateAuthAttestation;
-
-/// Deterministic `artifact-auth-core` subject/policy binding attached to a mandate projection.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MandateAuthBinding {
@@ -81,8 +52,6 @@ pub struct MandateAuthBinding {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decision: Option<AuthenticationDecision>,
 }
-
-/// Typed fail-closed error for Rising-Tide mandate projection construction.
 #[derive(Clone, Debug, Eq, PartialEq, Error)]
 pub enum MandateProjectionError {
     #[error("mandate subject_id must be non-empty, <= {MAX_TEXT_BYTES} bytes, and control-free")]
@@ -92,8 +61,6 @@ pub enum MandateProjectionError {
     #[error("artifact-auth-core produced a non-canonical BLAKE3 digest")]
     InvalidAuthDigest,
 }
-
-/// Deterministic read-only Rising-Tide Mandate operator projection.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RisingTideMandateProjection {
@@ -110,9 +77,13 @@ pub struct RisingTideMandateProjection {
     pub violation_count: usize,
     pub projection_digest: Blake3Hex64,
 }
-
-/// Build the canonical `artifact-auth-core` [`AuthenticationScope`] binding a Rising-Tide gate
-/// policy and its evaluated verdict to `subject_id`.
+fn blake3_ref(profile: &str, digest: Blake3Hex64) -> ArtifactRef {
+    ArtifactRef {
+        profile: profile.to_owned(),
+        algorithm: ALGORITHM_BLAKE3.to_owned(),
+        digest_hex: digest.to_hex(),
+    }
+}
 pub fn build_mandate_auth_scope(
     subject_id: &str,
     gate: &RisingTidePromotionGate,
@@ -120,301 +91,191 @@ pub fn build_mandate_auth_scope(
 ) -> AuthenticationScope {
     let gate_digest = compute_gate_digest(gate);
     let verdict_digest = compute_verdict_digest(subject_id, verdict);
-    let context_digest = compute_verifier_context_digest(subject_id, gate_digest);
-
+    let context_digest = hash_domain(b"kiln2.rising-tide.verifier-context.v1\0", |h| {
+        hash_nul(h, RISING_TIDE_MANDATE_VIEW_SCHEMA);
+        hash_nul(h, subject_id);
+        h.update(gate_digest.as_bytes());
+    });
     AuthenticationScope {
         domain: MANDATE_AUTH_DOMAIN.to_owned(),
         purpose: MANDATE_AUTH_PURPOSE.to_owned(),
         profile_id: MANDATE_AUTH_PROFILE_ID.to_owned(),
-        subject: ArtifactRef {
-            profile: MANDATE_SUBJECT_PROFILE.to_owned(),
-            algorithm: ALGORITHM_BLAKE3.to_owned(),
-            digest_hex: verdict_digest.to_hex(),
-        },
-        parents: vec![ArtifactRef {
-            profile: MANDATE_GATE_PARENT_PROFILE.to_owned(),
-            algorithm: ALGORITHM_BLAKE3.to_owned(),
-            digest_hex: gate_digest.to_hex(),
-        }],
-        verifier_context: ArtifactRef {
-            profile: MANDATE_VERIFIER_CONTEXT_PROFILE.to_owned(),
-            algorithm: ALGORITHM_BLAKE3.to_owned(),
-            digest_hex: context_digest.to_hex(),
-        },
+        subject: blake3_ref(MANDATE_SUBJECT_PROFILE, verdict_digest),
+        parents: vec![blake3_ref(MANDATE_GATE_PARENT_PROFILE, gate_digest)],
+        verifier_context: blake3_ref(MANDATE_VERIFIER_CONTEXT_PROFILE, context_digest),
     }
 }
-
-/// Project a [`RisingTidePromotionGate`], observed stage evidence, and optional
-/// `artifact-auth-core` policy/signature evidence into a deterministic, fail-closed
-/// [`RisingTideMandateProjection`].
 pub fn project_rising_tide_mandate(
     subject_id: &str,
     gate: &RisingTidePromotionGate,
     observations: &[StageEvidenceObservation],
     auth: Option<&MandateAuthEvidence>,
 ) -> Result<RisingTideMandateProjection, MandateProjectionError> {
-    let trimmed_subject = subject_id.trim();
-    if trimmed_subject.is_empty()
-        || trimmed_subject.len() > MAX_TEXT_BYTES
-        || trimmed_subject.chars().any(char::is_control)
+    use MandateAuthBindingMode as M;
+    let subject = subject_id.trim();
+    if subject.is_empty() || subject.len() > MAX_TEXT_BYTES || subject.chars().any(char::is_control)
     {
         return Err(MandateProjectionError::InvalidSubjectId);
     }
-
     let verdict = evaluate_rising_tide_promotion_gate(gate, observations);
-    let scope = build_mandate_auth_scope(trimmed_subject, gate, &verdict);
-    let scope_statement_blake3 = compute_scope_statement_digest(&scope)?;
-    let (auth_binding, auth_passed, auth_violation_count) =
-        evaluate_mandate_auth_binding(scope, scope_statement_blake3, auth)?;
-
-    let non_claims = collect_canonical_non_claims(observations, &auth_binding);
+    let scope = build_mandate_auth_scope(subject, gate, &verdict);
+    let scope_digest = compute_scope_statement_digest(&scope)?;
+    let mut auth_binding = MandateAuthBinding {
+        mode: M::SubjectBoundUnverified,
+        scope,
+        scope_statement_blake3: scope_digest,
+        policy_blake3: None,
+        decision: None,
+    };
+    let (mut auth_ok, mut auth_issues) = (true, 0usize);
+    if let Some(ev) = auth {
+        let pid = policy_identity(&ev.policy).ok();
+        auth_binding.policy_blake3 = pid.as_deref().map(parse_hex).transpose()?;
+        let dec = evaluate_authentication(&ev.policy, &auth_binding.scope, &ev.evidence);
+        (auth_ok, auth_issues) = (dec.passed, dec.issues.len());
+        let mode = if auth_ok {
+            M::Authenticated
+        } else {
+            M::AuthenticationDenied
+        };
+        (auth_binding.mode, auth_binding.decision) = (mode, Some(dec));
+    }
+    let non_claims = collect_non_claims(observations, &auth_binding);
     let mantle_native = !observations.is_empty()
         && gate.forbid_shell_glue
-        && observations.iter().all(|obs| {
-            !is_forbidden_shell_glue_executable(&obs.executable)
-                && !is_nix_dependent_executable(&obs.executable)
+        && observations.iter().all(|o| {
+            !is_forbidden_shell_glue_executable(&o.executable) && !is_nix_exec(&o.executable)
         });
-    let forbid_cross_class_substitution = true;
-    let violation_count = verdict
-        .violations
-        .len()
-        .saturating_add(auth_violation_count);
-    let promoted = verdict.is_promoted() && auth_passed && violation_count == 0;
-
-    let projection_digest = compute_projection_digest(&ProjectionDigestInput {
-        subject_id: trimmed_subject,
-        gate,
-        verdict: &verdict,
-        auth_binding: &auth_binding,
-        non_claims: &non_claims,
-        mantle_native,
-        forbid_cross_class_substitution,
-        promoted,
-        violation_count,
-    });
-
-    Ok(RisingTideMandateProjection {
+    let violation_count = verdict.violations.len().saturating_add(auth_issues);
+    let promoted = verdict.is_promoted() && auth_ok && violation_count == 0;
+    let mut proj = RisingTideMandateProjection {
         schema: RISING_TIDE_MANDATE_VIEW_SCHEMA.to_owned(),
-        subject_id: trimmed_subject.to_owned(),
+        subject_id: subject.to_owned(),
         gate_schema: RISING_TIDE_GATE_SCHEMA.to_owned(),
         gate: gate.clone(),
         verdict,
         auth_binding,
         non_claims,
         mantle_native,
-        forbid_cross_class_substitution,
+        forbid_cross_class_substitution: true,
         promoted,
         violation_count,
-        projection_digest,
-    })
-}
-
-fn evaluate_mandate_auth_binding(
-    scope: AuthenticationScope,
-    scope_statement_blake3: Blake3Hex64,
-    auth: Option<&MandateAuthEvidence>,
-) -> Result<(MandateAuthBinding, bool, usize), MandateProjectionError> {
-    let Some(auth_evidence) = auth else {
-        return Ok((
-            MandateAuthBinding {
-                mode: MandateAuthBindingMode::SubjectBoundUnverified,
-                scope,
-                scope_statement_blake3,
-                policy_blake3: None,
-                decision: None,
-            },
-            true,
-            0,
-        ));
+        projection_digest: scope_digest,
     };
-    let policy_blake3 = policy_identity(&auth_evidence.policy)
-        .ok()
-        .map(|hex| Blake3Hex64::parse(&hex).map_err(|_| MandateProjectionError::InvalidAuthDigest))
-        .transpose()?;
-    let decision = evaluate_authentication(&auth_evidence.policy, &scope, &auth_evidence.evidence);
-    let passed = decision.passed;
-    let issue_count = decision.issues.len();
-    let mode = if passed {
-        MandateAuthBindingMode::Authenticated
-    } else {
-        MandateAuthBindingMode::AuthenticationDenied
-    };
-    Ok((
-        MandateAuthBinding {
-            mode,
-            scope,
-            scope_statement_blake3,
-            policy_blake3,
-            decision: Some(decision),
-        },
-        passed,
-        issue_count,
-    ))
+    proj.projection_digest = compute_projection_digest(&proj);
+    Ok(proj)
 }
-
+fn parse_hex(hex: &str) -> Result<Blake3Hex64, MandateProjectionError> {
+    Blake3Hex64::parse(hex).map_err(|_| MandateProjectionError::InvalidAuthDigest)
+}
 fn compute_scope_statement_digest(
     scope: &AuthenticationScope,
 ) -> Result<Blake3Hex64, MandateProjectionError> {
-    let statement = ArtifactStatement {
+    let key = Blake3Hex64::hash_bytes(b"kiln2.rising-tide.scope-binding-key.v1");
+    let stmt = ArtifactStatement {
         schema: STATEMENT_SCHEMA_V1.to_owned(),
         scope: scope.clone(),
         producer_id: "kiln2-projections".to_owned(),
         key_id: "scope-binding".to_owned(),
-        key_identity: ArtifactRef {
-            profile: ED25519_PUBLIC_KEY_PROFILE_V1.to_owned(),
-            algorithm: ALGORITHM_BLAKE3.to_owned(),
-            digest_hex: Blake3Hex64::hash_bytes(b"kiln2.rising-tide.scope-binding-key.v1").to_hex(),
-        },
+        key_identity: blake3_ref(ED25519_PUBLIC_KEY_PROFILE_V1, key),
     };
-    let hex = statement_identity(&statement).map_err(|issues| {
-        let joined = issues
+    let hex = statement_identity(&stmt).map_err(|xs| {
+        let j = xs
             .into_iter()
-            .map(|item| format!("{}@{}", item.code, item.field))
-            .collect::<Vec<_>>()
-            .join(", ");
-        MandateProjectionError::AuthStatementInvalid(joined)
+            .map(|i| format!("{}@{}", i.code, i.field))
+            .collect::<Vec<_>>();
+        MandateProjectionError::AuthStatementInvalid(j.join(", "))
     })?;
-    Blake3Hex64::parse(&hex).map_err(|_| MandateProjectionError::InvalidAuthDigest)
+    parse_hex(&hex)
 }
-
-fn collect_canonical_non_claims(
-    observations: &[StageEvidenceObservation],
-    auth_binding: &MandateAuthBinding,
-) -> Vec<String> {
-    let mut set = BTreeSet::new();
-    for obs in observations {
-        for claim in &obs.non_claims {
-            let trimmed = claim.trim();
-            if !trimmed.is_empty() {
-                set.insert(trimmed.to_owned());
-            }
-        }
-    }
-    if let Some(decision) = &auth_binding.decision {
-        for claim in &decision.non_claims {
-            set.insert(claim.clone());
-        }
+fn collect_non_claims(obs: &[StageEvidenceObservation], b: &MandateAuthBinding) -> Vec<String> {
+    let mut set: BTreeSet<String> = obs
+        .iter()
+        .flat_map(|o| &o.non_claims)
+        .map(|c| c.trim())
+        .filter(|c| !c.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if let Some(d) = &b.decision {
+        set.extend(d.non_claims.iter().cloned());
     } else {
-        for claim in required_non_claims() {
-            set.insert(claim);
-        }
+        set.extend(required_non_claims());
         set.insert(UNBOUND_NON_CLAIM.to_owned());
     }
     set.into_iter().collect()
 }
-
-fn is_nix_dependent_executable(executable: &str) -> bool {
-    let trimmed = executable.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    let Some(first) = trimmed.split_whitespace().next() else {
+fn is_nix_exec(exe: &str) -> bool {
+    let Some(first) = exe.split_whitespace().next() else {
         return true;
     };
-    let unquoted = first.trim_matches(['"', '\'']);
-    if unquoted.starts_with(NIX_STORE_PREFIX) {
-        return true;
-    }
-    let Some(basename) = unquoted.rsplit(['/', '\\']).find(|seg| !seg.is_empty()) else {
-        return true;
-    };
-    let lower = basename.to_ascii_lowercase();
-    lower == "nix" || lower.starts_with("nix-")
+    let u = first.trim_matches(['"', '\'']);
+    let base = u.rsplit(['/', '\\']).find(|s| !s.is_empty());
+    u.starts_with(NIX_STORE_PREFIX)
+        || base.is_none_or(|b| {
+            b.eq_ignore_ascii_case("nix") || b.to_ascii_lowercase().starts_with("nix-")
+        })
 }
-
-fn compute_gate_digest(gate: &RisingTidePromotionGate) -> Blake3Hex64 {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"kiln2.rising-tide.gate.v1\0");
-    hasher.update(RISING_TIDE_GATE_SCHEMA.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(gate.required_provenance.as_str().as_bytes());
-    hasher.update(&gate.min_distinct_physical_hosts.to_le_bytes());
-    hasher.update(&[
-        u8::from(gate.forbid_shell_glue),
-        u8::from(gate.require_non_claims),
-        u8::from(gate.fail_closed_on_stage_error),
-    ]);
-    Blake3Hex64::hash_bytes(hasher.finalize().as_bytes())
+fn compute_gate_digest(g: &RisingTidePromotionGate) -> Blake3Hex64 {
+    hash_domain(b"kiln2.rising-tide.gate.v1\0", |h| {
+        hash_nul(h, RISING_TIDE_GATE_SCHEMA);
+        h.update(g.required_provenance.as_str().as_bytes());
+        h.update(&g.min_distinct_physical_hosts.to_le_bytes());
+        let (a, b, c) = (
+            g.forbid_shell_glue,
+            g.require_non_claims,
+            g.fail_closed_on_stage_error,
+        );
+        h.update(&[u8::from(a), u8::from(b), u8::from(c)]);
+    })
 }
-
-fn compute_verdict_digest(subject_id: &str, verdict: &RisingTideGateVerdict) -> Blake3Hex64 {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"kiln2.rising-tide.verdict.v1\0");
-    hasher.update(subject_id.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(verdict.required_provenance.as_str().as_bytes());
-    hasher.update(&[u8::from(verdict.promoted)]);
-    hasher.update(&verdict.observed_stage_count.to_le_bytes());
-    hasher.update(&verdict.distinct_physical_host_count.to_le_bytes());
-    hasher.update(&verdict.distinct_routable_address_count.to_le_bytes());
-    for violation in &verdict.violations {
-        hasher.update(b"\x1f");
-        hasher.update(violation.code.as_code().as_bytes());
-        if let Some(stage_id) = &violation.stage_id {
-            hasher.update(b":");
-            hasher.update(stage_id.as_bytes());
+fn compute_verdict_digest(subject_id: &str, v: &RisingTideGateVerdict) -> Blake3Hex64 {
+    hash_domain(b"kiln2.rising-tide.verdict.v1\0", |h| {
+        hash_nul(h, subject_id);
+        h.update(v.required_provenance.as_str().as_bytes());
+        h.update(&[u8::from(v.promoted)]);
+        h.update(&v.observed_stage_count.to_le_bytes());
+        h.update(&v.distinct_physical_host_count.to_le_bytes());
+        h.update(&v.distinct_routable_address_count.to_le_bytes());
+        for item in &v.violations {
+            hash_tag(h, b"\x1f", item.code.as_code().as_bytes());
+            if let Some(id) = &item.stage_id {
+                hash_tag(h, b":", id.as_bytes());
+            }
+            hash_tag(h, b":", item.detail.as_bytes());
         }
-        hasher.update(b":");
-        hasher.update(violation.detail.as_bytes());
-    }
-    Blake3Hex64::hash_bytes(hasher.finalize().as_bytes())
+    })
 }
-
-fn compute_verifier_context_digest(subject_id: &str, gate_digest: Blake3Hex64) -> Blake3Hex64 {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"kiln2.rising-tide.verifier-context.v1\0");
-    hasher.update(RISING_TIDE_MANDATE_VIEW_SCHEMA.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(subject_id.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(gate_digest.as_bytes());
-    Blake3Hex64::hash_bytes(hasher.finalize().as_bytes())
-}
-
-struct ProjectionDigestInput<'a> {
-    subject_id: &'a str,
-    gate: &'a RisingTidePromotionGate,
-    verdict: &'a RisingTideGateVerdict,
-    auth_binding: &'a MandateAuthBinding,
-    non_claims: &'a [String],
-    mantle_native: bool,
-    forbid_cross_class_substitution: bool,
-    promoted: bool,
-    violation_count: usize,
-}
-
-fn compute_projection_digest(input: &ProjectionDigestInput<'_>) -> Blake3Hex64 {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"kiln2.rising-tide.mandate-projection.v1\0");
-    hasher.update(RISING_TIDE_MANDATE_VIEW_SCHEMA.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(input.subject_id.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(compute_gate_digest(input.gate).as_bytes());
-    hasher.update(compute_verdict_digest(input.subject_id, input.verdict).as_bytes());
-    hasher.update(input.auth_binding.mode.as_str().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(input.auth_binding.scope_statement_blake3.as_bytes());
-    if let Some(policy_blake3) = input.auth_binding.policy_blake3 {
-        hasher.update(b"\x1ep");
-        hasher.update(policy_blake3.as_bytes());
-    }
-    if let Some(decision) = &input.auth_binding.decision {
-        hasher.update(b"\x1ed");
-        hasher.update(decision.decision_blake3.as_bytes());
-    }
-    hasher.update(&[
-        u8::from(input.mantle_native),
-        u8::from(input.forbid_cross_class_substitution),
-        u8::from(input.promoted),
-    ]);
-    let violation_count_u64 = u64::try_from(input.violation_count).unwrap_or(u64::MAX);
-    hasher.update(&violation_count_u64.to_le_bytes());
-    for claim in input.non_claims {
-        hasher.update(b"\x1f");
-        hasher.update(claim.as_bytes());
-    }
-    Blake3Hex64::hash_bytes(hasher.finalize().as_bytes())
+fn compute_projection_digest(p: &RisingTideMandateProjection) -> Blake3Hex64 {
+    use MandateAuthBindingMode as M;
+    let mode_str = match p.auth_binding.mode {
+        M::SubjectBoundUnverified => "subject_bound_unverified",
+        M::Authenticated => "authenticated",
+        M::AuthenticationDenied => "authentication_denied",
+    };
+    hash_domain(b"kiln2.rising-tide.mandate-projection.v1\0", |h| {
+        hash_nul(h, RISING_TIDE_MANDATE_VIEW_SCHEMA);
+        hash_nul(h, &p.subject_id);
+        h.update(compute_gate_digest(&p.gate).as_bytes());
+        h.update(compute_verdict_digest(&p.subject_id, &p.verdict).as_bytes());
+        hash_nul(h, mode_str);
+        h.update(p.auth_binding.scope_statement_blake3.as_bytes());
+        if let Some(pb) = p.auth_binding.policy_blake3 {
+            hash_tag(h, b"\x1ep", pb.as_bytes());
+        }
+        if let Some(d) = &p.auth_binding.decision {
+            hash_tag(h, b"\x1ed", d.decision_blake3.as_bytes());
+        }
+        let (a, b, c) = (
+            p.mantle_native,
+            p.forbid_cross_class_substitution,
+            p.promoted,
+        );
+        h.update(&[u8::from(a), u8::from(b), u8::from(c)]);
+        hash_usize(h, p.violation_count);
+        for c in &p.non_claims {
+            hash_tag(h, b"\x1f", c.as_bytes());
+        }
+    })
 }
 
 #[cfg(test)]

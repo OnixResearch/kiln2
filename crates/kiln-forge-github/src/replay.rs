@@ -35,12 +35,7 @@ impl GithubWebhookReplayGuard {
     }
 }
 
-/// End-to-end consume-once GitHub webhook ingress pipeline:
-/// 1. Validates HTTP framing, bounds, headers, and URL via `bounded-http-core`.
-/// 2. Verifies `X-Hub-Signature-256` in constant time with HMAC-SHA256.
-/// 3. Screens untrusted fields via `secret-screen-core` and translates JSON into [`GithubIngressEvent`].
-/// 4. Enforces consume-once `X-GitHub-Delivery` admission via `replay-ledger-core`, failing closed
-///    with [`GithubForgeError::ReplayRejected`] on duplicate or conflicting deliveries.
+/// End-to-end consume-once GitHub webhook ingress (bounded-http + HMAC + secret-screen + replay).
 pub fn ingest_webhook_once(
     guard: &mut GithubWebhookReplayGuard,
     request: &GithubWebhookRequest,

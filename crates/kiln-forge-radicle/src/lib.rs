@@ -1,16 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Thin, stateless single-writer Radicle forge translator for `OnixResearch/kiln2`.
-//!
-//! Performs zero network I/O, zero local database persistence, and zero OS-specific syscalls.
-//! Responsibilities:
-//! - [`ingress`]: Pure translation of Radicle patch and COB event payloads into
-//!   [`kiln_domain::MergeTrainEntry`] + deterministic BLAKE3 [`RadicleIngressEvent`] receipts,
-//!   screening all untrusted text via `secret-screen-core`.
-//! - [`replay`]: Consume-once Radicle event-receipt replay guard backed by `replay-ledger-core`.
-//! - [`publication`]: Fail-closed [`OperatorPublicationGuard`] refusing any Radicle mutation or
-//!   publication command without `explicit_operator_authority == true` and a non-empty,
-//!   secret-screened operator attestation.
+//! Thin, stateless single-writer Radicle forge translator with receipt-gated non-shell `rad` egress.
 
 pub mod error;
 pub mod ingress;
@@ -27,9 +17,14 @@ pub use ingress::{
     translate_radicle_json,
 };
 pub use publication::{
-    AuthorizedPublicationReceipt, OperatorPublicationGuard, PublicationAuthorization,
-    RadicleMutationCommand, authorize_publication,
+    AuthorizedPublicationReceipt, BoundedLoopbackRadiclePublicationTransport,
+    OperatorAuthorityAttestation, OperatorPublicationGuard, PublicationAuthorization,
+    RADICLE_CLI_BINARY, RadicleEgressCommandPlan, RadicleMutationCommand,
+    RadiclePublicationTransport, authorize_publication, build_authorized_radicle_egress_plan,
+    dispatch_authorized_publication,
 };
 pub use replay::{
-    RadicleEventReplayGuard, translate_radicle_event_once, translate_radicle_json_once,
+    BoundedLoopbackRadicleStream, RadicleEventReplayGuard, RadicleStreamTransport,
+    ingest_radicle_frame_once, ingest_radicle_stream_once, translate_radicle_event_once,
+    translate_radicle_json_once,
 };

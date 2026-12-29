@@ -30,13 +30,16 @@ pub use compiler::{
     sdlc_capability_profile,
 };
 pub use dag::{
-    Bottleneck, DagError, ExecutionGraphEdge, ExecutionGraphNode, ExecutionGraphPlan,
-    ExecutionGraphTopology, ExecutionGroup, GraphDiagnostic, GraphDiagnosticCode, ResumeDecision,
-    SDLC_EXECUTION_DAG_SCHEMA, SdlcExecutionDag, SdlcExecutionDagSummary, StepAction, StepState,
-    StepTransitionError, admit_graph, admit_sdlc_dag, compile_cairn_execution_dag,
+    AdmittedSdlcDag, Bottleneck, CAIRN_CHANGES_PARTITION_NAME,
+    CAIRN_DAG_SUBMISSION_ENVELOPE_SCHEMA, CairnDagSubmissionEnvelope, DagError, ExecutionGraphEdge,
+    ExecutionGraphNode, ExecutionGraphPlan, ExecutionGraphTopology, ExecutionGroup,
+    GraphDiagnostic, GraphDiagnosticCode, ResumeDecision, SDLC_EXECUTION_DAG_SCHEMA,
+    SdlcExecutionDag, SdlcExecutionDagSummary, StepAction, StepState, StepTransitionError,
+    admit_graph, admit_sdlc_dag, build_cairn_submission_envelope, compile_cairn_execution_dag,
     compile_drain_execution_dag, compile_merge_batch_dag, compile_workflow_execution_dag,
     direct_dependencies, direct_dependents, is_terminal_state, ready_nodes, resume_decision,
-    transition_step_state, validate_graph_topology, would_create_cycle,
+    transition_step_state, validate_cairn_submission_envelope, validate_graph_topology,
+    would_create_cycle,
 };
 pub use host_topology::{
     HOST_CONTROL_PROTOCOL_VERSION, HOST_EVACUATION_TOPOLOGY_SCHEMA, HostControlEnvelope,
@@ -81,6 +84,26 @@ pub use rising_tide_mandate::{
     evaluate_authentication, evaluate_rising_tide_mandate, mandate_provenance_satisfies_strict,
     required_non_claims,
 };
+
+pub(crate) fn b3_sep(h: &mut blake3::Hasher, sep: &[u8], parts: &[&[u8]]) {
+    for (i, p) in parts.iter().enumerate() {
+        if i > 0 {
+            h.update(sep);
+        }
+        h.update(p);
+    }
+}
+
+pub(crate) fn b3_init(domain: &[u8], parts: &[&[u8]]) -> blake3::Hasher {
+    let mut h = blake3::Hasher::new();
+    h.update(domain);
+    b3_sep(&mut h, b"\0", parts);
+    h
+}
+
+pub(crate) fn b3_done(h: &blake3::Hasher) -> kiln_domain::Blake3Hex64 {
+    kiln_domain::Blake3Hex64::hash_bytes(h.finalize().as_bytes())
+}
 
 #[cfg(test)]
 mod tests {

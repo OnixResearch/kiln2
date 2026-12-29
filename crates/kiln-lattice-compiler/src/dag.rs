@@ -32,6 +32,13 @@ use crate::compiler::{
 
 /// Canonical wire schema identifier for serializable SDLC execution DAG summaries.
 pub const SDLC_EXECUTION_DAG_SCHEMA: &str = "kiln2.sdlc-execution-dag.v1";
+/// Canonical wire schema identifier for Lattice Cairn DAG submission envelopes.
+pub const CAIRN_DAG_SUBMISSION_ENVELOPE_SCHEMA: &str = "kiln2.cairn-dag-submission-envelope.v1";
+/// Canonical `aspen.ncl` partition name hosting Cairn change lifecycles.
+pub const CAIRN_CHANGES_PARTITION_NAME: &str = "cairn-changes";
+
+/// Alias for an admitted [`SdlcExecutionDag`] returned by `compile_cairn_execution_dag`.
+pub type AdmittedSdlcDag = SdlcExecutionDag;
 
 /// Typed fail-closed error returned by SDLC execution DAG admission and lifecycle planning.
 #[derive(Clone, Debug, Eq, PartialEq, Error)]
@@ -51,22 +58,50 @@ pub enum DagError {
         node_id: String,
         error: StepTransitionError,
     },
+    #[error("submission envelope requires workflow kind `{expected}`, got `{actual}`")]
+    InvalidWorkflowKind {
+        expected: WorkflowKind,
+        actual: WorkflowKind,
+    },
+    #[error("aspen.ncl group_binding_ref must not be empty")]
+    EmptyGroupBindingRef,
+    #[error("invalid aspen.ncl group_binding_ref `{value}`")]
+    InvalidGroupBindingRef { value: String },
+    #[error("aspen.ncl partition generation must be >= 1, got {0}")]
+    InvalidPartitionGeneration(u64),
+    #[error("submission envelope `{field}` mismatch: expected `{expected}`, got `{actual}`")]
+    InvalidEnvelopeBinding {
+        field: &'static str,
+        expected: String,
+        actual: String,
+    },
+    #[error("submission envelope digest mismatch: expected `{expected}`, got `{actual}`")]
+    EnvelopeDigestMismatch {
+        expected: Blake3Hex64,
+        actual: Blake3Hex64,
+    },
 }
 
 impl DagError {
     /// Returns `true` when admission failed with a diagnostic matching `code`.
     pub fn has_diagnostic_code(&self, code: GraphDiagnosticCode) -> bool {
-        match self {
-            Self::AdmissionFailed { diagnostics } => {
-                diagnostics.iter().any(|diag| diag.code == code)
-            }
-            Self::EmptySubjectId
-            | Self::EmptyGraph
-            | Self::Compiler(_)
-            | Self::UnknownNode { .. }
-            | Self::StepTransition { .. } => false,
-        }
+        matches!(self, Self::AdmissionFailed { diagnostics } if diagnostics.iter().any(|d| d.code == code))
     }
+}
+
+/// Content-addressed Lattice submission envelope binding a compiled Cairn execution DAG
+/// to its `aspen.ncl` `cairn-changes` Multi-Raft partition binding.
+// r[impl kiln2.triad_native.live_aspen_lattice_dispatch]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CairnDagSubmissionEnvelope {
+    pub schema: String,
+    pub partition: String,
+    pub group_binding_ref: String,
+    pub generation: u64,
+    pub change_id: String,
+    pub dag_summary: SdlcExecutionDagSummary,
+    pub envelope_digest: Blake3Hex64,
 }
 
 /// Deterministic, serializable summary of an admitted SDLC execution DAG.
@@ -200,8 +235,7 @@ pub fn admit_sdlc_dag(
 pub fn compile_workflow_execution_dag(
     compiled: &CompiledWorkflow,
 ) -> Result<SdlcExecutionDag, DagError> {
-    let topology = topology_from_compiled(compiled);
-    admit_sdlc_dag(compiled.kind, compiled.request_identity.as_str(), &topology)
+    admit_compiled(compiled.kind, compiled.request_identity.as_str(), compiled)
 }
 
 /// Compile a [`HostDrainPlan`] into a validated, sequential [`SdlcExecutionDag`]
@@ -211,16 +245,14 @@ pub fn compile_drain_execution_dag(
     options: &HostDrainCompileOptions,
 ) -> Result<SdlcExecutionDag, DagError> {
     let compiled = compile_host_drain_workflow(plan, options)?;
-    let topology = topology_from_compiled(&compiled);
-    admit_sdlc_dag(WorkflowKind::HostDrain, &plan.plan_id.to_hex(), &topology)
+    admit_compiled(WorkflowKind::HostDrain, &plan.plan_id.to_hex(), &compiled)
 }
 
 /// Compile a [`MergeTrainBatchSpec`] into a validated, deterministic [`SdlcExecutionDag`]
 /// backed by `execution_graph_core`.
 pub fn compile_merge_batch_dag(spec: &MergeTrainBatchSpec) -> Result<SdlcExecutionDag, DagError> {
     let compiled = compile_merge_train_workflow(spec)?;
-    let topology = topology_from_compiled(&compiled);
-    admit_sdlc_dag(WorkflowKind::MergeTrain, spec.batch_id.trim(), &topology)
+    admit_compiled(WorkflowKind::MergeTrain, spec.batch_id.trim(), &compiled)
 }
 
 /// Compile a [`CairnVerificationSpec`] into a validated, deterministic [`SdlcExecutionDag`]
@@ -229,61 +261,186 @@ pub fn compile_cairn_execution_dag(
     spec: &CairnVerificationSpec,
 ) -> Result<SdlcExecutionDag, DagError> {
     let compiled = compile_cairn_verification_workflow(spec)?;
-    let topology = topology_from_compiled(&compiled);
-    admit_sdlc_dag(
+    admit_compiled(
         WorkflowKind::CairnVerification,
         spec.change_id.trim(),
-        &topology,
+        &compiled,
     )
 }
 
-fn topology_from_compiled(compiled: &CompiledWorkflow) -> ExecutionGraphTopology {
-    let nodes = compiled
-        .request
-        .graph
+/// Bind an admitted Cairn verification DAG to an `aspen.ncl` `cairn-changes` partition
+/// binding and compute its deterministic BLAKE3 submission `envelope_digest`.
+// r[impl kiln2.triad_native.live_aspen_lattice_dispatch]
+pub fn build_cairn_submission_envelope(
+    dag: &AdmittedSdlcDag,
+    group_binding_ref: &str,
+    generation: u64,
+) -> Result<CairnDagSubmissionEnvelope, DagError> {
+    let s = &dag.summary;
+    if s.workflow_kind != WorkflowKind::CairnVerification {
+        return Err(DagError::InvalidWorkflowKind {
+            expected: WorkflowKind::CairnVerification,
+            actual: s.workflow_kind,
+        });
+    }
+    let cid = s.subject_id.trim();
+    if cid.is_empty() {
+        return Err(DagError::EmptySubjectId);
+    }
+    if s.node_count == 0 || s.topological_order.is_empty() {
+        return Err(DagError::EmptyGraph);
+    }
+    let bref = validate_aspen_group_binding_ref(group_binding_ref)?;
+    if generation == 0 {
+        return Err(DagError::InvalidPartitionGeneration(0));
+    }
+    let mut env = CairnDagSubmissionEnvelope {
+        schema: CAIRN_DAG_SUBMISSION_ENVELOPE_SCHEMA.to_owned(),
+        partition: CAIRN_CHANGES_PARTITION_NAME.to_owned(),
+        group_binding_ref: bref.to_owned(),
+        generation,
+        change_id: cid.to_owned(),
+        dag_summary: s.clone(),
+        envelope_digest: Blake3Hex64::hash_bytes(&[]),
+    };
+    env.envelope_digest = compute_submission_envelope_digest(&env);
+    Ok(env)
+}
+
+/// Validate a [`CairnDagSubmissionEnvelope`] fail-closed against expected `aspen.ncl`
+/// `cairn-changes` partition binding (`expected_group_binding_ref`, `expected_generation`)
+/// and recomputed deterministic BLAKE3 `envelope_digest`.
+// r[impl kiln2.triad_native.live_aspen_lattice_dispatch]
+pub fn validate_cairn_submission_envelope(
+    env: &CairnDagSubmissionEnvelope,
+    expected_group_binding_ref: &str,
+    expected_generation: u64,
+) -> Result<(), DagError> {
+    require_eq("schema", CAIRN_DAG_SUBMISSION_ENVELOPE_SCHEMA, &env.schema)?;
+    require_eq("partition", CAIRN_CHANGES_PARTITION_NAME, &env.partition)?;
+    if env.dag_summary.workflow_kind != WorkflowKind::CairnVerification {
+        return Err(DagError::InvalidWorkflowKind {
+            expected: WorkflowKind::CairnVerification,
+            actual: env.dag_summary.workflow_kind,
+        });
+    }
+    if env.change_id.trim().is_empty() {
+        return Err(DagError::EmptySubjectId);
+    }
+    require_eq("change_id", &env.dag_summary.subject_id, &env.change_id)?;
+    if env.dag_summary.node_count == 0 || env.dag_summary.topological_order.is_empty() {
+        return Err(DagError::EmptyGraph);
+    }
+    let exp_ref = validate_aspen_group_binding_ref(expected_group_binding_ref)?;
+    let act_ref = validate_aspen_group_binding_ref(&env.group_binding_ref)?;
+    if expected_generation == 0 || env.generation == 0 {
+        return Err(DagError::InvalidPartitionGeneration(0));
+    }
+    require_eq(
+        "generation",
+        &expected_generation.to_string(),
+        &env.generation.to_string(),
+    )?;
+    require_eq("group_binding_ref", exp_ref, act_ref)?;
+    let expected = compute_submission_envelope_digest(env);
+    if env.envelope_digest != expected {
+        return Err(DagError::EnvelopeDigestMismatch {
+            expected,
+            actual: env.envelope_digest,
+        });
+    }
+    Ok(())
+}
+
+fn require_eq(field: &'static str, expected: &str, actual: &str) -> Result<(), DagError> {
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(DagError::InvalidEnvelopeBinding {
+            field,
+            expected: expected.to_owned(),
+            actual: actual.to_owned(),
+        })
+    }
+}
+
+fn validate_aspen_group_binding_ref(binding_ref: &str) -> Result<&str, DagError> {
+    let trimmed = binding_ref.trim();
+    if trimmed.is_empty() {
+        return Err(DagError::EmptyGroupBindingRef);
+    }
+    let invalid = || DagError::InvalidGroupBindingRef {
+        value: trimmed.to_owned(),
+    };
+    let hex = trimmed.strip_prefix("blake3:").ok_or_else(invalid)?;
+    Blake3Hex64::parse(hex).map_err(|_| invalid())?;
+    Ok(trimmed)
+}
+
+fn compute_submission_envelope_digest(env: &CairnDagSubmissionEnvelope) -> Blake3Hex64 {
+    let s = &env.dag_summary;
+    let pts = [
+        env.schema.as_bytes(),
+        env.partition.as_bytes(),
+        env.group_binding_ref.trim().as_bytes(),
+        env.change_id.as_bytes(),
+        s.dag_digest.as_bytes(),
+    ];
+    let mut h = crate::b3_init(b"kiln2.cairn-dag-submission-envelope.v1\0", &pts);
+    for v in [
+        env.generation,
+        u64::try_from(s.node_count).unwrap_or(u64::MAX),
+        u64::try_from(s.edge_count).unwrap_or(u64::MAX),
+    ] {
+        h.update(&v.to_le_bytes());
+    }
+    crate::b3_done(&h)
+}
+
+fn admit_compiled(
+    kind: WorkflowKind,
+    subject_id: &str,
+    compiled: &CompiledWorkflow,
+) -> Result<SdlcExecutionDag, DagError> {
+    let g = &compiled.request.graph;
+    let nodes = g
         .nodes
         .iter()
-        .map(|node| ExecutionGraphNode::new(node.id.as_str()))
+        .map(|n| ExecutionGraphNode::new(n.id.as_str()))
         .collect();
-    let edges = compiled
-        .request
-        .graph
+    let edges = g
         .edges
         .iter()
-        .map(|edge| ExecutionGraphEdge::new(edge.source.as_str(), edge.target.as_str()))
+        .map(|e| ExecutionGraphEdge::new(e.source.as_str(), e.target.as_str()))
         .collect();
-    ExecutionGraphTopology::new(nodes, edges)
+    admit_sdlc_dag(kind, subject_id, &ExecutionGraphTopology::new(nodes, edges))
 }
 
 fn compute_dag_digest(
-    workflow_kind: WorkflowKind,
+    kind: WorkflowKind,
     subject_id: &str,
-    topological_order: &[String],
+    topo: &[String],
     edges: &[ExecutionGraphEdge],
 ) -> Blake3Hex64 {
     let mut canonical_edges = edges.to_vec();
     canonical_edges.sort();
-
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"kiln2.sdlc-execution-dag.v1\0");
-    hasher.update(SDLC_EXECUTION_DAG_SCHEMA.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(workflow_kind.as_str().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(subject_id.as_bytes());
-    hasher.update(b"\0nodes:");
-    for node_id in topological_order {
-        hasher.update(b"\x1f");
-        hasher.update(node_id.as_bytes());
+    let hdr = [
+        SDLC_EXECUTION_DAG_SCHEMA.as_bytes(),
+        kind.as_str().as_bytes(),
+        subject_id.as_bytes(),
+    ];
+    let mut h = crate::b3_init(b"kiln2.sdlc-execution-dag.v1\0", &hdr);
+    h.update(b"\0nodes:");
+    for id in topo {
+        h.update(b"\x1f");
+        h.update(id.as_bytes());
     }
-    hasher.update(b"\0edges:");
-    for edge in &canonical_edges {
-        hasher.update(b"\x1f");
-        hasher.update(edge.source.as_bytes());
-        hasher.update(b"->");
-        hasher.update(edge.target.as_bytes());
+    h.update(b"\0edges:");
+    for e in &canonical_edges {
+        h.update(b"\x1f");
+        crate::b3_sep(&mut h, b"->", &[e.source.as_bytes(), e.target.as_bytes()]);
     }
-    Blake3Hex64::hash_bytes(hasher.finalize().as_bytes())
+    crate::b3_done(&h)
 }
 
 #[cfg(test)]
@@ -545,6 +702,135 @@ mod tests {
             dag_rev.summary.topological_order
         );
         assert_eq!(dag_fwd.summary.dag_digest, dag_rev.summary.dag_digest);
+        Ok(())
+    }
+
+    fn sample_cairn_dag() -> Result<AdmittedSdlcDag, Box<dyn Error>> {
+        let spec = CairnVerificationSpec {
+            change_id: "wire-live-aspen-raft-transport".to_owned(),
+            repo: "OnixResearch/kiln2".to_owned(),
+            revision: "pijul:rev-wave2".to_owned(),
+            source_provider: "pijul".to_owned(),
+            platform: DEFAULT_WORKFLOW_PLATFORM.to_owned(),
+            policy_digest: digest(b"policy-wave2"),
+            pipeline_revision_digest: digest(b"pipeline-wave2"),
+            attempt: 1,
+            run_octet_seams: true,
+            run_lean_proof_check: true,
+            extra_checks: vec!["no-std".to_owned()],
+        };
+        Ok(compile_cairn_execution_dag(&spec)?)
+    }
+
+    #[test]
+    fn cairn_submission_envelope_builds_validates_and_round_trips_deterministically() -> TestResult
+    {
+        let dag = sample_cairn_dag()?;
+        let binding_ref = format!("blake3:{}", digest(b"cairn-changes-g2").to_hex());
+
+        let env_a = build_cairn_submission_envelope(&dag, &binding_ref, 2)?;
+        let env_b = build_cairn_submission_envelope(&dag, &binding_ref, 2)?;
+        assert_eq!(env_a, env_b);
+        assert_eq!(env_a.schema, CAIRN_DAG_SUBMISSION_ENVELOPE_SCHEMA);
+        assert_eq!(env_a.partition, CAIRN_CHANGES_PARTITION_NAME);
+        assert_eq!(env_a.generation, 2);
+        assert_eq!(env_a.change_id, "wire-live-aspen-raft-transport");
+        validate_cairn_submission_envelope(&env_a, &binding_ref, 2)?;
+
+        let json = serde_json::to_string(&env_a)?;
+        let decoded: CairnDagSubmissionEnvelope = serde_json::from_str(&json)?;
+        assert_eq!(decoded, env_a);
+        validate_cairn_submission_envelope(&decoded, &binding_ref, 2)?;
+        Ok(())
+    }
+
+    #[test]
+    fn cairn_submission_envelope_rejects_empty_mismatched_and_tampered_bindings() -> TestResult {
+        let dag = sample_cairn_dag()?;
+        let binding_ref = format!("blake3:{}", digest(b"cairn-changes-g3").to_hex());
+        let other_ref = format!("blake3:{}", digest(b"claims-g3").to_hex());
+
+        // Non-Cairn DAG fails closed.
+        let plan = sample_drain_plan()?;
+        let drain_dag = compile_drain_execution_dag(
+            &plan,
+            &HostDrainCompileOptions::new(digest(b"p1"), digest(b"p2"), 1),
+        )?;
+        assert!(matches!(
+            build_cairn_submission_envelope(&drain_dag, &binding_ref, 3),
+            Err(DagError::InvalidWorkflowKind { .. })
+        ));
+
+        // Empty or malformed binding ref or zero generation fails closed.
+        assert_eq!(
+            build_cairn_submission_envelope(&dag, "   ", 3),
+            Err(DagError::EmptyGroupBindingRef)
+        );
+        assert!(matches!(
+            build_cairn_submission_envelope(&dag, "not-a-blake3-ref", 3),
+            Err(DagError::InvalidGroupBindingRef { .. })
+        ));
+        assert_eq!(
+            build_cairn_submission_envelope(&dag, &binding_ref, 0),
+            Err(DagError::InvalidPartitionGeneration(0))
+        );
+
+        let envelope = build_cairn_submission_envelope(&dag, &binding_ref, 3)?;
+
+        // Mismatched group binding ref fails closed.
+        assert!(matches!(
+            validate_cairn_submission_envelope(&envelope, &other_ref, 3),
+            Err(DagError::InvalidEnvelopeBinding {
+                field: "group_binding_ref",
+                ..
+            })
+        ));
+
+        // Stale / mismatched generation fails closed.
+        assert!(matches!(
+            validate_cairn_submission_envelope(&envelope, &binding_ref, 4),
+            Err(DagError::InvalidEnvelopeBinding {
+                field: "generation",
+                ..
+            })
+        ));
+
+        // Wrong partition fails closed.
+        let mut wrong_partition = envelope.clone();
+        wrong_partition.partition = "claims".to_owned();
+        assert!(matches!(
+            validate_cairn_submission_envelope(&wrong_partition, &binding_ref, 3),
+            Err(DagError::InvalidEnvelopeBinding {
+                field: "partition",
+                ..
+            })
+        ));
+
+        // Wrong schema fails closed.
+        let mut wrong_schema = envelope.clone();
+        wrong_schema.schema = "kiln2.cairn-dag-submission-envelope.v0".to_owned();
+        assert!(matches!(
+            validate_cairn_submission_envelope(&wrong_schema, &binding_ref, 3),
+            Err(DagError::InvalidEnvelopeBinding {
+                field: "schema",
+                ..
+            })
+        ));
+
+        // Tampered DAG summary or digest fails closed.
+        let mut tampered_summary = envelope.clone();
+        tampered_summary.dag_summary.node_count = 999;
+        assert!(matches!(
+            validate_cairn_submission_envelope(&tampered_summary, &binding_ref, 3),
+            Err(DagError::EnvelopeDigestMismatch { .. })
+        ));
+
+        let mut tampered_digest = envelope;
+        tampered_digest.envelope_digest = digest(b"forged-envelope-digest");
+        assert!(matches!(
+            validate_cairn_submission_envelope(&tampered_digest, &binding_ref, 3),
+            Err(DagError::EnvelopeDigestMismatch { .. })
+        ));
         Ok(())
     }
 }

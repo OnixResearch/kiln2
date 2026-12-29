@@ -233,20 +233,18 @@ pub fn validate_drain_host_topology(
     let dest_selector = dest_wire.validate()?;
     source.wires.push(dest_wire);
 
-    let source_snapshot = HostTopologySnapshot::validate(HostTopologySnapshotDraft {
-        host_id: source_host,
-        revision: source_obs.topology_revision,
-        selectors: &source.selectors,
-        labels: &[source_host],
-        supported_operations: &SOURCE_SUPPORTED_OPERATIONS,
-    })?;
-    let destination_snapshot = HostTopologySnapshot::validate(HostTopologySnapshotDraft {
-        host_id: dest_host,
-        revision: dest_obs.topology_revision,
-        selectors: std::slice::from_ref(&dest_selector),
-        labels: &[dest_host],
-        supported_operations: &DESTINATION_SUPPORTED_OPERATIONS,
-    })?;
+    let source_snapshot = make_snapshot(
+        source_host,
+        source_obs.topology_revision,
+        &source.selectors,
+        &SOURCE_SUPPORTED_OPERATIONS,
+    )?;
+    let destination_snapshot = make_snapshot(
+        dest_host,
+        dest_obs.topology_revision,
+        std::slice::from_ref(&dest_selector),
+        &DESTINATION_SUPPORTED_OPERATIONS,
+    )?;
 
     let evacuation_envelopes =
         build_evacuation_envelopes(plan, &source_snapshot, &source.evacuation_selectors)?;
@@ -376,6 +374,22 @@ fn index_and_validate_observations(
     Ok(by_host)
 }
 
+fn make_snapshot(
+    host_id: &str,
+    revision: u64,
+    selectors: &[HostSelector],
+    supported_operations: &[&str],
+) -> Result<HostTopologySnapshot, HostTopologyError> {
+    Ok(HostTopologySnapshot::validate(HostTopologySnapshotDraft {
+        host_id,
+        revision,
+        selectors,
+        labels: &[host_id],
+        supported_operations,
+    })?)
+}
+
+#[derive(Default)]
 struct SourceTopologyParts {
     selectors: Vec<HostSelector>,
     resources: Vec<HostTopologyResource>,
@@ -383,152 +397,90 @@ struct SourceTopologyParts {
     wires: Vec<SelectorWire>,
 }
 
-struct SourceResourceContext<'a> {
-    source_host: &'a str,
-    dest_host: &'a str,
-    revision: u64,
-    status: &'a str,
-    source_hosted: &'a BTreeSet<&'a str>,
-    dest_hosted: &'a BTreeSet<&'a str>,
+impl SourceTopologyParts {
+    fn push_resource(
+        &mut self,
+        wire: SelectorWire,
+        label: &str,
+        provenance: &str,
+        focused: bool,
+        status: &str,
+    ) -> Result<HostSelector, HostTopologyError> {
+        let sel = wire.validate()?;
+        self.resources
+            .push(HostTopologyResource::validate(HostTopologyResourceDraft {
+                selector: &sel,
+                label: Some(label),
+                cwd_summary: None,
+                provenance_summary: Some(provenance),
+                focused,
+                status: Some(status),
+            })?);
+        self.selectors.push(sel.clone());
+        self.wires.push(wire);
+        Ok(sel)
+    }
 }
 
 fn build_source_selectors_and_resources(
     plan: &HostDrainPlan,
-    source_obs: &PhysicalHostObservation,
-    dest_obs: &PhysicalHostObservation,
+    src_obs: &PhysicalHostObservation,
+    dst_obs: &PhysicalHostObservation,
 ) -> Result<SourceTopologyParts, HostTopologyError> {
-    let source_host = plan.host.trim();
-    let dest_host = plan.destination_host.trim();
-    let status = source_obs.semantic_status.trim();
-    let source_hosted = hosted_resource_set(source_obs);
-    let dest_hosted = hosted_resource_set(dest_obs);
+    let (src_host, dst_host, status) = (
+        plan.host.trim(),
+        plan.destination_host.trim(),
+        src_obs.semantic_status.trim(),
+    );
+    let (src_hosted, dst_hosted) = (hosted_resource_set(src_obs), hosted_resource_set(dst_obs));
     let mut seen = BTreeSet::new();
-    let mut parts = SourceTopologyParts {
-        selectors: Vec::new(),
-        resources: Vec::new(),
-        evacuation_selectors: Vec::new(),
-        wires: Vec::new(),
+    let mut parts = SourceTopologyParts::default();
+    let ws_wire = workspace_selector_wire(src_host, src_obs.topology_revision);
+    parts.push_resource(ws_wire, src_host, "kiln2-host-drain-source", true, status)?;
+    let mut add = |ids: &[String], kind: HostResourceKind, prov: &str| {
+        let mut added = Vec::with_capacity(ids.len());
+        for raw in ids {
+            let rid = raw.trim();
+            if rid.is_empty() || !src_hosted.contains(rid) {
+                return Err(HostTopologyError::MissingHostedResource {
+                    resource_id: rid.to_owned(),
+                    source_host: src_host.to_owned(),
+                });
+            }
+            if !seen.insert(rid.to_owned()) {
+                return Err(HostTopologyError::DuplicateDrainResource {
+                    resource_id: rid.to_owned(),
+                });
+            }
+            if dst_hosted.contains(rid) {
+                return Err(HostTopologyError::SplitBrainResource {
+                    resource_id: rid.to_owned(),
+                    destination_host: dst_host.to_owned(),
+                });
+            }
+            let wire = SelectorWire {
+                host_id: src_host.to_owned(),
+                resource_id: rid.to_owned(),
+                kind: kind.as_str().to_owned(),
+                lifetime: SelectorLifetime::Live.as_str().to_owned(),
+                revision: src_obs.topology_revision,
+            };
+            added.push(parts.push_resource(wire, rid, prov, false, status)?);
+        }
+        Ok(added)
     };
-
-    let ws_wire = workspace_selector_wire(source_host, source_obs.topology_revision);
-    let ws_sel = ws_wire.validate()?;
-    parts
-        .resources
-        .push(HostTopologyResource::validate(HostTopologyResourceDraft {
-            selector: &ws_sel,
-            label: Some(source_host),
-            cwd_summary: None,
-            provenance_summary: Some("kiln2-host-drain-source"),
-            focused: true,
-            status: Some(status),
-        })?);
-    parts.selectors.push(ws_sel);
-    parts.wires.push(ws_wire);
-
-    let ctx = SourceResourceContext {
-        source_host,
-        dest_host,
-        revision: source_obs.topology_revision,
-        status,
-        source_hosted: &source_hosted,
-        dest_hosted: &dest_hosted,
-    };
-    parts.evacuation_selectors = append_source_plan_resources(
-        &ctx,
+    let evac = add(
         &plan.movable_guest_ids,
         HostResourceKind::Agent,
         "movable-guest-evacuation",
-        &mut seen,
-        &mut parts,
     )?;
-    let _ = append_source_plan_resources(
-        &ctx,
+    let _ = add(
         &plan.pinned_workload_ids,
         HostResourceKind::Pane,
         "pinned-workload-stop",
-        &mut seen,
-        &mut parts,
     )?;
-
+    parts.evacuation_selectors = evac;
     Ok(parts)
-}
-
-fn append_source_plan_resources(
-    ctx: &SourceResourceContext<'_>,
-    resource_ids: &[String],
-    kind: HostResourceKind,
-    provenance: &str,
-    seen: &mut BTreeSet<String>,
-    parts: &mut SourceTopologyParts,
-) -> Result<Vec<HostSelector>, HostTopologyError> {
-    let mut added = Vec::with_capacity(resource_ids.len());
-    for raw_id in resource_ids {
-        let resource_id = raw_id.trim();
-        validate_plan_resource_membership(
-            resource_id,
-            ctx.source_host,
-            ctx.dest_host,
-            ctx.source_hosted,
-            ctx.dest_hosted,
-            seen,
-        )?;
-        let wire = SelectorWire {
-            host_id: ctx.source_host.to_owned(),
-            resource_id: resource_id.to_owned(),
-            kind: kind.as_str().to_owned(),
-            lifetime: SelectorLifetime::Live.as_str().to_owned(),
-            revision: ctx.revision,
-        };
-        let selector = wire.validate()?;
-        parts
-            .resources
-            .push(HostTopologyResource::validate(HostTopologyResourceDraft {
-                selector: &selector,
-                label: Some(resource_id),
-                cwd_summary: None,
-                provenance_summary: Some(provenance),
-                focused: false,
-                status: Some(ctx.status),
-            })?);
-        parts.selectors.push(selector.clone());
-        added.push(selector);
-        parts.wires.push(wire);
-    }
-    Ok(added)
-}
-
-fn validate_plan_resource_membership(
-    resource_id: &str,
-    source_host: &str,
-    dest_host: &str,
-    source_hosted: &BTreeSet<&str>,
-    dest_hosted: &BTreeSet<&str>,
-    seen_resources: &mut BTreeSet<String>,
-) -> Result<(), HostTopologyError> {
-    if resource_id.is_empty() {
-        return Err(HostTopologyError::MissingHostedResource {
-            resource_id: resource_id.to_owned(),
-            source_host: source_host.to_owned(),
-        });
-    }
-    if !seen_resources.insert(resource_id.to_owned()) {
-        return Err(HostTopologyError::DuplicateDrainResource {
-            resource_id: resource_id.to_owned(),
-        });
-    }
-    if !source_hosted.contains(resource_id) {
-        return Err(HostTopologyError::MissingHostedResource {
-            resource_id: resource_id.to_owned(),
-            source_host: source_host.to_owned(),
-        });
-    }
-    if dest_hosted.contains(resource_id) {
-        return Err(HostTopologyError::SplitBrainResource {
-            resource_id: resource_id.to_owned(),
-            destination_host: dest_host.to_owned(),
-        });
-    }
-    Ok(())
 }
 
 fn build_evacuation_envelopes(
@@ -537,26 +489,26 @@ fn build_evacuation_envelopes(
     evacuation_selectors: &[HostSelector],
 ) -> Result<Vec<HostControlEnvelope>, HostTopologyError> {
     let plan_hex = plan.plan_id.to_hex();
-    let mut envelopes = Vec::with_capacity(evacuation_selectors.len());
-    for selector in evacuation_selectors {
-        let command = TopologyCommand::validate(
-            source_snapshot,
-            TopologyCommandDraft {
-                operation: HostOperation::Wait.as_str(),
-                selector: Some(selector),
-                label: None,
-            },
-        )?;
-        let correlation_id = format!("drain:{plan_hex}:{}", selector.resource_id());
-        let envelope = HostControlEnvelope::new(
-            &correlation_id,
-            HOST_CONTROL_PROTOCOL_VERSION,
-            command,
-            &EVACUATION_ENVELOPE_FEATURES,
-        )?;
-        envelopes.push(envelope);
-    }
-    Ok(envelopes)
+    evacuation_selectors
+        .iter()
+        .map(|sel| {
+            let cmd = TopologyCommand::validate(
+                source_snapshot,
+                TopologyCommandDraft {
+                    operation: HostOperation::Wait.as_str(),
+                    selector: Some(sel),
+                    label: None,
+                },
+            )?;
+            let corr = format!("drain:{plan_hex}:{}", sel.resource_id());
+            Ok(HostControlEnvelope::new(
+                &corr,
+                HOST_CONTROL_PROTOCOL_VERSION,
+                cmd,
+                &EVACUATION_ENVELOPE_FEATURES,
+            )?)
+        })
+        .collect()
 }
 
 fn normalize_routable_endpoint(raw: &str) -> Option<String> {
@@ -619,40 +571,40 @@ fn extract_endpoint_host(raw: &str) -> Option<&str> {
 
 fn compute_topology_digest(
     plan: &HostDrainPlan,
-    source_obs: &PhysicalHostObservation,
-    dest_obs: &PhysicalHostObservation,
-    selector_wires: &[SelectorWire],
-    envelope_count: usize,
+    src: &PhysicalHostObservation,
+    dst: &PhysicalHostObservation,
+    wires: &[SelectorWire],
+    env_count: usize,
 ) -> Blake3Hex64 {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"kiln2.host-evacuation-topology.v1\0");
-    hasher.update(HOST_EVACUATION_TOPOLOGY_SCHEMA.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(plan.plan_id.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(source_obs.physical_host_id.trim().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(source_obs.routable_address.trim().as_bytes());
-    hasher.update(&source_obs.topology_revision.to_le_bytes());
-    hasher.update(b"\0");
-    hasher.update(dest_obs.physical_host_id.trim().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(dest_obs.routable_address.trim().as_bytes());
-    hasher.update(&dest_obs.topology_revision.to_le_bytes());
-    let env_count_u64 = u64::try_from(envelope_count).unwrap_or(u64::MAX);
-    hasher.update(&env_count_u64.to_le_bytes());
-    for wire in selector_wires {
-        hasher.update(b"\x1f");
-        hasher.update(wire.host_id.as_bytes());
-        hasher.update(b"|");
-        hasher.update(wire.resource_id.as_bytes());
-        hasher.update(b"|");
-        hasher.update(wire.kind.as_bytes());
-        hasher.update(b"|");
-        hasher.update(wire.lifetime.as_bytes());
-        hasher.update(&wire.revision.to_le_bytes());
+    let hdr = [
+        HOST_EVACUATION_TOPOLOGY_SCHEMA.as_bytes(),
+        plan.plan_id.as_bytes(),
+        src.physical_host_id.trim().as_bytes(),
+        src.routable_address.trim().as_bytes(),
+    ];
+    let mut h = crate::b3_init(b"kiln2.host-evacuation-topology.v1\0", &hdr);
+    h.update(&src.topology_revision.to_le_bytes());
+    h.update(b"\0");
+    let dp = [
+        dst.physical_host_id.trim().as_bytes(),
+        dst.routable_address.trim().as_bytes(),
+    ];
+    crate::b3_sep(&mut h, b"\0", &dp);
+    h.update(&dst.topology_revision.to_le_bytes());
+    let env_u64 = u64::try_from(env_count).unwrap_or(u64::MAX);
+    h.update(&env_u64.to_le_bytes());
+    for w in wires {
+        h.update(b"\x1f");
+        let wp = [
+            w.host_id.as_bytes(),
+            w.resource_id.as_bytes(),
+            w.kind.as_bytes(),
+            w.lifetime.as_bytes(),
+        ];
+        crate::b3_sep(&mut h, b"|", &wp);
+        h.update(&w.revision.to_le_bytes());
     }
-    Blake3Hex64::hash_bytes(hasher.finalize().as_bytes())
+    crate::b3_done(&h)
 }
 
 #[cfg(test)]

@@ -1,15 +1,19 @@
-use bounded_http_core::{HeaderError, RequestError, UrlError};
+use bounded_http_core::{
+    AddressClass, AddressPolicy, DestinationError, HeaderError, HttpMethod, RedirectProfile,
+    RequestError, TlsVersion, UrlError,
+};
 use kiln_domain::{Blake3Hex64, MergeGateVerdict, ReplayGuardError};
 use replay_ledger_core::{QuarantineReason, ReplayStateClass};
 
 use crate::{
-    DEFAULT_MAX_WEBHOOK_BODY_BYTES, GitRevision, GithubCheckRunConclusion, GithubCheckRunEgress,
-    GithubCheckRunStatus, GithubCommitState, GithubCommitStatusEgress, GithubEventKind,
-    GithubForgeError, GithubWebhookReplayGuard, GithubWebhookRequest,
-    MAX_COMMIT_STATUS_DESCRIPTION_CHARS, compute_webhook_signature, ingest_webhook,
-    ingest_webhook_once, project_check_run, project_commit_status, render_check_run_json,
-    render_commit_status_json, translate_webhook_payload, validate_webhook_request,
-    verify_webhook_signature,
+    BoundedLoopbackGithubTransport, DEFAULT_GITHUB_CREDENTIAL_SLOT, DEFAULT_MAX_WEBHOOK_BODY_BYTES,
+    GitRevision, GithubCheckRunConclusion, GithubCheckRunEgress, GithubCheckRunStatus,
+    GithubCommitState, GithubCommitStatusEgress, GithubEgressClient, GithubEgressTarget,
+    GithubEventKind, GithubForgeError, GithubWebhookReplayGuard, GithubWebhookRequest,
+    MAX_COMMIT_STATUS_DESCRIPTION_CHARS, build_check_run_request, build_commit_status_request,
+    compute_webhook_signature, ingest_webhook, ingest_webhook_once, project_check_run,
+    project_commit_status, render_check_run_json, render_commit_status_json,
+    translate_webhook_payload, validate_webhook_request, verify_webhook_signature,
 };
 
 const TEST_WEBHOOK_URL: &str = "https://hooks.kiln.example/github/webhook";
@@ -543,5 +547,195 @@ fn forged_signature_does_not_consume_replay_slot_and_quarantine_fails_closed()
             reason: ReplayGuardError::Quarantined(QuarantineReason::UncertainCommit),
         })
     );
+    Ok(())
+}
+
+#[test]
+fn egress_builds_admitted_canonical_requests_with_secret_slot_and_verdict_idempotency()
+-> Result<(), GithubForgeError> {
+    let verdict = MergeGateVerdict {
+        change_id: "gh:OnixResearch/kiln2#pr-42".to_string(),
+        admitted: true,
+        reasons: Vec::new(),
+        gate_digest: Blake3Hex64::hash_bytes(b"live-egress-verdict"),
+    };
+    let target =
+        GithubEgressTarget::github_com("OnixResearch/kiln2", DEFAULT_GITHUB_CREDENTIAL_SLOT);
+
+    let status_req = build_commit_status_request(
+        &target,
+        &verdict,
+        TEST_SHA,
+        "kiln2/merge-gate",
+        Some("https://cockpit.kiln.example/verdicts/42"),
+    )?;
+    assert_eq!(status_req.method(), HttpMethod::Post);
+    assert_eq!(
+        status_req.url().as_str(),
+        format!("https://api.github.com/repos/OnixResearch/kiln2/statuses/{TEST_SHA}")
+    );
+    assert_eq!(
+        status_req.profiles().tls.minimum_version(),
+        TlsVersion::Tls13
+    );
+    assert_eq!(
+        status_req.profiles().destination.address_policy(),
+        AddressPolicy::public_only()
+    );
+    assert_eq!(status_req.profiles().redirect, RedirectProfile::deny());
+    assert_eq!(
+        status_req
+            .idempotency()
+            .map(bounded_http_core::IdempotencyIdentity::as_str),
+        Some(verdict.gate_digest.to_wire().as_str())
+    );
+    assert!(
+        status_req
+            .secret_headers()
+            .iter()
+            .any(|h| h.name().as_str() == "authorization"
+                && h.slot().as_str() == DEFAULT_GITHUB_CREDENTIAL_SLOT)
+    );
+    assert!(
+        status_req
+            .public_headers()
+            .iter()
+            .all(|h| !h.name().is_sensitive())
+    );
+
+    let check_req = build_check_run_request(&target, &verdict, "kiln2-merge-gate", TEST_SHA)?;
+    assert_eq!(
+        check_req.url().as_str(),
+        "https://api.github.com/repos/OnixResearch/kiln2/check-runs"
+    );
+    assert_eq!(
+        check_req
+            .idempotency()
+            .map(bounded_http_core::IdempotencyIdentity::as_str),
+        Some(verdict.gate_digest.to_wire().as_str())
+    );
+
+    let mut client = GithubEgressClient::new(target, BoundedLoopbackGithubTransport::default());
+    let r1 = client.publish_commit_status(&verdict, TEST_SHA, "kiln2/merge-gate", None)?;
+    let r2 = client.publish_check_run(&verdict, "kiln2-merge-gate", TEST_SHA)?;
+    assert_eq!(r1.status, 201);
+    assert_eq!(r2.status, 201);
+    assert_eq!(
+        r1.idempotency_key.as_deref(),
+        Some(verdict.gate_digest.to_wire().as_str())
+    );
+    assert_eq!(client.transport().dispatched().len(), 2);
+    Ok(())
+}
+
+#[test]
+fn egress_rejects_plaintext_http_private_loopback_disallowed_host_and_secret_leaks() {
+    let verdict = MergeGateVerdict {
+        change_id: "gh:OnixResearch/kiln2#pr-42".to_string(),
+        admitted: true,
+        reasons: Vec::new(),
+        gate_digest: Blake3Hex64::hash_bytes(b"deny-egress"),
+    };
+    let leaked = sample_secret_token();
+
+    let mut plaintext =
+        GithubEgressTarget::github_com("OnixResearch/kiln2", DEFAULT_GITHUB_CREDENTIAL_SLOT);
+    plaintext.api_base_url = "http://api.github.com".to_string();
+    assert_eq!(
+        build_check_run_request(&plaintext, &verdict, "kiln2-merge-gate", TEST_SHA),
+        Err(GithubForgeError::InvalidEndpointUrl(
+            UrlError::UnsupportedScheme
+        ))
+    );
+
+    let mut loopback =
+        GithubEgressTarget::github_com("OnixResearch/kiln2", DEFAULT_GITHUB_CREDENTIAL_SLOT);
+    loopback.api_base_url = "https://127.0.0.1".to_string();
+    loopback.allowed_hosts = vec!["127.0.0.1".to_string()];
+    assert_eq!(
+        build_check_run_request(&loopback, &verdict, "kiln2-merge-gate", TEST_SHA),
+        Err(GithubForgeError::DestinationRejected(
+            DestinationError::AddressClassDenied(AddressClass::Loopback)
+        ))
+    );
+
+    let mut private_ip =
+        GithubEgressTarget::github_com("OnixResearch/kiln2", DEFAULT_GITHUB_CREDENTIAL_SLOT);
+    private_ip.api_base_url = "https://10.0.0.5".to_string();
+    private_ip.allowed_hosts = vec!["10.0.0.5".to_string()];
+    assert_eq!(
+        build_commit_status_request(&private_ip, &verdict, TEST_SHA, "kiln2/gate", None),
+        Err(GithubForgeError::DestinationRejected(
+            DestinationError::AddressClassDenied(AddressClass::Private)
+        ))
+    );
+
+    let mut disallowed_host =
+        GithubEgressTarget::github_com("OnixResearch/kiln2", DEFAULT_GITHUB_CREDENTIAL_SLOT);
+    disallowed_host.api_base_url = "https://evil.example".to_string();
+    assert_eq!(
+        build_check_run_request(&disallowed_host, &verdict, "kiln2-merge-gate", TEST_SHA),
+        Err(GithubForgeError::DestinationRejected(
+            DestinationError::HostDenied
+        ))
+    );
+
+    let mut public_auth =
+        GithubEgressTarget::github_com("OnixResearch/kiln2", DEFAULT_GITHUB_CREDENTIAL_SLOT);
+    public_auth
+        .extra_public_headers
+        .push(("Authorization".to_string(), format!("Bearer {leaked}")));
+    assert_eq!(
+        build_check_run_request(&public_auth, &verdict, "kiln2-merge-gate", TEST_SHA),
+        Err(GithubForgeError::InvalidHeader(
+            HeaderError::SensitivePublicHeader
+        ))
+    );
+
+    let raw_secret_slot = GithubEgressTarget::github_com("OnixResearch/kiln2", leaked);
+    assert_eq!(
+        build_check_run_request(&raw_secret_slot, &verdict, "kiln2-merge-gate", TEST_SHA),
+        Err(GithubForgeError::SecretScreenViolation {
+            field: "credential_slot"
+        })
+    );
+}
+
+#[test]
+fn ingress_rejects_loopback_webhook_and_secret_bearing_header_without_mutating_replay()
+-> Result<(), GithubForgeError> {
+    let secret = b"kiln2-webhook-secret";
+    let mut guard = GithubWebhookReplayGuard::new();
+    let body = sample_pr_payload("Clean title", "Clean body", false);
+
+    let mut loopback_req = signed_request("pull_request", "deliv-ssrf-1", secret, body.clone())?;
+    loopback_req.endpoint_url = "https://127.0.0.1/github/webhook".to_string();
+    assert_eq!(
+        ingest_webhook_once(
+            &mut guard,
+            &loopback_req,
+            secret,
+            DEFAULT_MAX_WEBHOOK_BODY_BYTES
+        ),
+        Err(GithubForgeError::DestinationRejected(
+            DestinationError::AddressClassDenied(AddressClass::Loopback)
+        ))
+    );
+    assert!(guard.is_empty());
+
+    let mut secret_hdr_req = signed_request("pull_request", "deliv-hdr-sec-1", secret, body)?;
+    secret_hdr_req
+        .headers
+        .push(("X-Custom-Note".to_string(), sample_secret_token()));
+    assert_eq!(
+        ingest_webhook_once(
+            &mut guard,
+            &secret_hdr_req,
+            secret,
+            DEFAULT_MAX_WEBHOOK_BODY_BYTES
+        ),
+        Err(GithubForgeError::SecretScreenViolation { field: "headers" })
+    );
+    assert!(guard.is_empty());
     Ok(())
 }

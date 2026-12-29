@@ -8,6 +8,7 @@
 #   lattice plan workflows/rsi-campaign.ncl
 #   lattice sim workflows/rsi-campaign.ncl --all-branches
 let prelude = import "./pre-commit-prelude.ncl" in
+let contracts = import "../contracts/ouroboros-contracts.ncl" in
 
 {
   meta = {
@@ -42,9 +43,9 @@ let prelude = import "./pre-commit-prelude.ncl" in
     prelude.shell_cfg 2 60 "nu contracts/cockpit-gui-dto/test_drift.nu",
     prelude.shell_cfg 3 60 "cairn validate --root .",
     prelude.merge_cfg 4 "settled" ["cockpit_dto", "cairn_specs"],
-    prelude.shell_cfg 5 60 "kiln2 rsi-gate --campaign-tag rsi-01 --channel ouroboros/rsi-01 --trusted-gen b3:1111111111111111111111111111111111111111111111111111111111111111 --candidate-gen b3:2222222222222222222222222222222222222222222222222222222222222222 --changed crates/kiln-projections/src/views.rs --holdout-bao-root b3:3333333333333333333333333333333333333333333333333333333333333333 --stage1-bao-root b3:4444444444444444444444444444444444444444444444444444444444444444 --stage2-bao-root b3:4444444444444444444444444444444444444444444444444444444444444444 --baseline-loc 11500 --candidate-loc 11400 --baseline-p95 450 --candidate-p95 400 --octet-no-weaker-drift --sealed-holdout-passed --differential-parity-passed --rising-tide-promoted",
+    prelude.shell_cfg 5 60 "nu scripts/cairn_self_build.nu live-gate rsi-gate",
     prelude.cond_cfg 6 "promoted" "json_eq:/promoted=true",
     prelude.shell_cfg 7 60 "kiln2 triad-status",
     prelude.merge_cfg 8 "settled" ["preflight_verified", "seven_pillar_status"],
   ],
-} | prelude.Workflow
+} | contracts.OuroborosWorkflow

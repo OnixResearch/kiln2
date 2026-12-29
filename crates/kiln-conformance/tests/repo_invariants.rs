@@ -8,13 +8,14 @@ use std::path::{Path, PathBuf};
 
 use kiln_conformance::{
     ConformanceError, MAX_PROD_RUST_LOC, MAX_WORKSPACE_CRATES, audit_workspace,
-    check_aspen_ncl_invariants, check_deny_toml_zero_ignores, check_mantle_ncl_invariants,
-    collect_production_rust_files, count_workspace_production_loc, discover_workspace_root,
-    find_forbidden_crates_in_lockfile, find_forbidden_crates_in_manifest, find_forbidden_nix_files,
-    find_forbidden_script_files, find_forbidden_shell_glue_in_workflow, find_lean_proof_holes,
-    find_ssh_urls_in_lockfile, parse_workspace_members, scan_production_rust_hygiene,
-    verify_aspen_native_manifest, verify_bao_cas_and_cairn_native, verify_cairn_only_self_build,
-    verify_cockpit_gui_dto_contract, verify_dylint_and_clippy_configs,
+    check_aspen_ncl_invariants, check_deny_toml_crypto_bans, check_deny_toml_zero_ignores,
+    check_mantle_ncl_invariants, collect_production_rust_files, count_workspace_production_loc,
+    discover_workspace_root, find_forbidden_crates_in_lockfile, find_forbidden_crates_in_manifest,
+    find_forbidden_nix_files, find_forbidden_script_files, find_forbidden_shell_glue_in_workflow,
+    find_lean_proof_holes, find_placeholder_digests_in_workflow, find_ssh_urls_in_lockfile,
+    parse_workspace_members, scan_production_rust_hygiene, verify_aspen_native_manifest,
+    verify_bao_cas_and_cairn_native, verify_cairn_only_self_build, verify_cockpit_gui_dto_contract,
+    verify_deny_toml_crypto_bans, verify_dylint_and_clippy_configs,
     verify_kamacite_mneme_and_rsi_native, verify_lattice_native_workflows,
     verify_mantle_native_manifest, verify_ouroboros_workflows, verify_repo_scaffolding,
     verify_vermilion_lean_proofs,
@@ -102,6 +103,12 @@ fn zero_forbidden_crates_in_lockfile_and_manifest() -> Result<(), ConformanceErr
 fn deny_toml_has_zero_ignored_advisories() -> Result<(), ConformanceError> {
     let deny_toml = read_repo_file("deny.toml")?;
     check_deny_toml_zero_ignores(&deny_toml)
+}
+
+#[test]
+fn deny_toml_enforces_rustcrypto_cve_bans() -> Result<(), ConformanceError> {
+    let root = workspace_root()?;
+    verify_deny_toml_crypto_bans(&root)
 }
 
 #[test]
@@ -267,6 +274,46 @@ let prelude = import \"./pre-commit-prelude.ncl\" in
         find_forbidden_shell_glue_in_workflow(with_shebang),
         vec![(1, "#!/bin/sh")]
     );
+}
+
+#[test]
+fn negative_deny_workflow_placeholder_digests_and_missing_crypto_bans_are_rejected() {
+    let clean = "\
+# comment mentioning b3:1111111111111111111111111111111111111111111111111111111111111111 is ignored
+let contracts = import \"./ouroboros-contracts.ncl\" in
+{
+  configs = [
+    \"nu scripts/cairn_self_build.nu live-gate cairn-build-gate\",
+    \"kiln2 cas-plan --bao-root b3:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\",
+  ],
+}
+";
+    assert!(find_placeholder_digests_in_workflow(clean).is_empty());
+
+    let dirty_b3 = format!(
+        "\"kiln2 cas-plan --bao-root b3:{}\"\n\"kiln2 rsi-gate --holdout blake3:{}\"",
+        "1".repeat(64),
+        "f".repeat(64),
+    );
+    assert_eq!(
+        find_placeholder_digests_in_workflow(&dirty_b3),
+        vec![(1, "1111111111111111"), (2, "ffffffffffffffff")]
+    );
+
+    let missing_bans = "[advisories]\nignore = []\n";
+    assert!(check_deny_toml_crypto_bans(missing_bans).is_err());
+
+    let missing_curve = "[bans]\ndeny = [\n  { crate = \"ed25519-dalek:<3.0.0\" },\n]\n";
+    assert!(check_deny_toml_crypto_bans(missing_curve).is_err());
+
+    let valid_bans = "\
+[bans]
+deny = [
+  { crate = \"ed25519-dalek:<3.0.0\", reason = \"RUSTSEC-2026-0620\" },
+  { crate = \"curve25519-dalek:<5.0.0\", reason = \"RUSTSEC-2026-0620\" },
+]
+";
+    assert!(check_deny_toml_crypto_bans(valid_bans).is_ok());
 }
 
 #[test]

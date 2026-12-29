@@ -9,6 +9,7 @@
 #   lattice plan workflows/mantle-cas-bao.ncl
 #   lattice sim workflows/mantle-cas-bao.ncl --all-branches
 let prelude = import "./pre-commit-prelude.ncl" in
+let contracts = import "../contracts/ouroboros-contracts.ncl" in
 
 {
   meta = {
@@ -35,11 +36,11 @@ let prelude = import "./pre-commit-prelude.ncl" in
     { source = 51, target = 62 },
   ],
   configs = [
-    prelude.shell_cfg 1 60 "kiln2 cas-plan --bao-root b3:1111111111111111111111111111111111111111111111111111111111111111 --total-bytes 49152 --store-path /mantle/store/0123456789abcdfghijklmnpqrsvwxyz-kiln2-cas --pull-source blob-ticket-local",
+    prelude.shell_cfg 1 60 "nu scripts/mantle_cas_bao.nu live-cas-plan",
     prelude.cond_cfg 2 "bao_valid" "json_eq:/chunk_bytes=16384",
     prelude.shell_cfg 3 60 "cairn validate --root .",
     prelude.shell_cfg 4 60 "kiln2 triad-status",
     prelude.shell_cfg 5 60 "nu scripts/mantle_cas_bao.nu verify-cas-envelope",
     prelude.merge_cfg 6 "settled" ["cairn_specs", "triad_status", "cas_envelope"],
   ],
-} | prelude.Workflow
+} | contracts.OuroborosWorkflow

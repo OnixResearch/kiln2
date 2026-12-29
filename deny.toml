@@ -1,6 +1,6 @@
 # Cargo-deny supply-chain advisory policy for OnixResearch/kiln2.
 #
-# Run: `cargo deny check advisories`
+# Run: `cargo deny check advisories` and `cargo deny check bans`
 # Day-0 invariant: ZERO ignored vulnerabilities, ZERO yanked crates, ZERO unmaintained direct/transitive crates.
 
 [graph]
@@ -12,3 +12,11 @@ version = 2
 yanked = "deny"
 unmaintained = "all"
 ignore = []
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+deny = [
+  { crate = "ed25519-dalek:<3.0.0", reason = "RUSTSEC-2026-0620: requires ed25519-dalek >= 3.0.0 with curve25519-dalek >= 5" },
+  { crate = "curve25519-dalek:<5.0.0", reason = "RUSTSEC-2026-0620: requires curve25519-dalek >= 5.0.0" },
+]

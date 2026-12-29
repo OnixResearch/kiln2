@@ -7,6 +7,7 @@
 #   lattice plan workflows/ouroboros-bootstrap.ncl
 #   lattice sim workflows/ouroboros-bootstrap.ncl --all-branches
 let prelude = import "./pre-commit-prelude.ncl" in
+let contracts = import "../contracts/ouroboros-contracts.ncl" in
 
 {
   meta = {
@@ -49,9 +50,9 @@ let prelude = import "./pre-commit-prelude.ncl" in
     prelude.shell_cfg 4 180 "nu checks/octet-anti-theater/test.nu",
     prelude.shell_cfg 5 120 "nu scripts/mantle_cas_bao.nu verify-cas-envelope",
     prelude.merge_cfg 6 "settled" ["conformance", "differential_parity", "anti_theater", "bao_cas_envelope"],
-    prelude.shell_cfg 7 60 "kiln2 ouroboros-daemon --change-id cairn-autonomous-ouroboros-daemon --channel ouroboros/cairn-cairn-autonomous-ouroboros-daemon --trusted-gen b3:1111111111111111111111111111111111111111111111111111111111111111 --candidate-gen b3:2222222222222222222222222222222222222222222222222222222222222222 --cairn-receipt b3:3333333333333333333333333333333333333333333333333333333333333333 --footprint crates/kiln-cli/ --changed crates/kiln-cli/src/ouroboros_daemon.rs --prior-attempts 0 --merge-safety-passed --contracts-verified --bao-attestation-verified --differential-parity-passed --rising-tide-promoted",
+    prelude.shell_cfg 7 60 "nu scripts/cairn_self_build.nu live-gate ouroboros-daemon",
     prelude.cond_cfg 8 "admitted" "json_eq:/outcome/status=\"landed_ready\"",
     prelude.shell_cfg 9 60 "kiln2 triad-status",
     prelude.merge_cfg 10 "settled" ["stage2_verified", "triad_attested"],
   ],
-} | prelude.Workflow
+} | contracts.OuroborosWorkflow

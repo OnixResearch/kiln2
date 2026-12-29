@@ -120,6 +120,39 @@ pub fn find_forbidden_shell_glue_in_workflow(workflow_ncl: &str) -> Vec<(usize, 
     hits
 }
 
+const PLACEHOLDER_HEX_RUNS: [&str; 6] = [
+    "0000000000000000",
+    "1111111111111111",
+    "2222222222222222",
+    "3333333333333333",
+    "4444444444444444",
+    "ffffffffffffffff",
+];
+
+/// Scan a Lattice Nickel workflow file for synthetic repeated-hex placeholder digests
+/// inside `b3:` or `blake3:` values on non-comment lines.
+pub fn find_placeholder_digests_in_workflow(workflow_ncl: &str) -> Vec<(usize, &'static str)> {
+    let mut hits = Vec::new();
+    for (idx, raw_line) in workflow_ncl.lines().enumerate() {
+        let line_no = idx.saturating_add(1);
+        let code = strip_toml_comment(raw_line).to_ascii_lowercase();
+        for prefix in ["b3:", "blake3:"] {
+            let mut rest = code.as_str();
+            while let Some((_, after)) = rest.split_once(prefix) {
+                let hex_len = after.bytes().take_while(u8::is_ascii_hexdigit).count();
+                let digest_hex = after.get(..hex_len).unwrap_or("");
+                for run in PLACEHOLDER_HEX_RUNS {
+                    if digest_hex.contains(run) {
+                        hits.push((line_no, run));
+                    }
+                }
+                rest = after.get(hex_len..).unwrap_or("");
+            }
+        }
+    }
+    hits
+}
+
 fn verify_workflow_file_clean(root: &Path, rel: &str, label: &str) -> Result<(), ConformanceError> {
     let path = root.join(rel);
     if !path.is_file() {
@@ -137,6 +170,12 @@ fn verify_workflow_file_clean(root: &Path, rel: &str, label: &str) -> Result<(),
     if let Some((line, token)) = glue.first() {
         return Err(ConformanceError::InvariantViolation(format!(
             "{rel}:{line} contains forbidden shell-glue executable `{token}`"
+        )));
+    }
+    let placeholders = find_placeholder_digests_in_workflow(&text);
+    if let Some((line, run)) = placeholders.first() {
+        return Err(ConformanceError::InvariantViolation(format!(
+            "{rel}:{line} contains forbidden synthetic placeholder digest `{run}`"
         )));
     }
     Ok(())
@@ -292,6 +331,11 @@ fn verify_cairn_self_build_workflow_and_hooks(root: &Path) -> Result<(), Conform
     if let Some((line, token)) = find_forbidden_shell_glue_in_workflow(&wf_text).first() {
         return Err(ConformanceError::InvariantViolation(format!(
             "workflows/cairn-self-build.ncl:{line} contains forbidden shell-glue `{token}`"
+        )));
+    }
+    if let Some((line, run)) = find_placeholder_digests_in_workflow(&wf_text).first() {
+        return Err(ConformanceError::InvariantViolation(format!(
+            "workflows/cairn-self-build.ncl:{line} contains forbidden synthetic placeholder digest `{run}`"
         )));
     }
 

@@ -369,11 +369,12 @@ mod tests {
 
     #[test]
     fn cli_cas_plan_triad_status_and_mcp_describe_enforce_five_pillars() -> TestResult {
+        let bao_root = Blake3Hex64::hash_bytes(b"kiln2-cas-bao-root").to_wire();
         let cas_cli = Cli::try_parse_from([
             "kiln2",
             "cas-plan",
             "--bao-root",
-            "b3:1111111111111111111111111111111111111111111111111111111111111111",
+            &bao_root,
             "--total-bytes",
             "49152",
             "--store-path",
@@ -392,7 +393,7 @@ mod tests {
             "kiln2",
             "cas-plan",
             "--bao-root",
-            "b3:1111111111111111111111111111111111111111111111111111111111111111",
+            &bao_root,
             "--total-bytes",
             "16384",
             "--store-path",
@@ -442,93 +443,96 @@ mod tests {
 
     #[test]
     fn cli_rsi_gate_exits_zero_on_clean_pareto_and_nonzero_on_cheats() -> TestResult {
-        let stage1 = "b3:4444444444444444444444444444444444444444444444444444444444444444";
-        let argv = |stage2: &'static str, cand_p95: &'static str, mutant_bps: &'static str| {
+        let trusted = Blake3Hex64::hash_bytes(b"rsi-trusted-gen").to_wire();
+        let candidate = Blake3Hex64::hash_bytes(b"rsi-candidate-gen").to_wire();
+        let holdout = Blake3Hex64::hash_bytes(b"rsi-holdout-root").to_wire();
+        let stage1 = Blake3Hex64::hash_bytes(b"rsi-stage1-root").to_wire();
+        let drifted_stage2 = Blake3Hex64::hash_bytes(b"rsi-drifted-stage2-root").to_wire();
+        let argv = |stage2: &str, cand_p95: &str, mutant_bps: &str| {
             [
-                "kiln2",
-                "rsi-gate",
-                "--campaign-tag",
-                "rsi-01",
-                "--channel",
-                "ouroboros/rsi-01",
-                "--trusted-gen",
-                "b3:1111111111111111111111111111111111111111111111111111111111111111",
-                "--candidate-gen",
-                "b3:2222222222222222222222222222222222222222222222222222222222222222",
-                "--changed",
-                "crates/kiln-projections/src/views.rs",
-                "--holdout-bao-root",
-                "b3:3333333333333333333333333333333333333333333333333333333333333333",
-                "--stage1-bao-root",
-                stage1,
-                "--stage2-bao-root",
-                stage2,
-                "--mutant-kill-bps",
-                mutant_bps,
-                "--baseline-loc",
-                "11500",
-                "--candidate-loc",
-                "11400",
-                "--baseline-p95",
-                "450",
-                "--candidate-p95",
-                cand_p95,
-                "--octet-no-weaker-drift",
-                "--sealed-holdout-passed",
-                "--differential-parity-passed",
-                "--rising-tide-promoted",
+                "kiln2".to_owned(),
+                "rsi-gate".to_owned(),
+                "--campaign-tag".to_owned(),
+                "rsi-01".to_owned(),
+                "--channel".to_owned(),
+                "ouroboros/rsi-01".to_owned(),
+                "--trusted-gen".to_owned(),
+                trusted.clone(),
+                "--candidate-gen".to_owned(),
+                candidate.clone(),
+                "--changed".to_owned(),
+                "crates/kiln-projections/src/views.rs".to_owned(),
+                "--holdout-bao-root".to_owned(),
+                holdout.clone(),
+                "--stage1-bao-root".to_owned(),
+                stage1.clone(),
+                "--stage2-bao-root".to_owned(),
+                stage2.to_owned(),
+                "--mutant-kill-bps".to_owned(),
+                mutant_bps.to_owned(),
+                "--baseline-loc".to_owned(),
+                "11500".to_owned(),
+                "--candidate-loc".to_owned(),
+                "11400".to_owned(),
+                "--baseline-p95".to_owned(),
+                "450".to_owned(),
+                "--candidate-p95".to_owned(),
+                cand_p95.to_owned(),
+                "--octet-no-weaker-drift".to_owned(),
+                "--sealed-holdout-passed".to_owned(),
+                "--differential-parity-passed".to_owned(),
+                "--rising-tide-promoted".to_owned(),
             ]
         };
 
-        let pass = dispatch(Cli::try_parse_from(argv(stage1, "400", "10000"))?)?;
+        let pass = dispatch(Cli::try_parse_from(argv(&stage1, "400", "10000"))?)?;
         assert_eq!(pass.exit_code, ExitCode::SUCCESS);
         let parsed: kiln_domain::RsiPromotionVerdict = serde_json::from_str(&pass.stdout)?;
         assert!(parsed.promoted);
 
-        let mutant_out = dispatch(Cli::try_parse_from(argv(stage1, "400", "9999"))?)?;
+        let mutant_out = dispatch(Cli::try_parse_from(argv(&stage1, "400", "9999"))?)?;
         assert_eq!(mutant_out.exit_code, ExitCode::FAILURE);
         let mutant_parsed: kiln_domain::RsiPromotionVerdict =
             serde_json::from_str(&mutant_out.stdout)?;
         assert!(!mutant_parsed.promoted);
 
-        let bao_out = dispatch(Cli::try_parse_from(argv(
-            "b3:5555555555555555555555555555555555555555555555555555555555555555",
-            "400",
-            "10000",
-        ))?)?;
+        let bao_out = dispatch(Cli::try_parse_from(argv(&drifted_stage2, "400", "10000"))?)?;
         assert_eq!(bao_out.exit_code, ExitCode::FAILURE);
 
-        let reg_out = dispatch(Cli::try_parse_from(argv(stage1, "460", "10000"))?)?;
+        let reg_out = dispatch(Cli::try_parse_from(argv(&stage1, "460", "10000"))?)?;
         assert_eq!(reg_out.exit_code, ExitCode::FAILURE);
         Ok(())
     }
 
     #[test]
     fn cli_cairn_build_gate_exits_zero_on_pass_and_nonzero_on_out_of_footprint() -> TestResult {
-        let argv = |changed: &'static str| {
+        let trusted = Blake3Hex64::hash_bytes(b"cairn-trusted-gen").to_wire();
+        let candidate = Blake3Hex64::hash_bytes(b"cairn-candidate-gen").to_wire();
+        let receipt = Blake3Hex64::hash_bytes(b"cairn-receipt-digest").to_wire();
+        let argv = |changed: &str| {
             [
-                "kiln2",
-                "cairn-build-gate",
-                "--change-id",
-                "fix-views",
-                "--channel",
-                "ouroboros/cairn-fix-views",
-                "--trusted-gen",
-                "b3:1111111111111111111111111111111111111111111111111111111111111111",
-                "--candidate-gen",
-                "b3:2222222222222222222222222222222222222222222222222222222222222222",
-                "--cairn-receipt",
-                "b3:3333333333333333333333333333333333333333333333333333333333333333",
-                "--changed",
-                changed,
-                "--footprint",
-                "crates/kiln-projections/",
-                "--prior-attempts",
-                "0",
-                "--merge-safety-passed",
-                "--contracts-verified",
-                "--differential-parity-passed",
-                "--rising-tide-promoted",
+                "kiln2".to_owned(),
+                "cairn-build-gate".to_owned(),
+                "--change-id".to_owned(),
+                "fix-views".to_owned(),
+                "--channel".to_owned(),
+                "ouroboros/cairn-fix-views".to_owned(),
+                "--trusted-gen".to_owned(),
+                trusted.clone(),
+                "--candidate-gen".to_owned(),
+                candidate.clone(),
+                "--cairn-receipt".to_owned(),
+                receipt.clone(),
+                "--changed".to_owned(),
+                changed.to_owned(),
+                "--footprint".to_owned(),
+                "crates/kiln-projections/".to_owned(),
+                "--prior-attempts".to_owned(),
+                "0".to_owned(),
+                "--merge-safety-passed".to_owned(),
+                "--contracts-verified".to_owned(),
+                "--differential-parity-passed".to_owned(),
+                "--rising-tide-promoted".to_owned(),
             ]
         };
 
@@ -552,37 +556,77 @@ mod tests {
     }
 
     #[test]
+    fn cli_cairn_build_gate_denies_synthetic_placeholder_digest_fail_closed() -> TestResult {
+        let placeholder_trusted = format!("b3:{}", "1".repeat(64));
+        let candidate = Blake3Hex64::hash_bytes(b"cairn-candidate-gen").to_wire();
+        let receipt = Blake3Hex64::hash_bytes(b"cairn-receipt-digest").to_wire();
+        let cli = Cli::try_parse_from([
+            "kiln2",
+            "cairn-build-gate",
+            "--change-id",
+            "fix-views",
+            "--channel",
+            "ouroboros/cairn-fix-views",
+            "--trusted-gen",
+            &placeholder_trusted,
+            "--candidate-gen",
+            &candidate,
+            "--cairn-receipt",
+            &receipt,
+            "--changed",
+            "crates/kiln-projections/src/views.rs",
+            "--footprint",
+            "crates/kiln-projections/",
+            "--prior-attempts",
+            "0",
+            "--merge-safety-passed",
+            "--contracts-verified",
+            "--differential-parity-passed",
+            "--rising-tide-promoted",
+        ])?;
+        assert!(matches!(
+            dispatch(cli),
+            Err(cmd::CliError::Capability(
+                kiln_domain::CapabilityError::PlaceholderDigestForbidden
+            ))
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn cli_ouroboros_daemon_exits_zero_on_admitted_and_nonzero_on_tcb_or_circuit() -> TestResult {
-        let base =
-            |changed: &'static str, fp: &'static str, prior: &'static str, tcb: &'static str| {
-                [
-                    "kiln2",
-                    "ouroboros-daemon",
-                    "--change-id",
-                    "fix-views",
-                    "--channel",
-                    "ouroboros/cairn-fix-views",
-                    "--trusted-gen",
-                    "b3:1111111111111111111111111111111111111111111111111111111111111111",
-                    "--candidate-gen",
-                    "b3:2222222222222222222222222222222222222222222222222222222222222222",
-                    "--cairn-receipt",
-                    "b3:3333333333333333333333333333333333333333333333333333333333333333",
-                    "--footprint",
-                    fp,
-                    "--changed",
-                    changed,
-                    "--prior-attempts",
-                    prior,
-                    "--tcb-approval",
-                    tcb,
-                    "--merge-safety-passed",
-                    "--contracts-verified",
-                    "--bao-attestation-verified",
-                    "--differential-parity-passed",
-                    "--rising-tide-promoted",
-                ]
-            };
+        let trusted = Blake3Hex64::hash_bytes(b"daemon-trusted-gen").to_wire();
+        let candidate = Blake3Hex64::hash_bytes(b"daemon-candidate-gen").to_wire();
+        let receipt = Blake3Hex64::hash_bytes(b"daemon-cairn-receipt").to_wire();
+        let base = |changed: &str, fp: &str, prior: &str, tcb: &str| {
+            [
+                "kiln2".to_owned(),
+                "ouroboros-daemon".to_owned(),
+                "--change-id".to_owned(),
+                "fix-views".to_owned(),
+                "--channel".to_owned(),
+                "ouroboros/cairn-fix-views".to_owned(),
+                "--trusted-gen".to_owned(),
+                trusted.clone(),
+                "--candidate-gen".to_owned(),
+                candidate.clone(),
+                "--cairn-receipt".to_owned(),
+                receipt.clone(),
+                "--footprint".to_owned(),
+                fp.to_owned(),
+                "--changed".to_owned(),
+                changed.to_owned(),
+                "--prior-attempts".to_owned(),
+                prior.to_owned(),
+                "--tcb-approval".to_owned(),
+                tcb.to_owned(),
+                "--merge-safety-passed".to_owned(),
+                "--contracts-verified".to_owned(),
+                "--bao-attestation-verified".to_owned(),
+                "--differential-parity-passed".to_owned(),
+                "--rising-tide-promoted".to_owned(),
+            ]
+        };
 
         let ok_out = dispatch(Cli::try_parse_from(base(
             "crates/kiln-projections/src/views.rs",
@@ -664,44 +708,43 @@ mod tests {
     #[test]
     fn cli_cutover_gate_exits_zero_on_admitted_cutover_and_archival_and_nonzero_on_denial()
     -> TestResult {
-        let shadow = "b3:1111111111111111111111111111111111111111111111111111111111111111";
-        let bao = "b3:2222222222222222222222222222222222222222222222222222222222222222";
-        let base =
-            |tool: &'static str, epoch: &'static str, step1: &'static str, step4: &'static str| {
-                vec![
-                    "kiln2",
-                    "cutover-gate",
-                    "--shadow-parity-digest",
-                    shadow,
-                    "--shadow-parity-admitted",
-                    "--fresh-physical-hosts",
-                    "2",
-                    "--chaoscontrol-vm-passed",
-                    "--legacy-writer-revoked",
-                    "--legacy-forge-tokens-revoked",
-                    "--legacy-epoch",
-                    "10",
-                    "--kiln2-epoch",
-                    epoch,
-                    "--deploy-tool",
-                    tool,
-                    "--deploy-branch",
-                    "main",
-                    "--system-claim-minutes",
-                    "20",
-                    "--prev-gen-rollback-enabled",
-                    "--rollback-step",
-                    step1,
-                    "--rollback-step",
-                    "switch_kiln2_read_only_shadow",
-                    "--rollback-step",
-                    "reconcile_journal",
-                    "--rollback-step",
-                    step4,
-                    "--non-claim",
-                    "cutover gate evaluates receipts only",
-                ]
-            };
+        let shadow = Blake3Hex64::hash_bytes(b"cutover-shadow-parity").to_wire();
+        let bao = Blake3Hex64::hash_bytes(b"cutover-archive-bao").to_wire();
+        let base = |tool: &str, epoch: &str, step1: &str, step4: &str| {
+            vec![
+                "kiln2".to_owned(),
+                "cutover-gate".to_owned(),
+                "--shadow-parity-digest".to_owned(),
+                shadow.clone(),
+                "--shadow-parity-admitted".to_owned(),
+                "--fresh-physical-hosts".to_owned(),
+                "2".to_owned(),
+                "--chaoscontrol-vm-passed".to_owned(),
+                "--legacy-writer-revoked".to_owned(),
+                "--legacy-forge-tokens-revoked".to_owned(),
+                "--legacy-epoch".to_owned(),
+                "10".to_owned(),
+                "--kiln2-epoch".to_owned(),
+                epoch.to_owned(),
+                "--deploy-tool".to_owned(),
+                tool.to_owned(),
+                "--deploy-branch".to_owned(),
+                "main".to_owned(),
+                "--system-claim-minutes".to_owned(),
+                "20".to_owned(),
+                "--prev-gen-rollback-enabled".to_owned(),
+                "--rollback-step".to_owned(),
+                step1.to_owned(),
+                "--rollback-step".to_owned(),
+                "switch_kiln2_read_only_shadow".to_owned(),
+                "--rollback-step".to_owned(),
+                "reconcile_journal".to_owned(),
+                "--rollback-step".to_owned(),
+                step4.to_owned(),
+                "--non-claim".to_owned(),
+                "cutover gate evaluates receipts only".to_owned(),
+            ]
+        };
 
         let ok = dispatch(Cli::try_parse_from(base(
             "onix-deploy",
@@ -721,15 +764,19 @@ mod tests {
             "revoke_kiln2_write_credentials",
             "restore_legacy_kiln_single_writer",
         );
-        arch_argv.extend([
-            "--archival-requested",
-            "--soak-days",
-            "7",
-            "--rollback-triggers",
-            "0",
-            "--archive-bao-root",
-            bao,
-        ]);
+        arch_argv.extend(
+            [
+                "--archival-requested",
+                "--soak-days",
+                "7",
+                "--rollback-triggers",
+                "0",
+                "--archive-bao-root",
+                &bao,
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
         let arch_ok = dispatch(Cli::try_parse_from(arch_argv)?)?;
         assert_eq!(arch_ok.exit_code, ExitCode::SUCCESS);
         let arch_v: cmd::SingleWriterCutoverVerdict = serde_json::from_str(&arch_ok.stdout)?;

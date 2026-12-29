@@ -8,6 +8,7 @@
 #   lattice plan workflows/ouroboros-rollout.ncl
 #   lattice sim workflows/ouroboros-rollout.ncl --all-branches
 let prelude = import "./pre-commit-prelude.ncl" in
+let contracts = import "../contracts/ouroboros-contracts.ncl" in
 
 {
   meta = {
@@ -42,11 +43,11 @@ let prelude = import "./pre-commit-prelude.ncl" in
     prelude.shell_cfg 1 60 "kiln2 rising-tide-check --profile fleet-multi-host --min-hosts 2 --stage-provenance fresh_physical_host --host aspen1=192.168.1.239:7781 --host aspen2=192.168.1.240:7781 --non-claim observation-not-external-proof --executable /mantle/store/0123456789abcdfghijklmnpqrsvwxyz-kiln2",
     prelude.cond_cfg 2 "promoted" "json_eq:/verdict/promoted=true",
     prelude.shell_cfg 3 120 "nu scripts/mantle_cas_bao.nu verify-cas-envelope",
-    prelude.shell_cfg 4 60 "kiln2 ouroboros-daemon --change-id cairn-autonomous-ouroboros-daemon --channel ouroboros/cairn-cairn-autonomous-ouroboros-daemon --trusted-gen b3:1111111111111111111111111111111111111111111111111111111111111111 --candidate-gen b3:2222222222222222222222222222222222222222222222222222222222222222 --cairn-receipt b3:3333333333333333333333333333333333333333333333333333333333333333 --footprint workflows/ --changed workflows/ouroboros-rollout.ncl --prior-attempts 0 --merge-safety-passed --contracts-verified --bao-attestation-verified --differential-parity-passed --rising-tide-promoted",
+    prelude.shell_cfg 4 60 "nu scripts/cairn_self_build.nu live-gate ouroboros-daemon",
     prelude.cond_cfg 5 "admitted" "json_eq:/outcome/status=\"landed_ready\"",
     prelude.shell_cfg 6 60 "kiln2 drain-plan --host aspen1 --dest aspen2 --total-hosts 3 --raft-voters 3 --guest vm-01",
     prelude.shell_cfg 7 60 "kiln2 cockpit-contract",
     prelude.shell_cfg 8 60 "kiln2 triad-status",
     prelude.merge_cfg 9 "settled" ["cockpit_projection", "triad_status"],
   ],
-} | prelude.Workflow
+} | contracts.OuroborosWorkflow

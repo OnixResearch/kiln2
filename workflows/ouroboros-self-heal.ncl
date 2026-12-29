@@ -8,6 +8,7 @@
 #   lattice plan workflows/ouroboros-self-heal.ncl
 #   lattice sim workflows/ouroboros-self-heal.ncl --all-branches
 let prelude = import "./pre-commit-prelude.ncl" in
+let contracts = import "../contracts/ouroboros-contracts.ncl" in
 
 {
   meta = {
@@ -43,7 +44,7 @@ let prelude = import "./pre-commit-prelude.ncl" in
   configs = [
     prelude.shell_cfg 1 60 "kiln2 status",
     prelude.shell_cfg 2 60 "nu scripts/cairn_self_build.nu next",
-    prelude.shell_cfg 3 60 "kiln2 ouroboros-daemon --change-id cairn-autonomous-ouroboros-daemon --channel ouroboros/cairn-cairn-autonomous-ouroboros-daemon --trusted-gen b3:1111111111111111111111111111111111111111111111111111111111111111 --candidate-gen b3:3333333333333333333333333333333333333333333333333333333333333333 --cairn-receipt b3:4444444444444444444444444444444444444444444444444444444444444444 --footprint crates/kiln-cli/ --changed crates/kiln-cli/src/ouroboros_daemon.rs --prior-attempts 0 --merge-safety-passed --contracts-verified --bao-attestation-verified --differential-parity-passed --rising-tide-promoted",
+    prelude.shell_cfg 3 60 "nu scripts/cairn_self_build.nu live-gate ouroboros-daemon",
     prelude.cond_cfg 4 "autonomous" "json_eq:/outcome/status=\"landed_ready\"",
     prelude.shell_cfg 5 300 "nu scripts/mantle_shell.nu --exec cargo test --workspace --locked",
     prelude.shell_cfg 6 180 "nu checks/octet-anti-theater/test.nu",
@@ -51,4 +52,4 @@ let prelude = import "./pre-commit-prelude.ncl" in
     prelude.shell_cfg 8 120 "nu scripts/mantle_cas_bao.nu verify-cas-envelope",
     prelude.merge_cfg 9 "settled" ["workspace_tests", "anti_theater", "cockpit_dto", "bao_cas_envelope"],
   ],
-} | prelude.Workflow
+} | contracts.OuroborosWorkflow

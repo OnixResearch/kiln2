@@ -6,6 +6,7 @@
 # Usage:
 #   nu scripts/mantle_cas_bao.nu plan <PATH> [--json]
 #   nu scripts/mantle_cas_bao.nu verify-cas-envelope [--json]
+#   nu scripts/mantle_cas_bao.nu live-cas-plan
 
 const BAO_CHUNK_BYTES = 16384
 const DEFAULT_ASPEN_LEASE_TTL_SECS = 86400
@@ -138,12 +139,11 @@ def run-live-roundtrip-checks []: nothing -> record {
         }
 
         # Negative-DENY B: Mismatched expected Bao root MUST fail closed.
-        let wrong_root = "0000000000000000000000000000000000000000000000000000000000000000"
-        let mismatch_root = if $bao_root == $wrong_root {
-            "1111111111111111111111111111111111111111111111111111111111111111"
-        } else {
-            $wrong_root
+        let mismatch_out = ($"mismatch:($bao_root)" | ^b3sum --no-names | complete)
+        if $mismatch_out.exit_code != 0 {
+            error make { msg: $"b3sum failed computing mismatch root: ($mismatch_out.stderr | str trim)" }
         }
+        let mismatch_root = ($mismatch_out.stdout | str trim)
         let pull_mismatch = (^lattice pre-commit cas-pull $shared_bundle --out ($tmp | path join "pulled-mismatch.bundle.json") --cas-dir $pull_cas --require-signed --trusted-pubkey $signer_pubkey --expected-bao-root $mismatch_root --json | complete)
         if $pull_mismatch.exit_code == 0 {
             error make { msg: "SECURITY FAILURE: mismatched --expected-bao-root was accepted by cas-pull" }
@@ -286,7 +286,38 @@ def "main verify-cas-envelope" [--json] {
     }
 }
 
+# Compute a live 16 KiB Bao CAS plan via `kiln2 cas-plan` from Cargo.lock.
+def "main live-cas-plan" [] {
+    let root = (resolve-repo-root)
+    let lock_path = ($root | path join "Cargo.lock")
+    if not ($lock_path | path exists) {
+        error make { msg: $"missing Cargo.lock at ($lock_path)" }
+    }
+    let b3 = (compute-b3-hex $lock_path)
+    let raw_bytes = (ls $lock_path | get 0.size | into int)
+    let bytes = if $raw_bytes < $BAO_CHUNK_BYTES { $BAO_CHUNK_BYTES } else { $raw_bytes }
+    # Nix-base32 store hash alphabet omits 'e'; map hex 'e' -> 'g' (bijective on hex nibbles).
+    let store_hash = ($b3 | str substring 0..<32 | str replace -a "e" "g")
+    let store_path = $"/mantle/store/($store_hash)-kiln2-cas"
+    let res = (^kiln2 cas-plan --bao-root $"b3:($b3)" --total-bytes ($bytes | into string) --store-path $store_path --pull-source "blob-ticket-local" | complete)
+    if ($res.stdout | str trim | is-not-empty) {
+        print -n $res.stdout
+        if not ($res.stdout | str ends-with "\n") {
+            print ""
+        }
+    }
+    if ($res.stderr | str trim | is-not-empty) {
+        print -e -n $res.stderr
+        if not ($res.stderr | str ends-with "\n") {
+            print -e ""
+        }
+    }
+    if $res.exit_code != 0 {
+        exit $res.exit_code
+    }
+}
+
 def main [] {
-    print "usage: nu scripts/mantle_cas_bao.nu (plan <PATH> | verify-cas-envelope) [--json]"
+    print "usage: nu scripts/mantle_cas_bao.nu (plan <PATH> | verify-cas-envelope | live-cas-plan) [--json]"
     exit 2
 }

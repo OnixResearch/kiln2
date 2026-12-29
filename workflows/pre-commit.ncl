@@ -26,7 +26,7 @@ prelude.build_standard_workflow {
       label = "nickel-check-staged",
       rule = "*.ncl",
       timeout_secs = 60,
-      command = "lattice pre-commit nickel-check --eval aspen.ncl --eval mantle.ncl --eval mantle.devshell.ncl --eval mantle-project.ncl --eval .cairn/claim-units.ncl --eval workflows/pre-commit.ncl --eval workflows/ci-verify.ncl --eval workflows/host-drain-evacuate.ncl --eval workflows/ouroboros-bootstrap.ncl --eval workflows/ouroboros-self-heal.ncl --eval workflows/ouroboros-rollout.ncl --eval workflows/mantle-cas-bao.ncl --eval workflows/rsi-campaign.ncl --eval workflows/cairn-self-build.ncl",
+      command = "lattice pre-commit nickel-check --typecheck contracts/ouroboros-contracts.ncl --eval aspen.ncl --eval mantle.ncl --eval mantle.devshell.ncl --eval mantle-project.ncl --eval .cairn/claim-units.ncl --eval deploy/kiln2-shadow.ncl --eval deploy/ouroboros-orchestration.ncl --eval workflows/pre-commit.ncl --eval workflows/ci-verify.ncl --eval workflows/host-drain-evacuate.ncl --eval workflows/ouroboros-bootstrap.ncl --eval workflows/ouroboros-self-heal.ncl --eval workflows/ouroboros-rollout.ncl --eval workflows/mantle-cas-bao.ncl --eval workflows/rsi-campaign.ncl --eval workflows/cairn-self-build.ncl",
     },
     {
       id = "lattice_workflows",
@@ -126,6 +126,13 @@ nu -c '
         { label = "host-control", path = "../host-control" },
         { label = "differential-execution-harness", path = "../differential-execution-harness" },
       ],
+    },
+    {
+      id = "deny_bans",
+      label = "cargo-deny-bans",
+      rule = "Cargo.toml,Cargo.lock,deny.toml",
+      timeout_secs = 60,
+      command = "cargo deny check bans",
     },
   ],
 }

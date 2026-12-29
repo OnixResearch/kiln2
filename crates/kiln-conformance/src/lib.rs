@@ -27,10 +27,10 @@ pub use manifests::{
     REQUIRED_KAMACITE_MNEME_RSI_MANTLE_ASSIGNMENTS, REQUIRED_MANTLE_TOP_LEVEL_ASSIGNMENTS,
     REQUIRED_REPO_DIRS, REQUIRED_REPO_FILES, REQUIRED_RISING_TIDE_MANDATE_ASSIGNMENTS,
     REQUIRED_VERMILION_PROOFS, check_architecture_mneme_invariants, check_aspen_ncl_invariants,
-    check_bao_cas_and_cairn_mantle_invariants, check_kamacite_mneme_rsi_mantle_invariants,
-    check_mantle_ncl_invariants, find_lean_proof_holes, verify_aspen_native_manifest,
-    verify_cockpit_gui_dto_contract, verify_mantle_native_manifest, verify_repo_scaffolding,
-    verify_vermilion_lean_proofs,
+    check_bao_cas_and_cairn_mantle_invariants, check_deny_toml_crypto_bans,
+    check_kamacite_mneme_rsi_mantle_invariants, check_mantle_ncl_invariants, find_lean_proof_holes,
+    verify_aspen_native_manifest, verify_cockpit_gui_dto_contract, verify_deny_toml_crypto_bans,
+    verify_mantle_native_manifest, verify_repo_scaffolding, verify_vermilion_lean_proofs,
 };
 pub use qualification::*;
 pub use rust_lexer::{
@@ -49,9 +49,9 @@ pub use workflows::{
     REQUIRED_BAO_CAS_WORKFLOW, REQUIRED_CAIRN_SPECS, REQUIRED_LATTICE_CRATES,
     REQUIRED_OUROBOROS_WORKFLOWS, REQUIRED_RSI_CAMPAIGN_WORKFLOW, REQUIRED_RSI_TCB_FILE,
     check_cairn_spec_invariants, find_forbidden_shell_glue_in_workflow,
-    verify_bao_cas_and_cairn_native, verify_cairn_only_self_build,
-    verify_kamacite_mneme_and_rsi_native, verify_lattice_native_workflows,
-    verify_ouroboros_workflows,
+    find_placeholder_digests_in_workflow, verify_bao_cas_and_cairn_native,
+    verify_cairn_only_self_build, verify_kamacite_mneme_and_rsi_native,
+    verify_lattice_native_workflows, verify_ouroboros_workflows,
 };
 
 use rust_lexer::is_conformance_harness_file;
@@ -154,6 +154,7 @@ fn audit_production_rust(root: &Path) -> Result<(usize, usize), ConformanceError
 
 fn audit_manifests_and_workflows(root: &Path) -> Result<(), ConformanceError> {
     verify_dylint_and_clippy_configs(root)?;
+    verify_deny_toml_crypto_bans(root)?;
     verify_cockpit_gui_dto_contract(root)?;
     verify_vermilion_lean_proofs(root)?;
     verify_mantle_native_manifest(root)?;

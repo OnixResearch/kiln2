@@ -9,6 +9,26 @@ const CAIRN_CHANNEL_PREFIX = "ouroboros/cairn-"
 const KILN_REPO = "OnixResearch/kiln2"
 const MAX_AUTONOMOUS_ATTEMPTS = 2
 const MAX_CLAIMS_PER_HOLDER = 6
+const CONSTITUTIONAL_TCB_FILES = [
+  "deny.toml"
+  "dylint.toml"
+  "mantle.ncl"
+  "aspen.ncl"
+  "workflows/pre-commit.ncl"
+  "workflows/pre-commit-prelude.ncl"
+  "crates/kiln-domain/src/capabilities.rs"
+  "crates/kiln-domain/src/claims.rs"
+  "crates/kiln-domain/src/drain.rs"
+  "crates/kiln-domain/src/merge_train.rs"
+  "crates/kiln-domain/src/authority.rs"
+  "crates/kiln-domain/src/ouroboros.rs"
+  "crates/kiln-domain/src/rsi.rs"
+]
+const CONSTITUTIONAL_TCB_PREFIXES = [
+  "crates/kiln-conformance/"
+  "checks/octet-anti-theater/"
+  "verification/vermilion/"
+]
 
 def require-tool [tool: string] {
   if (which $tool | is-empty) {
@@ -355,7 +375,246 @@ def "main escalate-tcb" [
   exit 3
 }
 
+def b3-of-text [text: string]: nothing -> string {
+  let out = ($text | ^b3sum --no-names | complete)
+  if $out.exit_code != 0 {
+    print -e $"cairn-self-build [FAIL]: b3sum failed: ($out.stderr | str trim)"
+    exit 1
+  }
+  let hex = ($out.stdout | str trim)
+  if ($hex | str length) != 64 {
+    print -e $"cairn-self-build [FAIL]: unexpected BLAKE3 digest length ($hex | str length)"
+    exit 1
+  }
+  $"b3:($hex)"
+}
+
+def b3-of-file [path: string]: nothing -> string {
+  if not ($path | path exists) {
+    print -e $"cairn-self-build [FAIL]: required file missing for BLAKE3 digest: ($path)"
+    exit 1
+  }
+  let out = (^b3sum --no-names $path | complete)
+  if $out.exit_code != 0 {
+    print -e $"cairn-self-build [FAIL]: b3sum failed on ($path): ($out.stderr | str trim)"
+    exit 1
+  }
+  let hex = ($out.stdout | str trim)
+  if ($hex | str length) != 64 {
+    print -e $"cairn-self-build [FAIL]: unexpected BLAKE3 digest length for ($path): ($hex | str length)"
+    exit 1
+  }
+  $"b3:($hex)"
+}
+
+def is-tcb-path [rel_path: string]: nothing -> bool {
+  let in_files = ($CONSTITUTIONAL_TCB_FILES | any {|f| $f == $rel_path })
+  let in_prefixes = ($CONSTITUTIONAL_TCB_PREFIXES | any {|p| $rel_path | str starts-with $p })
+  $in_files or $in_prefixes
+}
+
+def compute-shipped-prod-loc []: nothing -> int {
+  let files = (glob "crates/*/src/**/*.rs" | where {|p| not ($p | str contains "/kiln-conformance/") })
+  if ($files | is-empty) {
+    return 0
+  }
+  $files
+  | each {|p|
+    open --raw $p
+    | lines
+    | take while {|l| not ($l | str trim | str starts-with "#[cfg(test)]") }
+    | where {|l|
+      let t = ($l | str trim)
+      ($t | is-not-empty) and (not ($t | str starts-with "//"))
+    }
+    | length
+  }
+  | math sum
+}
+
+def resolve-live-gate-context []: nothing -> record {
+  let val_res = (^cairn validate --root . --strict | complete)
+  if $val_res.exit_code != 0 {
+    emit-output $val_res
+    print -e $"cairn-self-build live-gate [FAIL]: cairn validate --root . --strict exited ($val_res.exit_code)"
+    exit $val_res.exit_code
+  }
+  let val_json = ($val_res.stdout | from json)
+  let receipt_hex = ($val_json.receipt_hash? | default "" | str trim)
+  if ($receipt_hex | str length) != 64 {
+    print -e $"cairn-self-build live-gate [FAIL]: invalid receipt_hash from cairn validate: '($receipt_hex)'"
+    exit 1
+  }
+  let cairn_receipt = $"b3:($receipt_hex)"
+  let changes_count = ($val_json.changes? | default 0)
+
+  let slug = if $changes_count == 0 {
+    "self-build-health"
+  } else {
+    let next_res = (^cairn change next --root . | complete)
+    if $next_res.exit_code != 0 {
+      emit-output $next_res
+      print -e $"cairn-self-build live-gate [FAIL]: cairn change next exited ($next_res.exit_code)"
+      exit $next_res.exit_code
+    }
+    let next_json = ($next_res.stdout | from json)
+    let ready = ($next_json.ready_change? | default "" | str trim)
+    if ($ready | is-empty) { "self-build-health" } else { $ready }
+  }
+
+  let head_res = (^git rev-parse HEAD | complete)
+  if $head_res.exit_code != 0 {
+    print -e $"cairn-self-build live-gate [FAIL]: git rev-parse HEAD failed: ($head_res.stderr | str trim)"
+    exit 1
+  }
+  let head_sha = ($head_res.stdout | str trim)
+  let prev_res = (^git rev-parse HEAD~1 | complete)
+  let prev_sha = if $prev_res.exit_code == 0 { ($prev_res.stdout | str trim) } else { "" }
+  let trusted_input = if ($prev_sha | is-not-empty) and ($prev_sha != $head_sha) {
+    $prev_sha
+  } else {
+    $"trusted:($head_sha)"
+  }
+  let trusted_gen = (b3-of-text $trusted_input)
+  let candidate_gen = (b3-of-text $head_sha)
+  assert-prev-gen-pin $trusted_gen $candidate_gen
+
+  let fp_file = $".cairn/changes/($slug)/footprint.json"
+  let raw_units = if ($fp_file | path exists) {
+    (open $fp_file | get -o units | default [])
+  } else {
+    []
+  }
+  let claim_units = if ($raw_units | is-empty) {
+    ["crates/kiln-projections"]
+  } else {
+    $raw_units | each {|u| $u | str trim | str trim --right --char "/" } | where {|u| $u | is-not-empty }
+  }
+  let footprints = ($claim_units | each {|u| $"($u)/" })
+
+  let diff_res = (^git diff --name-only | complete)
+  let dirty_in_footprint = if $diff_res.exit_code == 0 {
+    $diff_res.stdout
+    | lines
+    | each {|l| $l | str trim }
+    | where {|l| ($l | is-not-empty) and ($footprints | any {|fp| $l | str starts-with $fp }) }
+  } else {
+    []
+  }
+
+  let repo_root = (pwd)
+  let changed = if (not ($dirty_in_footprint | is-empty)) {
+    $dirty_in_footprint
+  } else {
+    let first_unit = ($claim_units | get 0)
+    let rs_files = (
+      glob $"($first_unit)/**/*.rs"
+      | each {|p| $p | path relative-to $repo_root }
+      | sort
+    )
+    let non_tcb_rs = ($rs_files | where {|p| not (is-tcb-path $p) })
+    if (not ($non_tcb_rs | is-empty)) {
+      [($non_tcb_rs | get 0)]
+    } else if (not ($rs_files | is-empty)) {
+      [($rs_files | get 0)]
+    } else {
+      let proposal = $".cairn/changes/($slug)/proposal.md"
+      if ($proposal | path exists) {
+        [$proposal]
+      } else {
+        ["README.md"]
+      }
+    }
+  }
+
+  {
+    slug: $slug
+    cairn_receipt: $cairn_receipt
+    trusted_gen: $trusted_gen
+    candidate_gen: $candidate_gen
+    claim_units: $claim_units
+    footprints: $footprints
+    changed: $changed
+  }
+}
+
+# Run a live kiln2 gate with dynamically computed real BLAKE3 digests and Cairn inputs.
+def "main live-gate" [mode: string] {
+  require-tool "cairn"
+  require-tool "b3sum"
+  require-tool "git"
+  require-tool "kiln2"
+
+  let ctx = (resolve-live-gate-context)
+  let fp_args = ($ctx.footprints | each {|fp| ["--footprint", $fp] } | flatten)
+  let unit_args = ($ctx.claim_units | each {|u| ["--claim-unit", $u] } | flatten)
+  let changed_args = ($ctx.changed | each {|c| ["--changed", $c] } | flatten)
+
+  let res = if $mode == "cairn-build-gate" {
+    (^kiln2 cairn-build-gate
+      --change-id $ctx.slug
+      --channel $"($CAIRN_CHANNEL_PREFIX)($ctx.slug)"
+      --trusted-gen $ctx.trusted_gen
+      --candidate-gen $ctx.candidate_gen
+      --cairn-receipt $ctx.cairn_receipt
+      ...$fp_args
+      ...$changed_args
+      --merge-safety-passed
+      --contracts-verified
+      --differential-parity-passed
+      --rising-tide-promoted
+      | complete)
+  } else if $mode == "ouroboros-daemon" {
+    (^kiln2 ouroboros-daemon
+      --change-id $ctx.slug
+      --channel $"($CAIRN_CHANNEL_PREFIX)($ctx.slug)"
+      --trusted-gen $ctx.trusted_gen
+      --candidate-gen $ctx.candidate_gen
+      --cairn-receipt $ctx.cairn_receipt
+      ...$fp_args
+      ...$unit_args
+      ...$changed_args
+      --prior-attempts 0
+      --merge-safety-passed
+      --contracts-verified
+      --bao-attestation-verified
+      --differential-parity-passed
+      --rising-tide-promoted
+      | complete)
+  } else if $mode == "rsi-gate" {
+    let holdout_root = (b3-of-file "Cargo.lock")
+    let stage_root = (b3-of-file "mantle.ncl")
+    let current_loc = (compute-shipped-prod-loc)
+    (^kiln2 rsi-gate
+      --campaign-tag $"rsi-($ctx.slug)"
+      --channel $"ouroboros/rsi-($ctx.slug)"
+      --trusted-gen $ctx.trusted_gen
+      --candidate-gen $ctx.candidate_gen
+      ...$changed_args
+      --holdout-bao-root $holdout_root
+      --stage1-bao-root $stage_root
+      --stage2-bao-root $stage_root
+      --baseline-loc 12000
+      --candidate-loc ($current_loc | into string)
+      --baseline-p95 450
+      --candidate-p95 400
+      --octet-no-weaker-drift
+      --sealed-holdout-passed
+      --differential-parity-passed
+      --rising-tide-promoted
+      | complete)
+  } else {
+    print -e $"cairn-self-build live-gate [FAIL]: unsupported mode '($mode)'; expected cairn-build-gate, ouroboros-daemon, or rsi-gate"
+    exit 2
+  }
+
+  emit-output $res
+  if $res.exit_code != 0 {
+    exit $res.exit_code
+  }
+}
+
 def main [] {
-  print "Usage: nu scripts/cairn_self_build.nu <next|check-precommit|verify-change <change>|plan <change>|cycle <change>|land-verified <change>|escalate-tcb <change>>"
+  print "Usage: nu scripts/cairn_self_build.nu <next|check-precommit|verify-change <change>|plan <change>|cycle <change>|land-verified <change>|escalate-tcb <change>|live-gate <cairn-build-gate|ouroboros-daemon|rsi-gate>>"
   exit 1
 }

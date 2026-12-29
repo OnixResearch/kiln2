@@ -510,6 +510,80 @@ pub fn check_kamacite_mneme_rsi_mantle_invariants(
     check_required_mantle_assignments(mantle_ncl, &REQUIRED_KAMACITE_MNEME_RSI_MANTLE_ASSIGNMENTS)
 }
 
+/// Verify `deny.toml` text declares a `[bans]` section explicitly denying vulnerable
+/// `ed25519-dalek` (`<3.0.0`) and `curve25519-dalek` (`<5.0.0`) ranges (`RUSTSEC-2026-0620`).
+pub fn check_deny_toml_crypto_bans(deny_toml: &str) -> Result<(), ConformanceError> {
+    let mut in_bans = false;
+    let mut in_deny = false;
+    let mut bans_ed25519 = false;
+    let mut bans_curve25519 = false;
+
+    for raw_line in deny_toml.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_bans = line == "[bans]";
+            in_deny = false;
+            continue;
+        }
+        if !in_bans {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("deny")
+            && let Some(val) = rest.trim_start().strip_prefix('=')
+        {
+            in_deny = true;
+            scan_crypto_ban_entry(val, &mut bans_ed25519, &mut bans_curve25519);
+            if val.contains(']') {
+                in_deny = false;
+            }
+            continue;
+        }
+        if in_deny {
+            scan_crypto_ban_entry(line, &mut bans_ed25519, &mut bans_curve25519);
+            if line.contains(']') {
+                in_deny = false;
+            }
+        }
+    }
+
+    if !bans_ed25519 {
+        return Err(ConformanceError::InvariantViolation(
+            "deny.toml [bans] must deny `ed25519-dalek` `<3.0.0` (RUSTSEC-2026-0620)".to_string(),
+        ));
+    }
+    if !bans_curve25519 {
+        return Err(ConformanceError::InvariantViolation(
+            "deny.toml [bans] must deny `curve25519-dalek` `<5.0.0` (RUSTSEC-2026-0620)"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn scan_crypto_ban_entry(line: &str, bans_ed25519: &mut bool, bans_curve25519: &mut bool) {
+    if line.contains("ed25519-dalek:<3.0.0")
+        || (line.contains("\"ed25519-dalek\"") && line.contains("\"<3.0.0\""))
+    {
+        *bans_ed25519 = true;
+    }
+    if line.contains("curve25519-dalek:<5.0.0")
+        || (line.contains("\"curve25519-dalek\"") && line.contains("\"<5.0.0\""))
+    {
+        *bans_curve25519 = true;
+    }
+}
+
+/// Verify `deny.toml` at `root` declares `[bans]` denying `ed25519-dalek` `<3.0.0` and
+/// `curve25519-dalek` `<5.0.0`.
+pub fn verify_deny_toml_crypto_bans(root: &Path) -> Result<(), ConformanceError> {
+    let path = root.join("deny.toml");
+    let text = read_text(&path)?;
+    check_deny_toml_crypto_bans(&text)
+}
+
 /// Verify Mantle, Pijul, 1-way Git mirror, Lattice pre-commit, and agent-doc scaffolding.
 pub fn verify_repo_scaffolding(root: &Path) -> Result<(), ConformanceError> {
     for &rel_dir in &REQUIRED_REPO_DIRS {

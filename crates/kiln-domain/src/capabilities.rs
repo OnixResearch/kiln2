@@ -53,6 +53,8 @@ pub enum CapabilityError {
     InvalidStorePath,
     #[error("pinned trust root key must not be weak (all-zero or all-0xff)")]
     WeakTrustRoot,
+    #[error("synthetic repeated-byte placeholder digest is forbidden")]
+    PlaceholderDigestForbidden,
 }
 
 /// Returns `true` if `ch` is NUL or an ASCII/Unicode control character.
@@ -131,12 +133,13 @@ pub const fn is_forbidden_whitespace_or_format(ch: char) -> bool {
 }
 
 fn decode_hex_32(raw: &str) -> Option<[u8; 32]> {
-    if !content_identity_core::is_blake3_hex(raw) {
-        return None;
-    }
-    content_identity_core::Digest::from_hex(raw)
-        .ok()
-        .map(|digest| *digest.as_bytes())
+    content_identity_core::is_blake3_hex(raw)
+        .then(|| {
+            content_identity_core::Digest::from_hex(raw)
+                .ok()
+                .map(|d| *d.as_bytes())
+        })
+        .flatten()
 }
 
 fn encode_hex_32(bytes: &[u8; 32]) -> String {
@@ -263,6 +266,27 @@ impl Blake3Hex64 {
     pub fn to_wire(&self) -> String {
         format!("{B3_WIRE_PREFIX}{}", self.to_hex())
     }
+
+    /// Returns `true` iff all 32 bytes are identical (e.g. `00..00`, `11..11`, `ff..ff`).
+    pub const fn is_repeated_byte_placeholder(&self) -> bool {
+        let [first, ref rest @ ..] = self.0;
+        let mut slice: &[u8] = rest;
+        while let Some((&byte, tail)) = slice.split_first() {
+            if byte != first {
+                return false;
+            }
+            slice = tail;
+        }
+        true
+    }
+
+    /// Parse a canonical BLAKE3 digest and reject synthetic repeated-byte placeholders.
+    pub fn parse_non_placeholder_wire(raw: &str) -> Result<Self, CapabilityError> {
+        let d = Self::parse(raw)?;
+        (!d.is_repeated_byte_placeholder())
+            .then_some(d)
+            .ok_or(CapabilityError::PlaceholderDigestForbidden)
+    }
 }
 
 /// Direct-LAN-only RFC1918 IPv4 Iroh QUIC endpoint (`iroh://<64-hex>@<rfc1918-ipv4>[:port]`).
@@ -276,40 +300,35 @@ pub struct DirectLanIrohUri {
 impl DirectLanIrohUri {
     /// Parse a direct-LAN Iroh URI fail-closed.
     pub fn parse(raw: &str) -> Result<Self, CapabilityError> {
-        if raw.is_empty() || raw.len() > MAX_DIRECT_LAN_IROH_URI_BYTES {
-            return Err(CapabilityError::InvalidDirectLanIrohUri);
-        }
-        if raw.chars().any(is_control_or_nul) || raw.chars().any(is_forbidden_whitespace_or_format)
+        let err = CapabilityError::InvalidDirectLanIrohUri;
+        if raw.is_empty()
+            || raw.len() > MAX_DIRECT_LAN_IROH_URI_BYTES
+            || raw.chars().any(is_control_or_nul)
+            || raw.chars().any(is_forbidden_whitespace_or_format)
         {
-            return Err(CapabilityError::InvalidDirectLanIrohUri);
+            return Err(err);
         }
-        let rest = raw
-            .strip_prefix("iroh://")
-            .ok_or(CapabilityError::InvalidDirectLanIrohUri)?;
-        let (node_hex, host_port) = rest
-            .split_once('@')
-            .ok_or(CapabilityError::InvalidDirectLanIrohUri)?;
-        if host_port.contains('@') || host_port.contains('/') || host_port.contains('?') {
-            return Err(CapabilityError::InvalidDirectLanIrohUri);
+        let rest = raw.strip_prefix("iroh://").ok_or(err.clone())?;
+        let (node_hex, host_port) = rest.split_once('@').ok_or(err.clone())?;
+        if host_port.contains(['@', '/', '?']) {
+            return Err(err);
         }
-        let node_id = decode_hex_32(node_hex).ok_or(CapabilityError::InvalidDirectLanIrohUri)?;
+        let node_id = decode_hex_32(node_hex).ok_or(err.clone())?;
         if is_weak_key_32(&node_id) {
-            return Err(CapabilityError::InvalidDirectLanIrohUri);
+            return Err(err);
         }
         let (ip_str, port) = if let Some((h, p)) = host_port.split_once(':') {
-            let parsed_port =
-                u16::from_str(p).map_err(|_| CapabilityError::InvalidDirectLanIrohUri)?;
+            let parsed_port = u16::from_str(p).map_err(|_| err.clone())?;
             if parsed_port == 0 {
-                return Err(CapabilityError::InvalidDirectLanIrohUri);
+                return Err(err);
             }
             (h, parsed_port)
         } else {
             (host_port, DEFAULT_DIRECT_LAN_IROH_PORT)
         };
-        let addr =
-            Ipv4Addr::from_str(ip_str).map_err(|_| CapabilityError::InvalidDirectLanIrohUri)?;
+        let addr = Ipv4Addr::from_str(ip_str).map_err(|_| err.clone())?;
         if !is_rfc1918_ipv4(addr) {
-            return Err(CapabilityError::InvalidDirectLanIrohUri);
+            return Err(err);
         }
         Ok(Self {
             node_id,
@@ -327,12 +346,8 @@ impl DirectLanIrohUri {
     }
 
     pub fn to_canonical_uri(&self) -> String {
-        format!(
-            "iroh://{}@{}:{}",
-            encode_hex_32(&self.node_id),
-            self.addr,
-            self.port
-        )
+        let hex = encode_hex_32(&self.node_id);
+        format!("iroh://{hex}@{}:{}", self.addr, self.port)
     }
 }
 
@@ -442,3 +457,38 @@ impl_string_deserialize!(
     ArgvSafe => |s| &s.0,
     StorePath => |s| &s.0,
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_byte_placeholder_digests_are_rejected_and_real_hashes_pass() {
+        for hex_char in ['0', '1', '2', '3', '4', 'a', 'f'] {
+            let repeated = core::iter::repeat_n(hex_char, 64).collect::<String>();
+            let wire = format!("b3:{repeated}");
+            let parsed = Blake3Hex64::parse(&wire);
+            assert!(parsed.is_ok());
+            assert!(parsed.is_ok_and(|d| d.is_repeated_byte_placeholder()));
+            assert_eq!(
+                Blake3Hex64::parse_non_placeholder_wire(&wire),
+                Err(CapabilityError::PlaceholderDigestForbidden)
+            );
+            assert_eq!(
+                Blake3Hex64::parse_non_placeholder_wire(&repeated),
+                Err(CapabilityError::PlaceholderDigestForbidden)
+            );
+        }
+
+        let genuine = Blake3Hex64::hash_bytes(b"kiln2-real-artifact-digest");
+        assert!(!genuine.is_repeated_byte_placeholder());
+        assert_eq!(
+            Blake3Hex64::parse_non_placeholder_wire(&genuine.to_wire()),
+            Ok(genuine)
+        );
+        assert_eq!(
+            Blake3Hex64::parse_non_placeholder_wire("not-a-digest"),
+            Err(CapabilityError::InvalidBlake3Hex)
+        );
+    }
+}

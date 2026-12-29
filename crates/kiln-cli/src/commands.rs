@@ -97,7 +97,7 @@ pub(crate) fn b3(bytes: &[u8]) -> Blake3Hex64 {
     Blake3Hex64::hash_bytes(bytes)
 }
 pub(crate) fn parse_b3(raw: &str) -> Result<Blake3Hex64, dom::CapabilityError> {
-    Blake3Hex64::parse(raw.trim())
+    Blake3Hex64::parse_non_placeholder_wire(raw.trim())
 }
 pub(crate) const fn map_tcb(t: TcbApprovalArg) -> dom::TcbApprovalAttestation {
     match t {

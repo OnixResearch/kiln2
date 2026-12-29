@@ -1,18 +1,5 @@
 #![forbid(unsafe_code)]
-
-//! Pure SDLC workflow compiler and Lattice bridge for `OnixResearch/kiln2`.
-//!
-//! Compiles SDLC domain artifacts (`CairnVerificationSpec`, `MergeTrainBatchSpec`,
-//! `kiln_domain::HostDrainPlan`) into content-addressed, contract-validated
-//! `lattice_workflow_contract::WorkflowRequest` bundles, and provides thin fail-closed
-//! SDLC wrappers for:
-//! - [`compiler`]: Cairn verification, merge-train batch, and rolling host-drain compilers.
-//! - [`dag`]: Deterministic SDLC execution DAG admission, readiness, and resumable lifecycle planning.
-//! - [`host_topology`]: Transport-neutral host-control topology and evacuation binding.
-//! - [`promotion`]: Non-substitutable multi-host Rising-Tide promotion gating.
-//! - [`rising_tide_mandate`]: Non-bypassable Rising-Tide Mandate and Valence Evidence IR envelope.
-//! - [`reconnect`]: Epoch- and placement-fence-scoped host-drain guest reconnect receipts.
-//! - [`incidents`]: Deterministic BLAKE3 Mneme incident ingestion with Temporal retry classification.
+//! Pure SDLC workflow compiler, DAG scheduler, wave-frontier compiler, and Lattice bridge for `OnixResearch/kiln2`.
 
 pub mod compiler;
 pub mod dag;
@@ -21,6 +8,7 @@ pub mod incidents;
 pub mod promotion;
 pub mod reconnect;
 pub mod rising_tide_mandate;
+pub mod wave_dispatch;
 
 pub use compiler::{
     CairnVerificationSpec, CompiledWorkflow, CompilerError, DEFAULT_WORKFLOW_PLATFORM,
@@ -86,6 +74,16 @@ pub use rising_tide_mandate::{
     evaluate_authentication, evaluate_rising_tide_mandate, mandate_provenance_satisfies_strict,
     required_non_claims,
 };
+pub use wave_dispatch::{
+    CAP_ASPEN_CORE, CAP_AUTONOMOUS_NON_TCB, CAP_MANTLE_NO_NIX, CAP_TCB_HUMAN_BAN5,
+    COW_WORKSPACE_FENCE_SCHEMA, COW_WORKSPACE_PROVIDERS, ClaimUnitsManifest, CompiledWaveManifest,
+    CowLeaseState, CowWorkspaceFencePlan, CowWorkspaceFenceRequest, CowWorkspaceLease,
+    DeferredWaveCandidate, DispatchCapabilityTag, FastPathFenceReceipt, FenceReceiptState,
+    WAVE_DISPATCH_MANIFEST_SCHEMA, WORKER_EXECUTORS, WaveCandidate, WaveDispatchError,
+    WaveFrontierRequest, WaveQueueItem, WorkerLeaseIdentity, WorkspaceIsolation,
+    admit_cow_workspace_fence, classify_footprint_capability, compile_wave_frontier,
+    is_verified_physical_host, unit_intersects_tcb, verify_parallel_wave_conflict_free,
+};
 
 pub(crate) fn b3_sep(h: &mut blake3::Hasher, sep: &[u8], parts: &[&[u8]]) {
     for (i, p) in parts.iter().enumerate() {
@@ -122,7 +120,26 @@ macro_rules! err_enum {
         pub enum $name { $($(#[$vm])* $v $(($($t)*))? $({ $($f)* })?,)* }
     };
 }
-pub(crate) use {dto, err_enum, mk};
+macro_rules! bail_if {
+    ($cond:expr, $err:expr) => {
+        if $cond {
+            return Err($err);
+        }
+    };
+}
+macro_rules! h_put {
+    ($h:expr, $($c:expr),+ $(,)?) => { { $($h.update($c);)+ } };
+}
+macro_rules! wire_enum {
+    ($(#[$m:meta])* pub enum $name:ident ($fn:ident) { $($v:ident => $s:literal),* $(,)? }) => {
+        $(#[$m])*
+        #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
+        pub enum $name { $(#[serde(rename = $s)] $v,)* }
+        impl $name { pub const fn $fn(self) -> &'static str { match self { $(Self::$v => $s,)* } } }
+        impl std::fmt::Display for $name { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.$fn()) } }
+    };
+}
+pub(crate) use {bail_if, dto, err_enum, h_put, mk, wire_enum};
 
 #[cfg(test)]
 mod tests {

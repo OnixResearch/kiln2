@@ -1,5 +1,4 @@
-//! Pure Lattice failed-run incident ingestion into deterministic Mneme incident signals
-//! with BLAKE3 fingerprinting and `lattice_core::temporal::evaluate_retry` classification.
+//! Pure Lattice failed-run incident ingestion into deterministic Mneme incident signals.
 
 use kiln_domain::Blake3Hex64;
 pub use lattice_core::temporal::{RetryDecision, RetryError, RetryPolicy, evaluate_retry};
@@ -8,14 +7,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::compiler::WorkflowKind;
-use crate::dto;
+use crate::{bail_if, dto, h_put, mk};
 
-/// Canonical wire schema identifier for emitted Mneme incident signals.
 pub const MNEME_INCIDENT_SIGNAL_SCHEMA: &str = "kiln2.mneme-incident-signal.v1";
-/// Maximum sanitized characters retained in `error_summary`.
 pub const MAX_INCIDENT_SUMMARY_CHARS: usize = 512;
-
-/// Non-retryable SDLC error codes in [`default_sdlc_retry_policy`].
 pub const DEFAULT_NON_RETRYABLE_ERROR_CODES: [&str; 6] = [
     "E_RT_PROVENANCE_SUBSTITUTION",
     "E_RT_SHELL_GLUE_FORBIDDEN",
@@ -25,7 +20,6 @@ pub const DEFAULT_NON_RETRYABLE_ERROR_CODES: [&str; 6] = [
     "E_RAFT_QUORUM_BREACHED",
 ];
 
-/// Incident severity derived strictly from `lattice_core::temporal::evaluate_retry`.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IncidentSeverity {
@@ -35,7 +29,6 @@ pub enum IncidentSeverity {
 }
 
 dto! {
-    /// Failed Lattice workflow run observation ingested by `kiln2`.
     pub struct LatticeRunIncident {
         pub workflow_kind: WorkflowKind, pub request_identity: Identity, pub execution_identity: Identity,
         pub failed_node_id: Label, pub attempt_number: u32, pub error_code: String, pub error_summary: String,
@@ -43,7 +36,6 @@ dto! {
         #[serde(default, skip_serializing_if = "Option::is_none")] pub repo: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub host: Option<String>,
     }
-    /// Normalized, content-addressed Mneme incident signal with retry classification.
     pub struct MnemeIncidentSignal {
         pub schema: String, pub fingerprint: Blake3Hex64, pub occurrence_digest: Blake3Hex64,
         pub workflow_kind: WorkflowKind, pub request_identity: Identity, pub execution_identity: Identity,
@@ -53,7 +45,6 @@ dto! {
     }
 }
 
-/// Typed fail-closed error for incident ingestion.
 #[derive(Clone, Debug, PartialEq, Error)]
 pub enum IncidentError {
     #[error("incident field `{0}` must not be empty")]
@@ -62,36 +53,20 @@ pub enum IncidentError {
     RetryEvaluation(#[from] RetryError),
 }
 
-/// Construct the canonical SDLC [`RetryPolicy`] with deterministic jitter and fail-closed
-/// non-retryable security/gate error codes.
 pub fn default_sdlc_retry_policy() -> RetryPolicy {
-    RetryPolicy {
-        max_attempts: 3,
-        initial_interval_ms: 2_000,
-        backoff_coefficient: 2.0,
-        max_interval_ms: 60_000,
-        jitter: true,
-        non_retryable_error_codes: DEFAULT_NON_RETRYABLE_ERROR_CODES
-            .iter()
-            .map(|code| (*code).to_owned())
-            .collect(),
-    }
+    mk! { RetryPolicy {
+        max_attempts: 3, initial_interval_ms: 2_000, backoff_coefficient: 2.0, max_interval_ms: 60_000, jitter: true,
+        non_retryable_error_codes: DEFAULT_NON_RETRYABLE_ERROR_CODES.iter().map(|c| (*c).to_owned()).collect(),
+    } }
 }
 
-/// Compute a deterministic BLAKE3 deduplication fingerprint for a [`LatticeRunIncident`].
-///
-/// The fingerprint binds `(workflow_kind, failed_node_id, normalized_error_code, repo, host)`
-/// and deliberately excludes per-attempt IDs and timestamps so repeated occurrences of the
-/// same failure mode aggregate under one stable Mneme key.
 pub fn compute_incident_fingerprint(inc: &LatticeRunIncident) -> Blake3Hex64 {
-    let repo = inc.repo.as_deref().map_or("", str::trim);
-    let host = inc.host.as_deref().map_or("", str::trim);
     let pts = [
         inc.workflow_kind.as_str().as_bytes(),
         inc.failed_node_id.as_str().as_bytes(),
         inc.error_code.trim().as_bytes(),
-        repo.as_bytes(),
-        host.as_bytes(),
+        inc.repo.as_deref().map_or("", str::trim).as_bytes(),
+        inc.host.as_deref().map_or("", str::trim).as_bytes(),
     ];
     crate::b3_done(&crate::b3_init(
         b"kiln2.mneme.incident-fingerprint.v1\0",
@@ -99,33 +74,31 @@ pub fn compute_incident_fingerprint(inc: &LatticeRunIncident) -> Blake3Hex64 {
     ))
 }
 
-/// Ingest a failed Lattice workflow run incident into a deterministic [`MnemeIncidentSignal`],
-/// classifying retryability via `lattice_core::temporal::evaluate_retry`.
 pub fn ingest_failed_run_incident(
-    incident: &LatticeRunIncident,
+    inc: &LatticeRunIncident,
     policy: &RetryPolicy,
 ) -> Result<MnemeIncidentSignal, IncidentError> {
-    let error_code = incident.error_code.trim();
-    if error_code.is_empty() {
-        return Err(IncidentError::EmptyField("error_code"));
-    }
-    let sanitized_summary = sanitize_summary(&incident.error_summary);
-    if sanitized_summary.is_empty() {
-        return Err(IncidentError::EmptyField("error_summary"));
-    }
-
-    let fingerprint = compute_incident_fingerprint(incident);
-    let occurrence_digest = compute_occurrence_digest(incident, &fingerprint, error_code);
-    let jitter_seed = seed_from_digest(&occurrence_digest);
-
+    let error_code = inc.error_code.trim();
+    bail_if! { error_code.is_empty(), IncidentError::EmptyField("error_code") };
+    let error_summary: String = inc
+        .error_summary
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(MAX_INCIDENT_SUMMARY_CHARS)
+        .collect();
+    bail_if! { error_summary.is_empty(), IncidentError::EmptyField("error_summary") };
+    let fingerprint = compute_incident_fingerprint(inc);
+    let occurrence_digest = compute_occurrence_digest(inc, &fingerprint, error_code);
+    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = *occurrence_digest.as_bytes();
+    let seed = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
     let retry_decision = evaluate_retry(
         policy,
-        incident.attempt_number,
+        inc.attempt_number,
         error_code,
-        incident.effect_uncertain,
-        jitter_seed,
+        inc.effect_uncertain,
+        seed,
     )?;
-
     let (severity, requires_operator_attention) = match retry_decision {
         RetryDecision::RetryAfterMs(_) => (IncidentSeverity::Transient, false),
         RetryDecision::StopNonRetryable | RetryDecision::StopBudgetExhausted => {
@@ -133,32 +106,14 @@ pub fn ingest_failed_run_incident(
         }
         RetryDecision::StopUncertainEffect => (IncidentSeverity::CriticalUncertain, true),
     };
-
-    Ok(MnemeIncidentSignal {
-        schema: MNEME_INCIDENT_SIGNAL_SCHEMA.to_owned(),
-        fingerprint,
-        occurrence_digest,
-        workflow_kind: incident.workflow_kind,
-        request_identity: incident.request_identity.clone(),
-        execution_identity: incident.execution_identity.clone(),
-        failed_node_id: incident.failed_node_id.clone(),
-        attempt_number: incident.attempt_number,
-        error_code: error_code.to_owned(),
-        error_summary: sanitized_summary,
-        effect_uncertain: incident.effect_uncertain,
-        observed_at_ms: incident.observed_at_ms,
-        severity,
-        retry_decision,
-        requires_operator_attention,
-    })
-}
-
-fn sanitize_summary(raw: &str) -> String {
-    raw.trim()
-        .chars()
-        .filter(|ch| !ch.is_control())
-        .take(MAX_INCIDENT_SUMMARY_CHARS)
-        .collect()
+    Ok(mk! { MnemeIncidentSignal {
+        schema: MNEME_INCIDENT_SIGNAL_SCHEMA.to_owned(), fingerprint, occurrence_digest,
+        workflow_kind: inc.workflow_kind, request_identity: inc.request_identity.clone(),
+        execution_identity: inc.execution_identity.clone(), failed_node_id: inc.failed_node_id.clone(),
+        attempt_number: inc.attempt_number, error_code: error_code.to_owned(), error_summary,
+        effect_uncertain: inc.effect_uncertain, observed_at_ms: inc.observed_at_ms,
+        severity, retry_decision, requires_operator_attention,
+    } })
 }
 
 fn compute_occurrence_digest(
@@ -166,20 +121,7 @@ fn compute_occurrence_digest(
     fp: &Blake3Hex64,
     code: &str,
 ) -> Blake3Hex64 {
-    let pts = [
-        fp.as_bytes(),
-        inc.request_identity.as_str().as_bytes(),
-        inc.execution_identity.as_str().as_bytes(),
-    ];
-    let mut h = crate::b3_init(b"kiln2.mneme.incident-occurrence.v1\0", &pts);
-    h.update(&inc.attempt_number.to_le_bytes());
-    h.update(&inc.observed_at_ms.to_le_bytes());
-    h.update(&[u8::from(inc.effect_uncertain), 0]);
-    h.update(code.as_bytes());
+    let mut h = blake3::Hasher::new();
+    h_put! { h, b"kiln2.mneme.incident-occurrence.v1\0", fp.as_bytes(), b"\0", inc.request_identity.as_str().as_bytes(), b"\0", inc.execution_identity.as_str().as_bytes(), &inc.attempt_number.to_le_bytes(), &inc.observed_at_ms.to_le_bytes(), &[u8::from(inc.effect_uncertain), 0], code.as_bytes() };
     crate::b3_done(&h)
-}
-
-const fn seed_from_digest(digest: &Blake3Hex64) -> u64 {
-    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = *digest.as_bytes();
-    u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
 }

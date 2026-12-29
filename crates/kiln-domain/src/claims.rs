@@ -13,9 +13,9 @@ use molten_coordination_core::committed::CoordinationState;
 use molten_coordination_core::denial::CoordinationError;
 use molten_coordination_core::tokens::{self, FencingToken};
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
 use crate::capabilities::Blake3Hex64;
+use crate::{dto, err_enum, mk};
 
 pub const MAX_CLAIMS_PER_HOLDER: usize = 6;
 pub const MAX_WHOLE_REPO_LEASE_MS: u64 = 20 * 60 * 1_000;
@@ -26,17 +26,24 @@ const COORD_TIME_BASIS: &str = "kiln2.claims.logical-ms.v1";
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct ClaimId(pub String);
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HolderId {
-    pub session_id: String,
-    pub host: String,
-}
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClaimScope {
-    pub target: String,
-    pub unit: String,
+dto! {
+    #[derive(Hash, Ord, PartialOrd)]
+    pub struct HolderId { pub session_id: String, pub host: String }
+    #[derive(Hash, Ord, PartialOrd)]
+    pub struct ClaimScope { pub target: String, pub unit: String }
+    pub struct ClaimRequest {
+        pub holder: HolderId, pub scopes: BTreeSet<ClaimScope>, pub purpose: String,
+        pub lease_ms: u64, pub now_ms: u64, pub force_whole: bool, pub whole_reason: Option<String>,
+    }
+    pub struct ClaimLease {
+        pub id: ClaimId, pub holder: HolderId, pub scopes: BTreeSet<ClaimScope>,
+        pub touched_units: BTreeSet<ClaimScope>, pub purpose: String, pub fence: u64,
+        pub renewals: u32, pub created_at_ms: u64, pub expires_at_ms: u64,
+    }
+    pub struct ClaimTransferOutcome {
+        pub claim_id: ClaimId, pub previous_host: String, pub destination_host: String,
+        pub previous_fence: u64, pub new_fence: u64,
+    }
 }
 impl ClaimScope {
     pub fn is_whole_target(&self) -> bool {
@@ -56,30 +63,6 @@ fn is_path_prefix(prefix: &str, candidate: &str) -> bool {
         .strip_prefix(prefix)
         .is_some_and(|rest| rest.starts_with('/'))
 }
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClaimRequest {
-    pub holder: HolderId,
-    pub scopes: BTreeSet<ClaimScope>,
-    pub purpose: String,
-    pub lease_ms: u64,
-    pub now_ms: u64,
-    pub force_whole: bool,
-    pub whole_reason: Option<String>,
-}
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClaimLease {
-    pub id: ClaimId,
-    pub holder: HolderId,
-    pub scopes: BTreeSet<ClaimScope>,
-    pub touched_units: BTreeSet<ClaimScope>,
-    pub purpose: String,
-    pub fence: u64,
-    pub renewals: u32,
-    pub created_at_ms: u64,
-    pub expires_at_ms: u64,
-}
 impl ClaimLease {
     pub fn coordination_fencing_token(&self) -> Result<FencingToken, ClaimError> {
         let commit_ref = format!(
@@ -97,44 +80,21 @@ impl ClaimLease {
         tokens::parse_fencing_token(&packed).map_err(|e| ClaimError::InvalidField(e.to_string()))
     }
 }
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClaimTransferOutcome {
-    pub claim_id: ClaimId,
-    pub previous_host: String,
-    pub destination_host: String,
-    pub previous_fence: u64,
-    pub new_fence: u64,
-}
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
-pub enum ClaimError {
-    #[error("claim request must name at least one scope")]
-    EmptyScopes,
-    #[error("purpose or reason tripped secret-screen hygiene policy")]
-    SecretScreenViolation,
-    #[error("whole-repo '.' claim requires force_whole=true and non-empty reason")]
-    WholeRepoRequiresForceAndReason,
-    #[error("requested lease {requested_ms}ms exceeds cap {max_ms}ms")]
-    LeaseExceedsCap { requested_ms: u64, max_ms: u64 },
-    #[error("holder already holds {active} claims (cap {MAX_CLAIMS_PER_HOLDER})")]
-    HolderClaimCapExceeded { active: usize },
-    #[error("scope conflict with claim {holder_claim} owned by {holder_session}")]
-    ScopeConflict {
-        holder_claim: String,
-        holder_session: String,
-    },
-    #[error("claim not found: {0}")]
-    NotFound(String),
-    #[error("stale fence token: expected {expected}, got {got}")]
-    StaleFence { expected: u64, got: u64 },
-    #[error("whole-repo renewal denied: {0}")]
-    WholeRepoRenewalDenied(&'static str),
-    #[error("destination host must be non-empty and distinct from current host")]
-    InvalidHostTransfer,
-    #[error("coordination field validation failed: {0}")]
-    InvalidField(String),
-    #[error("logical clock regressed: sample {sample_ms}ms < committed {committed_ms}ms")]
-    TimeRegression { sample_ms: u64, committed_ms: u64 },
+err_enum! {
+    pub enum ClaimError {
+        #[error("claim request must name at least one scope")] EmptyScopes,
+        #[error("purpose or reason tripped secret-screen hygiene policy")] SecretScreenViolation,
+        #[error("whole-repo '.' claim requires force_whole=true and non-empty reason")] WholeRepoRequiresForceAndReason,
+        #[error("requested lease {requested_ms}ms exceeds cap {max_ms}ms")] LeaseExceedsCap { requested_ms: u64, max_ms: u64 },
+        #[error("holder already holds {active} claims (cap {MAX_CLAIMS_PER_HOLDER})")] HolderClaimCapExceeded { active: usize },
+        #[error("scope conflict with claim {holder_claim} owned by {holder_session}")] ScopeConflict { holder_claim: String, holder_session: String },
+        #[error("claim not found: {0}")] NotFound(String),
+        #[error("stale fence token: expected {expected}, got {got}")] StaleFence { expected: u64, got: u64 },
+        #[error("whole-repo renewal denied: {0}")] WholeRepoRenewalDenied(&'static str),
+        #[error("destination host must be non-empty and distinct from current host")] InvalidHostTransfer,
+        #[error("coordination field validation failed: {0}")] InvalidField(String),
+        #[error("logical clock regressed: sample {sample_ms}ms < committed {committed_ms}ms")] TimeRegression { sample_ms: u64, committed_ms: u64 },
+    }
 }
 fn has_secret_word(text: &str) -> bool {
     text.split_whitespace()
@@ -171,12 +131,7 @@ pub struct ClaimRegistry {
 }
 impl ClaimRegistry {
     pub const fn new() -> Self {
-        Self {
-            next_seq: 0,
-            global_fence: 0,
-            last_time_ms: 0,
-            claims: BTreeMap::new(),
-        }
+        mk! { Self { next_seq: 0, global_fence: 0, last_time_ms: 0, claims: BTreeMap::new() } }
     }
     fn admit_logical_time(&self, now_ms: u64) -> Result<u64, ClaimError> {
         let state = CoordinationState {
@@ -184,10 +139,7 @@ impl ClaimRegistry {
             time_ticks: self.last_time_ms,
             ..CoordinationState::default()
         };
-        let sample = CoordinationTimeSample {
-            time_basis_ref: COORD_TIME_BASIS.into(),
-            ticks: now_ms,
-        };
+        let sample = mk! { CoordinationTimeSample { time_basis_ref: COORD_TIME_BASIS.into(), ticks: now_ms } };
         chronology::admit_time_sample(&state, &sample).map_err(|err| match err {
             CoordinationError::TimeRegression {
                 sample_ticks,
@@ -205,15 +157,15 @@ impl ClaimRegistry {
             .ok_or_else(|| ClaimError::InvalidField("fencing token counter exhausted".into()))
     }
     pub fn expire_stale(&mut self, now_ms: u64) -> Vec<ClaimId> {
-        let expired: Vec<ClaimId> = self
-            .claims
-            .iter()
-            .filter(|(_, l)| l.expires_at_ms <= now_ms)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in &expired {
-            self.claims.remove(id);
-        }
+        let mut expired = Vec::new();
+        self.claims.retain(|id, l| {
+            if l.expires_at_ms <= now_ms {
+                expired.push(id.clone());
+                false
+            } else {
+                true
+            }
+        });
         expired
     }
     fn validate_claim_request(&self, req: &ClaimRequest) -> Result<u64, ClaimError> {
@@ -251,7 +203,7 @@ impl ClaimRegistry {
         if active >= MAX_CLAIMS_PER_HOLDER {
             return Err(ClaimError::HolderClaimCapExceeded { active });
         }
-        for existing in self
+        for ex in self
             .claims
             .values()
             .filter(|c| c.holder.session_id != req.holder.session_id)
@@ -259,11 +211,11 @@ impl ClaimRegistry {
             if req
                 .scopes
                 .iter()
-                .any(|w| existing.scopes.iter().any(|h| h.overlaps(w)))
+                .any(|w| ex.scopes.iter().any(|h| h.overlaps(w)))
             {
                 return Err(ClaimError::ScopeConflict {
-                    holder_claim: existing.id.0.clone(),
-                    holder_session: existing.holder.session_id.clone(),
+                    holder_claim: ex.id.0.clone(),
+                    holder_session: ex.holder.session_id.clone(),
                 });
             }
         }
@@ -276,20 +228,12 @@ impl ClaimRegistry {
         let expires_at_ms = self.validate_claim_request(&req)?;
         let next_fence = self.next_monotonic_fence()?;
         self.next_seq = self.next_seq.saturating_add(1);
-        self.global_fence = next_fence;
-        self.last_time_ms = now_ms;
+        (self.global_fence, self.last_time_ms) = (next_fence, now_ms);
         let id = ClaimId(format!("claim-{:06}", self.next_seq));
-        let lease = ClaimLease {
-            id: id.clone(),
-            holder: req.holder,
-            scopes: req.scopes,
-            touched_units: BTreeSet::new(),
-            purpose: req.purpose,
-            fence: next_fence,
-            renewals: 0,
-            created_at_ms: now_ms,
-            expires_at_ms,
-        };
+        let lease = mk! { ClaimLease {
+            id: id.clone(), holder: req.holder, scopes: req.scopes, touched_units: BTreeSet::new(),
+            purpose: req.purpose, fence: next_fence, renewals: 0, created_at_ms: now_ms, expires_at_ms,
+        } };
         self.claims.insert(id, lease.clone());
         Ok(lease)
     }
@@ -342,13 +286,11 @@ impl ClaimRegistry {
                 "whole-repo renewal requires >= 3 touched units",
             ));
         }
-        let expires_at_ms = compute_lease_expiry(extend_ms, now_ms, is_whole)?;
+        lease.expires_at_ms = compute_lease_expiry(extend_ms, now_ms, is_whole)?;
         lease.fence = next_fence;
         lease.renewals = lease.renewals.saturating_add(1);
-        lease.expires_at_ms = expires_at_ms;
         let updated = lease.clone();
-        self.global_fence = next_fence;
-        self.last_time_ms = now_ms;
+        (self.global_fence, self.last_time_ms) = (next_fence, now_ms);
         Ok(updated)
     }
     pub fn transfer_host(
@@ -370,16 +312,13 @@ impl ClaimRegistry {
         let previous_fence = lease.fence;
         lease.fence = next_fence;
         self.global_fence = next_fence;
-        Ok(ClaimTransferOutcome {
-            claim_id: id.clone(),
-            previous_host,
-            destination_host: dest.to_string(),
-            previous_fence,
-            new_fence: next_fence,
-        })
+        Ok(mk! { ClaimTransferOutcome {
+            claim_id: id.clone(), previous_host, destination_host: dest.to_string(),
+            previous_fence, new_fence: next_fence,
+        } })
     }
     pub fn release(&mut self, id: &ClaimId, expected_fence: u64) -> Result<ClaimLease, ClaimError> {
-        let _ = self.require_fenced_claim_mut(id, expected_fence)?;
+        self.require_fenced_claim_mut(id, expected_fence)?;
         self.claims
             .remove(id)
             .ok_or_else(|| ClaimError::NotFound(id.0.clone()))

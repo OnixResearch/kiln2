@@ -8,10 +8,15 @@ declare functional native_pillar
 declare functional cairn_only_self_build
 declare functional single_writer_cutover
 declare functional legacy_archival_gate
+declare functional raft_runtime_edge
+declare functional fabric_transport_edge
+declare functional vault_secret_authority
 declare inertial unsafe_policy
 declare inertial cve_ignore_policy
 declare inertial rsi_policy
 declare inertial cutover_rollout_policy
+declare inertial runtime_storage_policy
+declare inertial revocation_authority_policy
 
 propose c_domain: kiln-domain crate_layer pure-no-std-core source "Cargo.toml"
 ratify c_domain by architecture-owner because "Pure no_std SDLC domain authority: capabilities, claims, drain, merge-train, Bao/CAS, Ouroboros constitution, and Anti-Goodhart RSI"
@@ -67,6 +72,15 @@ ratify p_single_writer_cutover by architecture-owner because "Production writes 
 propose p_legacy_archival: legacy-kiln legacy_archival_gate seven-day-soak-and-16kib-bao-archive source "docs/cutover-runbook.md"
 ratify p_legacy_archival by architecture-owner because "OnixResearch/kiln systemd decommission and read-only archival require >= 7 clean soak days with zero rollback triggers, single-trunk onix-deploy removal, and a 16 KiB Bao-verified immutable archive receipt bundle"
 
+propose p_molten_raft_edge: kiln-cli raft_runtime_edge molten-raft-runtime-redb-blake3 source "crates/kiln-cli/src/server.rs"
+ratify p_molten_raft_edge by architecture-owner because "Live Aspen Multi-Raft runtime edge enforces Raft 9.6 Pre-Vote, Raft 3.10 TransferLeadership, Redb hard-state/log/BLAKE3-verified snapshot replay, zero local SQLite, and fail-closed rejection without silent offline_snap fallback"
+
+propose p_molten_fabric_edge: kiln-cli fabric_transport_edge molten-fabric-transport-iroh-quic-mtls source "crates/kiln-cli/src/server.rs"
+ratify p_molten_fabric_edge by architecture-owner because "Peer replication and runtime edges require mutual-authenticated Iroh QUIC transport via molten-fabric-transport and fail closed on unauthenticated or raw TCP peer transport"
+
+propose p_aspen_vault_edge: aspen-vault vault_secret_authority loopback-molten-vault-ed25519-receipts source "crates/kiln-cli/src/vault.rs"
+ratify p_aspen_vault_edge by architecture-owner because "Loopback aspen-vault.service (127.0.0.1:8443, molten-vault-core) governs GitHub webhook HMAC verification, bounded Ed25519 signing leases, and signed VaultRevocationReceipt verification in kiln2 cutover-gate with secret-screen-core zero-echo enforcement"
+
 event e_invariants at 2026-12-28T00:00:00Z accepted {
   sets repo unsafe_policy forbidden;
   sets repo cve_ignore_policy zero;
@@ -77,6 +91,13 @@ event e_cutover_policy at 2026-12-28T01:00:00Z accepted {
   sets repo cutover_rollout_policy onix-deploy-single-trunk-rollout;
 }
 
+event e_wave8_runtime_and_vault at 2026-12-29T16:00:00Z accepted {
+  sets repo runtime_storage_policy redb-blake3-zero-sqlite-no-offline-snap;
+  sets repo revocation_authority_policy aspen-vault-ed25519-receipt-required;
+}
+
 rule pure_core_crate(C) :- assertion(C, crate_layer, "pure-no-std-core", A).
 rule all_native_pillars(P) :- assertion(P, native_pillar, Role, A).
 rule single_writer_authority(S, Mode) :- assertion(S, single_writer_cutover, Mode, A).
+rule live_raft_runtime_edge(S, Mode) :- assertion(S, raft_runtime_edge, Mode, A).
+rule live_vault_authority(S, Mode) :- assertion(S, vault_secret_authority, Mode, A).

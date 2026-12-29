@@ -7,9 +7,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
-use crate::capabilities::{Blake3Hex64, domain_hash_parts};
+use crate::capabilities::{Blake3Hex64, domain_hash_parts, update_nul_parts, update_nul_strs};
+use crate::{dto, err_enum, mk, serde_enum};
 
 pub const OUROBOROS_CONSTITUTION_SCHEMA: &str = "kiln2.ouroboros-constitution.v1";
 pub const OUROBOROS_CHANNEL_PREFIX: &str = "ouroboros/";
@@ -36,29 +36,49 @@ pub const CONSTITUTIONAL_TCB_FILES: [&str; 13] = [
     "crates/kiln-domain/src/ouroboros.rs",
     "crates/kiln-domain/src/rsi.rs",
 ];
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EvidenceReceipt {
-    pub schema: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parent_digest: Option<Blake3Hex64>,
-    pub subject_digest: Blake3Hex64,
-    pub receipt_digest: Blake3Hex64,
-    pub rising_tide_verified: bool,
-    pub non_claims: Vec<String>,
+dto! {
+    pub struct EvidenceReceipt {
+        pub schema: String,
+        #[serde(skip_serializing_if = "Option::is_none")] pub parent_digest: Option<Blake3Hex64>,
+        pub subject_digest: Blake3Hex64, pub receipt_digest: Blake3Hex64,
+        pub rising_tide_verified: bool, pub non_claims: Vec<String>,
+    }
+    pub struct OuroborosCandidate {
+        pub incident_fingerprint: Blake3Hex64, pub channel_name: String,
+        pub trusted_verifier_gen: Blake3Hex64, pub candidate_gen: Blake3Hex64,
+        pub changed_files: Vec<String>, pub prior_attempts: u32,
+        pub differential_parity_passed: bool, pub rising_tide_promoted: bool,
+        pub tcb_approval: TcbApprovalAttestation,
+    }
+    pub struct OuroborosVerdict {
+        pub schema: String, pub channel_name: String, pub trusted_verifier_gen: Blake3Hex64,
+        pub candidate_gen: Blake3Hex64, pub decision: OuroborosDecision,
+        pub verdict_digest: Blake3Hex64, pub non_claims: Vec<String>,
+    }
+    pub struct CairnChangeAuthorization {
+        pub change_id: String, pub cairn_receipt_hash: Blake3Hex64,
+        pub declared_footprint: Vec<String>, pub merge_safety_passed: bool, pub contracts_verified: bool,
+    }
+    pub struct CairnSelfBuildVerdict {
+        pub schema: String, pub change_id: String, pub admitted: bool,
+        pub out_of_footprint_paths: Vec<String>, pub reasons: Vec<String>,
+        pub ouroboros_verdict: OuroborosVerdict, pub verdict_digest: Blake3Hex64,
+    }
 }
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
-pub enum EvidenceReceiptError {
-    #[error("evidence receipt field '{0}' is invalid or empty")]
-    InvalidField(&'static str),
-    #[error("evidence receipt requires non-empty non_claims")]
-    EmptyNonClaims,
-    #[error("evidence receipt digest mismatch")]
-    DigestMismatch,
-    #[error("evidence receipt lineage broken at link {index}")]
-    BrokenLineage { index: usize },
-    #[error("Rising-Tide provenance verification failed")]
-    RisingTideDenied,
+err_enum! {
+    pub enum EvidenceReceiptError {
+        #[error("evidence receipt field '{0}' is invalid or empty")] InvalidField(&'static str),
+        #[error("evidence receipt requires non-empty non_claims")] EmptyNonClaims,
+        #[error("evidence receipt digest mismatch")] DigestMismatch,
+        #[error("evidence receipt lineage broken at link {index}")] BrokenLineage { index: usize },
+        #[error("Rising-Tide provenance verification failed")] RisingTideDenied,
+    }
+}
+err_enum! {
+    pub enum OuroborosError {
+        #[error("channel_name must not be empty")] EmptyChannel,
+        #[error("changed_files must list at least one touched path")] EmptyChangedFiles,
+    }
 }
 // r[impl kiln2.domain_authority.aspen_vault_and_evidence_proof_delegation]
 /// Zero-CVE `#![no_std]` evidence-receipt port (`molten-evidence-proof-core` ban-gated on `RUSTSEC-2026-0620`).
@@ -111,19 +131,18 @@ fn receipt_digest_of(
     let mut h = blake3::Hasher::new();
     let p_bytes: &[u8] = parent.as_ref().map_or(&[], |p| p.as_bytes().as_slice());
     let rt_byte = [u8::from(rt)];
-    for seg in [
-        b"kiln2.evidence-receipt-port.v1".as_slice(),
-        schema.as_bytes(),
-        p_bytes,
-        subject.as_bytes(),
-        &rt_byte,
-    ] {
-        h.update(seg);
-        h.update(b"\0");
-    }
+    update_nul_parts(
+        &mut h,
+        &[
+            b"kiln2.evidence-receipt-port.v1",
+            schema.as_bytes(),
+            p_bytes,
+            subject.as_bytes(),
+            &rt_byte,
+        ],
+    );
     for nc in non_claims {
-        h.update(nc.as_bytes());
-        h.update(b"\0");
+        update_nul_parts(&mut h, &[nc.as_bytes()]);
     }
     Ok(Blake3Hex64::hash_bytes(h.finalize().as_bytes()))
 }
@@ -131,20 +150,22 @@ impl EvidenceReceiptPort for Blake3EvidenceReceiptPort {
     fn attest_receipt(
         &self,
         schema: &str,
-        parent: Option<Blake3Hex64>,
-        subject: Blake3Hex64,
-        rt: bool,
+        parent_digest: Option<Blake3Hex64>,
+        subject_digest: Blake3Hex64,
+        rising_tide_verified: bool,
         non_claims: &[String],
     ) -> Result<EvidenceReceipt, EvidenceReceiptError> {
-        let receipt_digest = receipt_digest_of(schema, parent, subject, rt, non_claims)?;
-        Ok(EvidenceReceipt {
-            schema: schema.into(),
-            parent_digest: parent,
-            subject_digest: subject,
-            receipt_digest,
-            rising_tide_verified: rt,
-            non_claims: non_claims.to_vec(),
-        })
+        let receipt_digest = receipt_digest_of(
+            schema,
+            parent_digest,
+            subject_digest,
+            rising_tide_verified,
+            non_claims,
+        )?;
+        Ok(mk! { EvidenceReceipt {
+            schema: schema.into(), parent_digest, subject_digest, receipt_digest,
+            rising_tide_verified, non_claims: non_claims.to_vec(),
+        } })
     }
     fn verify_receipt(&self, r: &EvidenceReceipt) -> Result<(), EvidenceReceiptError> {
         let exp = receipt_digest_of(
@@ -159,31 +180,14 @@ impl EvidenceReceiptPort for Blake3EvidenceReceiptPort {
             .ok_or(EvidenceReceiptError::DigestMismatch)
     }
 }
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TcbApprovalAttestation {
-    #[default]
-    None,
-    HumanOnly,
-    HumanWithBan5NegativeDeny,
+serde_enum! {
+    #[derive(Default)]
+    pub enum TcbApprovalAttestation { #[default] None, HumanOnly, HumanWithBan5NegativeDeny }
 }
 impl TcbApprovalAttestation {
     pub const fn satisfies_tcb_freeze(self) -> bool {
         matches!(self, Self::HumanWithBan5NegativeDeny)
     }
-}
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OuroborosCandidate {
-    pub incident_fingerprint: Blake3Hex64,
-    pub channel_name: String,
-    pub trusted_verifier_gen: Blake3Hex64,
-    pub candidate_gen: Blake3Hex64,
-    pub changed_files: Vec<String>,
-    pub prior_attempts: u32,
-    pub differential_parity_passed: bool,
-    pub rising_tide_promoted: bool,
-    pub tcb_approval: TcbApprovalAttestation,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -205,17 +209,6 @@ impl OuroborosDecision {
         matches!(self, Self::AutonomousMergeAdmitted)
     }
 }
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OuroborosVerdict {
-    pub schema: String,
-    pub channel_name: String,
-    pub trusted_verifier_gen: Blake3Hex64,
-    pub candidate_gen: Blake3Hex64,
-    pub decision: OuroborosDecision,
-    pub verdict_digest: Blake3Hex64,
-    pub non_claims: Vec<String>,
-}
 impl OuroborosVerdict {
     pub fn to_evidence_receipt(
         &self,
@@ -230,33 +223,6 @@ impl OuroborosVerdict {
             &self.non_claims,
         )
     }
-}
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
-pub enum OuroborosError {
-    #[error("channel_name must not be empty")]
-    EmptyChannel,
-    #[error("changed_files must list at least one touched path")]
-    EmptyChangedFiles,
-}
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CairnChangeAuthorization {
-    pub change_id: String,
-    pub cairn_receipt_hash: Blake3Hex64,
-    pub declared_footprint: Vec<String>,
-    pub merge_safety_passed: bool,
-    pub contracts_verified: bool,
-}
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CairnSelfBuildVerdict {
-    pub schema: String,
-    pub change_id: String,
-    pub admitted: bool,
-    pub out_of_footprint_paths: Vec<String>,
-    pub reasons: Vec<String>,
-    pub ouroboros_verdict: OuroborosVerdict,
-    pub verdict_digest: Blake3Hex64,
 }
 impl CairnSelfBuildVerdict {
     pub fn to_evidence_receipt(
@@ -300,7 +266,7 @@ pub fn path_within_cairn_footprint(raw_path: &str, declared_footprint: &[String]
             })
     })
 }
-fn filter_sorted(paths: &[String], pred: impl Fn(&str) -> bool) -> Vec<String> {
+pub(crate) fn filter_sorted(paths: &[String], pred: impl Fn(&str) -> bool) -> Vec<String> {
     let mut hits: Vec<String> = paths.iter().filter(|p| pred(p)).cloned().collect();
     hits.sort();
     hits.dedup();
@@ -309,38 +275,35 @@ fn filter_sorted(paths: &[String], pred: impl Fn(&str) -> bool) -> Vec<String> {
 fn compute_verdict_digest(c: &OuroborosCandidate, d: &OuroborosDecision) -> Blake3Hex64 {
     use OuroborosDecision as D;
     let mut h = blake3::Hasher::new();
-    for p in [
-        b"kiln2.ouroboros-constitution.verdict.v1".as_slice(),
-        c.incident_fingerprint.as_bytes(),
-        c.channel_name.as_bytes(),
-        c.trusted_verifier_gen.as_bytes(),
-        c.candidate_gen.as_bytes(),
-    ] {
-        h.update(p);
-        h.update(b"\0");
-    }
+    update_nul_parts(
+        &mut h,
+        &[
+            b"kiln2.ouroboros-constitution.verdict.v1",
+            c.incident_fingerprint.as_bytes(),
+            c.channel_name.as_bytes(),
+            c.trusted_verifier_gen.as_bytes(),
+            c.candidate_gen.as_bytes(),
+        ],
+    );
     match d {
         D::AutonomousMergeAdmitted => {
             h.update(b"admitted");
         }
         D::HumanApprovalRequired { tcb_paths: list } | D::Rejected { reasons: list } => {
             h.update(if matches!(d, D::HumanApprovalRequired { .. }) {
-                b"human_required"
+                b"human_required".as_slice()
             } else {
-                b"rejected"
+                b"rejected".as_slice()
             });
-            for s in list {
-                h.update(b"\0");
-                h.update(s.as_bytes());
-            }
+            update_nul_strs(&mut h, list.iter().map(String::as_str));
         }
         D::CircuitOpenEscalation {
-            prior_attempts,
-            max_attempts,
+            prior_attempts: prior,
+            max_attempts: max,
         } => {
             h.update(b"circuit_open");
-            h.update(&prior_attempts.to_le_bytes());
-            h.update(&max_attempts.to_le_bytes());
+            h.update(&prior.to_le_bytes());
+            h.update(&max.to_le_bytes());
         }
     }
     Blake3Hex64::hash_bytes(h.finalize().as_bytes())
@@ -370,21 +333,22 @@ pub fn evaluate_ouroboros_proposal(
             "channel `{ch}` must be under `{OUROBOROS_CHANNEL_PREFIX}<slug>`"
         ));
     }
-    push_if(
-        &mut rs,
-        c.trusted_verifier_gen == c.candidate_gen,
-        "previous-generation verifier law violated",
-    );
-    push_if(
-        &mut rs,
-        !c.differential_parity_passed,
-        "differential shadow parity failed",
-    );
-    push_if(
-        &mut rs,
-        !c.rising_tide_promoted,
-        "Rising-Tide promotion mandate failed",
-    );
+    for (bad, msg) in [
+        (
+            c.trusted_verifier_gen == c.candidate_gen,
+            "previous-generation verifier law violated",
+        ),
+        (
+            !c.differential_parity_passed,
+            "differential shadow parity failed",
+        ),
+        (
+            !c.rising_tide_promoted,
+            "Rising-Tide promotion mandate failed",
+        ),
+    ] {
+        push_if(&mut rs, bad, msg);
+    }
     let decision = if !rs.is_empty() {
         D::Rejected { reasons: rs }
     } else if c.prior_attempts >= MAX_AUTONOMOUS_ATTEMPTS_PER_FINGERPRINT {
@@ -401,87 +365,79 @@ pub fn evaluate_ouroboros_proposal(
         }
     };
     let verdict_digest = compute_verdict_digest(c, &decision);
-    Ok(OuroborosVerdict {
-        schema: OUROBOROS_CONSTITUTION_SCHEMA.into(),
-        channel_name: ch.into(),
-        trusted_verifier_gen: c.trusted_verifier_gen,
-        candidate_gen: c.candidate_gen,
-        decision,
-        verdict_digest,
-        non_claims: vec![
-            "constitutional verdict does not replace external Ed25519 signature verification".into(),
-            "autonomous admission does not prove absence of novel logic bugs outside verified invariants".into(),
-        ],
-    })
+    let non_claims = vec![
+        "constitutional verdict does not replace external Ed25519 signature verification".into(),
+        "autonomous admission does not prove absence of novel logic bugs outside verified invariants".into(),
+    ];
+    Ok(mk! { OuroborosVerdict {
+        schema: OUROBOROS_CONSTITUTION_SCHEMA.into(), channel_name: ch.into(),
+        trusted_verifier_gen: c.trusted_verifier_gen, candidate_gen: c.candidate_gen,
+        decision, verdict_digest, non_claims,
+    } })
 }
 pub fn evaluate_cairn_only_self_build(
     c: &OuroborosCandidate,
     a: &CairnChangeAuthorization,
 ) -> Result<CairnSelfBuildVerdict, OuroborosError> {
-    let ov = evaluate_ouroboros_proposal(c)?;
+    let ouroboros_verdict = evaluate_ouroboros_proposal(c)?;
     let cid = a.change_id.as_str();
-    let mut rs = Vec::new();
+    let mut reasons = Vec::new();
     let ok_id = !cid.is_empty()
         && cid
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
     if !ok_id {
-        rs.push(format!("invalid Cairn change_id `{cid}`"));
+        reasons.push(format!("invalid Cairn change_id `{cid}`"));
     }
     let want = format!("{CAIRN_CHANNEL_PREFIX}{cid}");
     let got = c.channel_name.trim();
     if got != want {
-        rs.push(format!("channel `{got}` must match `{want}`"));
+        reasons.push(format!("channel `{got}` must match `{want}`"));
     }
-    let oof = filter_sorted(&c.changed_files, |p| {
+    let out_of_footprint_paths = filter_sorted(&c.changed_files, |p| {
         !path_within_cairn_footprint(p, &a.declared_footprint)
     });
-    if !oof.is_empty() {
-        rs.push(format!(
+    if !out_of_footprint_paths.is_empty() {
+        reasons.push(format!(
             "changed files outside Cairn footprint: {}",
-            oof.join(", ")
+            out_of_footprint_paths.join(", ")
         ));
     }
-    push_if(
-        &mut rs,
-        a.declared_footprint.is_empty(),
-        "Cairn declared_footprint must not be empty",
-    );
-    push_if(
-        &mut rs,
-        !a.merge_safety_passed,
-        "Cairn merge-safety gate did not pass",
-    );
-    push_if(
-        &mut rs,
-        !a.contracts_verified,
-        "Cairn contracts verification did not pass",
-    );
-    push_if(
-        &mut rs,
-        !ov.decision.is_autonomous_admitted(),
-        "Ouroboros gate did not admit merge",
-    );
-    let admitted = rs.is_empty();
-    let digest = Blake3Hex64::hash_bytes(&domain_hash_parts(&[
+    for (bad, msg) in [
+        (
+            a.declared_footprint.is_empty(),
+            "Cairn declared_footprint must not be empty",
+        ),
+        (
+            !a.merge_safety_passed,
+            "Cairn merge-safety gate did not pass",
+        ),
+        (
+            !a.contracts_verified,
+            "Cairn contracts verification did not pass",
+        ),
+        (
+            !ouroboros_verdict.decision.is_autonomous_admitted(),
+            "Ouroboros gate did not admit merge",
+        ),
+    ] {
+        push_if(&mut reasons, bad, msg);
+    }
+    let admitted = reasons.is_empty();
+    let verdict_digest = Blake3Hex64::hash_bytes(&domain_hash_parts(&[
         b"kiln2.cairn-only-self-build.verdict.v1\0",
         cid.as_bytes(),
         b"\0",
         a.cairn_receipt_hash.as_bytes(),
         b"\0",
-        ov.verdict_digest.as_bytes(),
+        ouroboros_verdict.verdict_digest.as_bytes(),
         b"\0",
         &[u8::from(admitted)],
     ]));
-    Ok(CairnSelfBuildVerdict {
-        schema: CAIRN_ONLY_SELF_BUILD_SCHEMA.into(),
-        change_id: cid.into(),
-        admitted,
-        out_of_footprint_paths: oof,
-        reasons: rs,
-        ouroboros_verdict: ov,
-        verdict_digest: digest,
-    })
+    Ok(mk! { CairnSelfBuildVerdict {
+        schema: CAIRN_ONLY_SELF_BUILD_SCHEMA.into(), change_id: cid.into(), admitted,
+        out_of_footprint_paths, reasons, ouroboros_verdict, verdict_digest,
+    } })
 }
 
 #[cfg(test)]

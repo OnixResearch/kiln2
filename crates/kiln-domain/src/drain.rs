@@ -4,19 +4,26 @@ use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
-
 use crate::capabilities::{Blake3Hex64, domain_hash_parts};
 use crate::claims::{ClaimId, ClaimRegistry};
+use crate::{dto, err_enum, mk};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FleetDisruptionBudget {
-    pub total_hosts: u16,
-    pub currently_unavailable: u16,
-    pub max_unavailable: u16,
-    pub min_available: u16,
+dto! {
+    #[derive(Copy)]
+    pub struct FleetDisruptionBudget { pub total_hosts: u16, pub currently_unavailable: u16, pub max_unavailable: u16, pub min_available: u16 }
+    pub struct HostDrainRequest {
+        pub host: String, pub destination_host: String, pub reason: String, pub budget: FleetDisruptionBudget,
+        pub raft_voters_total: u16, pub raft_voters_healthy_after_drain: u16,
+        pub movable_guest_ids: Vec<String>, pub pinned_workload_ids: Vec<String>,
+        pub allow_pinned_stop: bool, pub now_ms: u64,
+    }
+    pub struct HostDrainPlan {
+        pub plan_id: Blake3Hex64, pub host: String, pub destination_host: String, pub stages: Vec<DrainStage>,
+        pub movable_guest_ids: Vec<String>, pub pinned_workload_ids: Vec<String>, pub created_at_ms: u64,
+    }
+    pub struct HostDrainState {
+        pub plan: HostDrainPlan, pub stage_status: BTreeMap<DrainStage, DrainStageStatus>, pub outcome: DrainOutcome,
+    }
 }
 impl FleetDisruptionBudget {
     pub const fn allows_additional_drain(&self) -> bool {
@@ -25,7 +32,9 @@ impl FleetDisruptionBudget {
         next_unavail <= self.max_unavailable && next_avail >= self.min_available
     }
 }
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum DrainStage {
     CordonHost,
@@ -35,7 +44,8 @@ pub enum DrainStage {
     StopPinnedWorkloads,
     VerifyEvacuation,
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DrainStageStatus {
     Pending,
@@ -44,7 +54,8 @@ pub enum DrainStageStatus {
     Uncertain,
     Failed,
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DrainOutcome {
     InProgress,
@@ -52,54 +63,16 @@ pub enum DrainOutcome {
     HaltedUncertain,
     Failed,
 }
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HostDrainRequest {
-    pub host: String,
-    pub destination_host: String,
-    pub reason: String,
-    pub budget: FleetDisruptionBudget,
-    pub raft_voters_total: u16,
-    pub raft_voters_healthy_after_drain: u16,
-    pub movable_guest_ids: Vec<String>,
-    pub pinned_workload_ids: Vec<String>,
-    pub allow_pinned_stop: bool,
-    pub now_ms: u64,
-}
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HostDrainPlan {
-    pub plan_id: Blake3Hex64,
-    pub host: String,
-    pub destination_host: String,
-    pub stages: Vec<DrainStage>,
-    pub movable_guest_ids: Vec<String>,
-    pub pinned_workload_ids: Vec<String>,
-    pub created_at_ms: u64,
-}
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HostDrainState {
-    pub plan: HostDrainPlan,
-    pub stage_status: BTreeMap<DrainStage, DrainStageStatus>,
-    pub outcome: DrainOutcome,
-}
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
-pub enum DrainError {
-    #[error("host and destination_host must be non-empty and distinct")]
-    InvalidHostTarget,
-    #[error("fleet disruption budget would be breached by draining host")]
-    DisruptionBudgetBreached,
-    #[error("draining host would break Raft quorum ({healthy} healthy < quorum {quorum})")]
-    RaftQuorumBreached { healthy: u16, quorum: u16 },
-    #[error("hardware-pinned workloads present without allow_pinned_stop=true")]
-    PinnedWorkloadsRequireOverride,
-    #[error("cannot advance drain past Uncertain or Failed outcome")]
-    DrainHalted,
-    #[error("evacuation verification failed: {remaining} host-bound claims remain")]
-    HostClaimsStillActive { remaining: usize },
-    #[error("claim transfer failed during drain: {0}")]
-    ClaimTransferFailed(String),
+err_enum! {
+    pub enum DrainError {
+        #[error("host and destination_host must be non-empty and distinct")] InvalidHostTarget,
+        #[error("fleet disruption budget would be breached by draining host")] DisruptionBudgetBreached,
+        #[error("draining host would break Raft quorum ({healthy} healthy < quorum {quorum})")] RaftQuorumBreached { healthy: u16, quorum: u16 },
+        #[error("hardware-pinned workloads present without allow_pinned_stop=true")] PinnedWorkloadsRequireOverride,
+        #[error("cannot advance drain past Uncertain or Failed outcome")] DrainHalted,
+        #[error("evacuation verification failed: {remaining} host-bound claims remain")] HostClaimsStillActive { remaining: usize },
+        #[error("claim transfer failed during drain: {0}")] ClaimTransferFailed(String),
+    }
 }
 pub const fn raft_quorum_size(voters: u16) -> u16 {
     (voters / 2).saturating_add(1)
@@ -126,17 +99,23 @@ impl HostDrainPlan {
             return Err(DrainError::PinnedWorkloadsRequireOverride);
         }
         let mut stages = alloc::vec![DrainStage::CordonHost];
-        if req.raft_voters_total > 0 {
-            stages.push(DrainStage::TransferRaftLeaders);
+        for (cond, st) in [
+            (req.raft_voters_total > 0, DrainStage::TransferRaftLeaders),
+            (
+                !req.movable_guest_ids.is_empty(),
+                DrainStage::EvacuateGuests,
+            ),
+            (true, DrainStage::TransferAgentClaims),
+            (
+                !req.pinned_workload_ids.is_empty(),
+                DrainStage::StopPinnedWorkloads,
+            ),
+            (true, DrainStage::VerifyEvacuation),
+        ] {
+            if cond {
+                stages.push(st);
+            }
         }
-        if !req.movable_guest_ids.is_empty() {
-            stages.push(DrainStage::EvacuateGuests);
-        }
-        stages.push(DrainStage::TransferAgentClaims);
-        if !req.pinned_workload_ids.is_empty() {
-            stages.push(DrainStage::StopPinnedWorkloads);
-        }
-        stages.push(DrainStage::VerifyEvacuation);
         let plan_id = Blake3Hex64::hash_bytes(&domain_hash_parts(&[
             b"kiln2.host-drain-plan.v1\0",
             host.as_bytes(),
@@ -145,15 +124,11 @@ impl HostDrainPlan {
             b"\0",
             &req.now_ms.to_le_bytes(),
         ]));
-        Ok(Self {
-            plan_id,
-            host: host.into(),
-            destination_host: dest.into(),
-            stages,
+        Ok(mk! { Self {
+            plan_id, host: host.into(), destination_host: dest.into(), stages,
             movable_guest_ids: req.movable_guest_ids.clone(),
-            pinned_workload_ids: req.pinned_workload_ids.clone(),
-            created_at_ms: req.now_ms,
-        })
+            pinned_workload_ids: req.pinned_workload_ids.clone(), created_at_ms: req.now_ms,
+        } })
     }
 }
 impl HostDrainState {
@@ -163,11 +138,7 @@ impl HostDrainState {
             .iter()
             .map(|&s| (s, DrainStageStatus::Pending))
             .collect();
-        Self {
-            plan,
-            stage_status,
-            outcome: DrainOutcome::InProgress,
-        }
+        mk! { Self { plan, stage_status, outcome: DrainOutcome::InProgress } }
     }
     const fn ensure_not_halted(&self) -> Result<(), DrainError> {
         if matches!(

@@ -10,7 +10,8 @@ pub use molten_vault_core::{
     MANTLE_STORE_PREFIX, NIX_STORE_PREFIX, SecretId, SecretPlaintext, SecretScope,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use thiserror::Error;
+
+use crate::{err_enum, mk, plain_struct};
 
 pub const MAX_SAFE_ABS_PATH_BYTES: usize = 512;
 pub const MAX_DIRECT_LAN_IROH_URI_BYTES: usize = 256;
@@ -19,34 +20,22 @@ pub const MAX_ARGV_SAFE_BYTES: usize = 1024;
 pub const B3_WIRE_PREFIX: &str = "b3:";
 pub const STORE_HASH_LEN: usize = 32;
 
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
-pub enum CapabilityError {
-    #[error("value must not be empty")]
-    Empty,
-    #[error("value length {len} exceeds maximum {max} bytes")]
-    TooLong { len: usize, max: usize },
-    #[error("value contains NUL or control characters")]
-    ControlOrNul,
-    #[error("value contains forbidden whitespace or invisible format characters")]
-    WhitespaceOrFormat,
-    #[error("path contains disallowed backslash")]
-    Backslash,
-    #[error("path must start with '/' and must not be root '/'")]
-    InvalidAbsolutePath,
-    #[error("path contains empty segment '//' or traversal segment '.' / '..'")]
-    PathTraversal,
-    #[error("digest must be 64 lowercase hex characters (optionally single-prefixed 'b3:')")]
-    InvalidBlake3Hex,
-    #[error("direct-LAN Iroh URI must be iroh://<64-hex>@<rfc1918-ipv4>[:port] with non-weak key")]
-    InvalidDirectLanIrohUri,
-    #[error("argv token must not start with '-'")]
-    LeadingDash,
-    #[error("store path must match /(mantle|nix)/store/<32-nixbase32>-<name>")]
-    InvalidStorePath,
-    #[error("pinned trust root key must not be weak (all-zero or all-0xff)")]
-    WeakTrustRoot,
-    #[error("synthetic repeated-byte placeholder digest is forbidden")]
-    PlaceholderDigestForbidden,
+err_enum! {
+    pub enum CapabilityError {
+        #[error("value must not be empty")] Empty,
+        #[error("value length {len} exceeds maximum {max} bytes")] TooLong { len: usize, max: usize },
+        #[error("value contains NUL or control characters")] ControlOrNul,
+        #[error("value contains forbidden whitespace or invisible format characters")] WhitespaceOrFormat,
+        #[error("path contains disallowed backslash")] Backslash,
+        #[error("path must start with '/' and must not be root '/'")] InvalidAbsolutePath,
+        #[error("path contains empty segment '//' or traversal segment '.' / '..'")] PathTraversal,
+        #[error("digest must be 64 lowercase hex characters (optionally single-prefixed 'b3:')")] InvalidBlake3Hex,
+        #[error("direct-LAN Iroh URI must be iroh://<64-hex>@<rfc1918-ipv4>[:port] with non-weak key")] InvalidDirectLanIrohUri,
+        #[error("argv token must not start with '-'")] LeadingDash,
+        #[error("store path must match /(mantle|nix)/store/<32-nixbase32>-<name>")] InvalidStorePath,
+        #[error("pinned trust root key must not be weak (all-zero or all-0xff)")] WeakTrustRoot,
+        #[error("synthetic repeated-byte placeholder digest is forbidden")] PlaceholderDigestForbidden,
+    }
 }
 pub const fn is_control_or_nul(ch: char) -> bool {
     matches!(ch as u32, 0x00..=0x1F | 0x7F..=0x9F)
@@ -89,19 +78,8 @@ pub const fn is_forbidden_whitespace_or_format(ch: char) -> bool {
     ch.is_whitespace()
         || matches!(
             ch as u32,
-            0x00AD
-                | 0x034F
-                | 0x061C
-                | 0x115F..=0x1160
-                | 0x17B4..=0x17B5
-                | 0x180E
-                | 0x200B..=0x200F
-                | 0x202A..=0x202E
-                | 0x2060..=0x206F
-                | 0x3164
-                | 0xFEFF
-                | 0xFFA0
-                | 0xFFF9..=0xFFFB
+            0x00AD | 0x034F | 0x061C | 0x115F..=0x1160 | 0x17B4..=0x17B5 | 0x180E | 0x200B..=0x200F
+                | 0x202A..=0x202E | 0x2060..=0x206F | 0x3164 | 0xFEFF | 0xFFA0 | 0xFFF9..=0xFFFB
         )
 }
 pub(crate) fn domain_hash_parts(parts: &[&[u8]]) -> [u8; 32] {
@@ -110,6 +88,21 @@ pub(crate) fn domain_hash_parts(parts: &[&[u8]]) -> [u8; 32] {
         h.update(p);
     }
     *h.finalize().as_bytes()
+}
+pub(crate) fn update_nul_parts(h: &mut blake3::Hasher, parts: &[&[u8]]) {
+    for p in parts {
+        h.update(p);
+        h.update(b"\0");
+    }
+}
+pub(crate) fn update_nul_strs<'a>(
+    h: &mut blake3::Hasher,
+    items: impl IntoIterator<Item = &'a str>,
+) {
+    for s in items {
+        h.update(b"\0");
+        h.update(s.as_bytes());
+    }
 }
 fn decode_hex_32(raw: &str) -> Option<[u8; 32]> {
     content_identity_core::is_blake3_hex(raw)
@@ -128,17 +121,18 @@ fn is_rfc1918_ipv4(ip: Ipv4Addr) -> bool {
     a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
 }
 fn check_bounded_token(raw: &str, max: usize) -> Result<(), CapabilityError> {
+    use CapabilityError as E;
     if raw.is_empty() {
-        Err(CapabilityError::Empty)
+        Err(E::Empty)
     } else if raw.len() > max {
-        Err(CapabilityError::TooLong {
+        Err(E::TooLong {
             len: raw.len(),
             max,
         })
     } else if raw.chars().any(is_control_or_nul) {
-        Err(CapabilityError::ControlOrNul)
+        Err(E::ControlOrNul)
     } else if raw.chars().any(is_forbidden_whitespace_or_format) {
-        Err(CapabilityError::WhitespaceOrFormat)
+        Err(E::WhitespaceOrFormat)
     } else {
         Ok(())
     }
@@ -168,26 +162,25 @@ macro_rules! impl_string_deserialize {
 pub struct SafeAbsPath(String);
 impl SafeAbsPath {
     pub fn parse(raw: &str) -> Result<Self, CapabilityError> {
+        use CapabilityError as E;
         check_bounded_token(raw, MAX_SAFE_ABS_PATH_BYTES)?;
         if raw.contains('\\') {
-            return Err(CapabilityError::Backslash);
+            return Err(E::Backslash);
         }
         if !raw.starts_with('/') {
-            return Err(CapabilityError::InvalidAbsolutePath);
-        }
-        if raw.contains("//") {
-            return Err(CapabilityError::PathTraversal);
+            return Err(E::InvalidAbsolutePath);
         }
         let norm = raw.strip_suffix('/').unwrap_or(raw);
         if norm.is_empty() || norm == "/" {
-            return Err(CapabilityError::InvalidAbsolutePath);
+            return Err(E::InvalidAbsolutePath);
         }
-        if norm
-            .split('/')
-            .skip(1)
-            .any(|s| s.is_empty() || s == "." || s == "..")
+        if raw.contains("//")
+            || norm
+                .split('/')
+                .skip(1)
+                .any(|s| matches!(s, "" | "." | ".."))
         {
-            return Err(CapabilityError::PathTraversal);
+            return Err(E::PathTraversal);
         }
         Ok(Self(norm.to_string()))
     }
@@ -237,11 +230,9 @@ impl Blake3Hex64 {
             .ok_or(CapabilityError::PlaceholderDigestForbidden)
     }
 }
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct DirectLanIrohUri {
-    node_id: [u8; 32],
-    addr: Ipv4Addr,
-    port: u16,
+plain_struct! {
+    #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+    pub struct DirectLanIrohUri { node_id: [u8; 32], addr: Ipv4Addr, port: u16 }
 }
 impl DirectLanIrohUri {
     pub fn parse(raw: &str) -> Result<Self, CapabilityError> {
@@ -269,11 +260,7 @@ impl DirectLanIrohUri {
             .ok()
             .filter(|&ip| is_rfc1918_ipv4(ip))
             .ok_or(err)?;
-        Ok(Self {
-            node_id,
-            addr,
-            port,
-        })
+        Ok(mk! { Self { node_id, addr, port } })
     }
     pub const fn addr(&self) -> Ipv4Addr {
         self.addr
@@ -282,12 +269,8 @@ impl DirectLanIrohUri {
         self.port
     }
     pub fn to_canonical_uri(&self) -> String {
-        format!(
-            "iroh://{}@{}:{}",
-            encode_hex_32(&self.node_id),
-            self.addr,
-            self.port
-        )
+        let hex = encode_hex_32(&self.node_id);
+        format!("iroh://{hex}@{}:{}", self.addr, self.port)
     }
 }
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -332,21 +315,21 @@ impl StorePath {
     pub fn parse(raw: &str) -> Result<Self, CapabilityError> {
         let safe = SafeAbsPath::parse(raw)?;
         let rest = molten_vault_core::strip_canonical_store_prefix(safe.as_str())
-            .filter(|tail| !tail.contains('/') && !tail.contains(".."))
+            .filter(|t| !t.contains('/') && !t.contains(".."))
             .ok_or(CapabilityError::InvalidStorePath)?;
         let (hash, name) = rest
             .split_once('-')
             .ok_or(CapabilityError::InvalidStorePath)?;
-        let hash_ok = hash.len() == STORE_HASH_LEN && hash.bytes().all(is_nix_base32_char);
-        let name_ok = !name.is_empty()
+        let ok_ch = |b: u8| {
+            b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.' | b'_' | b'?' | b'=')
+        };
+        let ok = hash.len() == STORE_HASH_LEN
+            && hash.bytes().all(is_nix_base32_char)
+            && !name.is_empty()
             && !name.starts_with('.')
-            && name.bytes().all(|b| {
-                matches!(b, b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'+' | b'-' | b'.' | b'_' | b'?' | b'=')
-            });
-        if !hash_ok || !name_ok {
-            return Err(CapabilityError::InvalidStorePath);
-        }
-        Ok(Self(safe.0))
+            && name.bytes().all(ok_ch);
+        ok.then_some(Self(safe.0))
+            .ok_or(CapabilityError::InvalidStorePath)
     }
     pub fn as_str(&self) -> &str {
         &self.0

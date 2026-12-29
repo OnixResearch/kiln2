@@ -2,8 +2,8 @@
 
 This runbook governs the fail-closed direct greenfield activation of `OnixResearch/kiln2` (`kiln-aspen-actors`, `kiln-forge-github`, `kiln-forge-radicle`, `kiln-projections`, `kiln-cli`) as the sole production SDLC control plane and the immediate decommission and immutable archival of broken legacy `OnixResearch/kiln` (`kiln-fleet`, SQLite `.authority` writers, `kiln-adapter-github`, `kiln-adapter-radicle`).
 
-- **Governing specs:** `r[kiln2.rising_tide.live_aspen_fabric_two_host_qualification]`, `r[kiln2.rising_tide.five_domain_aspen_native_qualification]`, `r[kiln2.rising_tide.single_writer_cutover_gate]`, and `r[kiln2.rising_tide.onix_deploy_rollout_and_rollback_drill]`
-- **Ratified Mneme contract:** `docs/architecture.mneme` (`scope project:kiln2-architecture`, `single-writer-epoch-fence`, `onix-deploy-single-trunk-rollout`, `seven-day-soak-and-16kib-bao-archive`)
+- **Governing specs:** `r[kiln2.triad_native.live_molten_raft_and_fabric_edge]`, `r[kiln2.triad_native.live_aspen_vault_secret_authority]`, `r[kiln2.rising_tide.live_aspen_fabric_two_host_qualification]`, `r[kiln2.rising_tide.five_domain_aspen_native_qualification]`, `r[kiln2.rising_tide.single_writer_cutover_gate]`, and `r[kiln2.rising_tide.onix_deploy_rollout_and_rollback_drill]`
+- **Ratified Mneme contract:** `docs/architecture.mneme` (`scope project:kiln2-architecture`, `molten-raft-runtime-redb-blake3`, `molten-fabric-transport-iroh-quic-mtls`, `loopback-molten-vault-ed25519-receipts`, `single-writer-epoch-fence`, `onix-deploy-single-trunk-rollout`, `seven-day-soak-and-16kib-bao-archive`)
 - **Mantle-native OnixOS deployment:** `deploy/kiln2-shadow.ncl` binds portable OnixOS module `onix/kiln2-shadow` (`deploy_backend = "mantle"`, `store_prefix = "/mantle/store"`, `nix_invocations_allowed = 0`, `binary_target = "x86_64-unknown-linux-musl"`, `rollback_generation_retention = true`).
 - **Command hygiene:** All operator commands below use Nushell (`nu`), `mantle`, `onix`, `kiln2`, `mneme`, and `lattice` only. Zero `nix` invocations, zero Python/POSIX shell wrappers, zero ad-hoc `switch-to-configuration`, zero hardcoded host paths, and zero secrets.
 
@@ -28,8 +28,20 @@ Do not activate production write authority until every precondition below passes
    - Verify a passing live `/dev/kvm` `chaoscontrol-explore` multi-VM deterministic fault-injection receipt (`bugs_found == 0`, `exit_code == 0`, `chaoscontrol_vm_passed = true`, non-substitutable) from `evidence/staging-drill-and-chaoscontrol-receipt.json` or a fresh live `/dev/kvm` campaign run.
    - `cassette_replay` or non-KVM mock receipts fail closed and MUST NOT substitute for Track A.
 
-2. **Track B (`fresh_physical_host >= 2`) — Live Two-Host Physical Aspen Multi-Raft, `aspen-vault`, & Five-Domain Functional Proof:**
-   - Verify healthy `molten.service`, `molten-fabric.service`, `aspen-vault.service`, and `kiln2` running on `>= 2` distinct physical hosts (`britton-desktop` and `aspen3`) strictly from Mantle-native static `x86_64-unknown-linux-musl` binaries under `/mantle/store` (`nix_invocations == 0`, `nix_store_elf_refs_remaining == 0`, zero local SQLite, `NRestarts == 0`).
+2. **Track B (`fresh_physical_host >= 2`) — Live Two-Host Physical Aspen Multi-Raft, `molten-fabric`, `aspen-vault`, & Five-Domain Functional Proof:**
+   - Verify healthy `molten.service`, `molten-fabric.service`, `aspen-vault.service`, and `kiln2` running on `>= 2` distinct physical hosts (`britton-desktop` and `aspen3`) strictly from Mantle-native static `x86_64-unknown-linux-musl` binaries under `/mantle/store` (`nix_invocations == 0`, `nix_store_elf_refs_remaining == 0`, zero local SQLite, `NRestarts == 0`):
+     - **`molten.service` (`molten-raft-runtime`):** Verify Raft §9.6 Pre-Vote is enabled, Raft §3.10 `TransferLeadership` succeeds cleanly across host drain, and Redb hard-state, log, and BLAKE3-verified snapshot export pass integrity verification with zero local SQLite and zero ephemeral `offline_snap` fallback:
+       ```nu
+       systemctl status molten.service molten-fabric.service aspen-vault.service --no-pager
+       molten raft status --json
+       molten raft snapshot-export --out $redb_snapshot_path --json
+       ```
+     - **`molten-fabric.service` (`molten-fabric-transport`):** Verify mutual-authenticated Iroh QUIC direct-LAN peers (`iroh://<64-hex-node-id>@<rfc1918-ipv4>:7781`) are active on both hosts and unauthenticated/raw TCP peer transport is rejected fail-closed.
+     - **`aspen-vault.service` (`127.0.0.1:8443`, `molten-vault-core`):** Verify loopback-only HTTPS health, `secret-screen-core` zero-echo enforcement, GitHub webhook HMAC secret binding, and bounded Ed25519 signing-lease issuance (`ttl <= 3600s`):
+       ```nu
+       aspen-vault status --endpoint https://127.0.0.1:8443 --json
+       aspen-vault pubkey --endpoint https://127.0.0.1:8443
+       ```
    - Run the greenfield live verification suite and negative-DENY self-tests to produce `evidence/phase2-greenfield-five-domain-functional.json` and `evidence/phase2-dual-track-qualification.json`:
      ```nu
      nu checks/shadow-convergence/test.nu
@@ -84,9 +96,20 @@ Do not activate production write authority until every precondition below passes
 
 Execute direct greenfield activation only after Section 1 succeeds with verifiable receipts:
 
-1. **Disable Broken Legacy `kiln-fleet` & Forge Adapter Units:**
-   - Stop and disable the leaderless legacy `kiln-fleet`, `kiln-adapter-github`, and `kiln-adapter-radicle` systemd units on every fleet host so no legacy process can wake up and race writes (`legacy_writer_revoked = true`).
-   - Revoke any remaining legacy `kiln-adapter-github` and `kiln-adapter-radicle` forge write tokens (`legacy_forge_tokens_revoked = true`, recording `aspen-vault.service` revocation receipts where present).
+1. **Disable Broken Legacy `kiln-fleet` & Forge Adapter Units and Issue Signed `aspen-vault` Revocation Receipt:**
+   - Stop and disable the leaderless legacy `kiln-fleet`, `kiln-adapter-github`, and `kiln-adapter-radicle` systemd units on every fleet host so no legacy process can wake up and race writes.
+   - Revoke all legacy `kiln-fleet`, `kiln-adapter-github`, and `kiln-adapter-radicle` write tokens inside loopback `aspen-vault.service` (`127.0.0.1:8443`, `molten-vault-core`) and capture the Ed25519-signed `VaultRevocationReceipt` (`schema = "aspen-vault.revocation-receipt.v1"`, covering `legacy_epoch`, `revoked_principals`, `vault_generation`, `issued_at_utc`, `receipt_digest`, Ed25519 `signature_hex`, and non-empty `non_claims`):
+     ```nu
+     let vault_pubkey = (aspen-vault pubkey --endpoint https://127.0.0.1:8443 | str trim)
+     (aspen-vault revoke-legacy
+       --endpoint https://127.0.0.1:8443
+       --legacy-epoch $legacy_epoch
+       --principal kiln-fleet
+       --principal kiln-adapter-github
+       --principal kiln-adapter-radicle
+       --out $revocation_receipt_path
+       --json)
+     ```
    - Snapshot any residual legacy SQLite `.authority` files read-only for the immutable archive bundle (Section 5); do not attempt to restore legacy `kiln-fleet` Raft leadership.
 
 2. **Advance Monotonic Fencing Generation:**
@@ -94,23 +117,23 @@ Execute direct greenfield activation only after Section 1 succeeds with verifiab
      `kiln2_epoch > legacy_epoch`
    - Any epoch where `kiln2_epoch <= legacy_epoch` fails closed to prevent stale replay or split-brain writes.
 
-3. **Run Fail-Closed `kiln2 cutover-gate`:**
+3. **Run Fail-Closed `kiln2 cutover-gate` with Verified `aspen-vault` Revocation Receipt:**
    - Inspect exact CLI flag help with `kiln2 cutover-gate --help` (and verify read-only MCP registration `kiln2_cutover_gate` via `kiln2 mcp-describe`).
-   - **Greenfield CLI flag alignment note:**
+   - **Greenfield & Cryptographic Revocation CLI alignment note:**
      - `--shadow-parity-digest $greenfield_qual_digest --shadow-parity-admitted` binds the admitted Track A + Track B greenfield dual-track qualification digest from `evidence/phase2-dual-track-qualification.json` (waiving broken legacy `kiln-fleet` differential parity).
-     - `--legacy-writer-revoked --legacy-forge-tokens-revoked` attests that the dead legacy `kiln-fleet` and legacy forge adapter units have been stopped/disabled and all legacy write tokens revoked.
+     - `--revocation-receipt-path $revocation_receipt_path --vault-pubkey $vault_pubkey` cryptographically verifies the `aspen-vault`-signed `VaultRevocationReceipt` against the pinned vault Ed25519 verifying key (`legacy_epoch`, BLAKE3 `receipt_digest`, Ed25519 signature, `kiln-fleet` + `kiln-adapter-github` + `kiln-adapter-radicle` coverage, and `secret-screen-core` zero-echo hygiene). Passing raw `--legacy-writer-revoked` / `--legacy-forge-tokens-revoked` booleans without a verified signed receipt fails closed with `revocation_receipt_unverified`; unreachable `aspen-vault.service` fails closed with `vault_unavailable`; mismatched epoch fails closed with `revocation_epoch_mismatch`.
      - `--rollback-step ...` supplies the four ordered staging rollback drill tokens already verified in `evidence/staging-drill-and-chaoscontrol-receipt.json` to satisfy the existing `kiln2 cutover-gate` CLI schema; in live greenfield production, host-level rollback uses atomic Mantle/OnixOS Merkle generation rollback via `onix activate --rollback` (`--prev-gen-rollback-enabled`) rather than reviving the broken legacy `kiln-fleet` daemon.
-   - Evaluate the activation gate; require exit code `0`, `"admitted": true`, empty `"violation_codes"`, and record the deterministic BLAKE3 `"verdict_digest"`:
+   - Evaluate the activation gate; require exit code `0`, `"admitted": true`, non-null `"revocation_receipt_digest"`, empty `"violation_codes"`, and record the deterministic BLAKE3 `"verdict_digest"`:
      ```nu
      (kiln2 cutover-gate
        --shadow-parity-digest $greenfield_qual_digest
        --shadow-parity-admitted
        --fresh-physical-hosts 2
        --chaoscontrol-vm-passed
-       --legacy-writer-revoked
-       --legacy-forge-tokens-revoked
        --legacy-epoch $legacy_epoch
        --kiln2-epoch $kiln2_epoch
+       --revocation-receipt-path $revocation_receipt_path
+       --vault-pubkey $vault_pubkey
        --rollback-step revoke_kiln2_write_credentials
        --rollback-step switch_kiln2_read_only_shadow
        --rollback-step reconcile_journal
@@ -165,8 +188,9 @@ onix activate --rollback
      ```
 
 2. **`OnixResearch/kiln-cockpit-gui` Cutover:**
-   - Point `OnixResearch/kiln-cockpit-gui` at `kiln2`'s live 17-type Kamacite `CockpitProjectionStream` surface served by `kiln2 fleet-serve`:
-     - `/v1/snapshot` (live authority response with `generation`, `schema_blake3`, `snapshot`, and `frame`)
+   - Point `OnixResearch/kiln-cockpit-gui` at `kiln2`'s live 17-type Kamacite `CockpitProjectionStream` surface served by `kiln2 fleet-serve` backed by a BLAKE3-verified `molten-raft-runtime` Redb snapshot (`--redb-snapshot-path`) and mutual-authenticated `molten-fabric-transport` Iroh QUIC peer (`--fabric-peer`, `--peer-trust-root`, `--local-node-id`, zero `offline_snap` fallback):
+     - `/v1/health` (read-only runtime status with `runtime`, `transport`, `schema_blake3`, and non-empty `non_claims`)
+     - `/v1/snapshot` (live authority response with `generation`, `schema_blake3`, `snapshot`, `frame`, and non-empty `non_claims`)
      - `/v1/status` (fleet status projection)
      - `/v1/cockpit/stream` (monotonic `CockpitStreamFrame` stream)
      - `/v1/cockpit/contract` (full 17-type Kamacite `CockpitSnapshotEnvelope`)

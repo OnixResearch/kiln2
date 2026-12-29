@@ -45,9 +45,39 @@ pub use drain::{
     DrainError, DrainOutcome, DrainStage, DrainStageStatus, FleetDisruptionBudget, HostDrainPlan,
     HostDrainRequest, HostDrainState,
 };
+macro_rules! dto {
+    ($($(#[$m:meta])* pub struct $name:ident { $($(#[$fm:meta])* pub $f:ident : $t:ty),* $(,)? })*) => {$(
+        $(#[$m])* #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+        #[serde(deny_unknown_fields)] pub struct $name { $($(#[$fm])* pub $f: $t,)* }
+    )*};
+}
+macro_rules! mk { ($($t:ident)::+ { $($k:ident $(: $v:expr)?),* $(,)? }) => { $($t)::+ { $($k $(: $v)?),* } }; }
+macro_rules! err_enum {
+    ($(#[$m:meta])* pub enum $name:ident { $($(#[$vm:meta])* $v:ident $(($($t:tt)*))? $({ $($f:tt)* })?),* $(,)? }) => {
+        $(#[$m])* #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+        pub enum $name { $($(#[$vm])* $v $(($($t)*))? $({ $($f)* })?,)* }
+    };
+}
+macro_rules! serde_enum {
+    ($($(#[$m:meta])* pub enum $name:ident { $($(#[$vm:meta])* $v:ident),* $(,)? })*) => {$(
+        $(#[$m])* #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+        #[serde(rename_all = "snake_case")] pub enum $name { $($(#[$vm])* $v,)* }
+    )*};
+}
+macro_rules! plain_struct {
+    ($($(#[$m:meta])* pub struct $name:ident $(<$lt:lifetime>)? { $($fv:vis $f:ident : $t:ty),* $(,)? })*) => {$(
+        $(#[$m])* pub struct $name $(<$lt>)? { $($fv $f: $t,)* }
+    )*};
+}
+pub(crate) use {dto, err_enum, mk, plain_struct, serde_enum};
+
 pub use merge_train::{
-    MergeGateVerdict, MergeTrainEntry, MergeTrainError, MergeTrainInput, NegativeDenyReceipt,
-    ProofCertReceipt, STRICT_LEAN_AXIOMS, VeinDriftFinding, evaluate_merge_gate,
+    MergeGateVerdict, MergeTrainEntry, MergeTrainError, MergeTrainInput, NON_BYPASSABLE_CHECKS,
+    NegativeDenyReceipt, PROOF_ATTEST_BUNDLE_SCHEMA, PROOF_CERT_TRIGGER_FILES, ProofAttestBundle,
+    ProofCertReceipt, SECURITY_GATE_FILES, SHORT_CIRCUIT_PLAN_SCHEMA, STRICT_LEAN_AXIOMS,
+    ShortCircuitDenial, ShortCircuitPlan, ShortCircuitRequest, SubtreeTarget, VeinDriftFinding,
+    canonical_proof_attest_signing_bytes, canonical_subtree_digest, evaluate_merge_gate,
+    evaluate_merge_train_short_circuit, parse_non_placeholder_digest, verify_proof_attest_bundle,
 };
 pub use ouroboros::{
     Blake3EvidenceReceiptPort, CAIRN_CHANNEL_PREFIX, CAIRN_ONLY_SELF_BUILD_SCHEMA,

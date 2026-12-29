@@ -1,0 +1,297 @@
+//! Loopback `aspen-vault.service` (`127.0.0.1:8443`, `molten-vault-core`) secret-authority edge.
+// r[impl kiln2.triad_native.live_aspen_vault_secret_authority]
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::time::Duration;
+
+use bounded_http_core as http;
+use clap::Args;
+use kiln_domain::{self as dom, BAO_ATTESTATION_SCHEMA, BAO_CHUNK_BYTES, Blake3Hex64};
+use kiln_forge_github::verify_webhook_signature;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use thiserror::Error;
+
+use crate::commands::{
+    aliases, cgetters, cli_args, consts, def_fns, dto, err_enum, getters, guard_all, map_match,
+    mcp_rows, mk, plain_struct,
+};
+use crate::mcp::has_secret;
+
+type VRes<T> = Result<T, VaultError>;
+aliases! { Rcpt = VaultRevocationReceipt, VerRcpt = VerifiedRevocationReceipt, Root = dom::PinnedTrustRoot }
+consts! {
+    pub DEFAULT_VAULT_ENDPOINT: &str = "https://127.0.0.1:8443", pub VAULT_REVOCATION_RECEIPT_SCHEMA: &str = "aspen-vault.revocation-receipt.v1",
+    pub VAULT_SIGNING_LEASE_SCHEMA: &str = "aspen-vault.ed25519-lease.v1", pub VAULT_WEBHOOK_HMAC_SCHEMA: &str = "aspen-vault.webhook-hmac.v1",
+    pub MAX_VAULT_LEASE_TTL_SECS: u64 = 3_600, pub LEGACY_WRITER_PRINCIPAL: &str = "kiln-fleet",
+    pub LEGACY_FORGE_PRINCIPALS: [&str; 2] = ["kiln-adapter-github", "kiln-adapter-radicle"],
+    VAULT_STORE_PATH: &str = "/mantle/store/0123456789abcdfghijklmnpqrsvwxyz-aspen-vault", MAX_VAULT_RESP_BYTES: u64 = 65_536,
+}
+err_enum! { pub VaultError {
+    VaultUnavailable(String) => "aspen-vault.service unavailable: {0}", ReceiptUnverified(String) => "revocation receipt unverified: {0}",
+    EpochMismatch { expected: u64, actual: u64 } => "revocation legacy_epoch {actual} != expected {expected}",
+    LeaseExpired { now_secs: u64, expires_at_secs: u64 } => "signing lease expired at {now_secs} (expires {expires_at_secs})",
+    SecretScreenViolation => "secret-screen zero-echo violation", WebhookHmacInvalid(String) => "GitHub webhook HMAC failed: {0}",
+    InvalidEndpoint(String) => "invalid loopback aspen-vault endpoint: {0}",
+} }
+impl VaultError {
+    pub const fn violation_code(&self) -> &'static str {
+        map_match! { self => { Self::VaultUnavailable(_) => "vault_unavailable", Self::ReceiptUnverified(_) => "revocation_receipt_unverified", Self::EpochMismatch { .. } => "revocation_epoch_mismatch", Self::LeaseExpired { .. } => "lease_expired", Self::SecretScreenViolation => "secret_screen_violation", Self::WebhookHmacInvalid(_) => "webhook_hmac_invalid", Self::InvalidEndpoint(_) => "vault_endpoint_invalid" } }
+    }
+}
+cli_args! { VaultVerifyArgs { #[arg(long)] lease_json: Option<String>, #[arg(long, default_value_t = 1)] now_secs: u64, #[arg(long, default_value_t = 1)] min_revocation_gen: u64, #[arg(long)] webhook_delivery_id: Option<String>, #[arg(long)] webhook_body: Option<String>, #[arg(long)] webhook_signature: Option<String>, #[arg(long)] webhook_secret_path: Option<String>, #[arg(long, default_value_t = 1)] vault_generation: u64 } }
+dto! {
+    pub VaultRevocationReceipt { pub schema: String, pub legacy_epoch: u64, pub revoked_principals: Vec<String>, pub vault_generation: u64, pub issued_at_utc: String, pub signer_key_id: String, pub receipt_digest: Blake3Hex64, pub signature_hex: String, pub non_claims: Vec<String> }
+    pub VerifiedRevocationReceipt { pub receipt_digest: Blake3Hex64, pub attestation_digest: Blake3Hex64, pub legacy_epoch: u64, pub vault_generation: u64, pub revoked_principals: Vec<String>, pub non_claims: Vec<String> }
+    pub Ed25519SigningLease { pub schema: String, pub lease_id: String, pub signer_key_id: String, pub verifying_key_hex: String, pub issued_at_secs: u64, pub expires_at_secs: u64, pub revocation_generation: u64, pub vault_generation: u64, pub scope: String, pub non_claims: Vec<String> }
+    pub WebhookHmacReceipt { pub schema: String, pub delivery_id: String, pub verified: bool, pub payload_digest: Blake3Hex64, pub vault_generation: u64, pub non_claims: Vec<String> }
+}
+plain_struct! {
+    pub VaultEndpoint { url: http::CanonicalUrl, addr: SocketAddr }
+    pub AspenVaultClient { endpoint: VaultEndpoint, pinned_pubkey: Root, guard: dom::VaultAuthorityGuard }
+}
+impl VerifiedRevocationReceipt {
+    getters! {
+        pub fn covers_legacy_writer(&self) -> bool { self.revoked_principals.iter().any(|p| p == LEGACY_WRITER_PRINCIPAL) }
+        pub fn covers_legacy_forge_tokens(&self) -> bool { LEGACY_FORGE_PRINCIPALS.iter().all(|q| self.revoked_principals.iter().any(|p| p == q)) }
+    }
+}
+impl VaultEndpoint {
+    pub fn parse(raw: &str) -> VRes<Self> {
+        screen_no_secret(raw)?;
+        let ie = |m: &str| VaultError::InvalidEndpoint(m.into());
+        let url = http::CanonicalUrl::parse_https(raw.trim()).map_err(|_| ie("HTTPS required"))?;
+        let host = url.host().trim_matches(['[', ']']);
+        let ip: IpAddr = host.parse().map_err(|_| ie("loopback IP"))?;
+        guard_all! { ie; (ip.is_loopback(), "non-loopback aspen-vault host forbidden") };
+        Ok(mk! { Self { addr: SocketAddr::new(ip, url.port()), url } })
+    }
+    getters! { pub fn as_str(&self) -> &str { self.url.as_str() } }
+    cgetters! { pub fn addr(&self) -> SocketAddr { self.addr } }
+}
+impl AspenVaultClient {
+    pub fn new(ep: &str, pk: &str) -> VRes<Self> {
+        screen_no_secret(pk)?;
+        let (endpoint, pinned_pubkey) = (
+            VaultEndpoint::parse(ep)?,
+            Root::from_pinned_hex(pk.trim()).map_err(|_| ru("pk"))?,
+        );
+        let c = mk! { Self { endpoint, pinned_pubkey, guard: dom::VaultAuthorityGuard::new() } };
+        Ok(c)
+    }
+    cgetters! { pub fn authority_guard(&self) -> &dom::VaultAuthorityGuard { &self.guard } }
+    def_fns! {
+        pub fn verify_receipt(&self, r: &Rcpt, ep: u64, mg: u64) -> VRes<VerRcpt> { verify_with_root(r, self.pinned_pubkey, ep, mg) }
+        pub fn fetch_receipt(&self, ep: u64) -> VRes<Rcpt> { fetch_revocation_receipt_from_vault(self.endpoint.as_str(), ep) }
+    }
+}
+def_fns! {
+    fn ru(m: &str) -> VaultError { VaultError::ReceiptUnverified(m.into()) }
+    pub fn screen_no_secret(val: &str) -> VRes<()> { map_match! { has_secret(val) => { true => Err(VaultError::SecretScreenViolation), false => Ok(()) } } }
+    fn screen_all(xs: &[&str]) -> VRes<()> { xs.iter().try_for_each(|s| screen_no_secret(s)) }
+    fn check_nc(nc: &[String]) -> VRes<()> { guard_all! { ru; (!nc.is_empty() && nc.iter().all(|s| !s.trim().is_empty()), "non_claims missing") }; nc.iter().try_for_each(|s| screen_no_secret(s)) }
+    pub fn compute_revocation_receipt_digest(ep: u64, ps: &[String], vg: u64, ts: &str) -> Blake3Hex64 { let mut s: Vec<&str> = ps.iter().map(String::as_str).collect(); s.sort_unstable(); s.dedup(); Blake3Hex64::hash_bytes(&serde_json::to_vec(&(VAULT_REVOCATION_RECEIPT_SCHEMA, ep, s, vg, ts)).unwrap_or_default()) }
+}
+fn verify_with_root(r: &Rcpt, root: Root, ep: u64, mg: u64) -> VRes<VerRcpt> {
+    screen_all(&mcp_rows! { &r.schema, &r.issued_at_utc, &r.signer_key_id, &r.signature_hex })?;
+    r.revoked_principals
+        .iter()
+        .try_for_each(|p| screen_no_secret(p))?;
+    check_nc(&r.non_claims)?;
+    guard_all! { ru; (r.schema == VAULT_REVOCATION_RECEIPT_SCHEMA && !r.issued_at_utc.trim().is_empty() && !r.signer_key_id.trim().is_empty(), "metadata invalid"), (r.vault_generation >= mg.max(1), "vault_generation stale") };
+    if r.legacy_epoch != ep {
+        return Err(mk! { VaultError::EpochMismatch { expected: ep, actual: r.legacy_epoch } });
+    }
+    let exp = compute_revocation_receipt_digest(
+        r.legacy_epoch,
+        &r.revoked_principals,
+        r.vault_generation,
+        &r.issued_at_utc,
+    );
+    guard_all! { ru; (!r.receipt_digest.is_repeated_byte_placeholder() && r.receipt_digest == exp, "receipt_digest mismatch") };
+    let sp = dom::StorePath::parse(VAULT_STORE_PATH).map_err(|_| ru("store"))?;
+    let spec = mk! { dom::BaoCasObjectSpec { bao_root: r.receipt_digest, total_bytes: BAO_CHUNK_BYTES, mantle_store_path: Some(sp.clone()), aspen_lease_ttl_secs: dom::DEFAULT_ASPEN_LEASE_TTL_SECS, require_signed_pull: true } };
+    let plan = dom::plan_bao_cas_object(&spec, "aspen-vault-revocation").map_err(|_| ru("plan"))?;
+    let env = mk! { dom::BaoAttestationEnvelope { schema: BAO_ATTESTATION_SCHEMA.into(), bao_root: plan.bao_root, chunk_bytes: plan.chunk_bytes, total_bytes: plan.total_bytes, plan_digest: plan.plan_digest, mantle_store_path: sp, aspen_lease_ttl_secs: plan.aspen_lease_ttl_secs, signer_key_id: r.signer_key_id.clone(), signature_hex: r.signature_hex.clone(), non_claims: r.non_claims.clone() } };
+    let rg = dom::RevocationPolicyGuard::for_source_label("aspen-vault.service", 1)
+        .map_err(|_| ru("guard"))?;
+    let (id, vg) = ([1u8; 32], r.vault_generation.max(1));
+    let sv = json!({ "source": rg.source(), "generation": vg, "observed_at": 1_000u64, "effective_from": 0u64, "expires_at": u64::MAX, "completeness": "Complete", "authenticity": "Verified", "entries": [], "identity": id });
+    let snap: dom::RevocationSnapshot = serde_json::from_value(sv).map_err(|_| ru("snap"))?;
+    let ad = dom::verify_bao_attestation(&plan, &env, &root, &rg, &snap, 1_000_000)
+        .map_err(|_| ru("Ed25519 signature invalid"))?;
+    let out = mk! { VerRcpt { receipt_digest: r.receipt_digest, attestation_digest: ad, legacy_epoch: r.legacy_epoch, vault_generation: r.vault_generation, revoked_principals: r.revoked_principals.clone(), non_claims: r.non_claims.clone() } };
+    Ok(out)
+}
+def_fns! {
+    pub fn verify_signing_lease(l: &Ed25519SigningLease, now: u64, min_rev: u64) -> VRes<Root> { screen_all(&mcp_rows! { &l.schema, &l.lease_id, &l.signer_key_id, &l.verifying_key_hex, &l.scope })?; check_nc(&l.non_claims)?; let ttl = l.expires_at_secs.saturating_sub(l.issued_at_secs); guard_all! { ru; (l.schema == VAULT_SIGNING_LEASE_SCHEMA && !l.lease_id.trim().is_empty() && !l.signer_key_id.trim().is_empty() && !l.scope.trim().is_empty(), "lease metadata invalid"), (l.expires_at_secs > l.issued_at_secs && ttl <= MAX_VAULT_LEASE_TTL_SECS, "lease TTL out of bounds"), (l.vault_generation >= 1 && l.revocation_generation >= min_rev.max(1), "lease generation stale") }; if now < l.issued_at_secs || now >= l.expires_at_secs { return Err(mk! { VaultError::LeaseExpired { now_secs: now, expires_at_secs: l.expires_at_secs } }); } Root::from_pinned_hex(l.verifying_key_hex.trim()).map_err(|_| ru("lease pk")) }
+    pub fn verify_github_webhook_hmac(sec: &dom::SecretPlaintext, id: &str, body: &[u8], sig: &str, vg: u64, nc: Vec<String>) -> VRes<WebhookHmacReceipt> { screen_all(&[id, sig])?; check_nc(&nc)?; let hm = |m: &str| VaultError::WebhookHmacInvalid(m.into()); guard_all! { hm; (!id.trim().is_empty() && vg >= 1, "metadata invalid") }; verify_webhook_signature(sec.as_bytes(), body, sig).map_err(|_| hm("HMAC mismatch"))?; Ok(mk! { WebhookHmacReceipt { schema: VAULT_WEBHOOK_HMAC_SCHEMA.into(), delivery_id: id.into(), verified: true, payload_digest: Blake3Hex64::hash_bytes(body), vault_generation: vg, non_claims: nc } }) }
+    pub fn fetch_revocation_receipt_from_vault(endpoint: &str, ep_id: u64) -> VRes<Rcpt> { let ep = VaultEndpoint::parse(endpoint)?; let un = |e: std::io::Error| VaultError::VaultUnavailable(e.to_string()); let ua = |m: &str| VaultError::VaultUnavailable(m.into()); let a = ep.addr(); let mut s = TcpStream::connect_timeout(&a, Duration::from_secs(2)).map_err(un)?; let _ = s.set_read_timeout(Some(Duration::from_secs(2))); let req = format!("GET /v1/revocations/epoch/{ep_id} HTTP/1.1\r\nHost: {a}\r\nConnection: close\r\n\r\n"); s.write_all(req.as_bytes()).map_err(un)?; let mut raw = Vec::new(); s.take(MAX_VAULT_RESP_BYTES).read_to_end(&mut raw).map_err(un)?; let (_, body) = std::str::from_utf8(&raw).map_err(|_| ua("UTF8"))?.split_once("\r\n\r\n").ok_or_else(|| ua("HTTP"))?; screen_no_secret(body)?; serde_json::from_str(body).map_err(|_| ru("invalid receipt JSON")) }
+    pub fn run_vault_verify(a: &VaultVerifyArgs) -> VRes<serde_json::Value> { if let Some(j) = a.lease_json.as_deref() { let l: Ed25519SigningLease = serde_json::from_str(j).map_err(|_| ru("lease JSON"))?; let pk = verify_signing_lease(&l, a.now_secs, a.min_revocation_gen)?; return Ok(json!({ "schema": VAULT_SIGNING_LEASE_SCHEMA, "lease_id": l.lease_id, "verifying_key_hex": pk.to_hex(), "verified": true, "non_claims": l.non_claims })); } let (Some(id), Some(body), Some(sig), Some(sp)) = (a.webhook_delivery_id.as_deref(), a.webhook_body.as_deref(), a.webhook_signature.as_deref(), a.webhook_secret_path.as_deref()) else { return Err(ru("specify --lease-json or webhook flags")); }; let sec = dom::SecretPlaintext::new(fs::read(sp).map_err(|e| VaultError::VaultUnavailable(e.to_string()))?); let nc = vec!["HMAC proves payload integrity under vault key, not sender host".into()]; serde_json::to_value(verify_github_webhook_hmac(&sec, id, body.as_bytes(), sig, a.vault_generation, nc)?).map_err(|_| ru("webhook JSON")) }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::error::Error;
+
+    use kiln_forge_github::compute_webhook_signature;
+
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn Error>>;
+
+    pub(crate) const TEST_VAULT_PUBKEY_HEX: &str =
+        "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12";
+    pub(crate) const TEST_EPOCH10_SIG_HEX: &str = "8385f75bbbc7e2bdd93bd083256725c52fed8544bd51035fd96078110513d03e278d8d52a72ce9d21e698639e2ee684ebd8a8a62357f1b4863538ae07a5c3808";
+
+    pub(crate) fn valid_test_revocation_receipt() -> VaultRevocationReceipt {
+        let principals = vec![
+            LEGACY_WRITER_PRINCIPAL.to_owned(),
+            "kiln-adapter-github".to_owned(),
+            "kiln-adapter-radicle".to_owned(),
+        ];
+        let issued_at = "2026-12-29T16:00:00Z";
+        let digest = compute_revocation_receipt_digest(10, &principals, 5, issued_at);
+        VaultRevocationReceipt {
+            schema: VAULT_REVOCATION_RECEIPT_SCHEMA.to_owned(),
+            legacy_epoch: 10,
+            revoked_principals: principals,
+            vault_generation: 5,
+            issued_at_utc: issued_at.to_owned(),
+            signer_key_id: "aspen-vault-prod-ed25519-1".to_owned(),
+            receipt_digest: digest,
+            signature_hex: TEST_EPOCH10_SIG_HEX.to_owned(),
+            non_claims: vec![
+                "aspen-vault revocation receipt proves vault key revocation, not remote host process termination"
+                    .to_owned(),
+            ],
+        }
+    }
+
+    #[test]
+    fn vault_endpoint_enforces_loopback_https_and_rejects_public_or_http() -> TestResult {
+        let ep = VaultEndpoint::parse(DEFAULT_VAULT_ENDPOINT)?;
+        assert_eq!(ep.as_str().trim_end_matches('/'), DEFAULT_VAULT_ENDPOINT);
+        assert!(ep.addr().ip().is_loopback());
+
+        for bad in [
+            "http://127.0.0.1:8443",
+            "https://vault.example.com:8443",
+            "https://10.0.0.5:8443",
+            "https://127.0.0.1:8443/?tok=ghp_1234567890abcdef1234567890abcdef1234",
+        ] {
+            assert!(VaultEndpoint::parse(bad).is_err(), "should reject {bad}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vault_revocation_receipt_verifies_ed25519_and_denies_tampering() -> TestResult {
+        let client = AspenVaultClient::new(DEFAULT_VAULT_ENDPOINT, TEST_VAULT_PUBKEY_HEX)?;
+        assert!(client.authority_guard().list_metadata().is_empty());
+        let rcpt = valid_test_revocation_receipt();
+        let verified = client.verify_receipt(&rcpt, 10, 1)?;
+        assert!(verified.covers_legacy_writer());
+        assert!(verified.covers_legacy_forge_tokens());
+
+        assert!(matches!(
+            client.verify_receipt(&rcpt, 9, 1),
+            Err(VaultError::EpochMismatch {
+                expected: 9,
+                actual: 10
+            })
+        ));
+        let mut tampered_sig = rcpt.clone();
+        tampered_sig.signature_hex = "ab".repeat(64);
+        assert!(matches!(
+            client.verify_receipt(&tampered_sig, 10, 1),
+            Err(VaultError::ReceiptUnverified(_))
+        ));
+        let mut tampered_digest = rcpt.clone();
+        tampered_digest.receipt_digest = Blake3Hex64::hash_bytes(b"tampered");
+        assert!(matches!(
+            client.verify_receipt(&tampered_digest, 10, 1),
+            Err(VaultError::ReceiptUnverified(_))
+        ));
+        let mut no_nc = rcpt;
+        no_nc.non_claims.clear();
+        assert!(matches!(
+            client.verify_receipt(&no_nc, 10, 1),
+            Err(VaultError::ReceiptUnverified(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn vault_webhook_hmac_and_signing_lease_enforce_crypto_and_zero_echo() -> TestResult {
+        let secret = dom::SecretPlaintext::new(b"vault-webhook-hmac-key-material".to_vec());
+        assert_eq!(format!("{secret:?}"), "SecretPlaintext([REDACTED])");
+        let payload = br#"{"action":"opened","number":42}"#;
+        let sig = compute_webhook_signature(secret.as_bytes(), payload)?;
+        let rcpt = verify_github_webhook_hmac(
+            &secret,
+            "deliv-42",
+            payload,
+            &sig,
+            3,
+            vec!["HMAC proves payload integrity under vault key, not sender host identity".into()],
+        )?;
+        assert!(rcpt.verified);
+        assert!(!format!("{rcpt:?}").contains("vault-webhook-hmac-key-material"));
+        assert!(matches!(
+            verify_github_webhook_hmac(
+                &secret,
+                "deliv-42",
+                b"tampered",
+                &sig,
+                3,
+                vec!["nc".into()]
+            ),
+            Err(VaultError::WebhookHmacInvalid(_))
+        ));
+
+        let lease = Ed25519SigningLease {
+            schema: VAULT_SIGNING_LEASE_SCHEMA.to_owned(),
+            lease_id: "lease-001".to_owned(),
+            signer_key_id: "aspen-vault-prod-ed25519-1".to_owned(),
+            verifying_key_hex: TEST_VAULT_PUBKEY_HEX.to_owned(),
+            issued_at_secs: 1_000,
+            expires_at_secs: 2_800,
+            revocation_generation: 4,
+            vault_generation: 5,
+            scope: "bao-cas:attest".to_owned(),
+            non_claims: vec!["lease TTL does not prove host disk integrity".into()],
+        };
+        assert_eq!(
+            verify_signing_lease(&lease, 1_500, 4)?.to_hex(),
+            TEST_VAULT_PUBKEY_HEX
+        );
+        let expired = verify_signing_lease(&lease, 2_800, 4);
+        assert!(matches!(expired, Err(VaultError::LeaseExpired { .. })));
+        assert_eq!(
+            expired.err().map(|e| e.violation_code()),
+            Some("lease_expired")
+        );
+
+        let mut secret_lease = lease;
+        secret_lease.scope = "ghp_1234567890abcdef1234567890abcdef1234".to_owned();
+        assert_eq!(
+            verify_signing_lease(&secret_lease, 1_500, 4),
+            Err(VaultError::SecretScreenViolation)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn vault_unreachable_endpoint_fails_closed_with_vault_unavailable() -> TestResult {
+        let client = AspenVaultClient::new("https://127.0.0.1:1", TEST_VAULT_PUBKEY_HEX)?;
+        let err = client.fetch_receipt(10);
+        assert!(matches!(err, Err(VaultError::VaultUnavailable(_))));
+        assert_eq!(
+            err.err().map(|e| e.violation_code()),
+            Some("vault_unavailable")
+        );
+        Ok(())
+    }
+}

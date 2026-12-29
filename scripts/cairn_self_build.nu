@@ -584,24 +584,30 @@ def resolve-live-gate-context []: nothing -> record {
   let changed = if (not ($dirty_in_footprint | is-empty)) {
     $dirty_in_footprint
   } else {
-    let first_unit = ($claim_units | get 0)
-    let rs_files = (
-      glob $"($first_unit)/**/*.rs"
-      | each {|p| $p | path relative-to $repo_root }
+    let unit_files = (
+      $claim_units
+      | each {|u|
+        if ($u | path type) == "file" {
+          [$u]
+        } else {
+          glob $"($u)/**/*"
+          | where {|p| ($p | path type) == "file" }
+          | each {|p| $p | path relative-to $repo_root }
+        }
+      }
+      | flatten
       | sort
     )
-    let non_tcb_rs = ($rs_files | where {|p| not (is-tcb-path $p) })
+    let non_tcb_files = ($unit_files | where {|p| not (is-tcb-path $p) })
+    let non_tcb_rs = ($non_tcb_files | where {|p| $p | str ends-with ".rs" })
     if (not ($non_tcb_rs | is-empty)) {
       [($non_tcb_rs | get 0)]
-    } else if (not ($rs_files | is-empty)) {
-      [($rs_files | get 0)]
+    } else if (not ($non_tcb_files | is-empty)) {
+      [($non_tcb_files | get 0)]
+    } else if (not ($unit_files | is-empty)) {
+      [($unit_files | get 0)]
     } else {
-      let proposal = $".cairn/changes/($slug)/proposal.md"
-      if ($proposal | path exists) {
-        [$proposal]
-      } else {
-        ["README.md"]
-      }
+      [$"($claim_units | get 0)/README.md"]
     }
   }
 

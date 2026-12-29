@@ -30,19 +30,16 @@ use revocation_view_core::{
     SourceGeneration, UnixTime, evaluate_currentness, lookup,
 };
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
 use crate::capabilities::{domain_hash_parts, is_control_or_nul};
+use crate::{err_enum, mk, plain_struct, serde_enum};
 
 const REPLAY_DEFAULT_GENERATION: u64 = 1;
 const HOST_LABEL_FIELD: FieldName = FieldName::new("host_label");
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReplayNamespace {
-    GithubWebhookDelivery,
-    RadicleCobEvent,
-    ClaimTransferToken,
+serde_enum! {
+    #[derive(Ord, PartialOrd)]
+    pub enum ReplayNamespace { GithubWebhookDelivery, RadicleCobEvent, ClaimTransferToken }
 }
 impl ReplayNamespace {
     pub const fn as_str(self) -> &'static str {
@@ -53,46 +50,36 @@ impl ReplayNamespace {
         }
     }
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ReplayConsumptionInput<'a> {
-    pub namespace: ReplayNamespace,
-    pub tenant: &'a str,
-    pub actor: &'a str,
-    pub operation: &'a str,
-    pub nonce: &'a str,
-    pub request_payload: &'a [u8],
-    pub generation: u64,
+plain_struct! {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct ReplayConsumptionInput<'a> {
+        pub namespace: ReplayNamespace, pub tenant: &'a str, pub actor: &'a str,
+        pub operation: &'a str, pub nonce: &'a str, pub request_payload: &'a [u8], pub generation: u64,
+    }
 }
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
-pub enum ReplayGuardError {
-    #[error("replay scope field '{field}' must not be empty")]
-    EmptyField { field: &'static str },
-    #[error("replay scope admission failed: {0:?}")]
-    Admission(ReplayAdmissionError),
-    #[error("replay ledger is quarantined: {0:?}")]
-    Quarantined(QuarantineReason),
-    #[error("duplicate replay consumption rejected")]
-    DuplicateConsumption,
-    #[error("conflicting replay nonce reuse rejected")]
-    ConflictingNonceReuse,
-    #[error("replay slot is already reserved")]
-    AlreadyReserved,
-    #[error("replay slot was previously cancelled")]
-    PreviouslyCancelled,
-    #[error("replay slot is uncertain and requires reconciliation")]
-    UncertainState,
-    #[error("replay slot state unavailable")]
-    StateUnavailable,
-    #[error("replay transition failed: {0:?}")]
-    Transition(TransitionError),
-    #[error("replay receipt projection failed: {0:?}")]
-    Receipt(ReceiptError),
+err_enum! {
+    pub enum ReplayGuardError {
+        #[error("replay scope field '{field}' must not be empty")] EmptyField { field: &'static str },
+        #[error("replay scope admission failed: {0:?}")] Admission(ReplayAdmissionError),
+        #[error("replay ledger is quarantined: {0:?}")] Quarantined(QuarantineReason),
+        #[error("duplicate replay consumption rejected")] DuplicateConsumption,
+        #[error("conflicting replay nonce reuse rejected")] ConflictingNonceReuse,
+        #[error("replay slot is already reserved")] AlreadyReserved,
+        #[error("replay slot was previously cancelled")] PreviouslyCancelled,
+        #[error("replay slot is uncertain and requires reconciliation")] UncertainState,
+        #[error("replay slot state unavailable")] StateUnavailable,
+        #[error("replay transition failed: {0:?}")] Transition(TransitionError),
+        #[error("replay receipt projection failed: {0:?}")] Receipt(ReceiptError),
+    }
 }
-/// Pure deterministic consume-once replay ledger backed by `replay-ledger-core`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ConsumeOnceReplayLedger {
-    records: BTreeMap<ReplaySlotIdentity, ReplayRecord>,
-    gate: GateStatus,
+plain_struct! {
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct ConsumeOnceReplayLedger { records: BTreeMap<ReplaySlotIdentity, ReplayRecord>, gate: GateStatus }
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct RevocationPolicyGuard { source: SourceDigest, minimum_generation: SourceGeneration }
+    #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct VaultAuthorityGuard { catalog: SecretCatalog }
 }
 impl Default for ConsumeOnceReplayLedger {
     fn default() -> Self {
@@ -104,8 +91,8 @@ fn rhd<T>(
     data: &[u8],
     ctor: fn([u8; 32]) -> Result<T, ReplayAdmissionError>,
 ) -> Result<T, ReplayGuardError> {
-    let digest = domain_hash_parts(&[b"kiln2.replay.", sub, b".v1\0", data]);
-    ctor(digest).map_err(ReplayGuardError::Admission)
+    ctor(domain_hash_parts(&[b"kiln2.replay.", sub, b".v1\0", data]))
+        .map_err(ReplayGuardError::Admission)
 }
 fn build_replay_scope(
     i: ReplayConsumptionInput<'_>,
@@ -120,23 +107,15 @@ fn build_replay_scope(
             return Err(ReplayGuardError::EmptyField { field });
         }
     }
-    let scope = ReplayScope::new(ReplayScopeInput {
+    let scope = ReplayScope::new(mk! { ReplayScopeInput {
         tenant: rhd(b"tenant", i.tenant.as_bytes(), TenantDigest::new)?,
         actor: rhd(b"actor", i.actor.as_bytes(), ActorDigest::new)?,
-        operation_profile: rhd(
-            b"operation",
-            i.operation.as_bytes(),
-            OperationProfileDigest::new,
-        )?,
+        operation_profile: rhd(b"operation", i.operation.as_bytes(), OperationProfileDigest::new)?,
         request: rhd(b"request", i.request_payload, RequestDigest::new)?,
         nonce: rhd(b"nonce", i.nonce.as_bytes(), NonceDigest::new)?,
         generation: AuthorityGeneration::new(i.generation).map_err(ReplayGuardError::Admission)?,
-        namespace: rhd(
-            b"namespace",
-            i.namespace.as_str().as_bytes(),
-            LedgerNamespaceDigest::new,
-        )?,
-    });
+        namespace: rhd(b"namespace", i.namespace.as_str().as_bytes(), LedgerNamespaceDigest::new)?,
+    } });
     let id = scope.record_identity();
     Ok((
         scope,
@@ -146,10 +125,7 @@ fn build_replay_scope(
 }
 impl ConsumeOnceReplayLedger {
     pub const fn new() -> Self {
-        Self {
-            records: BTreeMap::new(),
-            gate: GateStatus::Open,
-        }
+        mk! { Self { records: BTreeMap::new(), gate: GateStatus::Open } }
     }
     pub const fn gate_status(&self) -> GateStatus {
         self.gate
@@ -170,8 +146,7 @@ impl ConsumeOnceReplayLedger {
         &mut self,
         input: ReplayConsumptionInput<'_>,
     ) -> Result<ReplayReceipt, ReplayGuardError> {
-        use ConsumptionDecision as D;
-        use ReplayGuardError as E;
+        use {ConsumptionDecision as D, ReplayGuardError as E};
         if let GateStatus::Quarantined(reason) = self.gate {
             return Err(E::Quarantined(reason));
         }
@@ -210,60 +185,54 @@ impl ConsumeOnceReplayLedger {
         request_payload: &[u8],
         generation: u64,
     ) -> Result<ReplayReceipt, ReplayGuardError> {
-        self.consume_once(ReplayConsumptionInput {
-            namespace,
-            tenant,
-            actor,
-            operation,
-            nonce,
-            request_payload,
-            generation,
-        })
+        self.consume_once(mk! { ReplayConsumptionInput {
+            namespace, tenant, actor, operation, nonce, request_payload, generation,
+        } })
     }
     pub fn consume_webhook_delivery(
         &mut self,
-        event_name: &str,
-        delivery_id: &str,
-        payload: &[u8],
+        ev: &str,
+        id: &str,
+        body: &[u8],
     ) -> Result<ReplayReceipt, ReplayGuardError> {
         self.consume_fields(
             ReplayNamespace::GithubWebhookDelivery,
-            ("github", "webhook-ingress", event_name),
-            delivery_id,
-            payload,
+            ("github", "webhook-ingress", ev),
+            id,
+            body,
             REPLAY_DEFAULT_GENERATION,
         )
     }
     pub fn consume_radicle_event(
         &mut self,
         rid: &str,
-        author_did: &str,
-        event_kind: &str,
-        event_id: &str,
-        payload: &[u8],
+        did: &str,
+        kind: &str,
+        id: &str,
+        body: &[u8],
     ) -> Result<ReplayReceipt, ReplayGuardError> {
         self.consume_fields(
             ReplayNamespace::RadicleCobEvent,
-            (rid, author_did, event_kind),
-            event_id,
-            payload,
+            (rid, did, kind),
+            id,
+            body,
             REPLAY_DEFAULT_GENERATION,
         )
     }
     pub fn consume_claim_transfer_token(
         &mut self,
-        claim_id: &str,
-        holder_host: &str,
-        transfer_token: &str,
-        fence_generation: u64,
-        destination_host: &str,
+        cid: &str,
+        host: &str,
+        tok: &str,
+        fence_gen: u64,
+        dest: &str,
     ) -> Result<ReplayReceipt, ReplayGuardError> {
         self.consume_fields(
             ReplayNamespace::ClaimTransferToken,
-            (claim_id, holder_host, "claim.transfer_host"),
-            transfer_token,
-            destination_host.as_bytes(),
-            fence_generation,
+            (cid, host, "claim.transfer_host"),
+            tok,
+            dest.as_bytes(),
+            fence_gen,
         )
     }
 }
@@ -282,12 +251,7 @@ impl ScopedReplayGuard {
 }
 impl<M> ScopedReplayGuard<M> {
     pub const fn new_scoped(namespace: ReplayNamespace) -> Self {
-        Self {
-            namespace,
-            ledger: ConsumeOnceReplayLedger::new(),
-            last_receipt: None,
-            _marker: PhantomData,
-        }
+        mk! { Self { namespace, ledger: ConsumeOnceReplayLedger::new(), last_receipt: None, _marker: PhantomData } }
     }
     pub const fn namespace(&self) -> ReplayNamespace {
         self.namespace
@@ -346,28 +310,17 @@ macro_rules! define_scoped_replay_guard {
         }
     };
 }
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
-pub enum RevocationGuardError {
-    #[error("revocation field '{field}' must not be empty")]
-    EmptyField { field: &'static str },
-    #[error("revocation admission failed: {0:?}")]
-    Admission(RevocationAdmissionError),
-    #[error("revocation snapshot failed currentness policy: {0:?}")]
-    SnapshotNotCurrent(CurrentnessDecision),
-    #[error("credential is revoked")]
-    CredentialRevoked,
-}
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RevocationPolicyGuard {
-    source: SourceDigest,
-    minimum_generation: SourceGeneration,
+err_enum! {
+    pub enum RevocationGuardError {
+        #[error("revocation field '{field}' must not be empty")] EmptyField { field: &'static str },
+        #[error("revocation admission failed: {0:?}")] Admission(RevocationAdmissionError),
+        #[error("revocation snapshot failed currentness policy: {0:?}")] SnapshotNotCurrent(CurrentnessDecision),
+        #[error("credential is revoked")] CredentialRevoked,
+    }
 }
 impl RevocationPolicyGuard {
     pub const fn new(source: SourceDigest, minimum_generation: SourceGeneration) -> Self {
-        Self {
-            source,
-            minimum_generation,
-        }
+        mk! { Self { source, minimum_generation } }
     }
     pub fn for_source_label(label: &str, min_gen: u64) -> Result<Self, RevocationGuardError> {
         use RevocationGuardError as E;
@@ -377,10 +330,10 @@ impl RevocationPolicyGuard {
             });
         }
         let d = domain_hash_parts(&[b"kiln2.revocation.source.v1\0", label.as_bytes()]);
-        Ok(Self {
+        Ok(mk! { Self {
             source: SourceDigest::new(d).map_err(E::Admission)?,
             minimum_generation: SourceGeneration::new(min_gen).map_err(E::Admission)?,
-        })
+        } })
     }
     pub fn derive_entry_digest(id: &str) -> Result<RevocationEntryDigest, RevocationGuardError> {
         use RevocationGuardError as E;
@@ -404,11 +357,7 @@ impl RevocationPolicyGuard {
         self.minimum_generation
     }
     pub const fn requirement_at(&self, current_time: UnixTime) -> CurrentnessRequirement {
-        CurrentnessRequirement {
-            source: self.source,
-            minimum_generation: self.minimum_generation,
-            current_time,
-        }
+        mk! { CurrentnessRequirement { source: self.source, minimum_generation: self.minimum_generation, current_time } }
     }
     pub fn verify_currentness(
         &self,
@@ -441,18 +390,11 @@ impl RevocationPolicyGuard {
         self.admit_credential_digest(snap, now, Self::derive_entry_digest(id)?)
     }
 }
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
-pub enum VaultGuardError {
-    #[error("vault revocation check failed: {0}")]
-    Revocation(#[from] RevocationGuardError),
-    #[error("vault catalog rejected request: {0}")]
-    Vault(SecretError),
-}
-/// Pure `#![no_std]` zero-plaintext secret-lease and revocation guard over `molten-vault-core`.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct VaultAuthorityGuard {
-    catalog: SecretCatalog,
+err_enum! {
+    pub enum VaultGuardError {
+        #[error("vault revocation check failed: {0}")] Revocation(#[from] RevocationGuardError),
+        #[error("vault catalog rejected request: {0}")] Vault(SecretError),
+    }
 }
 impl VaultAuthorityGuard {
     pub const fn new() -> Self {
@@ -508,30 +450,21 @@ impl VaultAuthorityGuard {
             .map_err(VaultGuardError::Vault)
     }
 }
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
-pub enum HostControlAdmissionError {
-    #[error("host-control adapter contract rejected field: {0}")]
-    Contract(AdapterContractError),
-    #[error("host-control topology admission failed: {0:?}")]
-    HostControl(HostControlError),
-    #[error("host-control label rejected: {reason}")]
-    UnsafeLabel { reason: &'static str },
+err_enum! {
+    pub enum HostControlAdmissionError {
+        #[error("host-control adapter contract rejected field: {0}")] Contract(AdapterContractError),
+        #[error("host-control topology admission failed: {0:?}")] HostControl(HostControlError),
+        #[error("host-control label rejected: {reason}")] UnsafeLabel { reason: &'static str },
+    }
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct HostControlTargetDescriptor<'a> {
-    pub host_id: &'a str,
-    pub resource_id: &'a str,
-    pub kind: &'a str,
-    pub lifetime: &'a str,
-    pub revision: u64,
-    pub operation: &'a str,
-    pub label: Option<&'a str>,
-}
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AdmittedHostControlTarget {
-    pub selector: HostSelector,
-    pub command: TopologyCommand,
-    pub label: Option<String>,
+plain_struct! {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct HostControlTargetDescriptor<'a> {
+        pub host_id: &'a str, pub resource_id: &'a str, pub kind: &'a str, pub lifetime: &'a str,
+        pub revision: u64, pub operation: &'a str, pub label: Option<&'a str>,
+    }
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct AdmittedHostControlTarget { pub selector: HostSelector, pub command: TopologyCommand, pub label: Option<String> }
 }
 pub fn admit_host_control_label(label: &str) -> Result<String, HostControlAdmissionError> {
     use HostControlAdmissionError as E;
@@ -558,26 +491,14 @@ pub fn admit_host_control_target(
     d: HostControlTargetDescriptor<'_>,
 ) -> Result<AdmittedHostControlTarget, HostControlAdmissionError> {
     use HostControlAdmissionError::HostControl as Hc;
-    let selector = HostSelector::validate(HostSelectorDraft {
-        host_id: d.host_id,
-        resource_id: d.resource_id,
-        kind: d.kind,
-        lifetime: d.lifetime,
-        revision: d.revision,
-    })
+    let selector = HostSelector::validate(mk! { HostSelectorDraft {
+        host_id: d.host_id, resource_id: d.resource_id, kind: d.kind, lifetime: d.lifetime, revision: d.revision,
+    } })
     .map_err(Hc)?;
     let label = d.label.map(admit_host_control_label).transpose()?;
-    let draft = TopologyCommandDraft {
-        operation: d.operation,
-        selector: Some(&selector),
-        label: label.as_deref(),
-    };
+    let draft = mk! { TopologyCommandDraft { operation: d.operation, selector: Some(&selector), label: label.as_deref() } };
     let command = TopologyCommand::validate(snapshot, draft).map_err(Hc)?;
-    Ok(AdmittedHostControlTarget {
-        selector,
-        command,
-        label,
-    })
+    Ok(mk! { AdmittedHostControlTarget { selector, command, label } })
 }
 
 #[cfg(test)]

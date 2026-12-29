@@ -298,3 +298,76 @@ r[kiln2.triad_native.aspen_world_replay_and_playback_parity.rejected]
 - GIVEN a captured shadow journal with a broken effect-log BLAKE3 chain, out-of-order sequence, expired freshness window, injected divergence in any of the five domains, empty `non_claims`, OR a Rising-Tide promotion request attempting to substitute deterministic playback (`cassette_replay`) for `fresh_physical_host` or `deterministic_chaoscontrol_vm`
 - WHEN `crates/kiln-conformance` evaluates the replay or `RisingTidePromotionGate` validates promotion eligibility
 - THEN evaluation MUST fail closed reporting the exact divergence path / chain error or `E_RTM_CASSETTE_REPLAY_NOT_FRESH` / `E_RTM_PROVENANCE_SUBSTITUTION` without admitting shadow parity or physical-host promotion.
+
+### Requirement: Durable Aspen Multi-Raft runtime and mutual-authenticated Iroh QUIC fabric edge
+
+r[kiln2.triad_native.live_molten_raft_and_fabric_edge] `crates/kiln-cli` MUST replace its ephemeral in-memory `offline_snap` loop and raw TCP peer transport with durable Multi-Raft replication (`molten-raft-runtime` supporting Raft §9.6 Pre-Vote, Raft §3.10 `TransferLeadership`, and Redb-backed hard-state, log, and BLAKE3-verified snapshot persistence with zero local SQLite) and mutual-authenticated Iroh QUIC transport (`molten-fabric-transport`) across `molten` daemon/runtime boundaries. Every emitted runtime receipt and projection response MUST carry mandatory non-empty `non_claims` and strictly uphold all `kiln2` Day-0 ceilings: `<= 8` workspace crates, `<= 12_000` shipped production Rust LOC, `0` CVEs, `0` `deny.toml` ignores (`ignore = []`), zero Nix (`mantle` only), zero Python/POSIX, `#![forbid(unsafe_code)]`, and pure-core isolation across `kiln-domain`, `kiln-aspen-actors`, `kiln-lattice-compiler`, and `kiln-projections`.
+
+#### Scenario: Durable Multi-Raft Redb snapshot and mutual-authenticated Iroh QUIC fabric edge serve verified projections
+
+r[kiln2.triad_native.live_molten_raft_and_fabric_edge.accepted]
+- GIVEN healthy `molten.service` and `molten-fabric.service` instances operating `molten-raft-runtime` (Raft §9.6 Pre-Vote enabled, Raft §3.10 `TransferLeadership` supported, Redb hard-state/log/snapshot verified by BLAKE3, zero local SQLite) over mutual-authenticated Iroh QUIC (`molten-fabric-transport`)
+- WHEN `kiln-cli` binds to the live Multi-Raft edge, replays a BLAKE3-verified Redb snapshot across a leader transfer or restart, and projects read-only `shadow-onix-prod` responses
+- THEN `kiln-cli` MUST serve monotonically advancing verified snapshots with deterministic `state_digest` and `COCKPIT_DTO_SCHEMA_BLAKE3` parity, non-empty `non_claims`, `<= 8` crates, `<= 12_000` shipped prod LOC, and `0` CVEs / `0` `deny.toml` ignores.
+
+#### Scenario: Corrupted Redb snapshot BLAKE3, unauthenticated raw TCP peer, quorum loss, or silent `offline_snap` fallback fails closed
+
+r[kiln2.triad_native.live_molten_raft_and_fabric_edge.rejected]
+- GIVEN a live `kiln-cli` runtime invocation encountering a BLAKE3 mismatch on Redb hard-state/snapshot recovery, an unauthenticated or raw TCP peer transport attempt instead of mutual-authenticated Iroh QUIC, Raft quorum loss, a regressed Aspen generation, a local SQLite backend, or a `deny.toml` ignore entry
+- WHEN `kiln-cli` validates the runtime edge or `kiln-conformance` audits repository invariants
+- THEN admission MUST fail closed with explicit integrity or transport violation diagnostics and non-zero exit
+- AND `kiln-cli` MUST NEVER silently fall back to an ephemeral in-memory `offline_snap` state.
+
+### Requirement: Live `aspen-vault.service` secret authority and cryptographic Phase 3 revocation receipts
+
+r[kiln2.triad_native.live_aspen_vault_secret_authority] `crates/kiln-cli` and forge/cutover flows MUST connect to live `aspen-vault.service` (`127.0.0.1:8443`, `molten-vault-core` envelope-encrypted secret catalog) for GitHub webhook HMAC verification, bounded Ed25519 signing leases, and cryptographically verifiable Phase 3 legacy write-token revocation receipts that replace unverified CLI boolean revocation flags in `kiln2 cutover-gate`. All vault interactions MUST enforce `secret-screen-core` zero-echo hygiene and non-empty `non_claims`, MUST be ratified in `docs/architecture.mneme` passing `mneme check docs/architecture.mneme --strict --json`, and MUST be documented with Mantle-native (`mantle` only, zero Nix, zero Python/POSIX) operator commands in `docs/cutover-runbook.md`.
+
+#### Scenario: Verified `aspen-vault` HMAC, Ed25519 signing lease, and signed revocation receipts admit forge and Phase 3 cutover flows
+
+r[kiln2.triad_native.live_aspen_vault_secret_authority.accepted]
+- GIVEN a reachable `aspen-vault.service` (`127.0.0.1:8443`) backed by `molten-vault-core` issuing verified GitHub webhook HMAC checks, a bounded Ed25519 signing lease within its effective TTL, and signed Phase 3 legacy write-token revocation receipts bound to `legacy_epoch < kiln2_epoch`, alongside a ratified `docs/architecture.mneme` and updated `docs/cutover-runbook.md`
+- WHEN `kiln-cli` executes webhook verification, signing-lease retrieval, `kiln2 cutover-gate`, and `mneme check docs/architecture.mneme --strict --json`
+- THEN all cryptographic checks MUST pass with zero echoed secret material, `kiln2 cutover-gate` MUST admit the transition with non-empty `non_claims` and exit `0`, and `mneme check` MUST exit `0`.
+
+#### Scenario: Unverified boolean revocation flag, unreachable vault, invalid signature, expired lease, or Mneme drift fails closed
+
+r[kiln2.triad_native.live_aspen_vault_secret_authority.rejected]
+- GIVEN a `kiln2 cutover-gate` or forge flow attempting to assert legacy token revocation using only an unverified CLI boolean flag without an `aspen-vault`-signed revocation receipt, encountering an unreachable `aspen-vault.service`, presenting a forged/expired Ed25519 lease or mismatched `legacy_epoch`, echoing secret material, omitting `non_claims`, or failing `mneme check docs/architecture.mneme --strict --json`
+- WHEN `kiln-cli` or `mneme check` evaluates the request
+- THEN admission MUST fail closed with explicit violation codes (`revocation_receipt_unverified`, `vault_unavailable`, `lease_expired`, or `secret_screen_violation`) and exit non-zero without authorizing forge egress or Phase 3 single-writer activation.
+
+### Requirement: Spec-compiled maximal conflict-free Cairn wave frontier and capability-tagged Lattice swarm dispatch
+
+r[kiln2.triad_native.spec_compiled_wave_frontier_dispatch] `crates/kiln-lattice-compiler` and `scripts/lattice_ouroboros.nu` MUST compile maximal pairwise conflict-free Cairn waves from `cairn implementation-ready` and `.cairn/claim-units.ncl` into deterministic, capability-tagged `lattice queue` work items (`autonomous-non-tcb` for non-TCB footprints vs `tcb-human-ban5-required` for any footprint intersecting `CONSTITUTIONAL_TCB_FILES` or `CONSTITUTIONAL_TCB_PREFIXES`) and MUST bind `lattice implementation-attempt` / `herdr-kiln` worker execution strictly to admitted wave items. Every compiled dispatch manifest MUST validate non-placeholder BLAKE3 digests via `Blake3Hex64::parse_non_placeholder_wire`, uphold `contracts/ouroboros-contracts.ncl`, emit mandatory non-empty `non_claims`, and preserve `--pure-core` isolation on 4/7 crates (including `kiln-lattice-compiler`), `#![no_std]` on `kiln-domain`/`kiln-aspen-actors`, `#![forbid(unsafe_code)]`, `<= 8` workspace crates, `<= 12_000` shipped prod LOC, `deny.toml` (`ignore = []` plus `[bans]` `ed25519-dalek:<3.0.0`, `curve25519-dalek:<5.0.0`), `0` CVEs, `0` Octet/Vein findings, Mantle-only builds (`nix_invocations_allowed = 0`), zero Python/POSIX shell glue, and zero hardcoded host paths.
+
+#### Scenario: Disjoint implementation-ready Cairns compile into a deterministic capability-tagged wave and bind worker execution
+
+r[kiln2.triad_native.spec_compiled_wave_frontier_dispatch.accepted]
+- GIVEN a set of `cairn implementation-ready` changes with valid non-placeholder BLAKE3 digests (`Blake3Hex64::parse_non_placeholder_wire`) and footprints mapped cleanly under `.cairn/claim-units.ncl`, containing both non-TCB changes and a change touching a frozen TCB path
+- WHEN `kiln-lattice-compiler` compiles the maximal conflict-free wave frontier and `scripts/lattice_ouroboros.nu` enqueues and dispatches via `lattice queue`, `lattice implementation-attempt`, and `herdr-kiln`
+- THEN the compiler MUST produce an order-independent maximal pairwise-disjoint wave manifest with non-empty `non_claims`, MUST tag non-TCB items `autonomous-non-tcb` and TCB-touching items `tcb-human-ban5-required`, MUST prevent non-TCB autonomous workers from leasing TCB items, and MUST pass `cargo-octet guard --pure-core` and `nu scripts/vein_octet_precommit.nu all` with `0` findings.
+
+#### Scenario: Overlapping wave conflict, synthetic placeholder digest, TCB capability downgrade, or shell-glue invocation fails closed
+
+r[kiln2.triad_native.spec_compiled_wave_frontier_dispatch.rejected]
+- GIVEN a dispatch candidate set containing a synthetic repeated-hex placeholder digest, a TCB-touching Cairn tagged `autonomous-non-tcb`, a conflicting pair scheduled into the same parallel wave without serialization, an attempt to spawn a worker outside `lattice implementation-attempt`/`herdr-kiln`, or any forbidden Nix/POSIX/Python shell-glue command
+- WHEN `kiln-lattice-compiler` evaluates wave compilation or `scripts/lattice_ouroboros.nu` validates dispatch admission
+- THEN dispatch MUST fail closed with a typed error (never scheduling conflicting changes in the same parallel wave or downgrading TCB gating) and MUST emit zero worker launches.
+
+### Requirement: Paired Aspen `molten-fastpath-core` narrow claim fencing and `molten-vcs-core` / `aspen-vcs-gateway` CoW worker workspaces
+
+r[kiln2.triad_native.cow_workspace_fastpath_fencing] `crates/kiln-lattice-compiler` and `scripts/lattice_ouroboros.nu` MUST pair every dispatched worker with both (1) a verified sub-millisecond Aspen `molten-fastpath-core` narrow claim fence receipt carrying a monotonic fencing token and valid partition binding and (2) an isolated `molten-vcs-core` (`VirtualWorkspaceLease`) / `aspen-vcs-gateway` copy-on-write (CoW) worker workspace provisioned on a verified physical host (`britton-desktop`, `aspen3`, or `spark-*`) pinned to a non-placeholder BLAKE3 base digest (`Blake3Hex64::parse_non_placeholder_wire`). Any overlapping footprint (including hierarchical prefix or `shared_append` collision), unmapped `.cairn/claim-units.ncl` unit, whole-repo `.` claim in a parallel wave, stale/missing fast-path fence, or CoW workspace lease failure MUST reject fail closed before spawning any worker, emitting canonical denial diagnostics with mandatory non-empty `non_claims` while preserving `--pure-core`, `#![forbid(unsafe_code)]`, Mantle-only builds, zero shell glue, and all `kiln2` crate/LOC/CVE ceilings.
+
+#### Scenario: Disjoint narrow fast-path fence and CoW workspace lease admit worker launch on a verified physical host
+
+r[kiln2.triad_native.cow_workspace_fastpath_fencing.accepted]
+- GIVEN an admitted wave item whose footprint maps cleanly under `.cairn/claim-units.ncl` (`unmapped_paths: []`), a live non-overlapping Aspen `molten-fastpath-core` narrow claim fence with valid `(group_id, generation, fence_token)`, and an active `molten-vcs-core` / `aspen-vcs-gateway` CoW workspace lease on `britton-desktop`, `aspen3`, or `spark-*`
+- WHEN `kiln-lattice-compiler` validates the `CowWorkspaceFencePlan` and `scripts/lattice_ouroboros.nu` executes pre-spawn fencing
+- THEN worker dispatch MUST succeed with a deterministic BLAKE3 fencing-and-workspace receipt carrying mandatory non-empty `non_claims`, binding the worker exclusively to its isolated CoW workspace and narrow claim fence.
+
+#### Scenario: Overlapping footprint, unmapped unit, missing/stale fast-path fence, or failed CoW workspace rejects fail closed before worker spawn
+
+r[kiln2.triad_native.cow_workspace_fastpath_fencing.rejected]
+- GIVEN a worker dispatch request with an overlapping scope (exact or hierarchical prefix), an unmapped path absent from `.cairn/claim-units.ncl`, a whole-repo `.` scope in a parallel wave, a missing/stale/reconfigured `molten-fastpath-core` fence receipt, or an unprovisioned/refused `aspen-vcs-gateway` CoW workspace lease on `britton-desktop`, `aspen3`, or `spark-*`
+- WHEN `kiln-lattice-compiler` or `scripts/lattice_ouroboros.nu` evaluates pre-spawn admission
+- THEN admission MUST fail closed before spawning any `lattice implementation-attempt` or `herdr-kiln` worker, MUST emit a typed refusal diagnostic with non-empty `non_claims`, and MUST leave existing claim fences and workspaces untouched.

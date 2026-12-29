@@ -1,10 +1,4 @@
-//! Transport-neutral host-control topology and evacuation binding backed directly
-//! by `host_control_core`.
-//!
-//! Maps `kiln_domain::HostDrainPlan` and observed physical host metadata onto
-//! validated `host_control_core` selectors, topology resources, snapshots,
-//! commands, and protocol envelopes with fail-closed anti-aliasing and
-//! revision-scoped fencing.
+//! Transport-neutral host-control topology and evacuation binding backed by `host_control_core`.
 
 use core::net::IpAddr;
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,25 +18,20 @@ pub use host_control_core::{
 use kiln_domain::{Blake3Hex64, HostDrainPlan};
 use lattice_workflow_contract::rising_tide::HostEndpointObservation;
 
-use crate::{dto, err_enum, mk};
+use crate::{bail_if, dto, err_enum, h_put, mk};
 
-/// Canonical wire schema identifier for validated host evacuation topologies.
 pub const HOST_EVACUATION_TOPOLOGY_SCHEMA: &str = "kiln2.host-evacuation-topology.v1";
-/// Canonical `host_control_core` protocol envelope version.
 pub const HOST_CONTROL_PROTOCOL_VERSION: &str = "animus-host-control-v1";
-
 const SOURCE_SUPPORTED_OPERATIONS: [&str; 5] = ["focus", "close", "read", "wait", "subscribe"];
 const DESTINATION_SUPPORTED_OPERATIONS: [&str; 5] =
     ["focus", "read", "wait", "subscribe", "apply_layout"];
 const EVACUATION_ENVELOPE_FEATURES: [&str; 2] = ["waits", "bounded_reads"];
 
 dto! {
-    /// Observed physical host state supplied alongside a [`HostDrainPlan`].
     pub struct PhysicalHostObservation {
         pub physical_host_id: String, pub routable_address: String, pub topology_revision: u64,
         pub semantic_status: String, #[serde(default)] pub hosted_resource_ids: Vec<String>,
     }
-    /// Wire-serializable projection of a validated [`HostEvacuationTopology`].
     pub struct HostEvacuationTopologySummary {
         pub schema: String, pub plan_id: Blake3Hex64, pub source_host_id: String,
         pub source_routable_address: String, pub source_revision: u64, pub destination_host_id: String,
@@ -51,7 +40,6 @@ dto! {
     }
 }
 
-/// Validated, transport-neutral host-control evacuation topology backed by `host_control_core`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HostEvacuationTopology {
     pub schema: String,
@@ -72,21 +60,15 @@ pub struct HostEvacuationTopology {
 }
 
 impl HostEvacuationTopology {
-    /// Emit a serializable [`HostEvacuationTopologySummary`] for projections and CLI output.
     pub fn to_wire_summary(&self) -> HostEvacuationTopologySummary {
         mk! { HostEvacuationTopologySummary { schema: self.schema.clone(), plan_id: self.plan_id, source_host_id: self.source_host_id.clone(), source_routable_address: self.source_routable_address.clone(), source_revision: self.source_snapshot.revision(), destination_host_id: self.destination_host_id.clone(), destination_routable_address: self.destination_routable_address.clone(), destination_revision: self.destination_snapshot.revision(), selector_wires: self.selector_wires.clone(), evacuation_command_count: self.evacuation_envelopes.len(), topology_digest: self.topology_digest, } }
     }
-
-    /// Return the two distinct physical host endpoints bound by this evacuation topology.
     pub fn host_endpoints(&self) -> [HostEndpointObservation; 2] {
         [
             mk! { HostEndpointObservation { physical_host_id: self.source_host_id.clone(), routable_address: self.source_routable_address.clone() } },
             mk! { HostEndpointObservation { physical_host_id: self.destination_host_id.clone(), routable_address: self.destination_routable_address.clone() } },
         ]
     }
-
-    /// Validate a host-control topology command against the source host snapshot and
-    /// revision-scoped selector discipline.
     pub fn verify_source_command(
         &self,
         selector: &HostSelector,
@@ -100,16 +82,14 @@ impl HostEvacuationTopology {
                 selector.revision(),
             )?;
         }
-        TopologyCommand::validate(
+        Ok(TopologyCommand::validate(
             &self.source_snapshot,
             mk! { TopologyCommandDraft { operation, selector: Some(selector), label: None } },
-        )
-        .map_err(HostTopologyError::from)
+        )?)
     }
 }
 
 err_enum! {
-    /// Typed fail-closed error returned by host-control evacuation topology validation.
     pub enum HostTopologyError {
         #[error("drain plan must specify distinct non-empty source and destination hosts")] InvalidDrainHosts,
         #[error("duplicate physical host observation for `{host_id}`")] DuplicateHostObservation { host_id: String },
@@ -136,80 +116,64 @@ impl From<MappingError> for HostTopologyError {
     }
 }
 
-/// Negotiation state of a host-control event stream before advancement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NegotiationState {
     Pending,
     Negotiated,
 }
 
-/// Advance a snapshot-first host-control event stream via `host_control_core::profiles::advance_stream`.
 pub fn advance_evacuation_stream(
     negotiation: NegotiationState,
     state: StreamState,
     item: StreamItem,
 ) -> Result<StreamState, HostTopologyError> {
-    advance_stream(negotiation == NegotiationState::Negotiated, state, item)
-        .map_err(HostTopologyError::from)
+    Ok(advance_stream(
+        negotiation == NegotiationState::Negotiated,
+        state,
+        item,
+    )?)
 }
 
-/// Validate a [`HostDrainPlan`] against observed physical host metadata and bind it
-/// to transport-neutral `host_control_core` snapshots, selectors, resources, and envelopes.
 pub fn validate_drain_host_topology(
     plan: &HostDrainPlan,
     observations: &[PhysicalHostObservation],
 ) -> Result<HostEvacuationTopology, HostTopologyError> {
-    let source_host = plan.host.trim();
-    let dest_host = plan.destination_host.trim();
-    let (source_obs, dest_obs, source_status, dest_status) =
-        resolve_drain_hosts(source_host, dest_host, observations)?;
-
-    let mut source = build_source_selectors_and_resources(plan, source_obs, dest_obs)?;
-
-    let dest_wire = workspace_selector_wire(dest_host, dest_obs.topology_revision);
-    let dest_selector = dest_wire.validate()?;
-    source.wires.push(dest_wire);
-
+    let (src_h, dst_h) = (plan.host.trim(), plan.destination_host.trim());
+    let (src_obs, dst_obs, source_status, destination_status) =
+        resolve_drain_hosts(src_h, dst_h, observations)?;
+    let mut src = build_source_selectors_and_resources(plan, src_obs, dst_obs)?;
+    let dest_wire = workspace_selector_wire(dst_h, dst_obs.topology_revision);
+    let dest_sel = dest_wire.validate()?;
+    src.wires.push(dest_wire);
     let source_snapshot = make_snapshot(
-        source_host,
-        source_obs.topology_revision,
-        &source.selectors,
+        src_h,
+        src_obs.topology_revision,
+        &src.selectors,
         &SOURCE_SUPPORTED_OPERATIONS,
     )?;
     let destination_snapshot = make_snapshot(
-        dest_host,
-        dest_obs.topology_revision,
-        std::slice::from_ref(&dest_selector),
+        dst_h,
+        dst_obs.topology_revision,
+        std::slice::from_ref(&dest_sel),
         &DESTINATION_SUPPORTED_OPERATIONS,
     )?;
-
     let evacuation_envelopes =
-        build_evacuation_envelopes(plan, &source_snapshot, &source.evacuation_selectors)?;
+        build_evacuation_envelopes(plan, &source_snapshot, &src.evacuation_selectors)?;
     let topology_digest = compute_topology_digest(
         plan,
-        source_obs,
-        dest_obs,
-        &source.wires,
+        src_obs,
+        dst_obs,
+        &src.wires,
         evacuation_envelopes.len(),
     );
-
-    Ok(HostEvacuationTopology {
-        schema: HOST_EVACUATION_TOPOLOGY_SCHEMA.to_owned(),
-        plan_id: plan.plan_id,
-        source_host_id: source_host.to_owned(),
-        source_routable_address: source_obs.routable_address.trim().to_owned(),
-        destination_host_id: dest_host.to_owned(),
-        destination_routable_address: dest_obs.routable_address.trim().to_owned(),
-        source_status,
-        destination_status: dest_status,
-        source_snapshot,
-        destination_snapshot,
-        source_resources: source.resources,
-        evacuation_selectors: source.evacuation_selectors,
-        evacuation_envelopes,
-        selector_wires: source.wires,
-        topology_digest,
-    })
+    Ok(mk! { HostEvacuationTopology {
+        schema: HOST_EVACUATION_TOPOLOGY_SCHEMA.to_owned(), plan_id: plan.plan_id,
+        source_host_id: src_h.to_owned(), source_routable_address: src_obs.routable_address.trim().to_owned(),
+        destination_host_id: dst_h.to_owned(), destination_routable_address: dst_obs.routable_address.trim().to_owned(),
+        source_status, destination_status, source_snapshot, destination_snapshot,
+        source_resources: src.resources, evacuation_selectors: src.evacuation_selectors,
+        evacuation_envelopes, selector_wires: src.wires, topology_digest,
+    } })
 }
 
 type ResolvedDrainHosts<'a> = (
@@ -220,34 +184,23 @@ type ResolvedDrainHosts<'a> = (
 );
 
 fn resolve_drain_hosts<'a>(
-    source_host: &str,
-    dest_host: &str,
+    src_h: &str,
+    dst_h: &str,
     observations: &'a [PhysicalHostObservation],
 ) -> Result<ResolvedDrainHosts<'a>, HostTopologyError> {
-    if source_host.is_empty() || dest_host.is_empty() || source_host == dest_host {
-        return Err(HostTopologyError::InvalidDrainHosts);
-    }
-    let indexed = index_and_validate_observations(observations)?;
-    let lookup = |host: &str| {
-        indexed
-            .get(host)
-            .copied()
-            .ok_or_else(|| HostTopologyError::MissingHostObservation {
-                host_id: host.to_owned(),
-            })
+    bail_if! { src_h.is_empty() || dst_h.is_empty() || src_h == dst_h, HostTopologyError::InvalidDrainHosts };
+    let idx = index_and_validate_observations(observations)?;
+    let get = |h: &str| {
+        idx.get(h).copied().ok_or_else(
+            || mk! { HostTopologyError::MissingHostObservation { host_id: h.to_owned() } },
+        )
     };
-    let source_obs = lookup(source_host)?;
-    let dest_obs = lookup(dest_host)?;
-    let source_status = map_animus_status(source_obs.semantic_status.trim())?;
-    let dest_status = map_animus_status(dest_obs.semantic_status.trim())?;
-    let _ = HostSemanticStatus::parse(source_obs.semantic_status.trim())?;
-    let dest_host_status = HostSemanticStatus::parse(dest_obs.semantic_status.trim())?;
-    if dest_host_status == HostSemanticStatus::Failed || dest_status == SemanticStatus::Failed {
-        return Err(HostTopologyError::DestinationHostFailed {
-            host_id: dest_host.to_owned(),
-        });
-    }
-    Ok((source_obs, dest_obs, source_status, dest_status))
+    let (src_obs, dst_obs) = (get(src_h)?, get(dst_h)?);
+    let src_st = map_animus_status(src_obs.semantic_status.trim())?;
+    let dst_st = map_animus_status(dst_obs.semantic_status.trim())?;
+    let _ = HostSemanticStatus::parse(src_obs.semantic_status.trim())?;
+    bail_if! { HostSemanticStatus::parse(dst_obs.semantic_status.trim())? == HostSemanticStatus::Failed || dst_st == SemanticStatus::Failed, mk! { HostTopologyError::DestinationHostFailed { host_id: dst_h.to_owned() } } };
+    Ok((src_obs, dst_obs, src_st, dst_st))
 }
 
 fn hosted_resource_set(obs: &PhysicalHostObservation) -> BTreeSet<&str> {
@@ -259,54 +212,27 @@ fn hosted_resource_set(obs: &PhysicalHostObservation) -> BTreeSet<&str> {
 }
 
 fn workspace_selector_wire(host_id: &str, revision: u64) -> SelectorWire {
-    SelectorWire {
-        host_id: host_id.to_owned(),
-        resource_id: format!("host-workspace:{host_id}"),
-        kind: HostResourceKind::Workspace.as_str().to_owned(),
-        lifetime: SelectorLifetime::Durable.as_str().to_owned(),
-        revision,
-    }
+    mk! { SelectorWire { host_id: host_id.to_owned(), resource_id: format!("host-workspace:{host_id}"), kind: HostResourceKind::Workspace.as_str().to_owned(), lifetime: SelectorLifetime::Durable.as_str().to_owned(), revision } }
 }
 
 fn index_and_validate_observations(
     observations: &[PhysicalHostObservation],
 ) -> Result<BTreeMap<String, &PhysicalHostObservation>, HostTopologyError> {
     let mut by_host: BTreeMap<String, &PhysicalHostObservation> = BTreeMap::new();
-    let mut address_owner: BTreeMap<String, String> = BTreeMap::new();
-
+    let mut addr_owner: BTreeMap<String, String> = BTreeMap::new();
     for obs in observations {
-        let host_id = obs.physical_host_id.trim();
-        if host_id.is_empty() {
-            return Err(HostTopologyError::InvalidDrainHosts);
-        }
-        if obs.topology_revision == 0 {
-            return Err(HostTopologyError::ZeroTopologyRevision {
-                host_id: host_id.to_owned(),
-            });
-        }
-        let canonical_addr =
-            normalize_routable_endpoint(&obs.routable_address).ok_or_else(|| {
-                HostTopologyError::InvalidRoutableAddress {
-                    host_id: host_id.to_owned(),
-                    address: obs.routable_address.clone(),
-                }
-            })?;
-        if let Some(existing_host) = address_owner.get(&canonical_addr) {
-            if existing_host != host_id {
-                return Err(HostTopologyError::SharedRoutableAddress {
-                    existing_host: existing_host.clone(),
-                    conflicting_host: host_id.to_owned(),
-                    address: canonical_addr,
-                });
-            }
+        let hid = obs.physical_host_id.trim();
+        bail_if! { hid.is_empty(), HostTopologyError::InvalidDrainHosts };
+        bail_if! { obs.topology_revision == 0, mk! { HostTopologyError::ZeroTopologyRevision { host_id: hid.to_owned() } } };
+        let addr = normalize_routable_endpoint(&obs.routable_address).ok_or_else(|| {
+            mk! { HostTopologyError::InvalidRoutableAddress { host_id: hid.to_owned(), address: obs.routable_address.clone() } }
+        })?;
+        if let Some(ex) = addr_owner.get(&addr) {
+            bail_if! { ex != hid, mk! { HostTopologyError::SharedRoutableAddress { existing_host: ex.clone(), conflicting_host: hid.to_owned(), address: addr } } };
         } else {
-            address_owner.insert(canonical_addr, host_id.to_owned());
+            addr_owner.insert(addr, hid.to_owned());
         }
-        if by_host.insert(host_id.to_owned(), obs).is_some() {
-            return Err(HostTopologyError::DuplicateHostObservation {
-                host_id: host_id.to_owned(),
-            });
-        }
+        bail_if! { by_host.insert(hid.to_owned(), obs).is_some(), mk! { HostTopologyError::DuplicateHostObservation { host_id: hid.to_owned() } } };
     }
     Ok(by_host)
 }
@@ -317,13 +243,9 @@ fn make_snapshot(
     selectors: &[HostSelector],
     supported_operations: &[&str],
 ) -> Result<HostTopologySnapshot, HostTopologyError> {
-    Ok(HostTopologySnapshot::validate(HostTopologySnapshotDraft {
-        host_id,
-        revision,
-        selectors,
-        labels: &[host_id],
-        supported_operations,
-    })?)
+    Ok(HostTopologySnapshot::validate(
+        mk! { HostTopologySnapshotDraft { host_id, revision, selectors, labels: &[host_id], supported_operations } },
+    )?)
 }
 
 #[derive(Default)]
@@ -333,7 +255,6 @@ struct SourceTopologyParts {
     evacuation_selectors: Vec<HostSelector>,
     wires: Vec<SelectorWire>,
 }
-
 impl SourceTopologyParts {
     fn push_resource(
         &mut self,
@@ -344,15 +265,9 @@ impl SourceTopologyParts {
         status: &str,
     ) -> Result<HostSelector, HostTopologyError> {
         let sel = wire.validate()?;
-        self.resources
-            .push(HostTopologyResource::validate(HostTopologyResourceDraft {
-                selector: &sel,
-                label: Some(label),
-                cwd_summary: None,
-                provenance_summary: Some(provenance),
-                focused,
-                status: Some(status),
-            })?);
+        self.resources.push(HostTopologyResource::validate(
+            mk! { HostTopologyResourceDraft { selector: &sel, label: Some(label), cwd_summary: None, provenance_summary: Some(provenance), focused, status: Some(status) } },
+        )?);
         self.selectors.push(sel.clone());
         self.wires.push(wire);
         Ok(sel)
@@ -364,47 +279,34 @@ fn build_source_selectors_and_resources(
     src_obs: &PhysicalHostObservation,
     dst_obs: &PhysicalHostObservation,
 ) -> Result<SourceTopologyParts, HostTopologyError> {
-    let (src_host, dst_host, status) = (
+    let (src_h, dst_h, status) = (
         plan.host.trim(),
         plan.destination_host.trim(),
         src_obs.semantic_status.trim(),
     );
     let (src_hosted, dst_hosted) = (hosted_resource_set(src_obs), hosted_resource_set(dst_obs));
-    let mut seen = BTreeSet::new();
-    let mut parts = SourceTopologyParts::default();
-    let ws_wire = workspace_selector_wire(src_host, src_obs.topology_revision);
-    parts.push_resource(ws_wire, src_host, "kiln2-host-drain-source", true, status)?;
-    let mut add = |ids: &[String], kind: HostResourceKind, prov: &str| {
-        let mut added = Vec::with_capacity(ids.len());
+    let (mut seen, mut parts) = (BTreeSet::new(), SourceTopologyParts::default());
+    parts.push_resource(
+        workspace_selector_wire(src_h, src_obs.topology_revision),
+        src_h,
+        "kiln2-host-drain-source",
+        true,
+        status,
+    )?;
+    let mut add = |ids: &[String],
+                   kind: HostResourceKind,
+                   prov: &str|
+     -> Result<Vec<HostSelector>, HostTopologyError> {
+        let mut out = Vec::with_capacity(ids.len());
         for raw in ids {
             let rid = raw.trim();
-            if rid.is_empty() || !src_hosted.contains(rid) {
-                return Err(HostTopologyError::MissingHostedResource {
-                    resource_id: rid.to_owned(),
-                    source_host: src_host.to_owned(),
-                });
-            }
-            if !seen.insert(rid.to_owned()) {
-                return Err(HostTopologyError::DuplicateDrainResource {
-                    resource_id: rid.to_owned(),
-                });
-            }
-            if dst_hosted.contains(rid) {
-                return Err(HostTopologyError::SplitBrainResource {
-                    resource_id: rid.to_owned(),
-                    destination_host: dst_host.to_owned(),
-                });
-            }
-            let wire = SelectorWire {
-                host_id: src_host.to_owned(),
-                resource_id: rid.to_owned(),
-                kind: kind.as_str().to_owned(),
-                lifetime: SelectorLifetime::Live.as_str().to_owned(),
-                revision: src_obs.topology_revision,
-            };
-            added.push(parts.push_resource(wire, rid, prov, false, status)?);
+            bail_if! { rid.is_empty() || !src_hosted.contains(rid), mk! { HostTopologyError::MissingHostedResource { resource_id: rid.to_owned(), source_host: src_h.to_owned() } } };
+            bail_if! { !seen.insert(rid.to_owned()), mk! { HostTopologyError::DuplicateDrainResource { resource_id: rid.to_owned() } } };
+            bail_if! { dst_hosted.contains(rid), mk! { HostTopologyError::SplitBrainResource { resource_id: rid.to_owned(), destination_host: dst_h.to_owned() } } };
+            let wire = mk! { SelectorWire { host_id: src_h.to_owned(), resource_id: rid.to_owned(), kind: kind.as_str().to_owned(), lifetime: SelectorLifetime::Live.as_str().to_owned(), revision: src_obs.topology_revision } };
+            out.push(parts.push_resource(wire, rid, prov, false, status)?);
         }
-        Ok(added)
+        Ok(out)
     };
     let evac = add(
         &plan.movable_guest_ids,
@@ -425,41 +327,27 @@ fn build_evacuation_envelopes(
     source_snapshot: &HostTopologySnapshot,
     evacuation_selectors: &[HostSelector],
 ) -> Result<Vec<HostControlEnvelope>, HostTopologyError> {
-    let plan_hex = plan.plan_id.to_hex();
+    let phex = plan.plan_id.to_hex();
     evacuation_selectors
         .iter()
         .map(|sel| {
-            let cmd = TopologyCommand::validate(
-                source_snapshot,
-                TopologyCommandDraft {
-                    operation: HostOperation::Wait.as_str(),
-                    selector: Some(sel),
-                    label: None,
-                },
-            )?;
-            let corr = format!("drain:{plan_hex}:{}", sel.resource_id());
-            Ok(HostControlEnvelope::new(
-                &corr,
-                HOST_CONTROL_PROTOCOL_VERSION,
-                cmd,
-                &EVACUATION_ENVELOPE_FEATURES,
-            )?)
+            let cmd = TopologyCommand::validate(source_snapshot, mk! { TopologyCommandDraft { operation: HostOperation::Wait.as_str(), selector: Some(sel), label: None } })?;
+            Ok(HostControlEnvelope::new(&format!("drain:{phex}:{}", sel.resource_id()), HOST_CONTROL_PROTOCOL_VERSION, cmd, &EVACUATION_ENVELOPE_FEATURES)?)
         })
         .collect()
 }
 
 fn normalize_routable_endpoint(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed
-            .bytes()
-            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+    let t = raw.trim();
+    if t.is_empty()
+        || t.bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
     {
         return None;
     }
-    let host_part = extract_endpoint_host(trimmed)?;
-    if let Ok(ip) = IpAddr::from_str(host_part) {
-        let is_non_routable = match ip {
+    let host = extract_endpoint_host(t)?;
+    if let Ok(ip) = IpAddr::from_str(host) {
+        let bad = match ip {
             IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
             IpAddr::V6(v6) => {
                 v6.is_loopback()
@@ -469,36 +357,29 @@ fn normalize_routable_endpoint(raw: &str) -> Option<String> {
                         .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
             }
         };
-        if is_non_routable {
-            return None;
-        }
-        return Some(ip.to_string());
+        return (!bad).then(|| ip.to_string());
     }
-    let lower = host_part.to_ascii_lowercase();
-    let normalized = lower.strip_suffix('.').unwrap_or(&lower);
-    if normalized.is_empty()
-        || normalized == "localhost"
-        || normalized.ends_with(".localhost")
-        || !normalized
+    let lower = host.to_ascii_lowercase();
+    let norm = lower.strip_suffix('.').unwrap_or(&lower);
+    let ok = !norm.is_empty()
+        && norm != "localhost"
+        && !norm.ends_with(".localhost")
+        && norm
             .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'))
-    {
-        return None;
-    }
-    Some(normalized.to_owned())
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'));
+    ok.then(|| norm.to_owned())
 }
 
 fn extract_endpoint_host(raw: &str) -> Option<&str> {
-    if let Some(after_bracket) = raw.strip_prefix('[') {
-        let (inside, remainder) = after_bracket.split_once(']')?;
-        if remainder.is_empty() {
-            return Some(inside);
-        }
-        let port = remainder.strip_prefix(':')?;
-        return u16::from_str(port).ok().map(|_| inside);
+    if let Some(after) = raw.strip_prefix('[') {
+        let (inside, rem) = after.split_once(']')?;
+        return if rem.is_empty() {
+            Some(inside)
+        } else {
+            u16::from_str(rem.strip_prefix(':')?).ok().map(|_| inside)
+        };
     }
-    let colon_count = raw.bytes().filter(|byte| *byte == b':').count();
-    if colon_count == 1 {
+    if raw.bytes().filter(|&b| b == b':').count() == 1 {
         let (host, port) = raw.split_once(':')?;
         u16::from_str(port).ok().map(|_| host)
     } else {
@@ -513,33 +394,18 @@ fn compute_topology_digest(
     wires: &[SelectorWire],
     env_count: usize,
 ) -> Blake3Hex64 {
-    let hdr = [
-        HOST_EVACUATION_TOPOLOGY_SCHEMA.as_bytes(),
-        plan.plan_id.as_bytes(),
-        src.physical_host_id.trim().as_bytes(),
-        src.routable_address.trim().as_bytes(),
-    ];
-    let mut h = crate::b3_init(b"kiln2.host-evacuation-topology.v1\0", &hdr);
-    h.update(&src.topology_revision.to_le_bytes());
-    h.update(b"\0");
-    let dp = [
-        dst.physical_host_id.trim().as_bytes(),
-        dst.routable_address.trim().as_bytes(),
-    ];
-    crate::b3_sep(&mut h, b"\0", &dp);
-    h.update(&dst.topology_revision.to_le_bytes());
-    let env_u64 = u64::try_from(env_count).unwrap_or(u64::MAX);
-    h.update(&env_u64.to_le_bytes());
+    let mut h = crate::b3_init(
+        b"kiln2.host-evacuation-topology.v1\0",
+        &[
+            HOST_EVACUATION_TOPOLOGY_SCHEMA.as_bytes(),
+            plan.plan_id.as_bytes(),
+            src.physical_host_id.trim().as_bytes(),
+            src.routable_address.trim().as_bytes(),
+        ],
+    );
+    h_put! { h, &src.topology_revision.to_le_bytes(), b"\0", dst.physical_host_id.trim().as_bytes(), b"\0", dst.routable_address.trim().as_bytes(), &dst.topology_revision.to_le_bytes(), &u64::try_from(env_count).unwrap_or(u64::MAX).to_le_bytes() };
     for w in wires {
-        h.update(b"\x1f");
-        let wp = [
-            w.host_id.as_bytes(),
-            w.resource_id.as_bytes(),
-            w.kind.as_bytes(),
-            w.lifetime.as_bytes(),
-        ];
-        crate::b3_sep(&mut h, b"|", &wp);
-        h.update(&w.revision.to_le_bytes());
+        h_put! { h, b"\x1f", w.host_id.as_bytes(), b"|", w.resource_id.as_bytes(), b"|", w.kind.as_bytes(), b"|", w.lifetime.as_bytes(), &w.revision.to_le_bytes() };
     }
     crate::b3_done(&h)
 }

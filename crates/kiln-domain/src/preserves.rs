@@ -8,25 +8,23 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use molten_preserves_core::model::{PackedRecord, PackedValue};
-use molten_preserves_core::writer::encode_canonical;
-use serde::{Deserialize, Serialize};
-
 use crate::capabilities::Blake3Hex64;
 use crate::claims::ClaimLease;
+use crate::dto;
 use crate::merge_train::MergeGateVerdict;
+use molten_preserves_core::model::{PackedRecord, PackedValue};
+use molten_preserves_core::writer::encode_canonical;
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DomainIdentity {
-    pub schema: String,
-    pub digest: Blake3Hex64,
-    pub encoded_bytes: usize,
+dto! {
+    pub struct DomainIdentity { pub schema: String, pub digest: Blake3Hex64, pub encoded_bytes: usize }
 }
-fn text(s: &str) -> PackedValue {
+pub(crate) fn text(s: &str) -> PackedValue {
     PackedValue::String(s.into())
 }
-fn rec(label: &str, fields: Vec<PackedValue>) -> PackedValue {
+pub(crate) fn int_u64(v: u64) -> PackedValue {
+    PackedValue::SignedInteger(i128::from(v).into())
+}
+pub(crate) fn rec(label: &str, fields: Vec<PackedValue>) -> PackedValue {
     PackedValue::Record(PackedRecord {
         label: Box::new(PackedValue::Symbol(label.into())),
         fields,
@@ -47,7 +45,6 @@ pub fn encode_claim_preserves(lease: &ClaimLease) -> (Vec<u8>, DomainIdentity) {
         .iter()
         .map(|s| rec("claim-scope", vec![text(&s.target), text(&s.unit)]))
         .collect();
-    let i64v = |v: u64| PackedValue::SignedInteger(i128::from(v).into());
     encode_with_id(
         "kiln2.claim-lease.v1",
         vec![
@@ -55,8 +52,8 @@ pub fn encode_claim_preserves(lease: &ClaimLease) -> (Vec<u8>, DomainIdentity) {
             text(&lease.holder.session_id),
             text(&lease.holder.host),
             PackedValue::Sequence(scopes),
-            i64v(lease.fence),
-            i64v(lease.expires_at_ms),
+            int_u64(lease.fence),
+            int_u64(lease.expires_at_ms),
         ],
     )
 }

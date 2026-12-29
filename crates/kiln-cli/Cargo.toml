@@ -12,6 +12,7 @@ name = "kiln2"
 path = "src/main.rs"
 
 [dependencies]
+bounded-http-core = { workspace = true }
 clap = { workspace = true }
 kiln-aspen-actors = { workspace = true, features = ["std"] }
 kiln-domain = { workspace = true, features = ["std"] }
@@ -19,6 +20,7 @@ kiln-forge-github = { workspace = true }
 kiln-forge-radicle = { workspace = true }
 kiln-lattice-compiler = { workspace = true }
 kiln-projections = { workspace = true }
+secret-screen-core = { workspace = true }
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true, features = ["std"] }

@@ -43,7 +43,7 @@ let prelude = import "./pre-commit-prelude.ncl" in
     prelude.shell_cfg 2 180 "nu scripts/vein_octet_precommit.nu all",
     prelude.shell_cfg 3 60 "cairn validate --root . --strict",
     prelude.merge_cfg 4 "settled" ["vein_octet", "cairn_specs"],
-    prelude.shell_cfg 5 60 "kiln2 cairn-build-gate --change-id live-mcp-and-fleet-cli-server --channel ouroboros/cairn-live-mcp-and-fleet-cli-server --trusted-gen b3:1111111111111111111111111111111111111111111111111111111111111111 --candidate-gen b3:2222222222222222222222222222222222222222222222222222222222222222 --cairn-receipt b3:3333333333333333333333333333333333333333333333333333333333333333 --footprint crates/kiln-cli/ --changed crates/kiln-cli/src/commands.rs --merge-safety-passed --contracts-verified --differential-parity-passed --rising-tide-promoted",
+    prelude.shell_cfg 5 60 "kiln2 cairn-build-gate --change-id cairn-autonomous-ouroboros-daemon --channel ouroboros/cairn-cairn-autonomous-ouroboros-daemon --trusted-gen b3:1111111111111111111111111111111111111111111111111111111111111111 --candidate-gen b3:2222222222222222222222222222222222222222222222222222222222222222 --cairn-receipt b3:3333333333333333333333333333333333333333333333333333333333333333 --footprint crates/kiln-cli/ --changed crates/kiln-cli/src/commands.rs --merge-safety-passed --contracts-verified --differential-parity-passed --rising-tide-promoted",
     prelude.cond_cfg 6 "admitted" "json_eq:/admitted=true",
     prelude.shell_cfg 7 60 "kiln2 triad-status",
     prelude.merge_cfg 8 "settled" ["preflight_verified", "seven_pillar_status"],

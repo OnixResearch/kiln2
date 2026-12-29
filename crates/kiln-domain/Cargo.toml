@@ -16,6 +16,7 @@ artifact-transfer-core = { workspace = true }
 blake3 = { workspace = true }
 campaign-core = { workspace = true }
 content-identity-core = { workspace = true }
+ed25519-dalek = { workspace = true }
 host-control-core = { workspace = true }
 molten-preserves-core = { workspace = true }
 replay-ledger-core = { workspace = true }

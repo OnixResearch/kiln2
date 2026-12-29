@@ -23,9 +23,11 @@ pub use authority::{
 };
 
 pub use bao_cas::{
-    BAO_CAS_PLAN_SCHEMA, BAO_CHUNK_BYTES, BaoCasError, BaoCasObjectSpec, BaoCasPlan,
-    BaoRangeRequest, DEFAULT_ASPEN_LEASE_TTL_SECS, MAX_ASPEN_LEASE_TTL_SECS,
-    MAX_BAO_ARTIFACT_BYTES, MAX_BAO_PLAN_CHUNKS, plan_bao_cas_object, validate_bao_range_pull,
+    BAO_ATTESTATION_SCHEMA, BAO_CAS_PLAN_SCHEMA, BAO_CHUNK_BYTES, BaoAttestationEnvelope,
+    BaoCasError, BaoCasObjectSpec, BaoCasPlan, BaoRangeRequest, DEFAULT_ASPEN_LEASE_TTL_SECS,
+    MAX_ASPEN_LEASE_TTL_SECS, MAX_BAO_ARTIFACT_BYTES, MAX_BAO_PLAN_CHUNKS,
+    canonical_bao_attestation_signing_bytes, plan_bao_cas_object, validate_bao_range_pull,
+    verify_bao_attestation,
 };
 pub use capabilities::{
     ArgvSafe, Blake3Hex64, CapabilityError, DirectLanIrohUri, PinnedTrustRoot, SafeAbsPath,
@@ -53,6 +55,7 @@ pub use ouroboros::{
     evaluate_ouroboros_proposal, is_constitutional_tcb_path, path_within_cairn_footprint,
 };
 pub use preserves::{DomainIdentity, encode_claim_preserves, encode_merge_verdict_preserves};
+pub use revocation_view_core::RevocationSnapshot;
 pub use rsi::{
     AntiGoodhartRsiInput, MIN_PAIRED_SEEDS, PairedTrialSample, ParetoVerdict,
     REQUIRED_MUTANT_KILL_BPS, RSI_PROMOTION_SCHEMA, RsiError, RsiMetricsVector,

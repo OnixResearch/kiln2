@@ -4,23 +4,26 @@
 //! `kiln-lattice-compiler`.
 
 mod commands;
+mod mcp;
+mod server;
 
+use std::io;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use kiln_aspen_actors::SdlcDataspaceSnapshot;
+use kiln_projections as proj;
 use serde::Serialize;
 
 use crate::commands as cmd;
 
 #[derive(Debug, Parser)]
-#[command(
-    name = "kiln2",
-    version,
-    about = "Thin SDLC Domain Authority & Projection CLI over Aspen and Lattice"
-)]
+#[command(name = "kiln2", version)]
 struct Cli {
     #[arg(long, default_value = "onix-prod", global = true)]
     cluster: String,
+    #[command(flatten)]
+    live: server::LiveEndpoints,
     #[command(subcommand)]
     command: Command,
 }
@@ -38,31 +41,44 @@ enum Command {
     CairnBuildGate(cmd::CairnBuildGateArgs),
     TriadStatus,
     McpDescribe,
+    McpServe {
+        #[arg(long)]
+        dev_domain: bool,
+    },
+    FleetServe(server::FleetServerConfig),
 }
-#[derive(Debug)]
 struct DispatchOutput {
     stdout: String,
     exit_code: ExitCode,
 }
-fn out<T: Serialize>(value: &T, ok: bool) -> Result<DispatchOutput, cmd::CliError> {
-    Ok(DispatchOutput {
-        stdout: serde_json::to_string_pretty(value)?,
-        exit_code: if ok {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        },
-    })
+fn out<T: Serialize>(v: &T, ok: bool) -> Result<DispatchOutput, cmd::CliError> {
+    let exit_code = if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    };
+    let stdout = serde_json::to_string_pretty(v)?;
+    Ok(cmd::mk! { DispatchOutput { stdout, exit_code } })
+}
+fn snap(l: &server::LiveEndpoints, c: &str) -> Result<SdlcDataspaceSnapshot, cmd::CliError> {
+    if l.is_live() {
+        return server::FleetTransportClient::new(l.clone(), 1)?.fetch_snapshot(c);
+    }
+    cmd::offline_snap(c)
 }
 fn dispatch(cli: Cli) -> Result<DispatchOutput, cmd::CliError> {
+    use mcp::McpTrustDomain::{DevEphemeral, Production};
+    use proj::project_cockpit_envelope as cockpit_env;
+    let (l, c) = (cli.live, cli.cluster);
     match cli.command {
-        Command::Status => out(&cmd::run_status(&cli.cluster)?, true),
-        Command::Claims => out(&cmd::run_claims(&cli.cluster)?, true),
+        Command::Status => out(&proj::project_fleet_status(&snap(&l, &c)?, &[], &[]), true),
+        Command::Claims => out(&proj::project_claims(&snap(&l, &c)?), true),
+        Command::CockpitContract => out(&cockpit_env(&snap(&l, &c)?, &[], &[], &[]), true),
+        Command::TriadStatus => out(&cmd::triad_status_from_snap(&snap(&l, &c)?), true),
         Command::DrainPlan(a) => out(&cmd::run_drain_plan(a)?, true),
         Command::TrainCompile(a) => out(&cmd::run_train_compile(a)?, true),
-        Command::CockpitContract => out(&cmd::run_cockpit_envelope(&cli.cluster)?, true),
         Command::RisingTideCheck(mut a) => {
-            a.subject_id = cli.cluster;
+            a.subject_id = c;
             let p = cmd::run_rising_tide_check(a)?;
             out(&p, p.promoted)
         }
@@ -79,19 +95,27 @@ fn dispatch(cli: Cli) -> Result<DispatchOutput, cmd::CliError> {
             let v = cmd::run_cairn_build_gate(a)?;
             out(&v, v.admitted)
         }
-        Command::TriadStatus => out(&cmd::run_triad_status(&cli.cluster)?, true),
         Command::McpDescribe => out(&cmd::describe_mcp_surface(), true),
+        Command::McpServe { dev_domain } => {
+            if l.is_live() {
+                server::FleetTransportClient::new(l, 1)?.fetch_snapshot(&c)?;
+            }
+            let d = if dev_domain { DevEphemeral } else { Production };
+            let mut st = mcp::McpServerState::new(&c, d, 1)?;
+            let n = mcp::run_mcp_stdio_loop(io::stdin().lock(), &mut io::stdout().lock(), &mut st)?;
+            out(&serde_json::json!({ "handled": n }), true)
+        }
+        Command::FleetServe(cfg) => out(&server::serve_fleet_http(&cfg, &l, &c)?, true),
     }
 }
-
 fn main() -> ExitCode {
     match dispatch(Cli::parse()) {
-        Ok(output) => {
-            println!("{}", output.stdout);
-            output.exit_code
+        Ok(o) => {
+            println!("{}", o.stdout);
+            o.exit_code
         }
-        Err(err) => {
-            eprintln!("kiln2 error: {err}");
+        Err(e) => {
+            eprintln!("kiln2 error: {e}");
             ExitCode::FAILURE
         }
     }
@@ -511,6 +535,41 @@ mod tests {
             denied.out_of_footprint_paths,
             vec!["crates/kiln-cli/src/main.rs".to_owned()]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cli_live_endpoints_and_fleet_serve_fail_closed_without_empty_fallback() -> TestResult {
+        for argv in [
+            vec![
+                "kiln2",
+                "--aspen-endpoint",
+                "https://aspen.invalid:8443",
+                "status",
+            ],
+            vec![
+                "kiln2",
+                "--aspen-endpoint",
+                "http://aspen.onix.example:8443",
+                "cockpit-contract",
+            ],
+            vec![
+                "kiln2",
+                "--lattice-endpoint",
+                "https://lattice.onix.example:8443",
+                "triad-status",
+            ],
+            vec!["kiln2", "fleet-serve"],
+            vec![
+                "kiln2",
+                "--aspen-endpoint",
+                "https://aspen.invalid:8443",
+                "mcp-serve",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(argv)?;
+            assert!(matches!(dispatch(cli), Err(cmd::CliError::Transport(_))));
+        }
         Ok(())
     }
 }

@@ -1,16 +1,6 @@
 //! Non-bypassable Rising-Tide Mandate and Valence Evidence IR envelope.
-//!
-//! Combines `artifact_auth_core`, `artifact_binding_core`, `host_control_core`,
-//! and `lattice_workflow_contract::rising_tide` to enforce:
-//! - Strict non-substitutable provenance (`CassetteReplay` and `LoopbackUnit` can never
-//!   satisfy `FreshPhysicalHost` or `DeterministicChaosControlVm`).
-//! - Mandatory non-empty `non_claims` at both envelope and stage boundaries.
-//! - Zero forbidden shell-glue executables (`sh`, `bash`, `zsh`, `dash`, `python`, `python3`, etc.).
-//! - Independent multi-host physical qualification (`min_distinct_physical_hosts >= 2`) with
-//!   distinct routable addresses and validated `host_control_core` selectors.
-//! - Deterministic content-addressed evidence identity via `artifact_binding_core` + `blake3`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 pub use artifact_auth_core::{
@@ -23,18 +13,21 @@ use artifact_binding_core::{
     ArtifactId, BindingKey, BindingRevision, ContractId, PinnedRequest, ResolutionLimits,
     ResolutionRequest, SnapshotId, resolve,
 };
-use host_control_core::validation::{FieldName, normalized_adapter_field};
-use host_control_core::wire::SelectorWire;
 use host_control_core::{
     HostResourceKind, HostSelector, HostTopologySnapshot, HostTopologySnapshotDraft,
     SelectorLifetime,
+    validation::{FieldName, normalized_adapter_field},
+    wire::SelectorWire,
 };
 use kiln_domain::Blake3Hex64;
-use lattice_workflow_contract::Identity;
-use lattice_workflow_contract::rising_tide::{
-    EvidenceProvenanceClass, HostEndpointObservation, RisingTideGateVerdict,
-    RisingTidePromotionGate, RisingTideViolationCode, StageEvidenceObservation,
-    StageExecutionStatus, evaluate_rising_tide_promotion_gate, is_forbidden_shell_glue_executable,
+use lattice_workflow_contract::{
+    Identity,
+    rising_tide::{
+        EvidenceProvenanceClass, HostEndpointObservation, RisingTideGateVerdict,
+        RisingTidePromotionGate, RisingTideViolationCode, StageEvidenceObservation,
+        StageExecutionStatus, evaluate_rising_tide_promotion_gate,
+        is_forbidden_shell_glue_executable,
+    },
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -45,27 +38,50 @@ use crate::promotion::{MIN_MULTI_HOST_PHYSICAL_HOSTS, PromotionProfile};
 pub const VALENCE_EVIDENCE_ENVELOPE_SCHEMA: &str = "valence.evidence-bundle.v1";
 /// Canonical Rising-Tide Mandate report schema identifier.
 pub const RISING_TIDE_MANDATE_SCHEMA: &str = "kiln2.rising-tide-mandate.v1";
-
-const MANDATE_AUTH_DOMAIN: &str = "kiln2.rising-tide-mandate";
 const MANDATE_AUTH_PURPOSE: &str = "promotion-evidence";
-const MAX_BINDING_ID_BYTES: usize = 256;
-const CANDIDATE_ID_FIELD: FieldName = FieldName::new("candidate_id");
-const STAGE_ID_FIELD: FieldName = FieldName::new("stage_id");
-const MANDATE_SNAPSHOT_OPERATIONS: [&str; 2] = ["read", "wait"];
 
-/// Strict, non-substitutable provenance class for Valence Evidence IR stages.
-///
-/// Provenance classes are disjoint categories, never an ordered hierarchy:
-/// `CassetteReplay` and `LoopbackUnit` can never satisfy `FreshPhysicalHost`,
-/// `DeterministicChaosControlVm`, or `HermeticLocalVm`.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MandateProvenanceClass {
-    FreshPhysicalHost,
-    DeterministicChaosControlVm,
-    HermeticLocalVm,
-    CassetteReplay,
-    LoopbackUnit,
+macro_rules! wire_enum {
+    ($(#[$m:meta])* pub enum $name:ident ($fn:ident) { $($v:ident => $s:literal),* $(,)? }) => {
+        $(#[$m])*
+        #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+        pub enum $name { $(#[serde(rename = $s)] $v,)* }
+        impl $name { pub const fn $fn(self) -> &'static str { match self { $(Self::$v => $s,)* } } }
+        impl fmt::Display for $name { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.$fn()) } }
+    };
+}
+
+macro_rules! dto {
+    ($($(#[$m:meta])* pub struct $name:ident { $($(#[$fm:meta])* pub $f:ident : $t:ty),* $(,)? })*) => {$(
+        $(#[$m])*
+        #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct $name { $($(#[$fm])* pub $f: $t,)* }
+    )*};
+}
+
+macro_rules! deny {
+    ($v:expr, $c:expr, $s:expr, $($arg:tt)+) => {
+        push_v($v, $c, $s, format!($($arg)+))
+    };
+}
+
+macro_rules! mk {
+    ($($t:ident)::+ { $($k:ident $(: $v:expr)?),* $(,)? }) => { $($t)::+ { $($k $(: $v)?),* } };
+}
+
+macro_rules! h_put {
+    ($h:expr, $($c:expr),+ $(,)?) => { $($h.update($c);)+ };
+}
+
+wire_enum! {
+    /// Strict, non-substitutable provenance class for Valence Evidence IR stages.
+    pub enum MandateProvenanceClass(as_str) {
+        FreshPhysicalHost => "fresh_physical_host",
+        DeterministicChaosControlVm => "deterministic_chaos_control_vm",
+        HermeticLocalVm => "hermetic_local_vm",
+        CassetteReplay => "cassette_replay",
+        LoopbackUnit => "loopback_unit",
+    }
 }
 
 impl MandateProvenanceClass {
@@ -74,40 +90,14 @@ impl MandateProvenanceClass {
         self as u8 == required as u8
     }
 
-    /// Canonical snake-case wire label.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::FreshPhysicalHost => "fresh_physical_host",
-            Self::DeterministicChaosControlVm => "deterministic_chaos_control_vm",
-            Self::HermeticLocalVm => "hermetic_local_vm",
-            Self::CassetteReplay => "cassette_replay",
-            Self::LoopbackUnit => "loopback_unit",
-        }
-    }
-
     const fn to_lattice_provenance(self) -> EvidenceProvenanceClass {
+        use EvidenceProvenanceClass as E;
         match self {
-            Self::FreshPhysicalHost => EvidenceProvenanceClass::FreshPhysicalHost,
-            Self::DeterministicChaosControlVm => {
-                EvidenceProvenanceClass::DeterministicChaosControlVm
-            }
-            Self::HermeticLocalVm => EvidenceProvenanceClass::HermeticLocalVm,
-            Self::CassetteReplay | Self::LoopbackUnit => EvidenceProvenanceClass::CassetteReplay,
+            Self::FreshPhysicalHost => E::FreshPhysicalHost,
+            Self::DeterministicChaosControlVm => E::DeterministicChaosControlVm,
+            Self::HermeticLocalVm => E::HermeticLocalVm,
+            Self::CassetteReplay | Self::LoopbackUnit => E::CassetteReplay,
         }
-    }
-
-    const fn required_for_profile(profile: PromotionProfile) -> Self {
-        match profile {
-            PromotionProfile::FleetMultiHost { .. } => Self::FreshPhysicalHost,
-            PromotionProfile::ChaosControlVm => Self::DeterministicChaosControlVm,
-            PromotionProfile::HermeticLocalVm => Self::HermeticLocalVm,
-        }
-    }
-}
-
-impl fmt::Display for MandateProvenanceClass {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
     }
 }
 
@@ -119,46 +109,50 @@ pub const fn mandate_provenance_satisfies_strict(
     observed.satisfies(required)
 }
 
-/// Stage evidence item carried inside a [`ValenceEvidenceEnvelope`].
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MandateStageEvidence {
-    pub stage_id: String,
-    pub status: StageExecutionStatus,
-    pub provenance: MandateProvenanceClass,
-    pub executable: String,
-    #[serde(default)]
-    pub host_endpoints: Vec<HostEndpointObservation>,
-    #[serde(default)]
-    pub non_claims: Vec<String>,
+wire_enum! {
+    /// Stable wire violation codes emitted when the Rising-Tide Mandate refuses an envelope.
+    pub enum MandateViolationCode(as_code) {
+        InvalidSchema => "E_RTM_INVALID_SCHEMA", InvalidField => "E_RTM_INVALID_FIELD",
+        InsufficientMultiHostFloor => "E_RTM_INSUFFICIENT_MULTI_HOST_FLOOR", EmptyStageSet => "E_RTM_EMPTY_STAGE_SET",
+        StageFailedNoPromotion => "E_RTM_STAGE_FAILED_NO_PROMOTION", ProvenanceSubstitution => "E_RTM_PROVENANCE_SUBSTITUTION",
+        CassetteReplayNotFresh => "E_RTM_CASSETTE_REPLAY_NOT_FRESH", LoopbackUnitNotFresh => "E_RTM_LOOPBACK_UNIT_NOT_FRESH",
+        SameHostSubstitution => "E_RTM_SAME_HOST_SUBSTITUTION", ShellGlueForbidden => "E_RTM_SHELL_GLUE_FORBIDDEN",
+        MissingNonClaims => "E_RTM_MISSING_NON_CLAIMS", InvalidArtifactBinding => "E_RTM_INVALID_ARTIFACT_BINDING",
+        InvalidHostControlBinding => "E_RTM_INVALID_HOST_CONTROL_BINDING", AuthenticationFailed => "E_RTM_AUTHENTICATION_FAILED",
+    }
 }
 
-/// Optional cryptographic authentication policy and signature evidence evaluated via
-/// `artifact_auth_core::evaluate_authentication`.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MandateAuthAttestation {
-    pub policy: AuthenticationPolicy,
-    pub evidence: Vec<SignatureEvidence>,
-}
-
-/// Canonical Valence Evidence IR envelope (`valence.evidence-bundle.v1`) submitted to the
-/// non-bypassable Rising-Tide Mandate gate.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ValenceEvidenceEnvelope {
-    pub schema: String,
-    pub candidate_id: String,
-    pub workflow_identity: Identity,
-    pub profile: PromotionProfile,
-    pub binding_key: String,
-    pub binding_revision: u64,
-    pub snapshot_id: String,
-    pub stages: Vec<MandateStageEvidence>,
-    #[serde(default)]
-    pub non_claims: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auth_attestation: Option<MandateAuthAttestation>,
+dto! {
+    /// Stage evidence item carried inside a [`ValenceEvidenceEnvelope`].
+    pub struct MandateStageEvidence {
+        pub stage_id: String, pub status: StageExecutionStatus, pub provenance: MandateProvenanceClass, pub executable: String,
+        #[serde(default)] pub host_endpoints: Vec<HostEndpointObservation>, #[serde(default)] pub non_claims: Vec<String>,
+    }
+    /// Optional cryptographic authentication policy and signature evidence for `artifact_auth_core`.
+    pub struct MandateAuthAttestation { pub policy: AuthenticationPolicy, pub evidence: Vec<SignatureEvidence> }
+    /// Canonical Valence Evidence IR envelope (`valence.evidence-bundle.v1`).
+    pub struct ValenceEvidenceEnvelope {
+        pub schema: String, pub candidate_id: String, pub workflow_identity: Identity, pub profile: PromotionProfile,
+        pub binding_key: String, pub binding_revision: u64, pub snapshot_id: String, pub stages: Vec<MandateStageEvidence>,
+        #[serde(default)] pub non_claims: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub auth_attestation: Option<MandateAuthAttestation>,
+    }
+    /// One typed Rising-Tide Mandate violation blocking admission.
+    pub struct MandateViolation {
+        pub code: MandateViolationCode,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub stage_id: Option<String>,
+        pub detail: String,
+    }
+    /// Deterministic, content-addressed report emitted by [`evaluate_rising_tide_mandate`] and [`enforce_rising_tide_mandate`].
+    pub struct RisingTideMandateReport {
+        pub schema: String, pub envelope_schema: String, pub candidate_id: String, pub workflow_identity: Identity,
+        pub profile: PromotionProfile, pub admitted: bool, pub evidence_artifact_id: String, pub evidence_digest: Blake3Hex64,
+        pub binding_key: String, pub binding_revision: u64, pub snapshot_id: String, pub subject_ref: ArtifactRef,
+        pub auth_scope: AuthenticationScope,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub auth_decision: Option<AuthenticationDecision>,
+        pub auth_non_claims: Vec<String>, pub lattice_verdict: RisingTideGateVerdict,
+        pub validated_host_selectors: Vec<SelectorWire>, pub violations: Vec<MandateViolation>, pub report_digest: Blake3Hex64,
+    }
 }
 
 impl ValenceEvidenceEnvelope {
@@ -167,110 +161,10 @@ impl ValenceEvidenceEnvelope {
         compute_envelope_digest(self)
     }
 
-    /// Build the canonical `artifact_auth_core::AuthenticationScope` bound to this envelope's
-    /// content-addressed digest and verifier context.
+    /// Build the canonical `artifact_auth_core::AuthenticationScope` bound to this envelope.
     pub fn auth_scope(&self) -> AuthenticationScope {
-        let evidence_digest = self.content_digest();
-        build_auth_scope(self, &evidence_digest)
+        build_auth_scope(self, &self.content_digest())
     }
-}
-
-/// Stable wire violation codes emitted when the Rising-Tide Mandate refuses an envelope.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-pub enum MandateViolationCode {
-    #[serde(rename = "E_RTM_INVALID_SCHEMA")]
-    InvalidSchema,
-    #[serde(rename = "E_RTM_INVALID_FIELD")]
-    InvalidField,
-    #[serde(rename = "E_RTM_INSUFFICIENT_MULTI_HOST_FLOOR")]
-    InsufficientMultiHostFloor,
-    #[serde(rename = "E_RTM_EMPTY_STAGE_SET")]
-    EmptyStageSet,
-    #[serde(rename = "E_RTM_STAGE_FAILED_NO_PROMOTION")]
-    StageFailedNoPromotion,
-    #[serde(rename = "E_RTM_PROVENANCE_SUBSTITUTION")]
-    ProvenanceSubstitution,
-    #[serde(rename = "E_RTM_CASSETTE_REPLAY_NOT_FRESH")]
-    CassetteReplayNotFresh,
-    #[serde(rename = "E_RTM_LOOPBACK_UNIT_NOT_FRESH")]
-    LoopbackUnitNotFresh,
-    #[serde(rename = "E_RTM_SAME_HOST_SUBSTITUTION")]
-    SameHostSubstitution,
-    #[serde(rename = "E_RTM_SHELL_GLUE_FORBIDDEN")]
-    ShellGlueForbidden,
-    #[serde(rename = "E_RTM_MISSING_NON_CLAIMS")]
-    MissingNonClaims,
-    #[serde(rename = "E_RTM_INVALID_ARTIFACT_BINDING")]
-    InvalidArtifactBinding,
-    #[serde(rename = "E_RTM_INVALID_HOST_CONTROL_BINDING")]
-    InvalidHostControlBinding,
-    #[serde(rename = "E_RTM_AUTHENTICATION_FAILED")]
-    AuthenticationFailed,
-}
-
-impl MandateViolationCode {
-    /// Stable wire error code string.
-    pub const fn as_code(self) -> &'static str {
-        match self {
-            Self::InvalidSchema => "E_RTM_INVALID_SCHEMA",
-            Self::InvalidField => "E_RTM_INVALID_FIELD",
-            Self::InsufficientMultiHostFloor => "E_RTM_INSUFFICIENT_MULTI_HOST_FLOOR",
-            Self::EmptyStageSet => "E_RTM_EMPTY_STAGE_SET",
-            Self::StageFailedNoPromotion => "E_RTM_STAGE_FAILED_NO_PROMOTION",
-            Self::ProvenanceSubstitution => "E_RTM_PROVENANCE_SUBSTITUTION",
-            Self::CassetteReplayNotFresh => "E_RTM_CASSETTE_REPLAY_NOT_FRESH",
-            Self::LoopbackUnitNotFresh => "E_RTM_LOOPBACK_UNIT_NOT_FRESH",
-            Self::SameHostSubstitution => "E_RTM_SAME_HOST_SUBSTITUTION",
-            Self::ShellGlueForbidden => "E_RTM_SHELL_GLUE_FORBIDDEN",
-            Self::MissingNonClaims => "E_RTM_MISSING_NON_CLAIMS",
-            Self::InvalidArtifactBinding => "E_RTM_INVALID_ARTIFACT_BINDING",
-            Self::InvalidHostControlBinding => "E_RTM_INVALID_HOST_CONTROL_BINDING",
-            Self::AuthenticationFailed => "E_RTM_AUTHENTICATION_FAILED",
-        }
-    }
-}
-
-impl fmt::Display for MandateViolationCode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_code())
-    }
-}
-
-/// One typed Rising-Tide Mandate violation blocking admission.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MandateViolation {
-    pub code: MandateViolationCode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stage_id: Option<String>,
-    pub detail: String,
-}
-
-/// Deterministic, content-addressed report emitted by [`evaluate_rising_tide_mandate`]
-/// and [`enforce_rising_tide_mandate`].
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RisingTideMandateReport {
-    pub schema: String,
-    pub envelope_schema: String,
-    pub candidate_id: String,
-    pub workflow_identity: Identity,
-    pub profile: PromotionProfile,
-    pub admitted: bool,
-    pub evidence_artifact_id: String,
-    pub evidence_digest: Blake3Hex64,
-    pub binding_key: String,
-    pub binding_revision: u64,
-    pub snapshot_id: String,
-    pub subject_ref: ArtifactRef,
-    pub auth_scope: AuthenticationScope,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auth_decision: Option<AuthenticationDecision>,
-    pub auth_non_claims: Vec<String>,
-    pub lattice_verdict: RisingTideGateVerdict,
-    pub validated_host_selectors: Vec<SelectorWire>,
-    pub violations: Vec<MandateViolation>,
-    pub report_digest: Blake3Hex64,
 }
 
 impl RisingTideMandateReport {
@@ -281,9 +175,7 @@ impl RisingTideMandateReport {
 
     /// Returns `true` when the report contains at least one violation matching `code`.
     pub fn has_violation(&self, code: MandateViolationCode) -> bool {
-        self.violations
-            .iter()
-            .any(|violation| violation.code == code)
+        self.violations.iter().any(|v| v.code == code)
     }
 }
 
@@ -303,24 +195,17 @@ pub enum RisingTideMandateError {
 impl RisingTideMandateError {
     /// Returns `true` when the denial report contains at least one violation with `code`.
     pub fn has_violation(&self, code: MandateViolationCode) -> bool {
-        match self {
-            Self::MandateDenied { report, .. } => report.has_violation(code),
-        }
+        self.report().has_violation(code)
     }
 
     /// Borrow the full deterministic [`RisingTideMandateReport`] from the denial error.
     pub fn report(&self) -> &RisingTideMandateReport {
-        match self {
-            Self::MandateDenied { report, .. } => report,
-        }
+        let Self::MandateDenied { report, .. } = self;
+        report
     }
 }
 
-/// Non-bypassable Rising-Tide Mandate enforcement.
-///
-/// Returns `Ok(RisingTideMandateReport)` strictly when every invariant across
-/// `lattice_workflow_contract::rising_tide`, `host_control_core`,
-/// `artifact_binding_core`, and `artifact_auth_core` passes with zero violations.
+/// Non-bypassable Rising-Tide Mandate enforcement; fails closed on any invariant violation.
 pub fn enforce_rising_tide_mandate(
     envelope: &ValenceEvidenceEnvelope,
 ) -> Result<RisingTideMandateReport, RisingTideMandateError> {
@@ -336,30 +221,20 @@ pub fn enforce_rising_tide_mandate(
 }
 
 /// Total, deterministic evaluation of a [`ValenceEvidenceEnvelope`] against the Rising-Tide Mandate.
-///
-/// Collects all violations without short-circuiting so audits and negative-DENY suites see the
-/// complete diagnostic set alongside the deterministic content-addressed evidence identity.
 pub fn evaluate_rising_tide_mandate(envelope: &ValenceEvidenceEnvelope) -> RisingTideMandateReport {
     let mut violations = Vec::new();
     let candidate_id = validate_envelope_header(envelope, &mut violations);
-
     let evidence_digest = compute_envelope_digest(envelope);
     let evidence_artifact_id =
         resolve_evidence_binding(envelope, &evidence_digest, &mut violations);
-
-    let required_provenance = MandateProvenanceClass::required_for_profile(envelope.profile);
-    let gate = build_mandate_gate(envelope.profile, &mut violations);
-    let lattice_stages = collect_and_check_stages(envelope, required_provenance, &mut violations);
+    let (required_prov, gate) = build_mandate_gate(envelope.profile, &mut violations);
+    let lattice_stages = collect_and_check_stages(envelope, required_prov, &mut violations);
     let validated_host_selectors = validate_host_control_endpoints(envelope, &mut violations);
-
     let lattice_verdict = evaluate_rising_tide_promotion_gate(&gate, &lattice_stages);
     merge_lattice_violations(&lattice_verdict, &mut violations);
-
     let auth_scope = build_auth_scope(envelope, &evidence_digest);
     let subject_ref = auth_scope.subject.clone();
-    let auth_non_claims = required_non_claims();
     let auth_decision = evaluate_optional_auth(envelope, &auth_scope, &mut violations);
-
     let admitted = violations.is_empty() && lattice_verdict.is_promoted();
     let report_digest = compute_report_digest(
         &candidate_id,
@@ -369,28 +244,14 @@ pub fn evaluate_rising_tide_mandate(envelope: &ValenceEvidenceEnvelope) -> Risin
         &violations,
         auth_decision.as_ref(),
     );
-
-    RisingTideMandateReport {
-        schema: RISING_TIDE_MANDATE_SCHEMA.to_owned(),
-        envelope_schema: envelope.schema.clone(),
-        candidate_id,
-        workflow_identity: envelope.workflow_identity.clone(),
-        profile: envelope.profile,
-        admitted,
-        evidence_artifact_id,
-        evidence_digest,
-        binding_key: envelope.binding_key.clone(),
-        binding_revision: envelope.binding_revision,
-        snapshot_id: envelope.snapshot_id.clone(),
-        subject_ref,
-        auth_scope,
-        auth_decision,
-        auth_non_claims,
-        lattice_verdict,
-        validated_host_selectors,
-        violations,
-        report_digest,
-    }
+    mk! { RisingTideMandateReport {
+        schema: RISING_TIDE_MANDATE_SCHEMA.to_owned(), envelope_schema: envelope.schema.clone(),
+        candidate_id, workflow_identity: envelope.workflow_identity.clone(), profile: envelope.profile,
+        admitted, evidence_artifact_id, evidence_digest, binding_key: envelope.binding_key.clone(),
+        binding_revision: envelope.binding_revision, snapshot_id: envelope.snapshot_id.clone(),
+        subject_ref, auth_scope, auth_decision, auth_non_claims: required_non_claims(),
+        lattice_verdict, validated_host_selectors, violations, report_digest,
+    } }
 }
 
 fn push_v(
@@ -399,11 +260,7 @@ fn push_v(
     sid: Option<&str>,
     d: impl Into<String>,
 ) {
-    v.push(MandateViolation {
-        code,
-        stage_id: sid.map(str::to_owned),
-        detail: d.into(),
-    });
+    v.push(mk! { MandateViolation { code, stage_id: sid.map(str::to_owned), detail: d.into() } });
 }
 
 fn validate_envelope_header(
@@ -412,27 +269,15 @@ fn validate_envelope_header(
 ) -> String {
     use MandateViolationCode as C;
     if env.schema != VALENCE_EVIDENCE_ENVELOPE_SCHEMA {
-        let msg = format!(
-            "expected envelope schema `{VALENCE_EVIDENCE_ENVELOPE_SCHEMA}`, got `{}`",
-            env.schema
-        );
-        push_v(v, C::InvalidSchema, None, msg);
+        deny! { v, C::InvalidSchema, None, "expected envelope schema `{VALENCE_EVIDENCE_ENVELOPE_SCHEMA}`, got `{}`", env.schema };
     }
-    let cid = match normalized_adapter_field(CANDIDATE_ID_FIELD, &env.candidate_id) {
-        Ok(valid) => valid,
-        Err(err) => {
-            push_v(
-                v,
-                C::InvalidField,
-                None,
-                format!("invalid candidate_id: {err}"),
-            );
+    let cid = normalized_adapter_field(FieldName::new("candidate_id"), &env.candidate_id)
+        .unwrap_or_else(|e| {
+            deny! { v, C::InvalidField, None, "invalid candidate_id: {e}" };
             env.candidate_id.trim().to_owned()
-        }
-    };
-    if !has_non_empty_non_claims(&env.non_claims) {
-        let msg = "Valence evidence envelope must declare at least one non-empty non-claim";
-        push_v(v, C::MissingNonClaims, None, msg);
+        });
+    if env.non_claims.is_empty() || env.non_claims.iter().any(|c| c.trim().is_empty()) {
+        deny! { v, C::MissingNonClaims, None, "Valence evidence envelope must declare at least one non-empty non-claim" };
     }
     cid
 }
@@ -440,26 +285,22 @@ fn validate_envelope_header(
 fn build_mandate_gate(
     profile: PromotionProfile,
     v: &mut Vec<MandateViolation>,
-) -> RisingTidePromotionGate {
+) -> (MandateProvenanceClass, RisingTidePromotionGate) {
+    use {MandateProvenanceClass as P, RisingTidePromotionGate as G};
     match profile {
         PromotionProfile::FleetMultiHost {
             min_distinct_physical_hosts: f,
         } => {
             if f < MIN_MULTI_HOST_PHYSICAL_HOSTS {
-                let msg = format!(
-                    "FleetMultiHost requires at least {MIN_MULTI_HOST_PHYSICAL_HOSTS} distinct physical hosts, got {f}"
-                );
-                push_v(
-                    v,
-                    MandateViolationCode::InsufficientMultiHostFloor,
-                    None,
-                    msg,
-                );
+                deny! { v, MandateViolationCode::InsufficientMultiHostFloor, None, "FleetMultiHost requires at least {MIN_MULTI_HOST_PHYSICAL_HOSTS} distinct physical hosts, got {f}" };
             }
-            RisingTidePromotionGate::fresh_multi_host(f.max(MIN_MULTI_HOST_PHYSICAL_HOSTS))
+            (
+                P::FreshPhysicalHost,
+                G::fresh_multi_host(f.max(MIN_MULTI_HOST_PHYSICAL_HOSTS)),
+            )
         }
-        PromotionProfile::ChaosControlVm => RisingTidePromotionGate::chaos_control_vm(),
-        PromotionProfile::HermeticLocalVm => RisingTidePromotionGate::hermetic_local_vm(),
+        PromotionProfile::ChaosControlVm => (P::DeterministicChaosControlVm, G::chaos_control_vm()),
+        PromotionProfile::HermeticLocalVm => (P::HermeticLocalVm, G::hermetic_local_vm()),
     }
 }
 
@@ -468,70 +309,50 @@ fn collect_and_check_stages(
     req: MandateProvenanceClass,
     v: &mut Vec<MandateViolation>,
 ) -> Vec<StageEvidenceObservation> {
-    use MandateProvenanceClass as P;
-    use MandateViolationCode as C;
+    use {MandateProvenanceClass as P, MandateViolationCode as C};
     if env.stages.is_empty() {
-        let msg = "Valence evidence envelope must contain at least one observed stage";
-        push_v(v, C::EmptyStageSet, None, msg);
+        deny! { v, C::EmptyStageSet, None, "Valence evidence envelope must contain at least one observed stage" };
         return Vec::new();
     }
     env.stages
         .iter()
         .map(|s| {
             let sid = Some(s.stage_id.as_str());
-            if let Err(e) = normalized_adapter_field(STAGE_ID_FIELD, &s.stage_id) {
-                push_v(v, C::InvalidField, sid, format!("invalid stage_id: {e}"));
+            if let Err(e) = normalized_adapter_field(FieldName::new("stage_id"), &s.stage_id) {
+                deny! { v, C::InvalidField, sid, "invalid stage_id: {e}" };
             }
             if !s.provenance.satisfies(req) {
                 if s.provenance == P::LoopbackUnit {
-                    let msg = format!(
-                        "loopback_unit evidence cannot satisfy required provenance `{req}`"
-                    );
-                    push_v(v, C::LoopbackUnitNotFresh, sid, msg);
+                    deny! { v, C::LoopbackUnitNotFresh, sid, "loopback_unit evidence cannot satisfy required provenance `{req}`" };
                 } else if s.provenance != P::CassetteReplay {
-                    let msg = format!(
-                        "observed provenance `{}` cannot satisfy required provenance `{req}`",
-                        s.provenance
-                    );
-                    push_v(v, C::ProvenanceSubstitution, sid, msg);
+                    deny! { v, C::ProvenanceSubstitution, sid, "observed provenance `{}` cannot satisfy required provenance `{req}`", s.provenance };
                 }
             }
             if is_forbidden_shell_glue_executable(&s.executable) {
-                let msg = format!(
-                    "stage executable `{}` is forbidden shell or script glue",
-                    s.executable
-                );
-                push_v(v, C::ShellGlueForbidden, sid, msg);
+                deny! { v, C::ShellGlueForbidden, sid, "stage executable `{}` is forbidden shell or script glue", s.executable };
             }
-            StageEvidenceObservation {
-                stage_id: s.stage_id.clone(),
-                status: s.status,
-                provenance: s.provenance.to_lattice_provenance(),
-                executable: s.executable.clone(),
-                host_endpoints: s.host_endpoints.clone(),
-                non_claims: s.non_claims.clone(),
-            }
+            mk! { StageEvidenceObservation {
+                stage_id: s.stage_id.clone(), status: s.status, provenance: s.provenance.to_lattice_provenance(),
+                executable: s.executable.clone(), host_endpoints: s.host_endpoints.clone(), non_claims: s.non_claims.clone(),
+            } }
         })
         .collect()
 }
 
 fn validate_host_control_endpoints(
-    envelope: &ValenceEvidenceEnvelope,
-    violations: &mut Vec<MandateViolation>,
+    env: &ValenceEvidenceEnvelope,
+    v: &mut Vec<MandateViolation>,
 ) -> Vec<SelectorWire> {
     use MandateViolationCode::InvalidHostControlBinding as BadBinding;
-    let mut wires = Vec::new();
-    let mut by_host: std::collections::BTreeMap<String, Vec<HostSelector>> =
-        std::collections::BTreeMap::new();
-    for stage in &envelope.stages {
+    let (mut wires, mut by_host): (Vec<SelectorWire>, BTreeMap<String, Vec<HostSelector>>) =
+        (Vec::new(), BTreeMap::new());
+    for stage in &env.stages {
         for ep in &stage.host_endpoints {
-            let wire = SelectorWire {
-                host_id: ep.physical_host_id.clone(),
-                resource_id: format!("stage:{}", stage.stage_id.trim()),
-                kind: HostResourceKind::Workspace.as_str().to_owned(),
-                lifetime: SelectorLifetime::Durable.as_str().to_owned(),
-                revision: envelope.binding_revision,
-            };
+            let wire = mk! { SelectorWire {
+                host_id: ep.physical_host_id.clone(), resource_id: format!("stage:{}", stage.stage_id.trim()),
+                kind: HostResourceKind::Workspace.as_str().to_owned(), lifetime: SelectorLifetime::Durable.as_str().to_owned(),
+                revision: env.binding_revision,
+            } };
             match wire.validate() {
                 Ok(sel) => {
                     by_host
@@ -541,27 +362,18 @@ fn validate_host_control_endpoints(
                     wires.push(wire);
                 }
                 Err(e) => {
-                    let msg = format!(
-                        "host-control selector validation failed for host `{}`: {e:?}",
-                        ep.physical_host_id
-                    );
-                    push_v(violations, BadBinding, Some(&stage.stage_id), msg);
+                    deny! { v, BadBinding, Some(&stage.stage_id), "host-control selector validation failed for host `{}`: {e:?}", ep.physical_host_id };
                 }
             }
         }
     }
     for (host_id, selectors) in &by_host {
-        let draft = HostTopologySnapshotDraft {
-            host_id,
-            revision: envelope.binding_revision,
-            selectors,
-            labels: &[host_id.as_str()],
-            supported_operations: &MANDATE_SNAPSHOT_OPERATIONS,
-        };
+        let draft = mk! { HostTopologySnapshotDraft {
+            host_id, revision: env.binding_revision, selectors,
+            labels: &[host_id.as_str()], supported_operations: &["read", "wait"],
+        } };
         if let Err(e) = HostTopologySnapshot::validate(draft) {
-            let msg =
-                format!("host-control snapshot validation failed for host `{host_id}`: {e:?}");
-            push_v(violations, BadBinding, None, msg);
+            deny! { v, BadBinding, None, "host-control snapshot validation failed for host `{host_id}`: {e:?}" };
         }
     }
     wires
@@ -574,38 +386,36 @@ fn resolve_evidence_binding(
 ) -> String {
     let wire = format!("blake3:{}", digest.to_hex());
     let mut err = |m: String| push_v(v, MandateViolationCode::InvalidArtifactBinding, None, m);
-    let _ = BindingKey::try_new(&env.binding_key, MAX_BINDING_ID_BYTES)
+    let _ = BindingKey::try_new(&env.binding_key, 256)
         .inspect_err(|e| err(format!("invalid artifact binding_key: {e}")));
-    let _ = ContractId::try_new(RISING_TIDE_MANDATE_SCHEMA, MAX_BINDING_ID_BYTES)
+    let _ = ContractId::try_new(RISING_TIDE_MANDATE_SCHEMA, 256)
         .inspect_err(|e| err(format!("invalid mandate contract id: {e}")));
-    let Ok(target) = ArtifactId::try_new(&wire, MAX_BINDING_ID_BYTES)
-        .inspect_err(|e| err(format!("invalid evidence artifact id: {e}")))
-    else {
-        return wire;
-    };
-    let Ok(snapshot) = SnapshotId::try_new(&env.snapshot_id, MAX_BINDING_ID_BYTES)
-        .inspect_err(|e| err(format!("invalid artifact snapshot_id: {e}")))
-    else {
-        return wire;
-    };
-    let rev = BindingRevision::new(env.binding_revision);
-    let req = ResolutionRequest::Pinned(PinnedRequest {
-        target,
-        binding_revision: rev,
-        snapshot,
-    });
-    match resolve(&req, None, ResolutionLimits { max_bindings: 1 }) {
-        Ok(r) => r.target.as_str().to_owned(),
-        Err(e) => {
-            err(format!("pinned artifact binding resolution failed: {e:?}"));
+    let res = ArtifactId::try_new(&wire, 256)
+        .map_err(|e| format!("invalid evidence artifact id: {e}"))
+        .and_then(|target| {
+            SnapshotId::try_new(&env.snapshot_id, 256)
+                .map_err(|e| format!("invalid artifact snapshot_id: {e}"))
+                .map(|snapshot| {
+                    ResolutionRequest::Pinned(mk! { PinnedRequest {
+                        target, binding_revision: BindingRevision::new(env.binding_revision), snapshot,
+                    } })
+                })
+        })
+        .and_then(|req| {
+            resolve(&req, None, ResolutionLimits { max_bindings: 1 })
+                .map_err(|e| format!("pinned artifact binding resolution failed: {e:?}"))
+        });
+    res.map_or_else(
+        |m| {
+            err(m);
             wire
-        }
-    }
+        },
+        |r| r.target.as_str().to_owned(),
+    )
 }
 
 fn merge_lattice_violations(verdict: &RisingTideGateVerdict, v: &mut Vec<MandateViolation>) {
-    use MandateViolationCode as M;
-    use RisingTideViolationCode as R;
+    use {MandateViolationCode as M, RisingTideViolationCode as R};
     let mut seen: BTreeSet<(M, Option<String>)> =
         v.iter().map(|i| (i.code, i.stage_id.clone())).collect();
     for lv in &verdict.violations {
@@ -643,56 +453,36 @@ fn evaluate_optional_auth(
             .map(|i| format!("{}:{}", i.code, i.field))
             .collect::<Vec<_>>()
             .join(", ");
-        let msg = format!("artifact-auth-core refused attestation: {issues}");
-        push_v(v, MandateViolationCode::AuthenticationFailed, None, msg);
+        deny! { v, MandateViolationCode::AuthenticationFailed, None, "artifact-auth-core refused attestation: {issues}" };
     }
     Some(dec)
 }
 
 fn build_auth_scope(env: &ValenceEvidenceEnvelope, digest: &Blake3Hex64) -> AuthenticationScope {
-    let hdr = [
-        RISING_TIDE_MANDATE_SCHEMA.as_bytes(),
-        env.workflow_identity.as_str().as_bytes(),
-        env.binding_key.as_bytes(),
-    ];
-    let mut h = crate::b3_init(b"kiln2.rising-tide-mandate.verifier-context.v1\0", &hdr);
-    h.update(&env.binding_revision.to_le_bytes());
-    h.update(b"\0");
-    h.update(env.snapshot_id.as_bytes());
+    let mut h = blake3::Hasher::new();
+    h_put! { h, b"kiln2.rising-tide-mandate.verifier-context.v1\0", RISING_TIDE_MANDATE_SCHEMA.as_bytes(),
+    b"\0", env.workflow_identity.as_str().as_bytes(), b"\0", env.binding_key.as_bytes(),
+    &env.binding_revision.to_le_bytes(), b"\0", env.snapshot_id.as_bytes() };
     let verifier_digest = crate::b3_done(&h);
-    let mk = |profile: &str, d: &Blake3Hex64| ArtifactRef {
-        profile: profile.to_owned(),
-        algorithm: ALGORITHM_BLAKE3.to_owned(),
-        digest_hex: d.to_hex(),
+    let mk_ref = |profile: &str, d: &Blake3Hex64| {
+        mk! { ArtifactRef { profile: profile.to_owned(), algorithm: ALGORITHM_BLAKE3.to_owned(), digest_hex: d.to_hex() } }
     };
-    AuthenticationScope {
-        domain: MANDATE_AUTH_DOMAIN.to_owned(),
-        purpose: MANDATE_AUTH_PURPOSE.to_owned(),
-        profile_id: RISING_TIDE_MANDATE_SCHEMA.to_owned(),
-        subject: mk(VALENCE_EVIDENCE_ENVELOPE_SCHEMA, digest),
-        parents: Vec::new(),
-        verifier_context: mk(RISING_TIDE_MANDATE_SCHEMA, &verifier_digest),
-    }
-}
-
-fn has_non_empty_non_claims(non_claims: &[String]) -> bool {
-    !non_claims.is_empty() && non_claims.iter().all(|c| !c.trim().is_empty())
+    mk! { AuthenticationScope {
+        domain: "kiln2.rising-tide-mandate".to_owned(), purpose: MANDATE_AUTH_PURPOSE.to_owned(),
+        profile_id: RISING_TIDE_MANDATE_SCHEMA.to_owned(), subject: mk_ref(VALENCE_EVIDENCE_ENVELOPE_SCHEMA, digest),
+        parents: Vec::new(), verifier_context: mk_ref(RISING_TIDE_MANDATE_SCHEMA, &verifier_digest),
+    } }
 }
 
 fn compute_envelope_digest(env: &ValenceEvidenceEnvelope) -> Blake3Hex64 {
-    let hdr = [
-        env.schema.as_bytes(),
-        env.candidate_id.trim().as_bytes(),
-        env.workflow_identity.as_str().as_bytes(),
-    ];
-    let mut h = crate::b3_init(b"kiln2.valence-evidence-envelope.v1\0", &hdr);
-    h.update(b"\0");
+    let mut h = blake3::Hasher::new();
+    h_put! { h, b"kiln2.valence-evidence-envelope.v1\0", env.schema.as_bytes(), b"\0",
+    env.candidate_id.trim().as_bytes(), b"\0", env.workflow_identity.as_str().as_bytes(), b"\0" };
     match env.profile {
         PromotionProfile::FleetMultiHost {
             min_distinct_physical_hosts: n,
         } => {
-            h.update(b"fleet_multi_host:");
-            h.update(&n.to_le_bytes());
+            h_put! { h, b"fleet_multi_host:", &n.to_le_bytes() };
         }
         PromotionProfile::ChaosControlVm => {
             h.update(b"chaos_control_vm");
@@ -701,12 +491,8 @@ fn compute_envelope_digest(env: &ValenceEvidenceEnvelope) -> Blake3Hex64 {
             h.update(b"hermetic_local_vm");
         }
     }
-    h.update(b"\0");
-    h.update(env.binding_key.as_bytes());
-    h.update(&env.binding_revision.to_le_bytes());
-    h.update(b"\0");
-    h.update(env.snapshot_id.as_bytes());
-    h.update(b"\0non_claims:");
+    h_put! { h, b"\0", env.binding_key.as_bytes(), &env.binding_revision.to_le_bytes(),
+    b"\0", env.snapshot_id.as_bytes(), b"\0non_claims:" };
     hash_sorted_claims(&mut h, 0x1f, &env.non_claims);
     h.update(b"\0stages:");
     for stage in &env.stages {
@@ -716,14 +502,8 @@ fn compute_envelope_digest(env: &ValenceEvidenceEnvelope) -> Blake3Hex64 {
 }
 
 fn hash_stage_evidence(h: &mut blake3::Hasher, s: &MandateStageEvidence) {
-    h.update(b"\x1e");
-    let pts = [
-        s.stage_id.trim().as_bytes(),
-        s.status.as_str().as_bytes(),
-        s.provenance.as_str().as_bytes(),
-        s.executable.trim().as_bytes(),
-    ];
-    crate::b3_sep(h, b"|", &pts);
+    h_put! { h, b"\x1e", s.stage_id.trim().as_bytes(), b"|", s.status.as_str().as_bytes(),
+    b"|", s.provenance.as_str().as_bytes(), b"|", s.executable.trim().as_bytes() };
     let mut eps: Vec<(&str, &str)> = s
         .host_endpoints
         .iter()
@@ -731,18 +511,16 @@ fn hash_stage_evidence(h: &mut blake3::Hasher, s: &MandateStageEvidence) {
         .collect();
     eps.sort_unstable();
     for (host, addr) in eps {
-        h.update(b"\x1f");
-        crate::b3_sep(h, b"@", &[host.as_bytes(), addr.as_bytes()]);
+        h_put! { h, b"\x1f", host.as_bytes(), b"@", addr.as_bytes() };
     }
     hash_sorted_claims(h, 0x1d, &s.non_claims);
 }
 
 fn hash_sorted_claims(h: &mut blake3::Hasher, sep: u8, claims: &[String]) {
-    let mut sorted: Vec<&str> = claims.iter().map(|c| c.trim()).collect();
+    let mut sorted: Vec<&str> = claims.iter().map(String::as_str).map(str::trim).collect();
     sorted.sort_unstable();
     for c in sorted {
-        h.update(&[sep]);
-        h.update(c.as_bytes());
+        h_put! { h, &[sep], c.as_bytes() };
     }
 }
 
@@ -754,27 +532,18 @@ fn compute_report_digest(
     violations: &[MandateViolation],
     auth: Option<&AuthenticationDecision>,
 ) -> Blake3Hex64 {
-    let hdr = [
-        RISING_TIDE_MANDATE_SCHEMA.as_bytes(),
-        cid.as_bytes(),
-        wf_id.as_str().as_bytes(),
-        ev_digest.as_bytes(),
-    ];
-    let mut h = crate::b3_init(b"kiln2.rising-tide-mandate-report.v1\0", &hdr);
-    h.update(&[u8::from(admitted)]);
+    let mut h = blake3::Hasher::new();
+    h_put! { h, b"kiln2.rising-tide-mandate-report.v1\0", RISING_TIDE_MANDATE_SCHEMA.as_bytes(), b"\0",
+    cid.as_bytes(), b"\0", wf_id.as_str().as_bytes(), b"\0", ev_digest.as_bytes(), &[u8::from(admitted)] };
     if let Some(d) = auth {
-        h.update(b"\0auth:");
-        h.update(d.decision_blake3.as_bytes());
+        h_put! { h, b"\0auth:", d.decision_blake3.as_bytes() };
     }
     for v in violations {
-        h.update(b"\x1f");
-        h.update(v.code.as_code().as_bytes());
+        h_put! { h, b"\x1f", v.code.as_code().as_bytes() };
         if let Some(sid) = &v.stage_id {
-            h.update(b":");
-            h.update(sid.as_bytes());
+            h_put! { h, b":", sid.as_bytes() };
         }
-        h.update(b":");
-        h.update(v.detail.as_bytes());
+        h_put! { h, b":", v.detail.as_bytes() };
     }
     crate::b3_done(&h)
 }

@@ -10,6 +10,7 @@
 pub mod anti_theater;
 mod hygiene;
 mod manifests;
+pub mod qualification;
 mod rust_lexer;
 mod supply_chain;
 mod types;
@@ -31,6 +32,7 @@ pub use manifests::{
     verify_cockpit_gui_dto_contract, verify_mantle_native_manifest, verify_repo_scaffolding,
     verify_vermilion_lean_proofs,
 };
+pub use qualification::*;
 pub use rust_lexer::{
     collect_production_rust_files, count_production_loc, count_workspace_production_loc,
     extract_production_lines,

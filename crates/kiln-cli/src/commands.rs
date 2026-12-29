@@ -74,17 +74,24 @@ cli_args! {
     RsiGateArgs { #[arg(long)] campaign_tag: String, #[command(flatten)] common: OuroborosGateCommon, #[arg(long)] holdout_bao_root: String, #[arg(long)] stage1_bao_root: String, #[arg(long)] stage2_bao_root: String, #[arg(long, default_value_t = dom::REQUIRED_MUTANT_KILL_BPS)] mutant_kill_bps: u16, #[arg(long, default_value_t = 11_500)] baseline_loc: u64, #[arg(long, default_value_t = 11_400)] candidate_loc: u64, #[arg(long, default_value_t = 450)] baseline_p95: u64, #[arg(long, default_value_t = 400)] candidate_p95: u64, #[arg(long, default_value_t = 3)] seeds: u16, #[arg(long)] octet_no_weaker_drift: bool, #[arg(long)] sealed_holdout_passed: bool }
     CairnBuildGateArgs { #[arg(long)] change_id: String, #[command(flatten)] common: OuroborosGateCommon, #[arg(long)] cairn_receipt: String, #[arg(long = "footprint")] footprint: Vec<String>, #[arg(long, default_value_t = 0)] prior_attempts: u32, #[arg(long)] merge_safety_passed: bool, #[arg(long)] contracts_verified: bool }
 }
-fn b3(bytes: &[u8]) -> Blake3Hex64 {
+pub(crate) fn b3(bytes: &[u8]) -> Blake3Hex64 {
     Blake3Hex64::hash_bytes(bytes)
 }
-fn parse_b3(raw: &str) -> Result<Blake3Hex64, dom::CapabilityError> {
+pub(crate) fn parse_b3(raw: &str) -> Result<Blake3Hex64, dom::CapabilityError> {
     Blake3Hex64::parse(raw.trim())
+}
+pub(crate) const fn map_tcb(t: TcbApprovalArg) -> dom::TcbApprovalAttestation {
+    match t {
+        TcbApprovalArg::None => dom::TcbApprovalAttestation::None,
+        TcbApprovalArg::HumanOnly => dom::TcbApprovalAttestation::HumanOnly,
+        TcbApprovalArg::HumanWithBan5 => dom::TcbApprovalAttestation::HumanWithBan5NegativeDeny,
+    }
 }
 pub fn offline_snap(c: &str) -> Result<SdlcDataspaceSnapshot, CliError> {
     Ok(SdlcDataspaceActor::new(c, "kiln2-cli", 1)?.snapshot())
 }
 impl OuroborosGateCommon {
-    fn into_cand(
+    pub(crate) fn into_cand(
         self,
         fp: Blake3Hex64,
         prior: u32,
@@ -161,16 +168,11 @@ pub fn run_rising_tide_check(
     Ok(res)
 }
 pub fn run_ouroboros_check(a: OuroborosCheckArgs) -> Result<dom::OuroborosVerdict, CliError> {
-    use dom::TcbApprovalAttestation as Att;
     let me = |e: dom::CapabilityError| CliError::InvalidOuroborosArg(e.to_string());
     let df = || Ok(b3(b"kiln2.ouroboros.no-incident"));
     let raw = a.incident_fingerprint.as_deref();
     let fp = raw.map_or_else(df, |r| parse_b3(r).map_err(me))?;
-    let att = match a.tcb_approval {
-        TcbApprovalArg::None => Att::None,
-        TcbApprovalArg::HumanOnly => Att::HumanOnly,
-        TcbApprovalArg::HumanWithBan5 => Att::HumanWithBan5NegativeDeny,
-    };
+    let att = map_tcb(a.tcb_approval);
     let cand = a.common.into_cand(fp, a.prior_attempts, att).map_err(me)?;
     Ok(dom::evaluate_ouroboros_proposal(&cand)?)
 }
@@ -231,6 +233,7 @@ pub fn describe_mcp_surface() -> McpSurfaceDescriptor {
         ("kiln2_triad_status", "triad-native-status", "7 pillars"), ("kiln2_ouroboros_check", dom::OUROBOROS_CONSTITUTION_SCHEMA, "Ouroboros"),
         ("kiln2_cas_plan", dom::BAO_CAS_PLAN_SCHEMA, "16 KiB Bao CAS"), ("kiln2_rsi_gate", dom::RSI_PROMOTION_SCHEMA, "Anti-Goodhart RSI"),
         ("kiln2_cairn_build_gate", dom::CAIRN_ONLY_SELF_BUILD_SCHEMA, "Cairn self-build"),
+        ("kiln2_ouroboros_daemon", crate::ouroboros_daemon::OUROBOROS_DAEMON_CYCLE_SCHEMA, "Ouroboros daemon"),
     };
     let t = |(n, b, d): (&str, &str, &str)| mk! { McpToolDescriptor { name: n.to_owned(), read_only: true, backed_by: b.to_owned(), description: d.to_owned() } };
     mk! { McpSurfaceDescriptor { schema: "kiln2.mcp-surface.v1".to_owned(), tools: rows.into_iter().map(t).collect() } }
@@ -351,7 +354,7 @@ mod tests {
         );
 
         let mcp = describe_mcp_surface();
-        assert_eq!(mcp.tools.len(), 11);
+        assert_eq!(mcp.tools.len(), 12);
         assert!(mcp.tools.iter().all(|t| t.read_only));
         assert!(
             mcp.tools
@@ -363,6 +366,7 @@ mod tests {
         assert!(mcp.tools.iter().any(|t| t.name == "kiln2_cas_plan"));
         assert!(mcp.tools.iter().any(|t| t.name == "kiln2_rsi_gate"));
         assert!(mcp.tools.iter().any(|t| t.name == "kiln2_cairn_build_gate"));
+        assert!(mcp.tools.iter().any(|t| t.name == "kiln2_ouroboros_daemon"));
         Ok(())
     }
 

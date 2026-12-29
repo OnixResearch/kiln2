@@ -28,6 +28,11 @@ use differential_execution_core::{
     admit_observation, classify_with_oracle, compare_pairwise,
 };
 use kiln_aspen_actors::{ActorError, SdlcCommand, SdlcDataspaceActor, SdlcTransitionOutcome};
+use kiln_conformance::{
+    MIN_COCKPIT_DTO_TYPES_VERIFIED, MIN_SHADOW_SOAK_HOURS, SHADOW_PARITY_QUALIFICATION_SCHEMA,
+    ShadowDomainParityRecord, ShadowParityDomain, ShadowParityQualificationInput,
+    ShadowParityQualificationReport, discover_workspace_root, evaluate_shadow_parity_qualification,
+};
 use kiln_domain::{
     Blake3Hex64, ClaimError, ClaimRequest, ClaimScope, DrainError, DrainOutcome, DrainStage,
     DrainStageStatus, FleetDisruptionBudget, HolderId, HostDrainRequest, MAX_CLAIMS_PER_HOLDER,
@@ -42,9 +47,15 @@ use kiln_lattice_compiler::promotion::{
     require_promoted,
 };
 use kiln_lattice_compiler::{
-    CairnVerificationSpec, DEFAULT_WORKFLOW_PLATFORM, compile_cairn_verification_workflow,
+    CairnVerificationSpec, DEFAULT_WORKFLOW_PLATFORM, compile_cairn_execution_dag,
+    compile_cairn_verification_workflow,
 };
-use kiln_projections::{project_claims, project_drains, project_fleet_status, project_merge_train};
+use kiln_projections::{
+    COCKPIT_DTO_CONTRACT_SCHEMA, COCKPIT_DTO_IDENTITY_SCHEME, COCKPIT_DTO_SCHEMA_BLAKE3,
+    CockpitStreamDelta, ReceiptVerdict, RisingTideReceiptSummary, StreamResumeMode,
+    VerificationClass, project_claims, project_cockpit_stream_frame, project_drains,
+    project_fleet_status, project_merge_train, verify_cockpit_stream_frame,
+};
 use serde::Serialize;
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -1607,5 +1618,495 @@ fn rising_tide_mandate_denies_shell_glue_single_host_and_stage_errors() -> TestR
     let empty_verdict = evaluate_rising_tide_promotion_gate(&gate, &[]);
     assert!(!empty_verdict.is_promoted());
     assert!(empty_verdict.has_violation(RisingTideViolationCode::EmptyStageSet));
+    Ok(())
+}
+
+// ============================================================================
+// Scenario (d): Cockpit GUI DTO contract shadow parity
+// ============================================================================
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+struct NormalizedCockpitDtoResult {
+    contract_schema: String,
+    identity_scheme: String,
+    schema_blake3: String,
+    dto_type_count: usize,
+    active_claim_count: usize,
+    sequence: u64,
+    frame_verified: bool,
+    initial_delta_kind: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CockpitShadowFault {
+    None,
+    DriftSchemaField,
+}
+
+fn count_cockpit_dto_contract_types() -> Result<usize, Box<dyn Error>> {
+    let root = discover_workspace_root(std::path::Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    let schema_text = std::fs::read_to_string(root.join("contracts/cockpit-gui-dto/schema.json"))?;
+    let parsed: serde_json::Value = serde_json::from_str(&schema_text)?;
+    let types = parsed
+        .get("types")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("cockpit schema.json missing types array")?;
+    Ok(types.len())
+}
+
+fn run_cockpit_dto_legacy_shadow(
+    case: &ExecutionCase,
+    dto_type_count: usize,
+    fault: CockpitShadowFault,
+) -> Result<AdmittedObservation, Box<dyn Error>> {
+    let contract_schema = if fault == CockpitShadowFault::DriftSchemaField {
+        "kamacite.cockpit-gui-dto-contract.v99-drifted".to_owned()
+    } else {
+        COCKPIT_DTO_CONTRACT_SCHEMA.to_owned()
+    };
+    let result = NormalizedCockpitDtoResult {
+        contract_schema,
+        identity_scheme: COCKPIT_DTO_IDENTITY_SCHEME.to_owned(),
+        schema_blake3: COCKPIT_DTO_SCHEMA_BLAKE3.to_owned(),
+        dto_type_count,
+        active_claim_count: 1,
+        sequence: 1,
+        frame_verified: true,
+        initial_delta_kind: "full_snapshot".to_owned(),
+    };
+    let events = vec![
+        make_event("cockpit_dto", "schema_check", COCKPIT_DTO_SCHEMA_BLAKE3)?,
+        make_event(
+            "cockpit_dto",
+            "initial_frame",
+            "full_snapshot:claims=1:seq=1",
+        )?,
+    ];
+    let value_bytes = serde_json::to_vec(&result)?;
+    build_admitted_observation(ObservationBuildInput {
+        case,
+        backend_tag: BACKEND_LEGACY_SHADOW,
+        adapter_tag: ADAPTER_LEGACY_SHADOW,
+        value_schema_tag: "schema.cockpit-dto-shadow-parity.v1",
+        value_bytes: value_bytes.clone(),
+        events,
+        final_state_bytes: &value_bytes,
+        metadata_tags: &["surface.cockpit-gui-dto", "law.schema-pin"],
+    })
+}
+
+fn run_cockpit_dto_kiln2_live(
+    case: &ExecutionCase,
+    dto_type_count: usize,
+) -> Result<AdmittedObservation, Box<dyn Error>> {
+    let mut actor = SdlcDataspaceActor::new("kiln-prod", "sdlc-shadow-cockpit", 4)?;
+    let _ = actor.apply(SdlcCommand::AcquireClaim(claim_req(
+        "sess-cockpit",
+        "aspen1",
+        "OnixResearch/kiln2",
+        "crates/kiln-projections",
+        5_000,
+    )))?;
+    let snap = actor.snapshot();
+    let receipt = RisingTideReceiptSummary {
+        receipt_blake3: Blake3Hex64::hash_bytes(b"shadow-cockpit-receipt").to_hex(),
+        generation_blake3: Blake3Hex64::hash_bytes(b"shadow-cockpit-gen").to_hex(),
+        verification_class: VerificationClass::FreshPhysicalHost,
+        verdict: ReceiptVerdict::Pass,
+        non_claims: vec!["shadow DTO projection does not grant write authority".to_owned()],
+        host: Some("aspen1".to_owned()),
+        aspen_uri: Some("aspen://aspen1/shadow/cockpit".to_owned()),
+    };
+    let frame = project_cockpit_stream_frame(
+        None,
+        StreamResumeMode::Incremental,
+        &snap,
+        &[],
+        &[],
+        std::slice::from_ref(&receipt),
+    )?;
+    let frame_verified = verify_cockpit_stream_frame(&frame, None).is_ok();
+    let initial_delta_kind = match frame.delta {
+        CockpitStreamDelta::FullSnapshot { .. } => "full_snapshot".to_owned(),
+        CockpitStreamDelta::Delta { .. } => "delta".to_owned(),
+    };
+    let result = NormalizedCockpitDtoResult {
+        contract_schema: frame.contract_schema,
+        identity_scheme: frame.identity_scheme,
+        schema_blake3: frame.schema_blake3,
+        dto_type_count,
+        active_claim_count: frame.envelope.fleet.active_claim_count,
+        sequence: frame.sequence,
+        frame_verified,
+        initial_delta_kind,
+    };
+    let events = vec![
+        make_event("cockpit_dto", "schema_check", COCKPIT_DTO_SCHEMA_BLAKE3)?,
+        make_event(
+            "cockpit_dto",
+            "initial_frame",
+            &format!(
+                "full_snapshot:claims={}:seq={}",
+                result.active_claim_count, result.sequence
+            ),
+        )?,
+    ];
+    let value_bytes = serde_json::to_vec(&result)?;
+    build_admitted_observation(ObservationBuildInput {
+        case,
+        backend_tag: BACKEND_KILN2_LIVE,
+        adapter_tag: ADAPTER_KILN2_LIVE,
+        value_schema_tag: "schema.cockpit-dto-shadow-parity.v1",
+        value_bytes: value_bytes.clone(),
+        events,
+        final_state_bytes: &value_bytes,
+        metadata_tags: &["law.schema-pin", "surface.cockpit-gui-dto"],
+    })
+}
+
+// ============================================================================
+// Scenario (e): Cairn lifecycle verification & DAG admission shadow parity
+// ============================================================================
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+struct NormalizedCairnLifecycleResult {
+    node_count: usize,
+    edge_count: usize,
+    dag_admitted: bool,
+    ready_root_count: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CairnShadowFault {
+    None,
+    DropRequiredCheckNode,
+}
+
+fn run_cairn_lifecycle_legacy_shadow(
+    case: &ExecutionCase,
+    fault: CairnShadowFault,
+) -> Result<AdmittedObservation, Box<dyn Error>> {
+    // validate + cargo-test + octet + lean + 1 extra check + emit-verdict = 6 nodes, 8 edges.
+    let node_count = if fault == CairnShadowFault::DropRequiredCheckNode {
+        5
+    } else {
+        6
+    };
+    let edge_count = if fault == CairnShadowFault::DropRequiredCheckNode {
+        6
+    } else {
+        8
+    };
+    let result = NormalizedCairnLifecycleResult {
+        node_count,
+        edge_count,
+        dag_admitted: true,
+        ready_root_count: 1,
+    };
+    let events = vec![
+        make_event(
+            "cairn_lifecycle",
+            "compile_workflow",
+            &format!("nodes={node_count}"),
+        )?,
+        make_event("cairn_lifecycle", "admit_dag", "ok:roots=1")?,
+    ];
+    let value_bytes = serde_json::to_vec(&result)?;
+    build_admitted_observation(ObservationBuildInput {
+        case,
+        backend_tag: BACKEND_LEGACY_SHADOW,
+        adapter_tag: ADAPTER_LEGACY_SHADOW,
+        value_schema_tag: "schema.cairn-lifecycle-shadow-parity.v1",
+        value_bytes: value_bytes.clone(),
+        events,
+        final_state_bytes: &value_bytes,
+        metadata_tags: &["surface.cairn-lifecycle", "law.dag-admission"],
+    })
+}
+
+fn run_cairn_lifecycle_kiln2_live(
+    case: &ExecutionCase,
+) -> Result<AdmittedObservation, Box<dyn Error>> {
+    let spec = CairnVerificationSpec {
+        change_id: "chg-shadow-cairn-01".to_owned(),
+        repo: "OnixResearch/kiln2".to_owned(),
+        revision: "pijul:shadow-cairn-01".to_owned(),
+        source_provider: "pijul".to_owned(),
+        platform: DEFAULT_WORKFLOW_PLATFORM.to_owned(),
+        policy_digest: Blake3Hex64::hash_bytes(b"cairn-shadow-policy"),
+        pipeline_revision_digest: Blake3Hex64::hash_bytes(b"cairn-shadow-pipeline"),
+        attempt: 1,
+        run_octet_seams: true,
+        run_lean_proof_check: true,
+        extra_checks: vec!["shadow-parity".to_owned()],
+    };
+    let wf = compile_cairn_verification_workflow(&spec)?;
+    let dag = compile_cairn_execution_dag(&spec)?;
+    let initial_ready = dag.ready_nodes(&BTreeMap::new());
+    let result = NormalizedCairnLifecycleResult {
+        node_count: wf.request.graph.nodes.len(),
+        edge_count: wf.request.graph.edges.len(),
+        dag_admitted: dag.summary.node_count == wf.request.graph.nodes.len(),
+        ready_root_count: initial_ready.len(),
+    };
+    let events = vec![
+        make_event(
+            "cairn_lifecycle",
+            "compile_workflow",
+            &format!("nodes={}", result.node_count),
+        )?,
+        make_event(
+            "cairn_lifecycle",
+            "admit_dag",
+            &format!("ok:roots={}", result.ready_root_count),
+        )?,
+    ];
+    let value_bytes = serde_json::to_vec(&result)?;
+    build_admitted_observation(ObservationBuildInput {
+        case,
+        backend_tag: BACKEND_KILN2_LIVE,
+        adapter_tag: ADAPTER_KILN2_LIVE,
+        value_schema_tag: "schema.cairn-lifecycle-shadow-parity.v1",
+        value_bytes: value_bytes.clone(),
+        events,
+        final_state_bytes: &value_bytes,
+        metadata_tags: &["law.dag-admission", "surface.cairn-lifecycle"],
+    })
+}
+
+// ============================================================================
+// Phase 2 Five-Domain Shadow-Parity Qualification Gate Tests
+// ============================================================================
+
+struct FiveDomainFaults {
+    claims: ClaimShadowFault,
+    drain: DrainShadowFault,
+    merge: MergeShadowFault,
+    cockpit: CockpitShadowFault,
+    cairn: CairnShadowFault,
+}
+
+impl FiveDomainFaults {
+    const fn clean() -> Self {
+        Self {
+            claims: ClaimShadowFault::None,
+            drain: DrainShadowFault::None,
+            merge: MergeShadowFault::None,
+            cockpit: CockpitShadowFault::None,
+            cairn: CairnShadowFault::None,
+        }
+    }
+}
+
+fn build_five_domain_records(
+    dto_type_count: usize,
+    faults: &FiveDomainFaults,
+) -> Result<Vec<ShadowDomainParityRecord>, Box<dyn Error>> {
+    let claims_case = admit_shadow_case(
+        "program.sdlc.claims-fsm.v1",
+        "args.exclusivity-cap6-transfer.v1",
+        "state.empty-registry.v1",
+    )?;
+    let drain_case = admit_shadow_case(
+        "program.sdlc.host-drain-fsm.v1",
+        "args.fdb-quorum-uncertain.v1",
+        "state.three-node-fleet.v1",
+    )?;
+    let merge_case = admit_shadow_case(
+        "program.sdlc.merge-train-gate.v1",
+        "args.vein-octet-ban5-4cases.v1",
+        "state.empty-merge-train.v1",
+    )?;
+    let cockpit_case = admit_shadow_case(
+        "program.sdlc.cockpit-gui-dto.v1",
+        "args.schema-and-initial-frame.v1",
+        "state.single-claim-cockpit.v1",
+    )?;
+    let cairn_case = admit_shadow_case(
+        "program.sdlc.cairn-lifecycle.v1",
+        "args.verify-and-admit-dag.v1",
+        "state.empty-cairn-queue.v1",
+    )?;
+    let merge_inputs = sample_merge_train_inputs();
+
+    Ok(vec![
+        ShadowDomainParityRecord {
+            domain: ShadowParityDomain::Claims,
+            legacy: run_claims_legacy_shadow(&claims_case, faults.claims)?,
+            kiln2: run_claims_kiln2_live(&claims_case)?,
+        },
+        ShadowDomainParityRecord {
+            domain: ShadowParityDomain::HostDrains,
+            legacy: run_drain_legacy_shadow(&drain_case, faults.drain)?,
+            kiln2: run_drain_kiln2_live(&drain_case)?,
+        },
+        ShadowDomainParityRecord {
+            domain: ShadowParityDomain::MergeTrain,
+            legacy: run_merge_train_legacy_shadow(&merge_case, &merge_inputs, faults.merge)?,
+            kiln2: run_merge_train_kiln2_live(&merge_case, &merge_inputs)?,
+        },
+        ShadowDomainParityRecord {
+            domain: ShadowParityDomain::CockpitGuiDtos,
+            legacy: run_cockpit_dto_legacy_shadow(&cockpit_case, dto_type_count, faults.cockpit)?,
+            kiln2: run_cockpit_dto_kiln2_live(&cockpit_case, dto_type_count)?,
+        },
+        ShadowDomainParityRecord {
+            domain: ShadowParityDomain::CairnLifecycle,
+            legacy: run_cairn_lifecycle_legacy_shadow(&cairn_case, faults.cairn)?,
+            kiln2: run_cairn_lifecycle_kiln2_live(&cairn_case)?,
+        },
+    ])
+}
+
+fn build_five_domain_qualification_input(
+    faults: &FiveDomainFaults,
+) -> Result<ShadowParityQualificationInput, Box<dyn Error>> {
+    let dto_type_count = count_cockpit_dto_contract_types()?;
+    let domain_records = build_five_domain_records(dto_type_count, faults)?;
+
+    Ok(ShadowParityQualificationInput {
+        candidate_id: "cand-phase2-shadow-01".to_owned(),
+        shadow_namespace: "shadow/kiln2-phase2-soak".to_owned(),
+        soak_hours: MIN_SHADOW_SOAK_HOURS,
+        external_write_count: 0,
+        cockpit_dto_types_verified: dto_type_count,
+        domain_records,
+        non_claims: vec![
+            "72-hour shadow parity soak does not prove single-writer cutover without dual-track Rising-Tide evidence"
+                .to_owned(),
+        ],
+    })
+}
+
+#[test]
+fn phase2_five_domain_shadow_parity_qualification_admits_clean_soak() -> TestResult {
+    let input = build_five_domain_qualification_input(&FiveDomainFaults::clean())?;
+    assert_eq!(
+        input.cockpit_dto_types_verified,
+        MIN_COCKPIT_DTO_TYPES_VERIFIED
+    );
+
+    let report_a = evaluate_shadow_parity_qualification(&input);
+    let mut reversed = input;
+    reversed.domain_records.reverse();
+    let report_b = evaluate_shadow_parity_qualification(&reversed);
+
+    assert!(report_a.is_admitted());
+    assert_eq!(report_a.schema, SHADOW_PARITY_QUALIFICATION_SCHEMA);
+    assert_eq!(report_a.domain_outcomes.len(), 5);
+    assert_eq!(report_a.qualification_digest, report_b.qualification_digest);
+    assert_eq!(report_a, report_b);
+
+    let encoded = serde_json::to_string(&report_a)?;
+    let decoded: ShadowParityQualificationReport = serde_json::from_str(&encoded)?;
+    assert_eq!(decoded, report_a);
+    Ok(())
+}
+
+#[test]
+fn phase2_shadow_parity_denies_injected_drift_in_every_domain_with_mismatch_path() -> TestResult {
+    let cases = [
+        (
+            ShadowParityDomain::Claims,
+            FiveDomainFaults {
+                claims: ClaimShadowFault::AllowSeventhClaim,
+                ..FiveDomainFaults::clean()
+            },
+        ),
+        (
+            ShadowParityDomain::HostDrains,
+            FiveDomainFaults {
+                drain: DrainShadowFault::IgnoreUncertainHalt,
+                ..FiveDomainFaults::clean()
+            },
+        ),
+        (
+            ShadowParityDomain::MergeTrain,
+            FiveDomainFaults {
+                merge: MergeShadowFault::AllowUnapprovedAxiom,
+                ..FiveDomainFaults::clean()
+            },
+        ),
+        (
+            ShadowParityDomain::CockpitGuiDtos,
+            FiveDomainFaults {
+                cockpit: CockpitShadowFault::DriftSchemaField,
+                ..FiveDomainFaults::clean()
+            },
+        ),
+        (
+            ShadowParityDomain::CairnLifecycle,
+            FiveDomainFaults {
+                cairn: CairnShadowFault::DropRequiredCheckNode,
+                ..FiveDomainFaults::clean()
+            },
+        ),
+    ];
+
+    for (domain, faults) in cases {
+        let input = build_five_domain_qualification_input(&faults)?;
+        let report = evaluate_shadow_parity_qualification(&input);
+        assert!(!report.is_admitted());
+        assert_eq!(
+            report.mismatch_for(domain),
+            Some(MismatchPath {
+                surface: MismatchSurface::ValueBytes,
+                index: None,
+            })
+        );
+        assert!(report.has_reason_containing("E_SPQ_PARITY_DRIFT"));
+    }
+    Ok(())
+}
+
+#[test]
+fn phase2_shadow_parity_denies_external_writes_short_soak_bad_ns_and_missing_non_claims()
+-> TestResult {
+    let base = build_five_domain_qualification_input(&FiveDomainFaults::clean())?;
+
+    // Non-zero external write in shadow/* -> DENY.
+    let mut leaked_write = base.clone();
+    leaked_write.external_write_count = 1;
+    let rep_write = evaluate_shadow_parity_qualification(&leaked_write);
+    assert!(!rep_write.is_admitted());
+    assert!(rep_write.has_reason_containing("E_SPQ_SHADOW_EXTERNAL_WRITE"));
+
+    // Soak duration below 72 hours -> DENY.
+    let mut short_soak = base.clone();
+    short_soak.soak_hours = MIN_SHADOW_SOAK_HOURS - 1;
+    let rep_soak = evaluate_shadow_parity_qualification(&short_soak);
+    assert!(!rep_soak.is_admitted());
+    assert!(rep_soak.has_reason_containing("E_SPQ_INSUFFICIENT_SOAK_WINDOW"));
+
+    // Namespace outside shadow/* or traversal -> DENY.
+    for bad_ns in ["prod/claims", "shadow/", "shadow/../prod"] {
+        let mut bad_ns_input = base.clone();
+        bad_ns.clone_into(&mut bad_ns_input.shadow_namespace);
+        let rep_ns = evaluate_shadow_parity_qualification(&bad_ns_input);
+        assert!(!rep_ns.is_admitted());
+        assert!(rep_ns.has_reason_containing("E_SPQ_INVALID_SHADOW_NAMESPACE"));
+    }
+
+    // Empty or whitespace-only non_claims -> DENY.
+    for bad_claims in [Vec::new(), vec!["   ".to_owned()]] {
+        let mut no_claims = base.clone();
+        no_claims.non_claims = bad_claims;
+        let rep_nc = evaluate_shadow_parity_qualification(&no_claims);
+        assert!(!rep_nc.is_admitted());
+        assert!(rep_nc.has_reason_containing("E_RTM_MISSING_NON_CLAIMS"));
+    }
+
+    // Missing domain or below-floor Cockpit DTO coverage -> DENY.
+    let mut missing_domain = base.clone();
+    missing_domain.domain_records.pop();
+    let rep_missing = evaluate_shadow_parity_qualification(&missing_domain);
+    assert!(!rep_missing.is_admitted());
+    assert!(rep_missing.has_reason_containing("E_SPQ_MISSING_DOMAIN"));
+
+    let mut short_dtos = base;
+    short_dtos.cockpit_dto_types_verified = MIN_COCKPIT_DTO_TYPES_VERIFIED - 1;
+    let rep_dtos = evaluate_shadow_parity_qualification(&short_dtos);
+    assert!(!rep_dtos.is_admitted());
+    assert!(rep_dtos.has_reason_containing("E_SPQ_COCKPIT_DTO_COVERAGE"));
     Ok(())
 }

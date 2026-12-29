@@ -7,7 +7,19 @@
 //! strict 3-axiom + Ban 5 merge-train admission, and canonical Aspen Preserves identities.
 
 use std::collections::BTreeSet;
+use std::error::Error;
+use std::path::Path;
 
+use differential_execution_core::{
+    AdmittedObservation, CanonicalValue, CaseDraft, ExecutionCase, Identity, MismatchPath,
+    MismatchSurface, NormalizedObservation, ObservationBounds, ObservationProfiles,
+    OptionalOutcome, ResourceOutcome, admit_case, admit_observation,
+};
+use kiln_conformance::{
+    MIN_COCKPIT_DTO_TYPES_VERIFIED, MIN_SHADOW_SOAK_HOURS, SHADOW_PARITY_QUALIFICATION_SCHEMA,
+    ShadowDomainParityRecord, ShadowParityDomain, ShadowParityQualificationInput,
+    discover_workspace_root, evaluate_shadow_parity_qualification,
+};
 use kiln_domain::{
     ArgvSafe, Blake3Hex64, CapabilityError, ClaimError, ClaimRegistry, ClaimRequest, ClaimScope,
     DirectLanIrohUri, DrainError, DrainOutcome, DrainStage, DrainStageStatus,
@@ -446,5 +458,144 @@ fn merge_train_gate_and_preserves_identities_are_fail_closed_and_deterministic()
     assert_eq!(cid1, cid2);
     assert_eq!(cid1.schema, "kiln2.claim-lease.v1");
 
+    Ok(())
+}
+
+fn domain_tag(label: &str) -> Result<Identity, Box<dyn Error>> {
+    Identity::derive(b"kiln2.domain-shadow-parity.tag.v1", &[label.as_bytes()])
+        .map_err(|err| format!("{err:?}").into())
+}
+
+fn domain_case(domain: ShadowParityDomain) -> Result<ExecutionCase, Box<dyn Error>> {
+    admit_case(CaseDraft {
+        program: Some(domain_tag(&format!("program.{}", domain.as_str()))?),
+        arguments: Some(domain_tag("args.vermilion-law-check.v1")?),
+        initial_state: Some(domain_tag("state.empty.v1")?),
+        effects: Some(domain_tag("effects.pure.v1")?),
+        backend_cohort: Some(domain_tag("cohort.legacy-vs-kiln2.v1")?),
+        runtime_cohort: Some(domain_tag("runtime.no-io.v1")?),
+        resources: Some(domain_tag("resources.bounded.v1")?),
+        adapter_contract: Some(domain_tag("adapter-contract.shadow-parity.v1")?),
+        normalization: Some(domain_tag("normalization.canonical.v1")?),
+    })
+    .map_err(|err| format!("{err:?}").into())
+}
+
+fn domain_obs(
+    case: &ExecutionCase,
+    backend_tag: &str,
+    payload: &[u8],
+) -> Result<AdmittedObservation, Box<dyn Error>> {
+    let bounds = ObservationBounds::new(16, 4_096, 16).map_err(|err| format!("{err:?}"))?;
+    let obs = NormalizedObservation {
+        case: case.identity(),
+        profiles: ObservationProfiles::from(case.profiles()),
+        backend_implementation: domain_tag(backend_tag)?,
+        adapter_implementation: domain_tag(&format!("adapter.{backend_tag}"))?,
+        value: CanonicalValue {
+            schema: domain_tag("schema.domain-law.v1")?,
+            bytes: payload.to_vec(),
+        },
+        events: Vec::new(),
+        trap: OptionalOutcome::Absent,
+        interrupt: OptionalOutcome::Absent,
+        resource: ResourceOutcome {
+            class: domain_tag("resource.ok")?,
+            detail: domain_tag("resource.within-bounds")?,
+        },
+        final_state: Identity::derive(b"kiln2.domain-shadow-parity.state.v1", &[payload])
+            .map_err(|err| format!("{err:?}"))?,
+        set_metadata: vec![domain_tag("meta.vermilion")?],
+    };
+    admit_observation(case, obs, bounds).map_err(|err| format!("{err:?}").into())
+}
+
+fn build_clean_domain_qualification_input() -> Result<ShadowParityQualificationInput, Box<dyn Error>>
+{
+    let root = discover_workspace_root(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    let schema_json = std::fs::read_to_string(root.join("contracts/cockpit-gui-dto/schema.json"))?;
+    let parsed: serde_json::Value = serde_json::from_str(&schema_json)?;
+    let dto_count = parsed
+        .get("types")
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, Vec::len);
+    assert_eq!(dto_count, MIN_COCKPIT_DTO_TYPES_VERIFIED);
+
+    let mut records = Vec::with_capacity(ShadowParityDomain::ALL.len());
+    for domain in ShadowParityDomain::ALL {
+        let case = domain_case(domain)?;
+        let payload = format!("{{\"domain\":\"{}\",\"laws\":\"ok\"}}", domain.as_str());
+        records.push(ShadowDomainParityRecord {
+            domain,
+            legacy: domain_obs(&case, "backend.legacy-kiln", payload.as_bytes())?,
+            kiln2: domain_obs(&case, "backend.kiln2-domain", payload.as_bytes())?,
+        });
+    }
+
+    Ok(ShadowParityQualificationInput {
+        candidate_id: "cand-domain-shadow-01".to_owned(),
+        shadow_namespace: "shadow/domain-parity".to_owned(),
+        soak_hours: MIN_SHADOW_SOAK_HOURS,
+        external_write_count: 0,
+        cockpit_dto_types_verified: dto_count,
+        domain_records: records,
+        non_claims: vec![
+            "domain law parity does not prove live multi-host network convergence".to_owned(),
+        ],
+    })
+}
+
+#[test]
+fn domain_shadow_parity_qualification_admits_clean_and_rejects_drift_and_self_comparison()
+-> Result<(), Box<dyn Error>> {
+    let clean = build_clean_domain_qualification_input()?;
+    let admitted = evaluate_shadow_parity_qualification(&clean);
+    assert!(admitted.is_admitted());
+    assert_eq!(admitted.schema, SHADOW_PARITY_QUALIFICATION_SCHEMA);
+    assert_eq!(admitted.domain_outcomes.len(), 5);
+
+    // Negative-DENY 1: Injected domain drift produces concrete MismatchPath and denies receipt.
+    let mut drifted = clean.clone();
+    let drain_case = domain_case(ShadowParityDomain::HostDrains)?;
+    if let Some(rec) = drifted
+        .domain_records
+        .iter_mut()
+        .find(|r| r.domain == ShadowParityDomain::HostDrains)
+    {
+        rec.legacy = domain_obs(
+            &drain_case,
+            "backend.legacy-kiln",
+            b"{\"domain\":\"host_drains\",\"laws\":\"uncertain_ignored\"}",
+        )?;
+    }
+    let drift_report = evaluate_shadow_parity_qualification(&drifted);
+    assert!(!drift_report.is_admitted());
+    assert_eq!(
+        drift_report.mismatch_for(ShadowParityDomain::HostDrains),
+        Some(MismatchPath {
+            surface: MismatchSurface::ValueBytes,
+            index: None,
+        })
+    );
+
+    // Negative-DENY 2: Self-comparison (same backend implementation on both sides) MUST fail closed.
+    let mut duplicate_backend = clean.clone();
+    if let Some(rec) = duplicate_backend.domain_records.first_mut() {
+        rec.legacy = rec.kiln2.clone();
+    }
+    let dup_report = evaluate_shadow_parity_qualification(&duplicate_backend);
+    assert!(!dup_report.is_admitted());
+    assert!(dup_report.has_reason_containing("E_SPQ_NON_INDEPENDENT_BACKENDS"));
+
+    // Negative-DENY 3: External shadow write, short soak, and missing non_claims fail closed.
+    let mut bad_meta = clean;
+    bad_meta.external_write_count = 2;
+    bad_meta.soak_hours = 24;
+    bad_meta.non_claims.clear();
+    let bad_meta_report = evaluate_shadow_parity_qualification(&bad_meta);
+    assert!(!bad_meta_report.is_admitted());
+    assert!(bad_meta_report.has_reason_containing("E_SPQ_SHADOW_EXTERNAL_WRITE"));
+    assert!(bad_meta_report.has_reason_containing("E_SPQ_INSUFFICIENT_SOAK_WINDOW"));
+    assert!(bad_meta_report.has_reason_containing("E_RTM_MISSING_NON_CLAIMS"));
     Ok(())
 }

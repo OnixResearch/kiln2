@@ -5,6 +5,7 @@
 
 mod commands;
 mod mcp;
+mod ouroboros_daemon;
 mod server;
 
 use std::io;
@@ -39,6 +40,7 @@ enum Command {
     CasPlan(cmd::CasPlanArgs),
     RsiGate(cmd::RsiGateArgs),
     CairnBuildGate(cmd::CairnBuildGateArgs),
+    OuroborosDaemon(ouroboros_daemon::OuroborosDaemonArgs),
     TriadStatus,
     McpDescribe,
     McpServe {
@@ -94,6 +96,10 @@ fn dispatch(cli: Cli) -> Result<DispatchOutput, cmd::CliError> {
         Command::CairnBuildGate(a) => {
             let v = cmd::run_cairn_build_gate(a)?;
             out(&v, v.admitted)
+        }
+        Command::OuroborosDaemon(a) => {
+            let r = ouroboros_daemon::run_ouroboros_daemon_cycle(a)?;
+            out(&r, r.admitted())
         }
         Command::McpDescribe => out(&cmd::describe_mcp_surface(), true),
         Command::McpServe { dev_domain } => {
@@ -419,11 +425,12 @@ mod tests {
         let mcp_out = dispatch(Cli::try_parse_from(["kiln2", "mcp-describe"])?)?;
         assert_eq!(mcp_out.exit_code, ExitCode::SUCCESS);
         let mcp: crate::commands::McpSurfaceDescriptor = serde_json::from_str(&mcp_out.stdout)?;
-        assert_eq!(mcp.tools.len(), 11);
+        assert_eq!(mcp.tools.len(), 12);
         assert!(mcp.tools.iter().all(|t| t.read_only));
         assert!(mcp.tools.iter().any(|t| t.name == "kiln2_cas_plan"));
         assert!(mcp.tools.iter().any(|t| t.name == "kiln2_rsi_gate"));
         assert!(mcp.tools.iter().any(|t| t.name == "kiln2_cairn_build_gate"));
+        assert!(mcp.tools.iter().any(|t| t.name == "kiln2_ouroboros_daemon"));
         Ok(())
     }
 
@@ -535,6 +542,81 @@ mod tests {
             denied.out_of_footprint_paths,
             vec!["crates/kiln-cli/src/main.rs".to_owned()]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cli_ouroboros_daemon_exits_zero_on_admitted_and_nonzero_on_tcb_or_circuit() -> TestResult {
+        let base =
+            |changed: &'static str, fp: &'static str, prior: &'static str, tcb: &'static str| {
+                [
+                    "kiln2",
+                    "ouroboros-daemon",
+                    "--change-id",
+                    "fix-views",
+                    "--channel",
+                    "ouroboros/cairn-fix-views",
+                    "--trusted-gen",
+                    "b3:1111111111111111111111111111111111111111111111111111111111111111",
+                    "--candidate-gen",
+                    "b3:2222222222222222222222222222222222222222222222222222222222222222",
+                    "--cairn-receipt",
+                    "b3:3333333333333333333333333333333333333333333333333333333333333333",
+                    "--footprint",
+                    fp,
+                    "--changed",
+                    changed,
+                    "--prior-attempts",
+                    prior,
+                    "--tcb-approval",
+                    tcb,
+                    "--merge-safety-passed",
+                    "--contracts-verified",
+                    "--bao-attestation-verified",
+                    "--differential-parity-passed",
+                    "--rising-tide-promoted",
+                ]
+            };
+
+        let ok_out = dispatch(Cli::try_parse_from(base(
+            "crates/kiln-projections/src/views.rs",
+            "crates/kiln-projections/",
+            "0",
+            "none",
+        ))?)?;
+        assert_eq!(ok_out.exit_code, ExitCode::SUCCESS);
+        let ok_rcpt: ouroboros_daemon::OuroborosDaemonCycleReceipt =
+            serde_json::from_str(&ok_out.stdout)?;
+        assert!(ok_rcpt.admitted());
+        assert!(ok_rcpt.claim_released);
+
+        let tcb_out = dispatch(Cli::try_parse_from(base(
+            "deny.toml",
+            "deny.toml",
+            "0",
+            "none",
+        ))?)?;
+        assert_eq!(tcb_out.exit_code, ExitCode::FAILURE);
+        let tcb_rcpt: ouroboros_daemon::OuroborosDaemonCycleReceipt =
+            serde_json::from_str(&tcb_out.stdout)?;
+        assert!(matches!(
+            tcb_rcpt.outcome,
+            ouroboros_daemon::DaemonCycleOutcome::EscalatedTcbApprovalRequired { .. }
+        ));
+
+        let circuit_out = dispatch(Cli::try_parse_from(base(
+            "crates/kiln-projections/src/views.rs",
+            "crates/kiln-projections/",
+            "2",
+            "none",
+        ))?)?;
+        assert_eq!(circuit_out.exit_code, ExitCode::FAILURE);
+        let circuit_rcpt: ouroboros_daemon::OuroborosDaemonCycleReceipt =
+            serde_json::from_str(&circuit_out.stdout)?;
+        assert!(matches!(
+            circuit_rcpt.outcome,
+            ouroboros_daemon::DaemonCycleOutcome::CircuitOpenEscalation { .. }
+        ));
         Ok(())
     }
 

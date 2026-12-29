@@ -1,6 +1,7 @@
 # Lattice-native Ouroboros Loop 3 (Zero-Downtime Fleet Rollout) DAG for OnixResearch/kiln2.
 #
-# Enforces the non-substitutable multi-host Rising-Tide promotion gate before executing
+# Enforces the non-substitutable multi-host Rising-Tide promotion gate, 16 KiB Bao/CAS envelope
+# verification, and autonomous Cairn-Ouroboros daemon constitutional gate before executing
 # rolling host drain planning, Cockpit GUI projection emission, and triad attestation.
 # Verified with:
 #   lattice lint workflows/ouroboros-rollout.ncl --strict
@@ -11,32 +12,41 @@ let prelude = import "./pre-commit-prelude.ncl" in
 {
   meta = {
     name = "kiln2-ouroboros-rollout",
-    description = "Ouroboros Loop 3: non-substitutable Rising-Tide multi-host gate, rolling zero-downtime host drain plan, Cockpit projection, and triad attestation DAG.",
+    description = "Ouroboros Loop 3: non-substitutable Rising-Tide multi-host gate, Bao CAS envelope verification, autonomous daemon gate, rolling host drain plan, Cockpit projection, and triad attestation DAG.",
     created = "2026-12-28T00:00:00Z",
     modified = "2026-12-28T00:00:00Z",
   },
   nodes = [
     prelude.root_shell_node 1 "rising-tide-multi-host-gate" 0 180,
     prelude.route_node 2 "route-promoted" 260 180 "promoted",
-    prelude.shell_node 3 "rolling-host-drain-plan" 520 180,
-    prelude.shell_node 4 "emit-cockpit-projection" 780 100,
-    prelude.shell_node 5 "triad-status-attestation" 780 260,
-    prelude.merge_node 6 "merge-rollout-settled" 1040 180 ["cockpit_projection", "triad_status"],
+    prelude.shell_node 3 "bao-cas-envelope-verify" 520 180,
+    prelude.shell_node 4 "ouroboros-daemon-rollout-gate" 780 180,
+    prelude.route_node 5 "route-daemon-admitted" 1040 180 "admitted",
+    prelude.shell_node 6 "rolling-host-drain-plan" 1300 180,
+    prelude.shell_node 7 "emit-cockpit-projection" 1560 100,
+    prelude.shell_node 8 "triad-status-attestation" 1560 260,
+    prelude.merge_node 9 "merge-rollout-settled" 1820 180 ["cockpit_projection", "triad_status"],
   ],
   edges = [
     { source = 11, target = 20 },
     { source = 21, target = 30 },
     { source = 31, target = 40 },
-    { source = 31, target = 50 },
-    { source = 41, target = 60 },
-    { source = 51, target = 61 },
+    { source = 41, target = 50 },
+    { source = 51, target = 60 },
+    { source = 61, target = 70 },
+    { source = 61, target = 80 },
+    { source = 71, target = 90 },
+    { source = 81, target = 91 },
   ],
   configs = [
     prelude.shell_cfg 1 60 "kiln2 rising-tide-check --profile fleet-multi-host --min-hosts 2 --stage-provenance fresh_physical_host --host aspen1=192.168.1.239:7781 --host aspen2=192.168.1.240:7781 --non-claim observation-not-external-proof --executable /mantle/store/0123456789abcdfghijklmnpqrsvwxyz-kiln2",
     prelude.cond_cfg 2 "promoted" "json_eq:/verdict/promoted=true",
-    prelude.shell_cfg 3 60 "kiln2 drain-plan --host aspen1 --dest aspen2 --total-hosts 3 --raft-voters 3 --guest vm-01",
-    prelude.shell_cfg 4 60 "kiln2 cockpit-contract",
-    prelude.shell_cfg 5 60 "kiln2 triad-status",
-    prelude.merge_cfg 6 "settled" ["cockpit_projection", "triad_status"],
+    prelude.shell_cfg 3 120 "nu scripts/mantle_cas_bao.nu verify-cas-envelope",
+    prelude.shell_cfg 4 60 "kiln2 ouroboros-daemon --change-id cairn-autonomous-ouroboros-daemon --channel ouroboros/cairn-cairn-autonomous-ouroboros-daemon --trusted-gen b3:1111111111111111111111111111111111111111111111111111111111111111 --candidate-gen b3:2222222222222222222222222222222222222222222222222222222222222222 --cairn-receipt b3:3333333333333333333333333333333333333333333333333333333333333333 --footprint workflows/ --changed workflows/ouroboros-rollout.ncl --prior-attempts 0 --merge-safety-passed --contracts-verified --bao-attestation-verified --differential-parity-passed --rising-tide-promoted",
+    prelude.cond_cfg 5 "admitted" "json_eq:/outcome/status=\"landed_ready\"",
+    prelude.shell_cfg 6 60 "kiln2 drain-plan --host aspen1 --dest aspen2 --total-hosts 3 --raft-voters 3 --guest vm-01",
+    prelude.shell_cfg 7 60 "kiln2 cockpit-contract",
+    prelude.shell_cfg 8 60 "kiln2 triad-status",
+    prelude.merge_cfg 9 "settled" ["cockpit_projection", "triad_status"],
   ],
 } | prelude.Workflow

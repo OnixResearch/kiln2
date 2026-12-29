@@ -23,8 +23,10 @@ pub use egress::{
 pub use error::GithubForgeError;
 pub use ingress::{
     DEFAULT_MAX_WEBHOOK_BODY_BYTES, GitRevision, GithubEventKind, GithubIngressEvent,
-    GithubWebhookRequest, ValidatedWebhookRequest, ingest_webhook, screen_untrusted_text,
-    translate_webhook_payload, validate_webhook_request,
+    GithubWebhookRequest, ValidatedWebhookRequest, VcsCommit, VcsDigest, VcsModelError, VcsTree,
+    ingest_webhook, screen_untrusted_text, translate_webhook_payload, validate_git_oid,
+    validate_github_commit_metadata, validate_ref_name, validate_repo_name,
+    validate_webhook_request,
 };
 pub use replay::{GithubWebhookReplayGuard, ingest_webhook_once};
 pub use signature::{

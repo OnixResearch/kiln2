@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::compiler::WorkflowKind;
+use crate::dto;
 
 /// Canonical wire schema identifier for emitted Mneme incident signals.
 pub const MNEME_INCIDENT_SIGNAL_SCHEMA: &str = "kiln2.mneme-incident-signal.v1";
@@ -28,52 +29,28 @@ pub const DEFAULT_NON_RETRYABLE_ERROR_CODES: [&str; 6] = [
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IncidentSeverity {
-    /// Failure is eligible for bounded exponential retry.
     Transient,
-    /// Failure is non-retryable or exhausted retry budget.
     Terminal,
-    /// Side-effect state is uncertain; auto-retry is forbidden and operator reconciliation is required.
     CriticalUncertain,
 }
 
-/// Failed Lattice workflow run observation ingested by `kiln2`.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LatticeRunIncident {
-    pub workflow_kind: WorkflowKind,
-    pub request_identity: Identity,
-    pub execution_identity: Identity,
-    pub failed_node_id: Label,
-    pub attempt_number: u32,
-    pub error_code: String,
-    pub error_summary: String,
-    pub effect_uncertain: bool,
-    pub observed_at_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repo: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host: Option<String>,
-}
-
-/// Normalized, content-addressed Mneme incident signal with retry classification.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MnemeIncidentSignal {
-    pub schema: String,
-    pub fingerprint: Blake3Hex64,
-    pub occurrence_digest: Blake3Hex64,
-    pub workflow_kind: WorkflowKind,
-    pub request_identity: Identity,
-    pub execution_identity: Identity,
-    pub failed_node_id: Label,
-    pub attempt_number: u32,
-    pub error_code: String,
-    pub error_summary: String,
-    pub effect_uncertain: bool,
-    pub observed_at_ms: u64,
-    pub severity: IncidentSeverity,
-    pub retry_decision: RetryDecision,
-    pub requires_operator_attention: bool,
+dto! {
+    /// Failed Lattice workflow run observation ingested by `kiln2`.
+    pub struct LatticeRunIncident {
+        pub workflow_kind: WorkflowKind, pub request_identity: Identity, pub execution_identity: Identity,
+        pub failed_node_id: Label, pub attempt_number: u32, pub error_code: String, pub error_summary: String,
+        pub effect_uncertain: bool, pub observed_at_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub repo: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub host: Option<String>,
+    }
+    /// Normalized, content-addressed Mneme incident signal with retry classification.
+    pub struct MnemeIncidentSignal {
+        pub schema: String, pub fingerprint: Blake3Hex64, pub occurrence_digest: Blake3Hex64,
+        pub workflow_kind: WorkflowKind, pub request_identity: Identity, pub execution_identity: Identity,
+        pub failed_node_id: Label, pub attempt_number: u32, pub error_code: String, pub error_summary: String,
+        pub effect_uncertain: bool, pub observed_at_ms: u64, pub severity: IncidentSeverity,
+        pub retry_decision: RetryDecision, pub requires_operator_attention: bool,
+    }
 }
 
 /// Typed fail-closed error for incident ingestion.

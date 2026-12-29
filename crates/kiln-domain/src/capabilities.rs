@@ -6,27 +6,19 @@ use core::fmt;
 use core::net::Ipv4Addr;
 use core::str::FromStr;
 
+pub use molten_vault_core::{
+    MANTLE_STORE_PREFIX, NIX_STORE_PREFIX, SecretId, SecretPlaintext, SecretScope,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
-/// Maximum UTF-8 byte length admitted for [`SafeAbsPath`].
 pub const MAX_SAFE_ABS_PATH_BYTES: usize = 512;
-/// Maximum UTF-8 byte length admitted for [`DirectLanIrohUri`].
 pub const MAX_DIRECT_LAN_IROH_URI_BYTES: usize = 256;
-/// Default UDP port for direct-LAN Iroh QUIC endpoints.
 pub const DEFAULT_DIRECT_LAN_IROH_PORT: u16 = 7781;
-/// Maximum UTF-8 byte length admitted for [`ArgvSafe`].
 pub const MAX_ARGV_SAFE_BYTES: usize = 1024;
-/// Exact single prefix for wire-formatted BLAKE3 digests (`b3:<64-lowercase-hex>`).
 pub const B3_WIRE_PREFIX: &str = "b3:";
-/// Canonical Mantle store root prefix.
-pub const MANTLE_STORE_PREFIX: &str = "/mantle/store/";
-/// Canonical Nix store root prefix.
-pub const NIX_STORE_PREFIX: &str = "/nix/store/";
-/// Exact character length of a Nix/Mantle base32 store hash prefix.
 pub const STORE_HASH_LEN: usize = 32;
 
-/// Typed fail-closed error for capability newtypes and canonical store paths.
 #[derive(Clone, Debug, Eq, PartialEq, Error)]
 pub enum CapabilityError {
     #[error("value must not be empty")]
@@ -56,154 +48,125 @@ pub enum CapabilityError {
     #[error("synthetic repeated-byte placeholder digest is forbidden")]
     PlaceholderDigestForbidden,
 }
-
-/// Returns `true` if `ch` is NUL or an ASCII/Unicode control character.
 pub const fn is_control_or_nul(ch: char) -> bool {
     matches!(ch as u32, 0x00..=0x1F | 0x7F..=0x9F)
 }
-
-/// Returns `true` if `bytes` contains any ASCII control byte other than `\t`, `\n`, or `\r`.
 pub fn has_forbidden_control_byte(bytes: &[u8]) -> bool {
     bytes
         .iter()
         .any(|&b| b.is_ascii_control() && !matches!(b, b'\t' | b'\n' | b'\r'))
 }
-
-/// Returns `true` if `raw` is a 40- or 64-character lowercase hexadecimal Git/COB object ID.
 pub fn is_lowercase_git_oid(raw: &str) -> bool {
     matches!(raw.len(), 40 | 64) && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
-
-/// Validate that `value` contains no control or NUL characters.
 pub fn check_text_no_control(value: &str) -> Result<(), &'static str> {
     if value.chars().any(is_control_or_nul) {
         return Err("contains forbidden control or NUL characters");
     }
     Ok(())
 }
-
-/// Validate that `value` is non-blank and contains no control or NUL characters.
 pub fn check_non_empty_text(value: &str) -> Result<(), &'static str> {
     if value.trim().is_empty() {
         return Err("must not be empty");
     }
     check_text_no_control(value)
 }
-
 const SECRET_TOKEN_DELIMS: &[char] = &[
     '=', ':', ',', ';', '"', '\'', '(', ')', '[', ']', '{', '}', '<', '>',
 ];
-
-/// Returns `true` if `value` or any delimited token inside it trips `secret-screen-core`.
 pub fn contains_secret_token(value: &str) -> bool {
-    if secret_screen_core::is_secret_value(value) {
-        return true;
-    }
-    value
-        .split(|ch: char| ch.is_whitespace() || SECRET_TOKEN_DELIMS.contains(&ch))
-        .filter(|token| !token.is_empty())
-        .any(|token| {
-            let trimmed = token.trim_end_matches(['.', '!', '?']);
-            secret_screen_core::is_secret_value(token)
-                || (!trimmed.is_empty() && secret_screen_core::is_secret_value(trimmed))
-        })
+    secret_screen_core::is_secret_value(value)
+        || value
+            .split(|ch: char| ch.is_whitespace() || SECRET_TOKEN_DELIMS.contains(&ch))
+            .filter(|t| !t.is_empty())
+            .any(|t| {
+                let trim = t.trim_end_matches(['.', '!', '?']);
+                secret_screen_core::is_secret_value(t)
+                    || (!trim.is_empty() && secret_screen_core::is_secret_value(trim))
+            })
 }
-
-/// Returns `true` if `ch` is ASCII/Unicode whitespace or an invisible format/bidi character.
 pub const fn is_forbidden_whitespace_or_format(ch: char) -> bool {
-    if ch.is_whitespace() {
-        return true;
-    }
-    matches!(
-        ch,
-        '\u{00AD}'
-            | '\u{034F}'
-            | '\u{061C}'
-            | '\u{115F}'..='\u{1160}'
-            | '\u{17B4}'..='\u{17B5}'
-            | '\u{180E}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{206F}'
-            | '\u{3164}'
-            | '\u{FEFF}'
-            | '\u{FFA0}'
-            | '\u{FFF9}'..='\u{FFFB}'
-    )
+    ch.is_whitespace()
+        || matches!(
+            ch as u32,
+            0x00AD
+                | 0x034F
+                | 0x061C
+                | 0x115F..=0x1160
+                | 0x17B4..=0x17B5
+                | 0x180E
+                | 0x200B..=0x200F
+                | 0x202A..=0x202E
+                | 0x2060..=0x206F
+                | 0x3164
+                | 0xFEFF
+                | 0xFFA0
+                | 0xFFF9..=0xFFFB
+        )
 }
-
+pub(crate) fn domain_hash_parts(parts: &[&[u8]]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    for p in parts {
+        h.update(p);
+    }
+    *h.finalize().as_bytes()
+}
 fn decode_hex_32(raw: &str) -> Option<[u8; 32]> {
     content_identity_core::is_blake3_hex(raw)
-        .then(|| {
-            content_identity_core::Digest::from_hex(raw)
-                .ok()
-                .map(|d| *d.as_bytes())
-        })
+        .then(|| content_identity_core::Digest::from_hex(raw).ok())
         .flatten()
+        .map(|d| *d.as_bytes())
 }
-
 fn encode_hex_32(bytes: &[u8; 32]) -> String {
     content_identity_core::Digest::from_bytes(*bytes).to_hex()
 }
-
 fn is_weak_key_32(bytes: &[u8; 32]) -> bool {
     bytes.iter().all(|&b| b == 0) || bytes.iter().all(|&b| b == 0xff)
 }
-
 fn is_rfc1918_ipv4(ip: Ipv4Addr) -> bool {
     let [a, b, _, _] = ip.octets();
     a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
 }
-
 fn check_bounded_token(raw: &str, max: usize) -> Result<(), CapabilityError> {
     if raw.is_empty() {
-        return Err(CapabilityError::Empty);
-    }
-    if raw.len() > max {
-        return Err(CapabilityError::TooLong {
+        Err(CapabilityError::Empty)
+    } else if raw.len() > max {
+        Err(CapabilityError::TooLong {
             len: raw.len(),
             max,
-        });
+        })
+    } else if raw.chars().any(is_control_or_nul) {
+        Err(CapabilityError::ControlOrNul)
+    } else if raw.chars().any(is_forbidden_whitespace_or_format) {
+        Err(CapabilityError::WhitespaceOrFormat)
+    } else {
+        Ok(())
     }
-    if raw.chars().any(is_control_or_nul) {
-        return Err(CapabilityError::ControlOrNul);
-    }
-    if raw.chars().any(is_forbidden_whitespace_or_format) {
-        return Err(CapabilityError::WhitespaceOrFormat);
-    }
-    Ok(())
 }
-
 macro_rules! impl_string_deserialize {
     ($($ty:ty => |$s:ident| $expr:expr),+ $(,)?) => {
         $(
             impl fmt::Display for $ty {
                 fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    let $s = self;
-                    f.write_str($expr)
+                    let $s = self; f.write_str($expr)
                 }
             }
             impl Serialize for $ty {
-                fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                    let $s = self;
-                    serializer.serialize_str($expr)
+                fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+                    let $s = self; ser.serialize_str($expr)
                 }
             }
             impl<'de> Deserialize<'de> for $ty {
-                fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                    Self::parse(&String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+                fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+                    Self::parse(&String::deserialize(de)?).map_err(serde::de::Error::custom)
                 }
             }
         )+
     };
 }
-
-/// Canonical absolute POSIX path validated at construction and deserialization.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct SafeAbsPath(String);
-
 impl SafeAbsPath {
-    /// Parse and validate a canonical absolute path.
     pub fn parse(raw: &str) -> Result<Self, CapabilityError> {
         check_bounded_token(raw, MAX_SAFE_ABS_PATH_BYTES)?;
         if raw.contains('\\') {
@@ -215,59 +178,47 @@ impl SafeAbsPath {
         if raw.contains("//") {
             return Err(CapabilityError::PathTraversal);
         }
-        let normalized = raw.strip_suffix('/').unwrap_or(raw);
-        if normalized.is_empty() || normalized == "/" {
+        let norm = raw.strip_suffix('/').unwrap_or(raw);
+        if norm.is_empty() || norm == "/" {
             return Err(CapabilityError::InvalidAbsolutePath);
         }
-        for seg in normalized.split('/').skip(1) {
-            if seg.is_empty() || seg == "." || seg == ".." {
-                return Err(CapabilityError::PathTraversal);
-            }
+        if norm
+            .split('/')
+            .skip(1)
+            .any(|s| s.is_empty() || s == "." || s == "..")
+        {
+            return Err(CapabilityError::PathTraversal);
         }
-        Ok(Self(normalized.to_string()))
+        Ok(Self(norm.to_string()))
     }
-
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
-
-/// Canonical 32-byte lowercase BLAKE3-256 digest rejecting uppercase hex and double `b3:b3:`.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Blake3Hex64([u8; 32]);
-
 impl Blake3Hex64 {
-    /// Hash arbitrary bytes into a canonical [`Blake3Hex64`].
     pub fn hash_bytes(bytes: &[u8]) -> Self {
         Self(*blake3::hash(bytes).as_bytes())
     }
-
-    /// Parse raw 64-lowercase-hex or single-prefixed `b3:<64-lowercase-hex>`.
     pub fn parse(raw: &str) -> Result<Self, CapabilityError> {
         let hex = raw.strip_prefix(B3_WIRE_PREFIX).unwrap_or(raw);
         if hex.starts_with(B3_WIRE_PREFIX) {
             return Err(CapabilityError::InvalidBlake3Hex);
         }
-        let bytes = decode_hex_32(hex).ok_or(CapabilityError::InvalidBlake3Hex)?;
-        Ok(Self(bytes))
+        decode_hex_32(hex)
+            .map(Self)
+            .ok_or(CapabilityError::InvalidBlake3Hex)
     }
-
-    /// Return raw 32-byte digest.
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
-
-    /// Return lowercase 64-hex string without `b3:` prefix.
     pub fn to_hex(&self) -> String {
         encode_hex_32(&self.0)
     }
-
-    /// Return canonical `b3:<64-lowercase-hex>` wire form.
     pub fn to_wire(&self) -> String {
         format!("{B3_WIRE_PREFIX}{}", self.to_hex())
     }
-
-    /// Returns `true` iff all 32 bytes are identical (e.g. `00..00`, `11..11`, `ff..ff`).
     pub const fn is_repeated_byte_placeholder(&self) -> bool {
         let [first, ref rest @ ..] = self.0;
         let mut slice: &[u8] = rest;
@@ -279,8 +230,6 @@ impl Blake3Hex64 {
         }
         true
     }
-
-    /// Parse a canonical BLAKE3 digest and reject synthetic repeated-byte placeholders.
     pub fn parse_non_placeholder_wire(raw: &str) -> Result<Self, CapabilityError> {
         let d = Self::parse(raw)?;
         (!d.is_repeated_byte_placeholder())
@@ -288,73 +237,61 @@ impl Blake3Hex64 {
             .ok_or(CapabilityError::PlaceholderDigestForbidden)
     }
 }
-
-/// Direct-LAN-only RFC1918 IPv4 Iroh QUIC endpoint (`iroh://<64-hex>@<rfc1918-ipv4>[:port]`).
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct DirectLanIrohUri {
     node_id: [u8; 32],
     addr: Ipv4Addr,
     port: u16,
 }
-
 impl DirectLanIrohUri {
-    /// Parse a direct-LAN Iroh URI fail-closed.
     pub fn parse(raw: &str) -> Result<Self, CapabilityError> {
         let err = CapabilityError::InvalidDirectLanIrohUri;
-        if raw.is_empty()
-            || raw.len() > MAX_DIRECT_LAN_IROH_URI_BYTES
-            || raw.chars().any(is_control_or_nul)
-            || raw.chars().any(is_forbidden_whitespace_or_format)
-        {
-            return Err(err);
-        }
-        let rest = raw.strip_prefix("iroh://").ok_or(err.clone())?;
-        let (node_hex, host_port) = rest.split_once('@').ok_or(err.clone())?;
-        if host_port.contains(['@', '/', '?']) {
-            return Err(err);
-        }
-        let node_id = decode_hex_32(node_hex).ok_or(err.clone())?;
-        if is_weak_key_32(&node_id) {
-            return Err(err);
-        }
-        let (ip_str, port) = if let Some((h, p)) = host_port.split_once(':') {
-            let parsed_port = u16::from_str(p).map_err(|_| err.clone())?;
-            if parsed_port == 0 {
-                return Err(err);
-            }
-            (h, parsed_port)
-        } else {
-            (host_port, DEFAULT_DIRECT_LAN_IROH_PORT)
+        check_bounded_token(raw, MAX_DIRECT_LAN_IROH_URI_BYTES).map_err(|_| err.clone())?;
+        let (node_hex, hp) = raw
+            .strip_prefix("iroh://")
+            .and_then(|r| r.split_once('@'))
+            .filter(|(_, hp)| !hp.contains(['@', '/', '?']))
+            .ok_or(err.clone())?;
+        let node_id = decode_hex_32(node_hex)
+            .filter(|id| !is_weak_key_32(id))
+            .ok_or(err.clone())?;
+        let (ip_str, port) = match hp.split_once(':') {
+            Some((h, p)) => (
+                h,
+                u16::from_str(p)
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .ok_or(err.clone())?,
+            ),
+            None => (hp, DEFAULT_DIRECT_LAN_IROH_PORT),
         };
-        let addr = Ipv4Addr::from_str(ip_str).map_err(|_| err.clone())?;
-        if !is_rfc1918_ipv4(addr) {
-            return Err(err);
-        }
+        let addr = Ipv4Addr::from_str(ip_str)
+            .ok()
+            .filter(|&ip| is_rfc1918_ipv4(ip))
+            .ok_or(err)?;
         Ok(Self {
             node_id,
             addr,
             port,
         })
     }
-
     pub const fn addr(&self) -> Ipv4Addr {
         self.addr
     }
-
     pub const fn port(&self) -> u16 {
         self.port
     }
-
     pub fn to_canonical_uri(&self) -> String {
-        let hex = encode_hex_32(&self.node_id);
-        format!("iroh://{hex}@{}:{}", self.addr, self.port)
+        format!(
+            "iroh://{}@{}:{}",
+            encode_hex_32(&self.node_id),
+            self.addr,
+            self.port
+        )
     }
 }
-
-/// Flag-injection-safe positional/value argv token rejecting leading `-`, NUL, controls, and whitespace.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ArgvSafe(String);
-
 impl ArgvSafe {
     pub fn parse(raw: &str) -> Result<Self, CapabilityError> {
         check_bounded_token(raw, MAX_ARGV_SAFE_BYTES)?;
@@ -363,93 +300,61 @@ impl ArgvSafe {
         }
         Ok(Self(raw.to_string()))
     }
-
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
-
-/// Intentionally non-deserializable Ed25519 trust root preventing self-referential verification
-/// against untrusted public keys embedded inside incoming payloads (Anti-Theater Ban 2).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PinnedTrustRoot([u8; 32]);
-
 impl PinnedTrustRoot {
-    /// Construct from explicit operator-configured Ed25519 verifying-key bytes.
     pub fn from_pinned_bytes(bytes: [u8; 32]) -> Result<Self, CapabilityError> {
-        if is_weak_key_32(&bytes) {
-            return Err(CapabilityError::WeakTrustRoot);
-        }
-        Ok(Self(bytes))
+        (!is_weak_key_32(&bytes))
+            .then_some(Self(bytes))
+            .ok_or(CapabilityError::WeakTrustRoot)
     }
-
-    /// Construct from explicit operator-configured 64-lowercase-hex Ed25519 public key.
     pub fn from_pinned_hex(hex: &str) -> Result<Self, CapabilityError> {
-        let bytes = decode_hex_32(hex).ok_or(CapabilityError::InvalidBlake3Hex)?;
-        Self::from_pinned_bytes(bytes)
+        Self::from_pinned_bytes(decode_hex_32(hex).ok_or(CapabilityError::InvalidBlake3Hex)?)
     }
-
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
-
     pub fn to_hex(&self) -> String {
-        Blake3Hex64(self.0).to_hex()
+        encode_hex_32(&self.0)
     }
 }
-
 fn is_nix_base32_char(b: u8) -> bool {
-    matches!(
-        b,
-        b'0'..=b'9'
-            | b'a'..=b'd'
-            | b'f'..=b'n'
-            | b'p'..=b's'
-            | b'v'..=b'z'
-    )
+    matches!(b, b'0'..=b'9' | b'a'..=b'd' | b'f'..=b'n' | b'p'..=b's' | b'v'..=b'z')
 }
-
-/// Canonical `/mantle/store/<32-nixbase32>-<name>` or `/nix/store/<32-nixbase32>-<name>` path.
+/// Canonical store path backed by `molten-vault-core::strip_canonical_store_prefix`.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct StorePath(String);
-
 impl StorePath {
     pub fn parse(raw: &str) -> Result<Self, CapabilityError> {
         let safe = SafeAbsPath::parse(raw)?;
-        let rest = safe
-            .as_str()
-            .strip_prefix(MANTLE_STORE_PREFIX)
-            .or_else(|| safe.as_str().strip_prefix(NIX_STORE_PREFIX))
+        let rest = molten_vault_core::strip_canonical_store_prefix(safe.as_str())
+            .filter(|tail| !tail.contains('/') && !tail.contains(".."))
             .ok_or(CapabilityError::InvalidStorePath)?;
-        if rest.contains('/') || rest.contains("..") {
-            return Err(CapabilityError::InvalidStorePath);
-        }
         let (hash, name) = rest
             .split_once('-')
             .ok_or(CapabilityError::InvalidStorePath)?;
-        if hash.len() != STORE_HASH_LEN || !hash.bytes().all(is_nix_base32_char) {
-            return Err(CapabilityError::InvalidStorePath);
-        }
-        if name.is_empty()
-            || name.starts_with('.')
-            || !name
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'+' | b'-' | b'.' | b'_' | b'?' | b'='))
-        {
+        let hash_ok = hash.len() == STORE_HASH_LEN && hash.bytes().all(is_nix_base32_char);
+        let name_ok = !name.is_empty()
+            && !name.starts_with('.')
+            && name.bytes().all(|b| {
+                matches!(b, b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'+' | b'-' | b'.' | b'_' | b'?' | b'=')
+            });
+        if !hash_ok || !name_ok {
             return Err(CapabilityError::InvalidStorePath);
         }
         Ok(Self(safe.0))
     }
-
     pub fn as_str(&self) -> &str {
         &self.0
     }
-
     pub fn is_mantle_store(&self) -> bool {
         self.0.starts_with(MANTLE_STORE_PREFIX)
     }
 }
-
 impl_string_deserialize!(
     SafeAbsPath => |s| &s.0,
     Blake3Hex64 => |s| &s.to_wire(),
@@ -489,6 +394,27 @@ mod tests {
         assert_eq!(
             Blake3Hex64::parse_non_placeholder_wire("not-a-digest"),
             Err(CapabilityError::InvalidBlake3Hex)
+        );
+    }
+
+    #[test]
+    fn negative_deny_vault_secret_plaintext_never_echoes_in_debug_and_store_paths_fail_closed() {
+        let secret = SecretPlaintext::new(b"super-secret-plaintext-token-9999".to_vec());
+        let debug_rendered = format!("{secret:?}");
+        assert_eq!(debug_rendered, "SecretPlaintext([REDACTED])");
+        assert!(!debug_rendered.contains("super-secret-plaintext-token-9999"));
+
+        assert_eq!(
+            StorePath::parse("/mantle/store/0123456789abcdfghijklmnpqrsvwxyz-pkg/nested"),
+            Err(CapabilityError::InvalidStorePath)
+        );
+        assert_eq!(
+            StorePath::parse("/var/lib/0123456789abcdfghijklmnpqrsvwxyz-pkg"),
+            Err(CapabilityError::InvalidStorePath)
+        );
+        assert!(
+            StorePath::parse("/mantle/store/0123456789abcdfghijklmnpqrsvwxyz-kiln2")
+                .is_ok_and(|p| p.is_mantle_store())
         );
     }
 }

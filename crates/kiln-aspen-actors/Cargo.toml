@@ -16,8 +16,10 @@ blake3 = { workspace = true }
 kiln-domain = { workspace = true }
 molten-capability-authority-core = { workspace = true }
 molten-dataspace-core = { workspace = true }
+molten-fastpath-core = { workspace = true }
 molten-preserves-core = { workspace = true }
 molten-raft-core = { workspace = true }
+molten-service-fsm-core = { workspace = true }
 molten-wasm-policy-core = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }

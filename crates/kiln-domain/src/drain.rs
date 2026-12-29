@@ -1,12 +1,4 @@
 //! Pure `#![no_std]` zero-downtime host drain & `FleetDisruptionBudget` orchestrator.
-//!
-//! Enforces strict fail-closed invariants:
-//! - Never breaches `FleetDisruptionBudget` (`min_available` / `max_unavailable`).
-//! - Never drops a Raft group below strict majority quorum (`voters / 2 + 1`).
-//! - Refuses hardware-pinned workloads unless `allow_pinned_stop` is explicitly set.
-//! - Halts fail-closed on any `Uncertain` stage observation (never permitting source host retire).
-//! - Cross-checks zero remaining host-bound claims in [`crate::claims::ClaimRegistry`] before
-//!   declaring maintenance readiness.
 
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
@@ -15,10 +7,9 @@ use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::capabilities::Blake3Hex64;
+use crate::capabilities::{Blake3Hex64, domain_hash_parts};
 use crate::claims::{ClaimId, ClaimRegistry};
 
-/// Fleet disruption budget bounding concurrent host drains.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FleetDisruptionBudget {
@@ -27,18 +18,13 @@ pub struct FleetDisruptionBudget {
     pub max_unavailable: u16,
     pub min_available: u16,
 }
-
 impl FleetDisruptionBudget {
-    /// Returns `true` iff draining one additional host preserves both `max_unavailable`
-    /// and `min_available`.
     pub const fn allows_additional_drain(&self) -> bool {
         let next_unavail = self.currently_unavailable.saturating_add(1);
         let next_avail = self.total_hosts.saturating_sub(next_unavail);
         next_unavail <= self.max_unavailable && next_avail >= self.min_available
     }
 }
-
-/// Ordered stages of a zero-downtime host drain.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DrainStage {
@@ -49,8 +35,6 @@ pub enum DrainStage {
     StopPinnedWorkloads,
     VerifyEvacuation,
 }
-
-/// Observed status of one drain stage.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DrainStageStatus {
@@ -60,8 +44,6 @@ pub enum DrainStageStatus {
     Uncertain,
     Failed,
 }
-
-/// Aggregate drain outcome.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DrainOutcome {
@@ -70,8 +52,6 @@ pub enum DrainOutcome {
     HaltedUncertain,
     Failed,
 }
-
-/// Input specification for planning a zero-downtime host drain.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostDrainRequest {
@@ -86,8 +66,6 @@ pub struct HostDrainRequest {
     pub allow_pinned_stop: bool,
     pub now_ms: u64,
 }
-
-/// Deterministic drain plan emitted after passing all admission checks.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostDrainPlan {
@@ -99,8 +77,6 @@ pub struct HostDrainPlan {
     pub pinned_workload_ids: Vec<String>,
     pub created_at_ms: u64,
 }
-
-/// Stateful pure drain tracker enforcing fail-closed `Uncertain` halts and claim verification.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostDrainState {
@@ -108,8 +84,6 @@ pub struct HostDrainState {
     pub stage_status: BTreeMap<DrainStage, DrainStageStatus>,
     pub outcome: DrainOutcome,
 }
-
-/// Typed fail-closed error for host drain planning and execution.
 #[derive(Clone, Debug, Eq, PartialEq, Error)]
 pub enum DrainError {
     #[error("host and destination_host must be non-empty and distinct")]
@@ -127,17 +101,12 @@ pub enum DrainError {
     #[error("claim transfer failed during drain: {0}")]
     ClaimTransferFailed(String),
 }
-
-/// Strict majority quorum size for `voters` Raft voters.
 pub const fn raft_quorum_size(voters: u16) -> u16 {
     (voters / 2).saturating_add(1)
 }
-
 impl HostDrainPlan {
-    /// Validate budget, Raft quorum, and pinned-workload policy to produce a deterministic plan.
     pub fn plan(req: &HostDrainRequest) -> Result<Self, DrainError> {
-        let host = req.host.trim();
-        let dest = req.destination_host.trim();
+        let (host, dest) = (req.host.trim(), req.destination_host.trim());
         if host.is_empty() || dest.is_empty() || host == dest {
             return Err(DrainError::InvalidHostTarget);
         }
@@ -156,9 +125,7 @@ impl HostDrainPlan {
         if !req.pinned_workload_ids.is_empty() && !req.allow_pinned_stop {
             return Err(DrainError::PinnedWorkloadsRequireOverride);
         }
-
-        let mut stages = Vec::new();
-        stages.push(DrainStage::CordonHost);
+        let mut stages = alloc::vec![DrainStage::CordonHost];
         if req.raft_voters_total > 0 {
             stages.push(DrainStage::TransferRaftLeaders);
         }
@@ -170,20 +137,18 @@ impl HostDrainPlan {
             stages.push(DrainStage::StopPinnedWorkloads);
         }
         stages.push(DrainStage::VerifyEvacuation);
-
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"kiln2.host-drain-plan.v1\0");
-        hasher.update(host.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(dest.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(&req.now_ms.to_le_bytes());
-        let plan_id = Blake3Hex64::hash_bytes(hasher.finalize().as_bytes());
-
+        let plan_id = Blake3Hex64::hash_bytes(&domain_hash_parts(&[
+            b"kiln2.host-drain-plan.v1\0",
+            host.as_bytes(),
+            b"\0",
+            dest.as_bytes(),
+            b"\0",
+            &req.now_ms.to_le_bytes(),
+        ]));
         Ok(Self {
             plan_id,
-            host: host.to_string(),
-            destination_host: dest.to_string(),
+            host: host.into(),
+            destination_host: dest.into(),
             stages,
             movable_guest_ids: req.movable_guest_ids.clone(),
             pinned_workload_ids: req.pinned_workload_ids.clone(),
@@ -191,20 +156,19 @@ impl HostDrainPlan {
         })
     }
 }
-
 impl HostDrainState {
     pub fn start(plan: HostDrainPlan) -> Self {
-        let mut stage_status = BTreeMap::new();
-        for &stage in &plan.stages {
-            stage_status.insert(stage, DrainStageStatus::Pending);
-        }
+        let stage_status = plan
+            .stages
+            .iter()
+            .map(|&s| (s, DrainStageStatus::Pending))
+            .collect();
         Self {
             plan,
             stage_status,
             outcome: DrainOutcome::InProgress,
         }
     }
-
     const fn ensure_not_halted(&self) -> Result<(), DrainError> {
         if matches!(
             self.outcome,
@@ -214,8 +178,6 @@ impl HostDrainState {
         }
         Ok(())
     }
-
-    /// Record an observed status for a stage. Any `Uncertain` status immediately halts the drain.
     pub fn observe_stage(
         &mut self,
         stage: DrainStage,
@@ -224,20 +186,14 @@ impl HostDrainState {
         self.ensure_not_halted()?;
         self.stage_status.insert(stage, status);
         match status {
-            DrainStageStatus::Uncertain => {
-                self.outcome = DrainOutcome::HaltedUncertain;
-            }
-            DrainStageStatus::Failed => {
-                self.outcome = DrainOutcome::Failed;
-            }
+            DrainStageStatus::Uncertain => self.outcome = DrainOutcome::HaltedUncertain,
+            DrainStageStatus::Failed => self.outcome = DrainOutcome::Failed,
             DrainStageStatus::Pending
             | DrainStageStatus::InProgress
             | DrainStageStatus::Completed => {}
         }
         Ok(())
     }
-
-    /// Atomically migrate all host-bound claims to `plan.destination_host` without releasing fences.
     pub fn transfer_all_host_claims(
         &mut self,
         registry: &mut ClaimRegistry,
@@ -257,8 +213,6 @@ impl HostDrainState {
             .insert(DrainStage::TransferAgentClaims, DrainStageStatus::Completed);
         Ok(targets.len())
     }
-
-    /// Final fail-closed verification against live [`ClaimRegistry`] before permitting maintenance.
     pub fn verify_evacuation(&mut self, registry: &ClaimRegistry) -> Result<(), DrainError> {
         self.ensure_not_halted()?;
         let remaining = registry.claims_on_host(&self.plan.host).len();
@@ -267,17 +221,15 @@ impl HostDrainState {
         }
         self.stage_status
             .insert(DrainStage::VerifyEvacuation, DrainStageStatus::Completed);
-        let all_complete = self
+        if self
             .stage_status
             .values()
-            .all(|s| *s == DrainStageStatus::Completed);
-        if all_complete {
+            .all(|s| *s == DrainStageStatus::Completed)
+        {
             self.outcome = DrainOutcome::EvacuatedReadyForMaintenance;
         }
         Ok(())
     }
-
-    /// Returns `true` ONLY when every stage completed cleanly and zero claims remain on the host.
     pub const fn ready_for_maintenance(&self) -> bool {
         matches!(self.outcome, DrainOutcome::EvacuatedReadyForMaintenance)
     }

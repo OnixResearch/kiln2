@@ -18,7 +18,10 @@ campaign-core = { workspace = true }
 content-identity-core = { workspace = true }
 ed25519-dalek = { workspace = true }
 host-control-core = { workspace = true }
+molten-coordination-core = { workspace = true }
 molten-preserves-core = { workspace = true }
+molten-retention-core = { workspace = true }
+molten-vault-core = { workspace = true }
 replay-ledger-core = { workspace = true }
 revocation-view-core = { workspace = true }
 secret-screen-core = { workspace = true }

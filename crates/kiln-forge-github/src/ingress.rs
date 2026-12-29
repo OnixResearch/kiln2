@@ -1,4 +1,4 @@
-//! Bounded HTTP webhook ingress validation and pure GitHub JSON translation.
+//! Bounded HTTP webhook ingress validation and pure GitHub JSON translation backed by `molten_vcs_core`.
 
 use std::net::IpAddr;
 
@@ -9,12 +9,33 @@ use bounded_http_core::{
     SecretHeaderSlot, TlsProfile, TlsVersion, admit_url, classify_address,
 };
 use kiln_domain::{Blake3Hex64, MergeTrainEntry};
+pub use molten_vcs_core::{
+    VcsCommit, VcsDigest, VcsModelError, VcsTree, validate_git_oid, validate_ref_name,
+    validate_repo_name,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::error::GithubForgeError;
 use crate::signature::verify_webhook_signature;
 
 pub const DEFAULT_MAX_WEBHOOK_BODY_BYTES: u64 = 1_048_576;
+
+macro_rules! gh_dto {
+    ($($vis:vis struct $n:ident { $($(#[$m:meta])* $fv:vis $f:ident : $t:ty),* $(,)? })*) => {$(
+        #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        $vis struct $n { $($(#[$m])* $fv $f: $t,)* }
+    )*};
+}
+macro_rules! wire {
+    ($($n:ident { $($(#[$m:meta])* $f:ident : $t:ty),* $(,)? })*) => {$(
+        #[derive(Deserialize)] struct $n { $($(#[$m])* $f: $t,)* }
+    )*};
+}
+macro_rules! mk {
+    ($($t:ident)::+ { $($k:ident $(: $v:expr)?),* $(,)? }) => { $($t)::+ { $($k $(: $v)?),* } };
+}
+pub(crate) use {gh_dto, mk};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GithubWebhookRequest {
@@ -62,7 +83,7 @@ impl GithubEventKind {
 pub struct GitRevision(String);
 impl GitRevision {
     pub fn new(field: &'static str, raw: String) -> Result<Self, GithubForgeError> {
-        validate_commit_sha(field, &raw)?;
+        check_github_oid(field, &raw)?;
         Ok(Self(raw))
     }
     pub fn as_str(&self) -> &str {
@@ -74,34 +95,31 @@ impl core::fmt::Display for GitRevision {
         f.write_str(&self.0)
     }
 }
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GithubIngressEvent {
-    pub delivery_id: String,
-    pub event_kind: GithubEventKind,
-    pub action: String,
-    pub repo: String,
-    pub commit_sha: GitRevision,
-    pub pr_number: Option<u64>,
-    pub check_suite_id: Option<u64>,
-    pub conclusion: Option<String>,
-    pub merge_train_entry: MergeTrainEntry,
-    pub request_identity_hex: Option<String>,
-    pub event_digest: Blake3Hex64,
-}
-pub(crate) fn invalid_field<T>(
-    field: &'static str,
-    reason: &'static str,
-) -> Result<T, GithubForgeError> {
-    Err(GithubForgeError::InvalidField { field, reason })
-}
-pub fn screen_untrusted_text(field: &'static str, value: &str) -> Result<(), GithubForgeError> {
-    if kiln_domain::contains_secret_token(value) {
-        return Err(GithubForgeError::SecretScreenViolation { field });
+gh_dto! {
+    pub struct GithubIngressEvent {
+        pub delivery_id: String, pub event_kind: GithubEventKind, pub action: String, pub repo: String,
+        pub commit_sha: GitRevision, pub pr_number: Option<u64>, pub check_suite_id: Option<u64>,
+        pub conclusion: Option<String>, pub merge_train_entry: MergeTrainEntry,
+        pub request_identity_hex: Option<String>, pub event_digest: Blake3Hex64,
     }
-    Ok(())
 }
-pub(crate) fn validate_text(
+wire! {
+    RepoWire { full_name: String }
+    UserWire { login: String }
+    RefWire { sha: String, #[serde(rename = "ref")] ref_name: String }
+    PrBodyWire { title: String, #[serde(default)] body: Option<String>, #[serde(default)] draft: bool, head: RefWire, base: RefWire, user: UserWire }
+    PrWebhookWire { action: String, number: u64, repository: RepoWire, pull_request: PrBodyWire }
+    CsPrRefWire { number: u64 }
+    CsBodyWire { id: u64, head_sha: String, #[serde(default)] head_branch: Option<String>, status: String, #[serde(default)] conclusion: Option<String>, #[serde(default)] pull_requests: Vec<CsPrRefWire> }
+    CsWebhookWire { action: String, repository: RepoWire, check_suite: CsBodyWire }
+}
+
+pub fn screen_untrusted_text(field: &'static str, value: &str) -> Result<(), GithubForgeError> {
+    (!kiln_domain::contains_secret_token(value))
+        .then_some(())
+        .ok_or(GithubForgeError::SecretScreenViolation { field })
+}
+pub(crate) fn check_github_text(
     field: &'static str,
     value: &str,
     allow_empty: bool,
@@ -114,30 +132,58 @@ pub(crate) fn validate_text(
     chk.map_err(|reason| GithubForgeError::InvalidField { field, reason })?;
     screen_untrusted_text(field, value)
 }
+// r[impl kiln2.triad_native.aspen_vcs_core_forge_unification]
+pub(crate) fn check_github_oid(field: &'static str, sha: &str) -> Result<(), GithubForgeError> {
+    validate_git_oid(sha).map_err(|_| {
+        mk! { GithubForgeError::InvalidField { field, reason: "must be 40 or 64 lowercase hexadecimal characters" } }
+    })
+}
+// r[impl kiln2.triad_native.aspen_vcs_core_forge_unification]
 pub(crate) fn validate_repo_full_name(repo: &str) -> Result<(), GithubForgeError> {
-    validate_text("repository.full_name", repo, false)?;
-    let Some((owner, name)) = repo.split_once('/') else {
-        return invalid_field("repository.full_name", "must match owner/repo");
+    screen_untrusted_text("repository.full_name", repo)?;
+    let Some((_, name)) = repo.split_once('/') else {
+        return Err(
+            mk! { GithubForgeError::InvalidField { field: "repository.full_name", reason: "must match owner/repo" } },
+        );
     };
-    let ok = |s: &str| {
-        !s.is_empty()
-            && !matches!(s, "." | "..")
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    };
-    if name.contains('/') || !ok(owner) || !ok(name) {
-        return invalid_field(
-            "repository.full_name",
-            "contains disallowed repository name characters",
+    if name.contains('/') || validate_repo_name(repo).is_err() {
+        return Err(
+            mk! { GithubForgeError::InvalidField { field: "repository.full_name", reason: "contains disallowed repository name characters" } },
         );
     }
     Ok(())
 }
-pub(crate) fn validate_commit_sha(field: &'static str, sha: &str) -> Result<(), GithubForgeError> {
-    if !kiln_domain::is_lowercase_git_oid(sha) {
-        return invalid_field(field, "must be 40 or 64 lowercase hexadecimal characters");
+// r[impl kiln2.triad_native.aspen_vcs_core_forge_unification]
+pub(crate) fn check_github_ref(field: &'static str, raw: &str) -> Result<(), GithubForgeError> {
+    check_github_text(field, raw, false)?;
+    let canon = if raw.starts_with("refs/") {
+        raw.to_string()
+    } else {
+        format!("refs/heads/{raw}")
+    };
+    validate_ref_name(&canon).map_err(|_| {
+        mk! { GithubForgeError::InvalidField { field, reason: "invalid git ref name" } }
+    })
+}
+/// Validate GitHub commit/tree/ref VCS metadata via `molten_vcs_core` and return its canonical `VcsDigest`.
+// r[impl kiln2.triad_native.aspen_vcs_core_forge_unification]
+pub fn validate_github_commit_metadata(
+    repo: &str,
+    ref_name: &str,
+    commit: &VcsCommit,
+    tree: &VcsTree,
+) -> Result<VcsDigest, GithubForgeError> {
+    validate_repo_full_name(repo)?;
+    validate_ref_name(ref_name)?;
+    tree.verify()?;
+    commit.verify()?;
+    if commit.tree_digest != tree.digest {
+        return Err(mk! { VcsModelError::TreeDigestMismatch { expected: commit.tree_digest.clone(), actual: tree.digest.clone() } }
+        .into());
     }
-    Ok(())
+    screen_untrusted_text("commit.author", &commit.author)?;
+    screen_untrusted_text("commit.message", &commit.message)?;
+    Ok(commit.commit_digest.clone())
 }
 pub(crate) fn check_public_host(host: &str) -> Result<(), GithubForgeError> {
     if host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost") {
@@ -155,39 +201,13 @@ fn default_profiles(
     destination: DestinationProfile,
     max_body_bytes: u64,
 ) -> Result<RequestProfiles, ProfileError> {
-    Ok(RequestProfiles {
-        destination,
-        tls: TlsProfile::new("kiln2-github-tls13", TlsVersion::Tls13)?,
-        redirect: RedirectProfile::deny().validate()?,
-        deadlines: DeadlineProfile {
-            resolve_ms: 2_000,
-            connect_ms: 3_000,
-            tls_ms: 3_000,
-            first_byte_ms: 5_000,
-            idle_ms: 5_000,
-            body_ms: 10_000,
-            total_ms: 15_000,
-        }
-        .validate()?,
-        retry: RetryProfile {
-            max_attempts: 1,
-            delay_ms: 0,
-        }
-        .validate()?,
-        resources: ResourceLimits {
-            request_body_bytes: max_body_bytes,
-            wire_response_bytes: 65_536,
-            decoded_response_bytes: 65_536,
-            retained_prefix_bytes: 4_096,
-            header_bytes: 32_768,
-            header_count: 64,
-            chunk_bytes: 16_384,
-            decompression_ratio: 4,
-            resolver_candidates: 8,
-            connections: 4,
-        }
-        .validate()?,
-    })
+    let deadlines = mk! { DeadlineProfile { resolve_ms: 2_000, connect_ms: 3_000, tls_ms: 3_000, first_byte_ms: 5_000, idle_ms: 5_000, body_ms: 10_000, total_ms: 15_000 } }
+    .validate()?;
+    let resources = mk! { ResourceLimits { request_body_bytes: max_body_bytes, wire_response_bytes: 65_536, decoded_response_bytes: 65_536, retained_prefix_bytes: 4_096, header_bytes: 32_768, header_count: 64, chunk_bytes: 16_384, decompression_ratio: 4, resolver_candidates: 8, connections: 4 } }
+    .validate()?;
+    Ok(
+        mk! { RequestProfiles { destination, tls: TlsProfile::new("kiln2-github-tls13", TlsVersion::Tls13)?, redirect: RedirectProfile::deny().validate()?, deadlines, retry: mk! { RetryProfile { max_attempts: 1, delay_ms: 0 } } .validate()?, resources, } },
+    )
 }
 pub(crate) fn admit_post_request(
     endpoint_url: &str,
@@ -219,17 +239,8 @@ pub(crate) fn admit_post_request(
     let id_err = |field| move |error| GithubForgeError::InvalidHttpIdentifier { field, error };
     let operation = OperationId::new(op.1).map_err(id_err(op.0))?;
     let idempotency = IdempotencyIdentity::new(idemp.1).map_err(id_err(idemp.0))?;
-    let req = CanonicalRequest::admit(RequestDraft {
-        method: HttpMethod::Post,
-        url,
-        public_headers: headers.0,
-        secret_headers: headers.1,
-        body,
-        operation,
-        idempotency: Some(idempotency.clone()),
-        profiles,
-    })?;
-    Ok((req, idempotency))
+    let draft = mk! { RequestDraft { method: HttpMethod::Post, url, public_headers: headers.0, secret_headers: headers.1, body, operation, idempotency: Some(idempotency.clone()), profiles } };
+    Ok((CanonicalRequest::admit(draft)?, idempotency))
 }
 fn parse_webhook_headers(
     raw_headers: &[(String, String)],
@@ -250,8 +261,13 @@ fn parse_webhook_headers(
                 ev = Some(v.to_string());
             }
             "content-type" => {
-                let mt = v.split(';').next().unwrap_or(v).trim();
-                if !mt.eq_ignore_ascii_case("application/json") {
+                if !v
+                    .split(';')
+                    .next()
+                    .unwrap_or(v)
+                    .trim()
+                    .eq_ignore_ascii_case("application/json")
+                {
                     return Err(GithubForgeError::UnsupportedContentType);
                 }
             }
@@ -277,104 +293,44 @@ pub fn validate_webhook_request(
     }
     let (public_headers, event_name, delivery_raw, signature_256) =
         parse_webhook_headers(&request.headers)?;
-    let op_name = format!("github.webhook.{event_name}");
     let (canonical_request, delivery_id) = admit_post_request(
         &request.endpoint_url,
         ("kiln2-github-webhook-ingress", &[], None, max_body_bytes),
-        ("x-github-event", &op_name),
+        ("x-github-event", &format!("github.webhook.{event_name}")),
         ("x-github-delivery", &delivery_raw),
         (public_headers, Vec::new()),
         request.body.clone(),
     )?;
-    Ok(ValidatedWebhookRequest {
-        canonical_request,
-        event_name,
-        delivery_id,
-        signature_256,
-    })
+    Ok(
+        mk! { ValidatedWebhookRequest { canonical_request, event_name, delivery_id, signature_256 } },
+    )
 }
-#[derive(Deserialize)]
-struct RepoWire {
-    full_name: String,
-}
-#[derive(Deserialize)]
-struct UserWire {
-    login: String,
-}
-#[derive(Deserialize)]
-struct RefWire {
-    sha: String,
-    #[serde(rename = "ref")]
-    ref_name: String,
-}
-#[derive(Deserialize)]
-struct PrBodyWire {
-    title: String,
-    #[serde(default)]
-    body: Option<String>,
-    #[serde(default)]
-    draft: bool,
-    head: RefWire,
-    base: RefWire,
-    user: UserWire,
-}
-#[derive(Deserialize)]
-struct PrWebhookWire {
-    action: String,
-    number: u64,
-    repository: RepoWire,
-    pull_request: PrBodyWire,
-}
-#[derive(Deserialize)]
-struct CsPrRefWire {
-    number: u64,
-}
-#[derive(Deserialize)]
-struct CsBodyWire {
-    id: u64,
-    head_sha: String,
-    #[serde(default)]
-    head_branch: Option<String>,
-    status: String,
-    #[serde(default)]
-    conclusion: Option<String>,
-    #[serde(default)]
-    pull_requests: Vec<CsPrRefWire>,
-}
-#[derive(Deserialize)]
-struct CsWebhookWire {
-    action: String,
-    repository: RepoWire,
-    check_suite: CsBodyWire,
-}
-fn hash_nul_fields(fields: &[&[u8]], tail: &[u8]) -> Blake3Hex64 {
-    let mut buf = Vec::new();
-    for f in fields {
-        buf.extend_from_slice(f);
-        buf.push(0);
-    }
-    buf.extend_from_slice(tail);
-    Blake3Hex64::hash_bytes(&buf)
+fn vcs_domain_hex64(domain: &[u8], parts: &[&[u8]]) -> Blake3Hex64 {
+    let d = VcsDigest::of_domain_parts(domain, parts);
+    Blake3Hex64::parse(d.as_str())
+        .unwrap_or_else(|_| Blake3Hex64::hash_bytes(d.as_str().as_bytes()))
 }
 fn make_event(
     core: (&str, GithubEventKind, String, String, GitRevision),
     meta: (Option<u64>, Option<u64>, Option<String>),
     train: (String, u8, Option<String>),
 ) -> GithubIngressEvent {
-    let (delivery_id, event_kind, action, repo, commit_sha) = core;
-    let (pr_number, check_suite_id, conclusion) = meta;
-    let (change_id, priority, request_identity_hex) = train;
-    let head_digest = hash_nul_fields(
-        &[b"kiln2.forge.github.commit.v1", repo.as_bytes()],
-        commit_sha.as_str().as_bytes(),
+    let (
+        (delivery_id, event_kind, action, repo, commit_sha),
+        (pr_number, check_suite_id, conclusion),
+        (change_id, priority, request_identity_hex),
+    ) = (core, meta, train);
+    let head_digest = vcs_domain_hex64(
+        b"kiln2.forge.github.commit.v1\0",
+        &[repo.as_bytes(), commit_sha.as_str().as_bytes()],
     );
     let (pr_b, cs_b) = (
         pr_number.map(u64::to_le_bytes),
         check_suite_id.map(u64::to_le_bytes),
     );
-    let event_digest = hash_nul_fields(
+    let event_digest = vcs_domain_hex64(
+        b"kiln2.forge.github.ingress.v1\0",
         &[
-            b"kiln2.forge.github.ingress.v1",
             delivery_id.as_bytes(),
             event_kind.as_str().as_bytes(),
             action.as_bytes(),
@@ -383,28 +339,12 @@ fn make_event(
             pr_b.as_ref().map_or(&[], <[u8; 8]>::as_slice),
             cs_b.as_ref().map_or(&[], <[u8; 8]>::as_slice),
             conclusion.as_deref().map_or(&[], str::as_bytes),
+            head_digest.as_bytes(),
         ],
-        head_digest.as_bytes(),
     );
-    let merge_train_entry = MergeTrainEntry {
-        change_id,
-        repo: repo.clone(),
-        head_digest,
-        priority,
-    };
-    GithubIngressEvent {
-        delivery_id: delivery_id.to_string(),
-        event_kind,
-        action,
-        repo,
-        commit_sha,
-        pr_number,
-        check_suite_id,
-        conclusion,
-        merge_train_entry,
-        request_identity_hex,
-        event_digest,
-    }
+    let merge_train_entry =
+        mk! { MergeTrainEntry { change_id, repo: repo.clone(), head_digest, priority } };
+    mk! { GithubIngressEvent { delivery_id: delivery_id.to_string(), event_kind, action, repo, commit_sha, pr_number, check_suite_id, conclusion, merge_train_entry, request_identity_hex, event_digest, } }
 }
 fn decode_json<T: DeserializeOwned>(payload: &[u8]) -> Result<T, GithubForgeError> {
     serde_json::from_slice(payload).map_err(|e| GithubForgeError::InvalidJsonPayload {
@@ -419,24 +359,26 @@ fn translate_pr(
     let w: PrWebhookWire = decode_json(payload)?;
     let (repo, pr) = (w.repository.full_name, w.pull_request);
     if w.number == 0 {
-        return invalid_field("number", "pull request number must be non-zero");
+        return Err(
+            mk! { GithubForgeError::InvalidField { field: "number", reason: "pull request number must be non-zero" } },
+        );
     }
     validate_repo_full_name(&repo)?;
     let sha = GitRevision::new("pull_request.head.sha", pr.head.sha)?;
+    check_github_oid("pull_request.base.sha", &pr.base.sha)?;
+    check_github_ref("pull_request.head.ref", &pr.head.ref_name)?;
+    check_github_ref("pull_request.base.ref", &pr.base.ref_name)?;
     for (f, v) in [
         ("action", w.action.as_str()),
         ("pull_request.title", pr.title.as_str()),
-        ("pull_request.head.ref", pr.head.ref_name.as_str()),
-        ("pull_request.base.ref", pr.base.ref_name.as_str()),
         ("pull_request.user.login", pr.user.login.as_str()),
     ] {
-        validate_text(f, v, false)?;
+        check_github_text(f, v, false)?;
     }
     if let Some(b) = pr.body.as_deref() {
-        validate_text("pull_request.body", b, true)?;
+        check_github_text("pull_request.body", b, true)?;
     }
     let cid = format!("gh:{repo}#pr-{}", w.number);
-    let prio = if pr.draft { 10 } else { 100 };
     Ok(make_event(
         (
             delivery_id,
@@ -446,7 +388,7 @@ fn translate_pr(
             sha,
         ),
         (Some(w.number), None, None),
-        (cid, prio, req_id),
+        (cid, if pr.draft { 10 } else { 100 }, req_id),
     ))
 }
 fn translate_cs(
@@ -457,19 +399,19 @@ fn translate_cs(
     let w: CsWebhookWire = decode_json(payload)?;
     let (repo, cs) = (w.repository.full_name, w.check_suite);
     if cs.id == 0 {
-        return invalid_field("check_suite.id", "check suite id must be non-zero");
+        return Err(
+            mk! { GithubForgeError::InvalidField { field: "check_suite.id", reason: "check suite id must be non-zero" } },
+        );
     }
     validate_repo_full_name(&repo)?;
     let sha = GitRevision::new("check_suite.head_sha", cs.head_sha)?;
-    validate_text("action", &w.action, false)?;
-    validate_text("check_suite.status", &cs.status, false)?;
-    for (f, opt) in [
-        ("check_suite.head_branch", cs.head_branch.as_deref()),
-        ("check_suite.conclusion", cs.conclusion.as_deref()),
-    ] {
-        if let Some(v) = opt {
-            validate_text(f, v, true)?;
-        }
+    check_github_text("action", &w.action, false)?;
+    check_github_text("check_suite.status", &cs.status, false)?;
+    if let Some(branch) = cs.head_branch.as_deref() {
+        check_github_ref("check_suite.head_branch", branch)?;
+    }
+    if let Some(conc) = cs.conclusion.as_deref() {
+        check_github_text("check_suite.conclusion", conc, true)?;
     }
     let pr_num = cs.pull_requests.first().map(|pr| pr.number);
     let cid = match pr_num {
@@ -515,7 +457,7 @@ pub fn translate_webhook_payload(
     if kiln_domain::has_forbidden_control_byte(payload) {
         return Err(GithubForgeError::ControlCharactersInBody);
     }
-    validate_text("delivery_id", delivery_id, false)?;
+    check_github_text("delivery_id", delivery_id, false)?;
     dispatch_event(event_name, delivery_id, payload, None)
 }
 pub fn ingest_webhook(

@@ -18,7 +18,8 @@ use lattice_workflow_contract::{
     request_identity, validate_profile, validate_request,
 };
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
+
+use crate::{dto, err_enum, mk};
 
 /// Default target execution platform for compiled SDLC workflows.
 pub const DEFAULT_WORKFLOW_PLATFORM: &str = "linux-x86_64";
@@ -73,57 +74,23 @@ impl fmt::Display for WorkflowKind {
     }
 }
 
-/// Structured, serializable compilation output consumed by `kiln-projections` and `kiln-cli`.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CompiledWorkflow {
-    pub kind: WorkflowKind,
-    pub request: WorkflowRequest,
-    pub request_identity: Identity,
-    pub capability_profile: CapabilityProfile,
-}
-
-/// Input specification for compiling a Cairn change verification workflow.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CairnVerificationSpec {
-    pub change_id: String,
-    pub repo: String,
-    pub revision: String,
-    pub source_provider: String,
-    pub platform: String,
-    pub policy_digest: Blake3Hex64,
-    pub pipeline_revision_digest: Blake3Hex64,
-    pub attempt: u32,
-    pub run_octet_seams: bool,
-    pub run_lean_proof_check: bool,
-    pub extra_checks: Vec<String>,
-}
-
-/// Input specification for compiling a merge-train batch workflow.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MergeTrainBatchSpec {
-    pub batch_id: String,
-    pub repo: String,
-    pub base_revision: String,
-    pub source_provider: String,
-    pub platform: String,
-    pub policy_digest: Blake3Hex64,
-    pub pipeline_revision_digest: Blake3Hex64,
-    pub attempt: u32,
-    pub entries: Vec<MergeTrainEntry>,
-    pub verdicts: Vec<MergeGateVerdict>,
-}
-
-/// Compilation options supplied alongside a `kiln_domain::HostDrainPlan`.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HostDrainCompileOptions {
-    pub platform: String,
-    pub policy_digest: Blake3Hex64,
-    pub pipeline_revision_digest: Blake3Hex64,
-    pub attempt: u32,
+dto! {
+    /// Structured, serializable compilation output consumed by `kiln-projections` and `kiln-cli`.
+    pub struct CompiledWorkflow { pub kind: WorkflowKind, pub request: WorkflowRequest, pub request_identity: Identity, pub capability_profile: CapabilityProfile }
+    /// Input specification for compiling a Cairn change verification workflow.
+    pub struct CairnVerificationSpec {
+        pub change_id: String, pub repo: String, pub revision: String, pub source_provider: String,
+        pub platform: String, pub policy_digest: Blake3Hex64, pub pipeline_revision_digest: Blake3Hex64,
+        pub attempt: u32, pub run_octet_seams: bool, pub run_lean_proof_check: bool, pub extra_checks: Vec<String>,
+    }
+    /// Input specification for compiling a merge-train batch workflow.
+    pub struct MergeTrainBatchSpec {
+        pub batch_id: String, pub repo: String, pub base_revision: String, pub source_provider: String,
+        pub platform: String, pub policy_digest: Blake3Hex64, pub pipeline_revision_digest: Blake3Hex64,
+        pub attempt: u32, pub entries: Vec<MergeTrainEntry>, pub verdicts: Vec<MergeGateVerdict>,
+    }
+    /// Compilation options supplied alongside a `kiln_domain::HostDrainPlan`.
+    pub struct HostDrainCompileOptions { pub platform: String, pub policy_digest: Blake3Hex64, pub pipeline_revision_digest: Blake3Hex64, pub attempt: u32 }
 }
 
 impl HostDrainCompileOptions {
@@ -133,49 +100,26 @@ impl HostDrainCompileOptions {
         pipeline_revision_digest: Blake3Hex64,
         attempt: u32,
     ) -> Self {
-        Self {
-            platform: DEFAULT_WORKFLOW_PLATFORM.to_owned(),
-            policy_digest,
-            pipeline_revision_digest,
-            attempt,
-        }
+        mk! { Self { platform: DEFAULT_WORKFLOW_PLATFORM.to_owned(), policy_digest, pipeline_revision_digest, attempt } }
     }
 }
 
-/// Typed fail-closed error returned by SDLC workflow compilers.
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
-pub enum CompilerError {
-    #[error("required input field `{0}` must not be empty")]
-    EmptyField(&'static str),
-    #[error("attempt number must be >= 1, got {0}")]
-    InvalidAttempt(u32),
-    #[error("invalid Lattice label for `{field}`: `{value}`")]
-    InvalidLabel { field: &'static str, value: String },
-    #[error("invalid Lattice source value for `{field}`")]
-    InvalidSourceValue { field: &'static str },
-    #[error("invalid Lattice identity for `{field}`")]
-    InvalidIdentity { field: &'static str },
-    #[error("duplicate item `{value}` in `{field}`")]
-    DuplicateItem { field: &'static str, value: String },
-    #[error("merge-train entry `{change_id}` targets repo `{entry_repo}`, expected `{batch_repo}`")]
-    MergeTrainRepoMismatch {
-        change_id: String,
-        entry_repo: String,
-        batch_repo: String,
-    },
-    #[error("merge-train candidate `{change_id}` rejected by gate: {}", reasons.join("; "))]
-    MergeTrainRejected {
-        change_id: String,
-        reasons: Vec<String>,
-    },
-    #[error("merge-train verdict missing for candidate `{change_id}`")]
-    MissingMergeGateVerdict { change_id: String },
-    #[error("host drain plan must declare at least one stage")]
-    EmptyDrainStages,
-    #[error("host drain plan contains duplicate stage `{0:?}`")]
-    DuplicateDrainStage(DrainStage),
-    #[error("Lattice contract validation failed with {code:?} at `{path}`")]
-    ContractValidation { code: ErrorCode, path: &'static str },
+err_enum! {
+    /// Typed fail-closed error returned by SDLC workflow compilers.
+    pub enum CompilerError {
+        #[error("required input field `{0}` must not be empty")] EmptyField(&'static str),
+        #[error("attempt number must be >= 1, got {0}")] InvalidAttempt(u32),
+        #[error("invalid Lattice label for `{field}`: `{value}`")] InvalidLabel { field: &'static str, value: String },
+        #[error("invalid Lattice source value for `{field}`")] InvalidSourceValue { field: &'static str },
+        #[error("invalid Lattice identity for `{field}`")] InvalidIdentity { field: &'static str },
+        #[error("duplicate item `{value}` in `{field}`")] DuplicateItem { field: &'static str, value: String },
+        #[error("merge-train entry `{change_id}` targets repo `{entry_repo}`, expected `{batch_repo}`")] MergeTrainRepoMismatch { change_id: String, entry_repo: String, batch_repo: String },
+        #[error("merge-train candidate `{change_id}` rejected by gate: {}", reasons.join("; "))] MergeTrainRejected { change_id: String, reasons: Vec<String> },
+        #[error("merge-train verdict missing for candidate `{change_id}`")] MissingMergeGateVerdict { change_id: String },
+        #[error("host drain plan must declare at least one stage")] EmptyDrainStages,
+        #[error("host drain plan contains duplicate stage `{0:?}`")] DuplicateDrainStage(DrainStage),
+        #[error("Lattice contract validation failed with {code:?} at `{path}`")] ContractValidation { code: ErrorCode, path: &'static str },
+    }
 }
 
 use EffectClass as E;
@@ -187,39 +131,14 @@ pub fn sdlc_capability_profile(platform: &str) -> Result<CapabilityProfile, Comp
             .map(|x| make_label(x, f))
             .collect::<Result<Vec<_>, _>>()
     };
-    let profile = CapabilityProfile {
-        schema: PROFILE_SCHEMA.to_owned(),
-        graph_schema: GRAPH_SCHEMA.to_owned(),
-        platforms: vec![make_label(platform, "platform")?],
-        node_kinds: labels(&NODE_KINDS, "node_kind")?,
-        effect_classes: vec![E::Read, E::Build, E::Test, E::Publish, E::Notify, E::Custom],
-        adapter_kinds: labels(&ADAPTER_KINDS, "adapter_kind")?,
-        controls: ControlCapabilities {
-            cancel: true,
-            pause: true,
-            resume: true,
-        },
-        limits: ContractLimits {
-            maximum_nodes: SDLC_MAX_NODES,
-            maximum_edges: SDLC_MAX_EDGES,
-            maximum_log_references: SDLC_MAX_LOG_REFERENCES,
-            maximum_log_read_bytes: SDLC_MAX_LOG_READ_BYTES,
-            maximum_total_log_bytes: SDLC_MAX_TOTAL_LOG_BYTES,
-        },
-        non_claims: REQUIRED_NON_CLAIMS
-            .iter()
-            .map(|c| (*c).to_owned())
-            .collect(),
-    };
-    validate_profile(&profile).map_err(|e| CompilerError::ContractValidation {
-        code: e.code,
-        path: e.path,
+    let profile = mk! { CapabilityProfile { schema: PROFILE_SCHEMA.to_owned(), graph_schema: GRAPH_SCHEMA.to_owned(), platforms: vec![make_label(platform, "platform")?], node_kinds: labels(&NODE_KINDS, "node_kind")?, effect_classes: vec![E::Read, E::Build, E::Test, E::Publish, E::Notify, E::Custom], adapter_kinds: labels(&ADAPTER_KINDS, "adapter_kind")?, controls: mk! { ControlCapabilities { cancel: true, pause: true, resume: true } }, limits: mk! { ContractLimits { maximum_nodes: SDLC_MAX_NODES, maximum_edges: SDLC_MAX_EDGES, maximum_log_references: SDLC_MAX_LOG_REFERENCES, maximum_log_read_bytes: SDLC_MAX_LOG_READ_BYTES, maximum_total_log_bytes: SDLC_MAX_TOTAL_LOG_BYTES } }, non_claims: REQUIRED_NON_CLAIMS .iter() .map(|c| (*c).to_owned()) .collect(), } };
+    validate_profile(&profile).map_err(|e| {
+        mk! { CompilerError::ContractValidation { code: e.code, path: e.path } }
     })?;
     Ok(profile)
 }
 
 type Ns = (&'static str, &'static str, E, &'static str, &'static str);
-
 const C_VAL: Ns = (
     "01-cairn-validate",
     "verify",
@@ -344,7 +263,7 @@ fn build_cairn_verification_graph(
         }
         let id = make_label(&format!("05-check-{chk}"), "extra_checks")?;
         let pts = [base[0], base[1], base[2], chk.as_bytes(), base[3]];
-        let d = hash_fields(b"kiln2.op.cairn-extra-check.v1", &pts);
+        let d = crate::b3_done(&crate::b3_init(b"kiln2.op.cairn-extra-check.v1", &pts));
         nodes.push(build_node(id.clone(), "verify", E::Test, "lattice", d)?);
         fan.push(id);
     }
@@ -462,7 +381,7 @@ fn build_merge_train_graph(
                 spec.policy_digest.as_bytes(),
             ];
             let id = make_label(&format!("02-verify-{i:03}"), "node_id")?;
-            let d = hash_fields(b"kiln2.op.merge-train.verify-entry.v1", &p);
+            let d = crate::b3_done(&crate::b3_init(b"kiln2.op.merge-train.verify-entry.v1", &p));
             nodes.push(build_node(id.clone(), "verify", E::Test, "octet", d)?);
             Ok(id)
         })
@@ -501,7 +420,7 @@ fn add_op(
         k,
         eff,
         adp,
-        hash_fields(dom.as_bytes(), pts),
+        crate::b3_done(&crate::b3_init(dom.as_bytes(), pts)),
     )?);
     Ok(label)
 }
@@ -819,18 +738,7 @@ fn identity_from_blake3(
     Identity::new(digest.to_wire()).map_err(|_| CompilerError::InvalidIdentity { field })
 }
 
-fn hash_fields(domain: &[u8], parts: &[&[u8]]) -> Blake3Hex64 {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(domain);
-    for part in parts {
-        let len = u64::try_from(part.len()).unwrap_or(u64::MAX);
-        hasher.update(&len.to_le_bytes());
-        hasher.update(part);
-    }
-    Blake3Hex64::hash_bytes(hasher.finalize().as_bytes())
-}
-
 fn hash_identity(domain: &[u8], parts: &[&[u8]]) -> Result<Identity, CompilerError> {
-    let digest = hash_fields(domain, parts);
+    let digest = crate::b3_done(&crate::b3_init(domain, parts));
     identity_from_blake3(&digest, "computed_identity")
 }

@@ -3,7 +3,9 @@
 //! Uses Aspen's `molten-preserves-core` (`PackedValue` + canonical `writer`) so every `kiln2`
 //! claim lease and merge verdict hashes identically inside Aspen's dataspace without JSON drift.
 
-use alloc::string::{String, ToString};
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use molten_preserves_core::model::{PackedRecord, PackedValue};
@@ -14,7 +16,6 @@ use crate::capabilities::Blake3Hex64;
 use crate::claims::ClaimLease;
 use crate::merge_train::MergeGateVerdict;
 
-/// Content-addressed Preserves assertion digest + canonical byte length.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DomainIdentity {
@@ -22,78 +23,60 @@ pub struct DomainIdentity {
     pub digest: Blake3Hex64,
     pub encoded_bytes: usize,
 }
-
-fn sym(name: &str) -> PackedValue {
-    PackedValue::Symbol(name.to_string())
-}
-
 fn text(s: &str) -> PackedValue {
-    PackedValue::String(s.to_string())
+    PackedValue::String(s.into())
 }
-
-fn int_u64(v: u64) -> PackedValue {
-    PackedValue::SignedInteger(i128::from(v).into())
+fn rec(label: &str, fields: Vec<PackedValue>) -> PackedValue {
+    PackedValue::Record(PackedRecord {
+        label: Box::new(PackedValue::Symbol(label.into())),
+        fields,
+    })
 }
-
-/// Encode a [`ClaimLease`] as a canonical Aspen Preserves record and return `(bytes, identity)`.
+fn encode_with_id(schema: &str, fields: Vec<PackedValue>) -> (Vec<u8>, DomainIdentity) {
+    let bytes = encode_canonical(&rec(schema, fields));
+    let id = DomainIdentity {
+        schema: schema.into(),
+        digest: Blake3Hex64::hash_bytes(&bytes),
+        encoded_bytes: bytes.len(),
+    };
+    (bytes, id)
+}
 pub fn encode_claim_preserves(lease: &ClaimLease) -> (Vec<u8>, DomainIdentity) {
-    let scopes: Vec<PackedValue> = lease
+    let scopes = lease
         .scopes
         .iter()
-        .map(|s| {
-            PackedValue::Record(PackedRecord {
-                label: alloc::boxed::Box::new(sym("claim-scope")),
-                fields: alloc::vec![text(&s.target), text(&s.unit)],
-            })
-        })
+        .map(|s| rec("claim-scope", vec![text(&s.target), text(&s.unit)]))
         .collect();
-
-    let record = PackedValue::Record(PackedRecord {
-        label: alloc::boxed::Box::new(sym("kiln2.claim-lease.v1")),
-        fields: alloc::vec![
+    let i64v = |v: u64| PackedValue::SignedInteger(i128::from(v).into());
+    encode_with_id(
+        "kiln2.claim-lease.v1",
+        vec![
             text(&lease.id.0),
             text(&lease.holder.session_id),
             text(&lease.holder.host),
             PackedValue::Sequence(scopes),
-            int_u64(lease.fence),
-            int_u64(lease.expires_at_ms),
+            i64v(lease.fence),
+            i64v(lease.expires_at_ms),
         ],
-    });
-    let bytes = encode_canonical(&record);
-    let digest = Blake3Hex64::hash_bytes(&bytes);
-    let identity = DomainIdentity {
-        schema: "kiln2.claim-lease.v1".to_string(),
-        digest,
-        encoded_bytes: bytes.len(),
-    };
-    (bytes, identity)
+    )
 }
-
-/// Encode a [`MergeGateVerdict`] as a canonical Aspen Preserves record and return `(bytes, identity)`.
 pub fn encode_merge_verdict_preserves(verdict: &MergeGateVerdict) -> (Vec<u8>, DomainIdentity) {
-    let reasons: Vec<PackedValue> = verdict.reasons.iter().map(|r| text(r)).collect();
-    let record = PackedValue::Record(PackedRecord {
-        label: alloc::boxed::Box::new(sym("kiln2.merge-verdict.v1")),
-        fields: alloc::vec![
+    let reasons = verdict.reasons.iter().map(|r| text(r)).collect();
+    encode_with_id(
+        "kiln2.merge-verdict.v1",
+        vec![
             text(&verdict.change_id),
             PackedValue::Boolean(verdict.admitted),
             text(&verdict.gate_digest.to_wire()),
             PackedValue::Sequence(reasons),
         ],
-    });
-    let bytes = encode_canonical(&record);
-    let digest = Blake3Hex64::hash_bytes(&bytes);
-    let identity = DomainIdentity {
-        schema: "kiln2.merge-verdict.v1".to_string(),
-        digest,
-        encoded_bytes: bytes.len(),
-    };
-    (bytes, identity)
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use alloc::collections::BTreeSet;
+    use alloc::string::ToString;
     use alloc::vec;
 
     use super::*;

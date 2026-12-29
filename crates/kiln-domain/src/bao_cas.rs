@@ -1,5 +1,5 @@
 //! Pure `#![no_std]` 16 KiB Bao verified-streaming, Mantle CA Store planning, and Valence Ed25519
-//! attestation kernel backed by `artifact-transfer-core`, `PinnedTrustRoot`, and `RevocationPolicyGuard`.
+//! attestation kernel backed by `artifact-transfer-core` and `molten-retention-core`.
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -14,29 +14,24 @@ use artifact_transfer_core::{
 use ed25519_dalek::{Signature, VerifyingKey};
 use molten_preserves_core::model::{PackedRecord, PackedValue};
 use molten_preserves_core::writer::encode_canonical;
+use molten_retention_core::holds::anchor::{PinInput, parse_pin, pin_value};
+use molten_retention_core::holds::standing::{ClassProfileInput, class_profile_value};
+use molten_retention_core::{digest as rdigest, guard as rguard, vocab};
 use revocation_view_core::{RevocationSnapshot, UnixTime};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::authority::{RevocationGuardError, RevocationPolicyGuard};
-use crate::capabilities::{Blake3Hex64, PinnedTrustRoot, StorePath};
+use crate::capabilities::{Blake3Hex64, PinnedTrustRoot, StorePath, domain_hash_parts};
 
-/// Canonical schema identifier for Bao + Mantle CA Store plans.
 pub const BAO_CAS_PLAN_SCHEMA: &str = "kiln2.bao-cas-plan.v1";
-/// Canonical schema identifier for Valence Ed25519 Bao attestations.
 pub const BAO_ATTESTATION_SCHEMA: &str = "kiln2.bao-attestation.v1";
-/// Standard Bao chunk group size used across Lattice `cas-share` and Mantle CA store (16 KiB).
 pub const BAO_CHUNK_BYTES: u64 = 16_384;
-/// Maximum artifact size admitted by one `BaoCasPlan` (4 GiB).
 pub const MAX_BAO_ARTIFACT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-/// Maximum Bao chunk count admitted in a single bounded plan (`65_536` chunks = 1 GiB @ 16 KiB).
 pub const MAX_BAO_PLAN_CHUNKS: usize = 65_536;
-/// Default Aspen `mantle-coord lease-pin` TTL in seconds (24 hours).
 pub const DEFAULT_ASPEN_LEASE_TTL_SECS: u64 = 86_400;
-/// Maximum Aspen `mantle-coord lease-pin` TTL in seconds (30 days).
 pub const MAX_ASPEN_LEASE_TTL_SECS: u64 = 30 * 86_400;
 
-/// Input specification describing one Bao-verified CA Store object.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BaoCasObjectSpec {
@@ -47,16 +42,24 @@ pub struct BaoCasObjectSpec {
     pub aspen_lease_ttl_secs: u64,
     pub require_signed_pull: bool,
 }
-
-/// Verified byte range request (`<offset>:<len>`) for partial Bao streaming pulls.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BaoRangeRequest {
     pub offset_bytes: u64,
     pub length_bytes: u64,
 }
-
-/// Deterministic, fail-closed Bao + Mantle CA Store plan with explicit `non_claims`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaoLeasePin {
+    pub pin_ref: String,
+    pub object_ref: String,
+    pub retention_class: String,
+    pub ttl_secs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mantle_store_path: Option<StorePath>,
+    pub summary: String,
+    pub non_claims: Vec<String>,
+}
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BaoCasPlan {
@@ -75,8 +78,6 @@ pub struct BaoCasPlan {
     pub plan_digest: Blake3Hex64,
     pub non_claims: Vec<String>,
 }
-
-/// Valence Ed25519 attestation binding a [`BaoCasPlan`] to an out-of-band [`PinnedTrustRoot`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BaoAttestationEnvelope {
@@ -91,8 +92,6 @@ pub struct BaoAttestationEnvelope {
     pub signature_hex: String,
     pub non_claims: Vec<String>,
 }
-
-/// Typed fail-closed error for Bao/CAS geometry, range, and attestation validation.
 #[derive(Clone, Debug, Eq, PartialEq, Error)]
 pub enum BaoCasError {
     #[error("Bao chunk geometry rejected: {0}")]
@@ -116,173 +115,210 @@ pub enum BaoCasError {
     #[error("Bao attestation Ed25519 signature verification failed")]
     InvalidSignature,
 }
-
-fn build_fixed_chunk_lengths(total_bytes: u64) -> Result<Vec<u64>, BaoCasError> {
-    if !(1..=MAX_BAO_ARTIFACT_BYTES).contains(&total_bytes) {
-        return Err(BaoCasError::InvalidGeometry(format!(
-            "total_bytes ({total_bytes}) must be in 1..={MAX_BAO_ARTIFACT_BYTES}"
-        )));
-    }
-    let (full, rem) = (total_bytes / BAO_CHUNK_BYTES, total_bytes % BAO_CHUNK_BYTES);
-    let to_usize = |v: u64| {
-        usize::try_from(v).map_err(|_| BaoCasError::InvalidGeometry("chunk count > usize".into()))
-    };
-    let total_chunks = to_usize(full.saturating_add(u64::from(rem > 0)))?;
-    if total_chunks > MAX_BAO_PLAN_CHUNKS {
-        return Err(BaoCasError::InvalidGeometry(format!(
-            "chunk count {total_chunks} exceeds max {MAX_BAO_PLAN_CHUNKS}"
-        )));
-    }
-    let mut lengths = vec![BAO_CHUNK_BYTES; to_usize(full)?];
-    lengths.extend((rem > 0).then_some(rem));
-    Ok(lengths)
-}
-
 const DEFAULT_BAO_NON_CLAIMS: [&str; 2] = [
     "Bao chunk geometry validation does not prove network availability of peer blobs",
     "Mantle CA store ingest plan does not substitute for Ed25519 signature verification",
 ];
-
-fn blake3_domain_hash(domain: &[u8], parts: &[&[u8]]) -> Blake3Hex64 {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(domain);
-    for part in parts {
-        hasher.update(part);
+impl BaoLeasePin {
+    pub fn admit(
+        bao_root: Blake3Hex64,
+        mantle_store_path: Option<StorePath>,
+        ttl_secs: u64,
+        non_claims: Vec<String>,
+    ) -> Result<Self, BaoCasError> {
+        let pol = rguard::synthetic_ref("kiln2.bao-cas.policy.v1");
+        let own = rguard::synthetic_ref("kiln2.bao-cas.owner.v1");
+        let prof = ClassProfileInput {
+            class_name: vocab::CLASS_PUBLIC_ARTIFACT.into(),
+            minimum_age_seconds: ttl_secs,
+            maximum_age_seconds: Some(MAX_ASPEN_LEASE_TTL_SECS),
+            deletion_authority_ref: own.clone(),
+            policy_refs: vec![pol.clone()],
+            has_secret_redaction_hook: false,
+            has_remote_gc_plan: true,
+            can_compact: false,
+        };
+        if ttl_secs == 0 || class_profile_value(&prof).is_err() {
+            return Err(BaoCasError::InvalidLeaseTtl { ttl_secs });
+        }
+        if mantle_store_path
+            .as_ref()
+            .is_some_and(|p| !p.is_mantle_store())
+        {
+            return Err(BaoCasError::NonMantleStorePath);
+        }
+        let nc_ok = !non_claims.is_empty()
+            && non_claims.iter().all(|c| !c.trim().is_empty())
+            && rguard::validate_diagnostics(&non_claims, "non_claims").is_ok();
+        if !nc_ok {
+            return Err(BaoCasError::InvalidAttestation("non_claims"));
+        }
+        let path_sfx = mantle_store_path.as_ref().map_or("", StorePath::as_str);
+        let pin_in = PinInput {
+            object_ref: format!("blake3:{}", bao_root.to_hex()),
+            object_kind: "bao-cas-object".into(),
+            retention_class: vocab::CLASS_PUBLIC_ARTIFACT.into(),
+            source: vocab::SOURCE_ARTIFACT.into(),
+            reason: format!("mantle-coord-lease-pin:{ttl_secs}s:{path_sfx}"),
+            owner_ref: own,
+            expiry_ref: Some(rguard::synthetic_ref(&format!("ttl:{ttl_secs}"))),
+            policy_refs: vec![pol],
+            evidence_refs: Vec::new(),
+            has_authority: true,
+        };
+        let geom = |e: molten_retention_core::failure::KernelError| {
+            BaoCasError::InvalidGeometry(e.to_string())
+        };
+        let pin = parse_pin(&pin_value(&pin_in).map_err(geom)?).map_err(geom)?;
+        let summary = rdigest::summary(&pin.value).map_err(geom)?;
+        Ok(Self {
+            pin_ref: pin.pin_ref,
+            object_ref: pin.object_ref,
+            retention_class: pin.retention_class,
+            ttl_secs,
+            mantle_store_path,
+            summary,
+            non_claims,
+        })
     }
-    Blake3Hex64::hash_bytes(hasher.finalize().as_bytes())
 }
-
+impl BaoCasPlan {
+    pub fn lease_pin(&self) -> Result<BaoLeasePin, BaoCasError> {
+        BaoLeasePin::admit(
+            self.bao_root,
+            self.mantle_store_path.clone(),
+            self.aspen_lease_ttl_secs,
+            self.non_claims.clone(),
+        )
+    }
+}
+fn build_fixed_chunk_lengths(total_bytes: u64) -> Result<Vec<u64>, BaoCasError> {
+    if !(1..=MAX_BAO_ARTIFACT_BYTES).contains(&total_bytes) {
+        return Err(BaoCasError::InvalidGeometry(format!(
+            "total_bytes ({total_bytes}) out of range"
+        )));
+    }
+    let (full, rem) = (total_bytes / BAO_CHUNK_BYTES, total_bytes % BAO_CHUNK_BYTES);
+    let to_u = |v: u64| {
+        usize::try_from(v).map_err(|_| BaoCasError::InvalidGeometry("chunk > usize".into()))
+    };
+    let total = to_u(full.saturating_add(u64::from(rem > 0)))?;
+    if total > MAX_BAO_PLAN_CHUNKS {
+        return Err(BaoCasError::InvalidGeometry(format!(
+            "chunk count {total} > {MAX_BAO_PLAN_CHUNKS}"
+        )));
+    }
+    let mut lengths = vec![BAO_CHUNK_BYTES; to_u(full)?];
+    lengths.extend((rem > 0).then_some(rem));
+    Ok(lengths)
+}
 fn build_cas_argvs(spec: &BaoCasObjectSpec, source: &str) -> (Vec<String>, Vec<String>) {
-    let split = |s: &str| s.split(' ').map(ToString::to_string).collect::<Vec<_>>();
-    let mut share = split("lattice pre-commit cas-share --no-serve --mantle-store --lease-pin");
+    let sp = |s: &str| s.split(' ').map(ToString::to_string).collect::<Vec<_>>();
+    let mut share = sp("lattice pre-commit cas-share --no-serve --mantle-store --lease-pin");
     share.extend(["--ttl-secs".into(), spec.aspen_lease_ttl_secs.to_string()]);
-    share.extend(split("--sign --json"));
-    let mut pull = split("lattice pre-commit cas-pull --expected-bao-root");
+    share.extend(sp("--sign --json"));
+    let mut pull = sp("lattice pre-commit cas-pull --expected-bao-root");
     pull.push(spec.bao_root.to_hex());
     pull.extend(spec.require_signed_pull.then(|| "--require-signed".into()));
     pull.extend(["--json".into(), source.into()]);
     (share, pull)
 }
-
 // r[impl kiln2.bao_cas.chunk_geometry]
 // r[impl kiln2.bao_cas.mantle_store_and_lease_pin]
-/// Validate 16 KiB Bao chunk geometry via `artifact-transfer-core` and emit a deterministic
-/// [`BaoCasPlan`] targeting Lattice `cas-share` / `cas-pull` and Aspen `mantle-coord lease-pin`.
+// r[impl kiln2.domain_authority.aspen_retention_and_coordination_delegation]
 pub fn plan_bao_cas_object(
     spec: &BaoCasObjectSpec,
     pull_source: &str,
 ) -> Result<BaoCasPlan, BaoCasError> {
-    let source = pull_source.trim();
-    if source.is_empty() || source.chars().any(char::is_control) {
+    let src = pull_source.trim();
+    if rguard::validate_name(src, "pull_source").is_err() || src.chars().any(char::is_control) {
         return Err(BaoCasError::InvalidPullSource);
     }
-    if spec.aspen_lease_ttl_secs == 0 || spec.aspen_lease_ttl_secs > MAX_ASPEN_LEASE_TTL_SECS {
-        return Err(BaoCasError::InvalidLeaseTtl {
-            ttl_secs: spec.aspen_lease_ttl_secs,
-        });
-    }
-    if let Some(store_path) = &spec.mantle_store_path
-        && !store_path.is_mantle_store()
-    {
-        return Err(BaoCasError::NonMantleStorePath);
-    }
-
+    let non_claims = DEFAULT_BAO_NON_CLAIMS.map(ToString::to_string).to_vec();
+    let pin = BaoLeasePin::admit(
+        spec.bao_root,
+        spec.mantle_store_path.clone(),
+        spec.aspen_lease_ttl_secs,
+        non_claims.clone(),
+    )?;
     let tagged = TaggedDigest::new(DigestAlgorithm::Blake3, *spec.bao_root.as_bytes());
-    let chunk_lengths = build_fixed_chunk_lengths(spec.total_bytes)?;
-    let validated = validate_geometry(
-        spec.total_bytes,
-        ChunkingAlgorithm::Fixed {
-            chunk_bytes: BAO_CHUNK_BYTES,
-        },
-        &chunk_lengths,
-        GeometryLimits {
-            max_total_bytes: MAX_BAO_ARTIFACT_BYTES,
-            max_chunks: MAX_BAO_PLAN_CHUNKS,
-            empty_artifact: EmptyArtifactPolicy::Reject,
-        },
-    )
-    .map_err(|err| BaoCasError::InvalidGeometry(format!("{err}")))?;
-
-    let final_chunk_bytes = validated
-        .ranges
-        .last()
-        .map_or(0, |range| range.length_bytes);
-    let (share_argv, pull_argv) = build_cas_argvs(spec, source);
-
-    let plan_digest = blake3_domain_hash(
+    let lens = build_fixed_chunk_lengths(spec.total_bytes)?;
+    let lim = GeometryLimits {
+        max_total_bytes: MAX_BAO_ARTIFACT_BYTES,
+        max_chunks: MAX_BAO_PLAN_CHUNKS,
+        empty_artifact: EmptyArtifactPolicy::Reject,
+    };
+    let algo = ChunkingAlgorithm::Fixed {
+        chunk_bytes: BAO_CHUNK_BYTES,
+    };
+    let val = validate_geometry(spec.total_bytes, algo, &lens, lim)
+        .map_err(|e| BaoCasError::InvalidGeometry(e.to_string()))?;
+    let (lattice_cas_share_argv, lattice_cas_pull_argv) = build_cas_argvs(spec, src);
+    let plan_digest = Blake3Hex64::hash_bytes(&domain_hash_parts(&[
         b"kiln2.bao-cas-plan.v1\0",
-        &[
-            tagged.as_bytes(),
-            &validated.total_bytes.to_le_bytes(),
-            &spec.aspen_lease_ttl_secs.to_le_bytes(),
-            &[u8::from(spec.require_signed_pull)],
-        ],
-    );
-
+        tagged.as_bytes(),
+        pin.pin_ref.as_bytes(),
+        &val.total_bytes.to_le_bytes(),
+        &spec.aspen_lease_ttl_secs.to_le_bytes(),
+        &[u8::from(spec.require_signed_pull)],
+    ]));
     Ok(BaoCasPlan {
-        schema: BAO_CAS_PLAN_SCHEMA.to_string(),
+        schema: BAO_CAS_PLAN_SCHEMA.into(),
         bao_root: spec.bao_root,
         chunk_bytes: BAO_CHUNK_BYTES,
-        total_bytes: validated.total_bytes,
-        chunk_count: validated.ranges.len(),
-        final_chunk_bytes,
+        total_bytes: val.total_bytes,
+        chunk_count: val.ranges.len(),
+        final_chunk_bytes: val.ranges.last().map_or(0, |r| r.length_bytes),
         mantle_store_path: spec.mantle_store_path.clone(),
         aspen_lease_ttl_secs: spec.aspen_lease_ttl_secs,
         require_signed_pull: spec.require_signed_pull,
-        lattice_cas_share_argv: share_argv,
-        lattice_cas_pull_argv: pull_argv,
+        lattice_cas_share_argv,
+        lattice_cas_pull_argv,
         plan_digest,
-        non_claims: DEFAULT_BAO_NON_CLAIMS.map(ToString::to_string).to_vec(),
+        non_claims,
     })
 }
-
 // r[impl kiln2.bao_cas.verified_range_pull]
-/// Validate a partial Bao verified-streaming byte range request against a [`BaoCasPlan`]
-/// and return the `(start_chunk, end_chunk_inclusive)` indices required for verification.
 pub fn validate_bao_range_pull(
     plan: &BaoCasPlan,
-    range: BaoRangeRequest,
+    r: BaoRangeRequest,
 ) -> Result<(usize, usize), BaoCasError> {
-    let (offset, len, total) = (range.offset_bytes, range.length_bytes, plan.total_bytes);
+    let (offset, len, total) = (r.offset_bytes, r.length_bytes, plan.total_bytes);
     if len == 0 {
         return Err(BaoCasError::EmptyRangePull);
     }
-    let Some(end_exclusive) = offset.checked_add(len).filter(|&end| end <= total) else {
+    let Some(end) = offset.checked_add(len).filter(|&e| e <= total) else {
         return Err(BaoCasError::RangeOutOfBounds { offset, len, total });
     };
-    let to_chunk = |byte: u64| {
-        usize::try_from(byte / BAO_CHUNK_BYTES)
-            .map_err(|_| BaoCasError::InvalidGeometry("chunk exceeds platform usize".into()))
+    let c = |b: u64| {
+        usize::try_from(b / BAO_CHUNK_BYTES)
+            .map_err(|_| BaoCasError::InvalidGeometry("chunk > usize".into()))
     };
-    Ok((to_chunk(offset)?, to_chunk(end_exclusive - 1)?))
+    Ok((c(offset)?, c(end - 1)?))
 }
-
 fn decode_sig_hex_64(raw: &str) -> Option<[u8; 64]> {
     if raw.len() != 128 {
         return None;
     }
-    let nibble = |b: u8| match b {
+    let nib = |b: u8| match b {
         b'0'..=b'9' => Some(b - b'0'),
         b'a'..=b'f' => Some(b - b'a' + 10),
         _ => None,
     };
-    let mut out = [0u8; 64];
-    let mut bytes = raw.bytes();
+    let (mut out, mut bytes) = ([0u8; 64], raw.bytes());
     for slot in &mut out {
-        *slot = (nibble(bytes.next()?)? << 4) | nibble(bytes.next()?)?;
+        *slot = (nib(bytes.next()?)? << 4) | nib(bytes.next()?)?;
     }
     Some(out)
 }
-
 // r[impl kiln2.bao_cas.valence_ed25519_attestation]
-/// Build Kamacite packed canonical Preserves v2 signing bytes binding a [`BaoCasPlan`] and signer ID.
 pub fn canonical_bao_attestation_signing_bytes(plan: &BaoCasPlan, signer_key_id: &str) -> Vec<u8> {
     let store = plan
         .mantle_store_path
         .as_ref()
         .map_or("", StorePath::as_str);
     let int = |v: u64| PackedValue::SignedInteger(i128::from(v).into());
-    let record = PackedValue::Record(PackedRecord {
+    encode_canonical(&PackedValue::Record(PackedRecord {
         label: Box::new(PackedValue::Symbol(BAO_ATTESTATION_SCHEMA.into())),
         fields: vec![
             PackedValue::String(plan.bao_root.to_wire()),
@@ -293,62 +329,75 @@ pub fn canonical_bao_attestation_signing_bytes(plan: &BaoCasPlan, signer_key_id:
             int(plan.aspen_lease_ttl_secs),
             PackedValue::String(signer_key_id.into()),
         ],
-    });
-    encode_canonical(&record)
+    }))
 }
-
 fn validate_envelope_matches_plan(
     p: &BaoCasPlan,
     e: &BaoAttestationEnvelope,
 ) -> Result<(), BaoCasError> {
-    let req = |ok: bool, f| ok.then_some(()).ok_or(BaoCasError::InvalidAttestation(f));
-    let claims_ok = !e.non_claims.is_empty() && e.non_claims.iter().all(|c| !c.trim().is_empty());
-    let path_ok = p.mantle_store_path.as_ref() == Some(&e.mantle_store_path)
-        && e.mantle_store_path.is_mantle_store();
-    let ttl_ok = e.aspen_lease_ttl_secs == p.aspen_lease_ttl_secs
-        && (1..=MAX_ASPEN_LEASE_TTL_SECS).contains(&e.aspen_lease_ttl_secs);
-    let len_ok =
-        e.total_bytes == p.total_bytes && (1..=MAX_BAO_ARTIFACT_BYTES).contains(&p.total_bytes);
-    let chunk_ok = e.chunk_bytes == BAO_CHUNK_BYTES && p.chunk_bytes == BAO_CHUNK_BYTES;
-    req(e.schema == BAO_ATTESTATION_SCHEMA, "schema")?;
-    req(claims_ok, "non_claims")?;
-    req(!e.signer_key_id.trim().is_empty(), "signer_key_id")?;
-    req(chunk_ok, "chunk_bytes")?;
-    req(e.bao_root == p.bao_root, "bao_root")?;
-    req(len_ok, "total_bytes")?;
-    req(e.plan_digest == p.plan_digest, "plan_digest")?;
-    req(path_ok, "mantle_store_path")?;
-    req(ttl_ok, "aspen_lease_ttl_secs")
+    let checks = [
+        (e.schema == BAO_ATTESTATION_SCHEMA, "schema"),
+        (
+            !e.non_claims.is_empty() && e.non_claims.iter().all(|c| !c.trim().is_empty()),
+            "non_claims",
+        ),
+        (!e.signer_key_id.trim().is_empty(), "signer_key_id"),
+        (
+            e.chunk_bytes == BAO_CHUNK_BYTES && p.chunk_bytes == BAO_CHUNK_BYTES,
+            "chunk_bytes",
+        ),
+        (e.bao_root == p.bao_root, "bao_root"),
+        (
+            e.total_bytes == p.total_bytes && (1..=MAX_BAO_ARTIFACT_BYTES).contains(&p.total_bytes),
+            "total_bytes",
+        ),
+        (e.plan_digest == p.plan_digest, "plan_digest"),
+        (
+            p.mantle_store_path.as_ref() == Some(&e.mantle_store_path)
+                && e.mantle_store_path.is_mantle_store(),
+            "mantle_store_path",
+        ),
+        (
+            e.aspen_lease_ttl_secs == p.aspen_lease_ttl_secs
+                && (1..=MAX_ASPEN_LEASE_TTL_SECS).contains(&e.aspen_lease_ttl_secs),
+            "aspen_lease_ttl_secs",
+        ),
+    ];
+    for (ok, field) in checks {
+        if !ok {
+            return Err(BaoCasError::InvalidAttestation(field));
+        }
+    }
+    Ok(())
 }
-
 // r[impl kiln2.bao_cas.valence_ed25519_attestation]
-/// Verify a Valence Ed25519 [`BaoAttestationEnvelope`] against an out-of-band [`PinnedTrustRoot`]
-/// and a current [`RevocationPolicyGuard`] snapshot, returning a deterministic receipt digest.
 pub fn verify_bao_attestation(
     plan: &BaoCasPlan,
-    envelope: &BaoAttestationEnvelope,
+    env: &BaoAttestationEnvelope,
     trust_root: &PinnedTrustRoot,
-    revocation_guard: &RevocationPolicyGuard,
-    revocation_snapshot: &RevocationSnapshot,
+    rev_guard: &RevocationPolicyGuard,
+    rev_snap: &RevocationSnapshot,
     now_ms: u64,
 ) -> Result<Blake3Hex64, BaoCasError> {
-    validate_envelope_matches_plan(plan, envelope)?;
-    revocation_guard.admit_credential_id(
-        revocation_snapshot,
+    validate_envelope_matches_plan(plan, env)?;
+    rev_guard.admit_credential_id(
+        rev_snap,
         UnixTime::from_seconds(now_ms / 1_000),
-        &envelope.signer_key_id,
+        &env.signer_key_id,
     )?;
     let vk = VerifyingKey::from_bytes(trust_root.as_bytes())
         .map_err(|_| BaoCasError::InvalidTrustRoot)?;
-    let sig_bytes = decode_sig_hex_64(&envelope.signature_hex)
+    let sig = decode_sig_hex_64(&env.signature_hex)
         .ok_or(BaoCasError::InvalidAttestation("signature_hex"))?;
-    let signing_bytes = canonical_bao_attestation_signing_bytes(plan, &envelope.signer_key_id);
-    vk.verify_strict(&signing_bytes, &Signature::from_bytes(&sig_bytes))
+    let bytes = canonical_bao_attestation_signing_bytes(plan, &env.signer_key_id);
+    vk.verify_strict(&bytes, &Signature::from_bytes(&sig))
         .map_err(|_| BaoCasError::InvalidSignature)?;
-    Ok(blake3_domain_hash(
+    Ok(Blake3Hex64::hash_bytes(&domain_hash_parts(&[
         b"kiln2.bao-attestation-receipt.v1\0",
-        &[&signing_bytes, trust_root.as_bytes(), &sig_bytes],
-    ))
+        &bytes,
+        trust_root.as_bytes(),
+        &sig,
+    ])))
 }
 
 #[cfg(test)]
@@ -380,6 +429,15 @@ mod tests {
         assert_eq!(plan.chunk_count, 3);
         assert_eq!(plan.final_chunk_bytes, 512);
         assert!(!plan.non_claims.is_empty());
+
+        let pin = plan.lease_pin();
+        assert!(pin.is_ok());
+        if let Ok(pin) = pin {
+            assert!(pin.pin_ref.starts_with("blake3:"));
+            assert_eq!(pin.retention_class, vocab::CLASS_PUBLIC_ARTIFACT);
+            assert!(pin.summary.starts_with("retention pin ref="));
+            assert!(!pin.non_claims.is_empty());
+        }
 
         let chunks = validate_bao_range_pull(
             &plan,
@@ -450,6 +508,44 @@ mod tests {
             plan_bao_cas_object(&zero_bytes, "blob-1"),
             Err(BaoCasError::InvalidGeometry(_))
         ));
+    }
+
+    #[test]
+    fn negative_deny_bao_lease_pin_rejects_ttl_bounds_non_mantle_and_empty_non_claims() {
+        let root = Blake3Hex64::hash_bytes(b"lease-pin-negative-deny");
+        let valid_claims = vec!["hold does not grant signature authority".to_string()];
+
+        assert_eq!(
+            BaoLeasePin::admit(root, None, 0, valid_claims.clone()),
+            Err(BaoCasError::InvalidLeaseTtl { ttl_secs: 0 })
+        );
+        assert_eq!(
+            BaoLeasePin::admit(
+                root,
+                None,
+                MAX_ASPEN_LEASE_TTL_SECS + 1,
+                valid_claims.clone()
+            ),
+            Err(BaoCasError::InvalidLeaseTtl {
+                ttl_secs: MAX_ASPEN_LEASE_TTL_SECS + 1,
+            })
+        );
+        if let Ok(nix_store) =
+            StorePath::parse("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-legacy")
+        {
+            assert_eq!(
+                BaoLeasePin::admit(root, Some(nix_store), 60, valid_claims),
+                Err(BaoCasError::NonMantleStorePath)
+            );
+        }
+        assert_eq!(
+            BaoLeasePin::admit(root, None, 60, Vec::new()),
+            Err(BaoCasError::InvalidAttestation("non_claims"))
+        );
+        assert_eq!(
+            BaoLeasePin::admit(root, None, 60, vec!["   ".to_string()]),
+            Err(BaoCasError::InvalidAttestation("non_claims"))
+        );
     }
 
     fn encode_hex_64(bytes: &[u8; 64]) -> String {

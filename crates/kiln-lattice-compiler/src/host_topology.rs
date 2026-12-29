@@ -23,8 +23,8 @@ pub use host_control_core::{
 };
 use kiln_domain::{Blake3Hex64, HostDrainPlan};
 use lattice_workflow_contract::rising_tide::HostEndpointObservation;
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
+
+use crate::{dto, err_enum, mk};
 
 /// Canonical wire schema identifier for validated host evacuation topologies.
 pub const HOST_EVACUATION_TOPOLOGY_SCHEMA: &str = "kiln2.host-evacuation-topology.v1";
@@ -36,33 +36,19 @@ const DESTINATION_SUPPORTED_OPERATIONS: [&str; 5] =
     ["focus", "read", "wait", "subscribe", "apply_layout"];
 const EVACUATION_ENVELOPE_FEATURES: [&str; 2] = ["waits", "bounded_reads"];
 
-/// Observed physical host state supplied alongside a [`HostDrainPlan`].
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PhysicalHostObservation {
-    pub physical_host_id: String,
-    pub routable_address: String,
-    pub topology_revision: u64,
-    pub semantic_status: String,
-    #[serde(default)]
-    pub hosted_resource_ids: Vec<String>,
-}
-
-/// Wire-serializable projection of a validated [`HostEvacuationTopology`].
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HostEvacuationTopologySummary {
-    pub schema: String,
-    pub plan_id: Blake3Hex64,
-    pub source_host_id: String,
-    pub source_routable_address: String,
-    pub source_revision: u64,
-    pub destination_host_id: String,
-    pub destination_routable_address: String,
-    pub destination_revision: u64,
-    pub selector_wires: Vec<SelectorWire>,
-    pub evacuation_command_count: usize,
-    pub topology_digest: Blake3Hex64,
+dto! {
+    /// Observed physical host state supplied alongside a [`HostDrainPlan`].
+    pub struct PhysicalHostObservation {
+        pub physical_host_id: String, pub routable_address: String, pub topology_revision: u64,
+        pub semantic_status: String, #[serde(default)] pub hosted_resource_ids: Vec<String>,
+    }
+    /// Wire-serializable projection of a validated [`HostEvacuationTopology`].
+    pub struct HostEvacuationTopologySummary {
+        pub schema: String, pub plan_id: Blake3Hex64, pub source_host_id: String,
+        pub source_routable_address: String, pub source_revision: u64, pub destination_host_id: String,
+        pub destination_routable_address: String, pub destination_revision: u64,
+        pub selector_wires: Vec<SelectorWire>, pub evacuation_command_count: usize, pub topology_digest: Blake3Hex64,
+    }
 }
 
 /// Validated, transport-neutral host-control evacuation topology backed by `host_control_core`.
@@ -88,32 +74,14 @@ pub struct HostEvacuationTopology {
 impl HostEvacuationTopology {
     /// Emit a serializable [`HostEvacuationTopologySummary`] for projections and CLI output.
     pub fn to_wire_summary(&self) -> HostEvacuationTopologySummary {
-        HostEvacuationTopologySummary {
-            schema: self.schema.clone(),
-            plan_id: self.plan_id,
-            source_host_id: self.source_host_id.clone(),
-            source_routable_address: self.source_routable_address.clone(),
-            source_revision: self.source_snapshot.revision(),
-            destination_host_id: self.destination_host_id.clone(),
-            destination_routable_address: self.destination_routable_address.clone(),
-            destination_revision: self.destination_snapshot.revision(),
-            selector_wires: self.selector_wires.clone(),
-            evacuation_command_count: self.evacuation_envelopes.len(),
-            topology_digest: self.topology_digest,
-        }
+        mk! { HostEvacuationTopologySummary { schema: self.schema.clone(), plan_id: self.plan_id, source_host_id: self.source_host_id.clone(), source_routable_address: self.source_routable_address.clone(), source_revision: self.source_snapshot.revision(), destination_host_id: self.destination_host_id.clone(), destination_routable_address: self.destination_routable_address.clone(), destination_revision: self.destination_snapshot.revision(), selector_wires: self.selector_wires.clone(), evacuation_command_count: self.evacuation_envelopes.len(), topology_digest: self.topology_digest, } }
     }
 
     /// Return the two distinct physical host endpoints bound by this evacuation topology.
     pub fn host_endpoints(&self) -> [HostEndpointObservation; 2] {
         [
-            HostEndpointObservation {
-                physical_host_id: self.source_host_id.clone(),
-                routable_address: self.source_routable_address.clone(),
-            },
-            HostEndpointObservation {
-                physical_host_id: self.destination_host_id.clone(),
-                routable_address: self.destination_routable_address.clone(),
-            },
+            mk! { HostEndpointObservation { physical_host_id: self.source_host_id.clone(), routable_address: self.source_routable_address.clone() } },
+            mk! { HostEndpointObservation { physical_host_id: self.destination_host_id.clone(), routable_address: self.destination_routable_address.clone() } },
         ]
     }
 
@@ -134,68 +102,37 @@ impl HostEvacuationTopology {
         }
         TopologyCommand::validate(
             &self.source_snapshot,
-            TopologyCommandDraft {
-                operation,
-                selector: Some(selector),
-                label: None,
-            },
+            mk! { TopologyCommandDraft { operation, selector: Some(selector), label: None } },
         )
         .map_err(HostTopologyError::from)
     }
 }
 
-/// Typed fail-closed error returned by host-control evacuation topology validation.
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
-pub enum HostTopologyError {
-    #[error("drain plan must specify distinct non-empty source and destination hosts")]
-    InvalidDrainHosts,
-    #[error("duplicate physical host observation for `{host_id}`")]
-    DuplicateHostObservation { host_id: String },
-    #[error("missing physical host observation for `{host_id}`")]
-    MissingHostObservation { host_id: String },
-    #[error("invalid or non-routable endpoint `{address}` for host `{host_id}`")]
-    InvalidRoutableAddress { host_id: String, address: String },
-    #[error(
-        "distinct physical hosts `{existing_host}` and `{conflicting_host}` share routable address `{address}`"
-    )]
-    SharedRoutableAddress {
-        existing_host: String,
-        conflicting_host: String,
-        address: String,
-    },
-    #[error("host `{host_id}` reported uninitialized topology revision 0")]
-    ZeroTopologyRevision { host_id: String },
-    #[error("destination host `{host_id}` is in failed semantic state and cannot accept drain")]
-    DestinationHostFailed { host_id: String },
-    #[error("drain resource `{resource_id}` is not observed on source host `{source_host}`")]
-    MissingHostedResource {
-        resource_id: String,
-        source_host: String,
-    },
-    #[error(
-        "drain resource `{resource_id}` is already observed on destination host `{destination_host}` (split-brain)"
-    )]
-    SplitBrainResource {
-        resource_id: String,
-        destination_host: String,
-    },
-    #[error("duplicate resource `{resource_id}` in drain plan")]
-    DuplicateDrainResource { resource_id: String },
-    #[error("host-control contract validation failed: {0:?}")]
-    HostControl(HostControlError),
-    #[error("host-control profile mapping failed: {0:?}")]
-    ProfileMapping(MappingError),
-}
-
-impl From<HostControlError> for HostTopologyError {
-    fn from(value: HostControlError) -> Self {
-        Self::HostControl(value)
+err_enum! {
+    /// Typed fail-closed error returned by host-control evacuation topology validation.
+    pub enum HostTopologyError {
+        #[error("drain plan must specify distinct non-empty source and destination hosts")] InvalidDrainHosts,
+        #[error("duplicate physical host observation for `{host_id}`")] DuplicateHostObservation { host_id: String },
+        #[error("missing physical host observation for `{host_id}`")] MissingHostObservation { host_id: String },
+        #[error("invalid or non-routable endpoint `{address}` for host `{host_id}`")] InvalidRoutableAddress { host_id: String, address: String },
+        #[error("distinct physical hosts `{existing_host}` and `{conflicting_host}` share routable address `{address}`")] SharedRoutableAddress { existing_host: String, conflicting_host: String, address: String },
+        #[error("host `{host_id}` reported uninitialized topology revision 0")] ZeroTopologyRevision { host_id: String },
+        #[error("destination host `{host_id}` is in failed semantic state and cannot accept drain")] DestinationHostFailed { host_id: String },
+        #[error("drain resource `{resource_id}` is not observed on source host `{source_host}`")] MissingHostedResource { resource_id: String, source_host: String },
+        #[error("drain resource `{resource_id}` is already observed on destination host `{destination_host}` (split-brain)")] SplitBrainResource { resource_id: String, destination_host: String },
+        #[error("duplicate resource `{resource_id}` in drain plan")] DuplicateDrainResource { resource_id: String },
+        #[error("host-control contract validation failed: {0:?}")] HostControl(HostControlError),
+        #[error("host-control profile mapping failed: {0:?}")] ProfileMapping(MappingError),
     }
 }
-
+impl From<HostControlError> for HostTopologyError {
+    fn from(v: HostControlError) -> Self {
+        Self::HostControl(v)
+    }
+}
 impl From<MappingError> for HostTopologyError {
-    fn from(value: MappingError) -> Self {
-        Self::ProfileMapping(value)
+    fn from(v: MappingError) -> Self {
+        Self::ProfileMapping(v)
     }
 }
 

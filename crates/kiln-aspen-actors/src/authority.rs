@@ -1,388 +1,448 @@
-//! Capability authority isolation & deterministic WASM Cairn Operation Pack admission bridge.
-//!
-//! Wraps:
-//! - [`molten_capability_authority_core::isolation`] for non-interconvertible production vs
-//!   dev-ephemeral trust anchors and authenticated wire-token admission.
-//! - [`molten_capability_authority_core::join_token`] for single-use, cluster-bound,
-//!   replay-resistant `ClusterJoinToken` redemption.
-//! - [`molten_wasm_policy_core::component`] for deterministic, closed no-WASI WASM component
-//!   admission of Cairn Operation Packs.
+//! Capability authority isolation, WASM Cairn Operation Pack admission, and
+//! `molten-service-fsm-core` host-drain / service lifecycle delegation.
 
-use alloc::string::{String, ToString};
-use alloc::vec;
-use alloc::vec::Vec;
+use alloc::{
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
 
-use kiln_domain::{Blake3Hex64, CapabilityError, PinnedTrustRoot};
-use molten_capability_authority_core::denial::AuthorityError;
-use molten_capability_authority_core::isolation::{
-    DevAdmissionReceipt, DevEphemeralAnchorInput, DevEphemeralCa, DevTrustAnchor,
-    ProductionAdmissionReceipt, ProductionAnchorInput, ProductionTrustAnchor,
-    ProductionTrustLoader, TrustAdmissionRequest, TrustDomainDenial, TrustTokenIssueInput,
-    admit_dev_wire_token, admit_production_wire_token,
+use kiln_domain::{Blake3Hex64, CapabilityError, DrainStage, DrainStageStatus, PinnedTrustRoot};
+use molten_capability_authority_core::{
+    denial::AuthorityError, isolation as iso, join_token as jt,
 };
-use molten_capability_authority_core::join_token::{
-    ClusterJoinToken, JoinTokenIssueInput, JoinTokenLedger, JoinTokenRedemption,
+use molten_preserves_core::{
+    build as pb,
+    identity::{ContentRef, ref_digest},
+    model::PackedValue,
+    writer::encode_canonical,
 };
-use molten_preserves_core::identity::{ContentRef, ref_digest};
-use molten_wasm_policy_core::component::admission::{
-    ArtifactFacts, ExecutionPlan, ImportGrant, plan_execution,
+use molten_service_fsm_core::{
+    denial::ServiceFsmError,
+    fsm,
+    phases::{self, Action as Pa, EntityKind as Ek, State as Ps, TransitionReceipt as PTr},
+    roster, watchdog,
 };
-use molten_wasm_policy_core::component::materialization::Admission as MaterializationAdmission;
-use molten_wasm_policy_core::component::model::{
-    DeterminismProfile, EvidenceScope, FeatureCohort, ProfileExport, ResourceLimits,
-    RuntimeProfile, ToolchainCohort, WitCohort,
-};
-use molten_wasm_policy_core::component::profile as wp;
-use molten_wasm_policy_core::component::verdict::Denial as WasmDenial;
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
+use molten_wasm_policy_core::component::{self as wc, profile as wp};
 
-/// Domain separation tag for hashing admitted Cairn Operation Pack receipts.
 pub const CAIRN_PACK_ADMISSION_DOMAIN: &str = "kiln2.aspen.cairn-op-pack-admission.v1";
+pub const DRAIN_FSM_DEFAULT_MAX_RESTARTS: u64 = 2;
+pub const DRAIN_FSM_NON_CLAIMS: [&str; 3] = [
+    "service-locks-are-lifecycle-evidence-only-not-operation-authority",
+    "service-fsm-receipt-does-not-grant-cluster-mutation-authority",
+    "host-drain-completion-requires-zero-active-claims-and-healthy-supervision",
+];
 
-/// Typed fail-closed error across capability authority and WASM Cairn Operation Pack admission.
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
-pub enum AuthorityBridgeError {
-    #[error("Cairn operation pack identifier must not be empty")]
-    EmptyPackId,
-    #[error("invalid Aspen blake3 content reference `{value}`: {detail}")]
-    InvalidAspenContentRef { value: String, detail: String },
-    #[error("trust-domain isolation denial: {0}")]
-    TrustDomain(#[from] TrustDomainDenial),
-    #[error("capability authority denial: {0}")]
-    Authority(#[from] AuthorityError),
-    #[error("WASM component policy denial: {0}")]
-    WasmPolicy(#[from] WasmDenial),
-    #[error("domain capability error: {0}")]
-    Capability(#[from] CapabilityError),
+type BRes<T> = Result<T, AuthorityBridgeError>;
+type SRes<T> = Result<T, ServiceFsmError>;
+type Dsr = ServiceFsmDrainReceipt;
+type Fault = DrainSupervisionFault;
+type Rp = wc::model::RuntimeProfile;
+type Mat = wc::materialization::Admission;
+type Facts = wc::admission::ArtifactFacts;
+type Grant = wc::admission::ImportGrant;
+
+err_enum! { pub AuthorityBridgeError {
+    EmptyPackId => "Cairn operation pack identifier must not be empty", InvalidAspenContentRef { value: String, detail: String } => "invalid Aspen blake3 content reference `{value}`: {detail}",
+    TrustDomain(#[from] iso::TrustDomainDenial) => "trust-domain isolation denial: {0}", Authority(#[from] AuthorityError) => "capability authority denial: {0}",
+    WasmPolicy(#[from] wc::verdict::Denial) => "WASM component policy denial: {0}", Capability(#[from] CapabilityError) => "domain capability error: {0}",
+} }
+
+pub fn blake3_to_aspen_ref(d: &Blake3Hex64) -> BRes<String> {
+    let hex = d.to_hex();
+    ContentRef::from_hex(&hex).map(ContentRef::into_string).map_err(|e| mk! { AuthorityBridgeError::InvalidAspenContentRef { value: hex, detail: e.to_string() } })
 }
 
-/// Convert a `kiln_domain` [`Blake3Hex64`] (`b3:<64-hex>`) into Aspen's canonical `blake3:<64-hex>`
-/// content reference.
-pub fn blake3_to_aspen_ref(digest: &Blake3Hex64) -> Result<String, AuthorityBridgeError> {
-    let hex = digest.to_hex();
-    ContentRef::from_hex(&hex)
-        .map(ContentRef::into_string)
-        .map_err(|err| AuthorityBridgeError::InvalidAspenContentRef {
-            value: hex,
-            detail: err.to_string(),
-        })
-}
-
-/// Convert an Aspen canonical `blake3:<64-hex>` content reference into a `kiln_domain`
-/// [`Blake3Hex64`].
-pub fn aspen_ref_to_blake3(aspen_ref: &str) -> Result<Blake3Hex64, AuthorityBridgeError> {
-    let hex =
-        ref_digest(aspen_ref).map_err(|err| AuthorityBridgeError::InvalidAspenContentRef {
-            value: aspen_ref.to_string(),
-            detail: err.to_string(),
-        })?;
+pub fn aspen_ref_to_blake3(r: &str) -> BRes<Blake3Hex64> {
+    let hex = ref_digest(r).map_err(|e| mk! { AuthorityBridgeError::InvalidAspenContentRef { value: r.to_string(), detail: e.to_string() } })?;
     Ok(Blake3Hex64::parse(hex)?)
 }
 
-/// Issue a validated, integrity-bound single-use [`ClusterJoinToken`].
-pub fn issue_cluster_join_token(
-    input: &JoinTokenIssueInput<'_>,
-) -> Result<ClusterJoinToken, AuthorityBridgeError> {
-    Ok(ClusterJoinToken::issue(input)?)
+pub fn issue_cluster_join_token(i: &jt::JoinTokenIssueInput<'_>) -> BRes<jt::ClusterJoinToken> {
+    Ok(jt::ClusterJoinToken::issue(i)?)
 }
 
-/// Verified production trust-domain authority pairing Aspen's [`ProductionTrustAnchor`],
-/// a non-deserializable [`PinnedTrustRoot`], and a single-use [`JoinTokenLedger`].
-///
-/// Intentionally non-interconvertible with [`SdlcDevAuthority`]: dev tokens are denied at both
-/// the type boundary and the cryptographic wire-domain separator.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SdlcProductionAuthority {
-    anchor: ProductionTrustAnchor,
-    pinned_root: PinnedTrustRoot,
-    join_ledger: JoinTokenLedger,
+plain_struct! {
+    pub SdlcProductionAuthority { anchor: iso::ProductionTrustAnchor, pinned_root: PinnedTrustRoot, join_ledger: jt::JoinTokenLedger }
+    pub SdlcDevAuthority { anchor: iso::DevTrustAnchor, join_ledger: jt::JoinTokenLedger }
+    // r[impl kiln2.triad_native.aspen_service_fsm_host_drain]
+    pub HostDrainServiceFsm { host: String, plan_tag: String, service_id: String, fsm_state: fsm::State, phase: Ps, manifest: PackedValue, manifest_ref: String, restart_policy: PackedValue, last_fsm_ref: String, step: u64, supervision_healthy: bool, last_receipt: Dsr }
 }
 
-macro_rules! impl_join_ledger_methods {
-    () => {
+macro_rules! impl_authority_common {
+    ($anchor:ty, $receipt:ty, $admit:path) => {
+        pub const fn anchor(&self) -> &$anchor {
+            &self.anchor
+        }
         pub fn cluster_id(&self) -> &str {
             self.anchor.cluster_id()
         }
-        /// Issue an authenticated wire token scoped to this authority's trust domain.
-        pub fn issue_wire_token(
-            &self,
-            input: &TrustTokenIssueInput<'_>,
-        ) -> Result<String, AuthorityBridgeError> {
-            Ok(self.anchor.issue_wire_token(input)?)
+        pub fn issue_wire_token(&self, i: &iso::TrustTokenIssueInput<'_>) -> BRes<String> {
+            Ok(self.anchor.issue_wire_token(i)?)
         }
-        /// Redeem a single-use [`ClusterJoinToken`], rejecting expiry, tampering, or replay.
         pub fn redeem_join_token(
             &mut self,
-            token: &ClusterJoinToken,
-            node_id: &str,
-            now_epoch: u64,
-        ) -> Result<JoinTokenRedemption, AuthorityBridgeError> {
-            Ok(self.join_ledger.redeem(token, node_id, now_epoch)?)
+            t: &jt::ClusterJoinToken,
+            n: &str,
+            e: u64,
+        ) -> BRes<jt::JoinTokenRedemption> {
+            Ok(self.join_ledger.redeem(t, n, e)?)
         }
-        pub fn is_join_token_redeemed(&self, token_id: &str) -> bool {
-            self.join_ledger.is_redeemed(token_id)
+        pub fn is_join_token_redeemed(&self, id: &str) -> bool {
+            self.join_ledger.is_redeemed(id)
         }
         pub fn redeemed_join_token_count(&self) -> u64 {
             self.join_ledger.redeemed_count()
+        }
+        pub fn admit_wire_token(
+            &self,
+            t: &str,
+            r: &iso::TrustAdmissionRequest<'_>,
+        ) -> BRes<$receipt> {
+            Ok($admit(&self.anchor, t, r)?)
         }
     };
 }
 
 impl SdlcProductionAuthority {
-    /// Verify signed production inputs and mint an isolated [`SdlcProductionAuthority`].
     pub fn verify_and_mint(
-        input: &ProductionAnchorInput<'_>,
+        i: &iso::ProductionAnchorInput<'_>,
         pinned_root: PinnedTrustRoot,
-        cluster_secret_ref: &str,
-    ) -> Result<Self, AuthorityBridgeError> {
-        let anchor = ProductionTrustLoader::verify_and_mint(input)?;
-        let join_ledger = JoinTokenLedger::new(anchor.cluster_id(), cluster_secret_ref)?;
-        Ok(Self {
-            anchor,
-            pinned_root,
-            join_ledger,
-        })
+        sec: &str,
+    ) -> BRes<Self> {
+        let anchor = iso::ProductionTrustLoader::verify_and_mint(i)?;
+        Ok(
+            mk! { Self { join_ledger: jt::JoinTokenLedger::new(anchor.cluster_id(), sec)?, anchor, pinned_root } },
+        )
     }
-
-    pub const fn anchor(&self) -> &ProductionTrustAnchor {
-        &self.anchor
-    }
-
-    pub const fn pinned_root(&self) -> PinnedTrustRoot {
-        self.pinned_root
-    }
-
-    impl_join_ledger_methods!();
-
-    /// Admit a wire token strictly against the verified [`ProductionTrustAnchor`].
-    pub fn admit_wire_token(
-        &self,
-        wire_token: &str,
-        request: &TrustAdmissionRequest<'_>,
-    ) -> Result<ProductionAdmissionReceipt, AuthorityBridgeError> {
-        Ok(admit_production_wire_token(
-            &self.anchor,
-            wire_token,
-            request,
-        )?)
-    }
-}
-
-/// Verified dev-ephemeral trust-domain authority pairing Aspen's [`DevTrustAnchor`] with a
-/// single-use [`JoinTokenLedger`]. Non-interconvertible with [`SdlcProductionAuthority`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SdlcDevAuthority {
-    anchor: DevTrustAnchor,
-    join_ledger: JoinTokenLedger,
+    const_getters! { pub fn pinned_root(&self) -> PinnedTrustRoot { self.pinned_root } }
+    impl_authority_common!(
+        iso::ProductionTrustAnchor,
+        iso::ProductionAdmissionReceipt,
+        iso::admit_production_wire_token
+    );
 }
 
 impl SdlcDevAuthority {
-    /// Verify isolated loopback dev inputs and mint an isolated [`SdlcDevAuthority`].
-    pub fn verify_and_mint(
-        input: &DevEphemeralAnchorInput<'_>,
-        cluster_secret_ref: &str,
-    ) -> Result<Self, AuthorityBridgeError> {
-        let anchor = DevEphemeralCa::verify_and_mint(input)?;
-        let join_ledger = JoinTokenLedger::new(anchor.cluster_id(), cluster_secret_ref)?;
-        Ok(Self {
-            anchor,
-            join_ledger,
-        })
+    pub fn verify_and_mint(i: &iso::DevEphemeralAnchorInput<'_>, sec: &str) -> BRes<Self> {
+        let anchor = iso::DevEphemeralCa::verify_and_mint(i)?;
+        Ok(
+            mk! { Self { join_ledger: jt::JoinTokenLedger::new(anchor.cluster_id(), sec)?, anchor } },
+        )
     }
-
-    pub const fn anchor(&self) -> &DevTrustAnchor {
-        &self.anchor
-    }
-
-    impl_join_ledger_methods!();
-
-    /// Admit a wire token strictly against the verified [`DevTrustAnchor`].
-    pub fn admit_wire_token(
-        &self,
-        wire_token: &str,
-        request: &TrustAdmissionRequest<'_>,
-    ) -> Result<DevAdmissionReceipt, AuthorityBridgeError> {
-        Ok(admit_dev_wire_token(&self.anchor, wire_token, request)?)
-    }
+    impl_authority_common!(
+        iso::DevTrustAnchor,
+        iso::DevAdmissionReceipt,
+        iso::admit_dev_wire_token
+    );
 }
 
-/// Deterministic serializable receipt emitted after admitting a WASM Cairn Operation Pack.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CairnPackAdmissionReceipt {
-    pub pack_id: String,
-    pub component_ref: String,
-    pub wit_ref: String,
-    pub profile_ref: String,
-    pub runtime_configuration_ref: String,
-    pub imports: Vec<String>,
-    pub capabilities: Vec<String>,
-    pub admission_digest: Blake3Hex64,
+dto! {
+    pub CairnPackAdmissionReceipt { pub pack_id: String, pub component_ref: String, pub wit_ref: String, pub profile_ref: String, pub runtime_configuration_ref: String, pub imports: Vec<String>, pub capabilities: Vec<String>, pub admission_digest: Blake3Hex64 }
+    // r[impl kiln2.triad_native.aspen_service_fsm_host_drain]
+    pub ServiceFsmDrainReceipt { pub host: String, pub fsm_state: String, pub fsm_transition_ref: String, pub phase_receipt_ref: String, pub lifecycle_receipt_ref: String, pub supervision_report_ref: Option<String>, pub decision: String, pub diagnostics: Vec<String>, pub receipt_digest: Blake3Hex64, pub non_claims: Vec<String> }
 }
 
-/// Construct Aspen's reviewed closed no-WASI WASM component [`RuntimeProfile`] for pure Cairn
-/// Operation Packs (`molten.wasm.component.v1`).
-pub fn reviewed_cairn_component_profile() -> RuntimeProfile {
-    build_reviewed_profile(
-        wp::COMPONENT_PROFILE_ID,
-        wp::COMPONENT_WIT_PACKAGE,
-        wp::COMPONENT_WIT_WORLD,
-        wp::COMPONENT_WIT_SOURCE_REF,
+pub fn reviewed_cairn_component_profile() -> Rp {
+    build_profile(
+        [
+            wp::COMPONENT_PROFILE_ID,
+            wp::COMPONENT_WIT_PACKAGE,
+            wp::COMPONENT_WIT_WORLD,
+            wp::COMPONENT_WIT_SOURCE_REF,
+        ],
         Vec::new(),
     )
 }
-
-/// Construct Aspen's reviewed closed effect-request WASM component [`RuntimeProfile`] for
-/// capability-gated Cairn Operation Packs (`molten.wasm.component.effects.v1`).
-pub fn reviewed_cairn_effects_profile() -> RuntimeProfile {
-    build_reviewed_profile(
-        wp::HOST_PROFILE_ID,
-        wp::HOST_WIT_PACKAGE,
-        wp::HOST_WIT_WORLD,
-        wp::HOST_WIT_SOURCE_REF,
+pub fn reviewed_cairn_effects_profile() -> Rp {
+    build_profile(
+        [
+            wp::HOST_PROFILE_ID,
+            wp::HOST_WIT_PACKAGE,
+            wp::HOST_WIT_WORLD,
+            wp::HOST_WIT_SOURCE_REF,
+        ],
         vec![wp::HOST_REQUEST_IMPORT.to_string()],
     )
 }
 
-const fn reviewed_feature_cohort() -> FeatureCohort {
-    FeatureCohort {
-        component_model: true,
-        multi_value: true,
-        bulk_memory: true,
-        reference_types: true,
-        simd: true,
-        relaxed_simd: false,
-        threads: false,
-        tail_call: false,
-        multi_memory: false,
-        exceptions: false,
-        gc: false,
-        memory64: false,
-        extended_const: false,
-        function_references: false,
-        custom_page_sizes: false,
-        wide_arithmetic: false,
-        component_async: false,
-    }
+fn build_profile([pid, pkg, world, src]: [&str; 4], allowed_imports: Vec<String>) -> Rp {
+    use wc::model as m;
+    let toolchain = mk! { m::ToolchainCohort { wasmtime: wp::COMPONENT_WASMTIME_VERSION.to_string(), wasm_tools: wp::COMPONENT_WASM_TOOLS_VERSION.to_string(), wasmparser: wp::COMPONENT_WASMPARSER_VERSION.to_string(), wit_bindgen: wp::COMPONENT_WIT_BINDGEN_VERSION.to_string(), wasmtime_wasi: wp::COMPONENT_WASMTIME_WASI_VERSION.to_string(), wasi_package: wp::COMPONENT_WASI_PACKAGE_VERSION.to_string() } };
+    let wit = mk! { m::WitCohort { package: pkg.to_string(), world: world.to_string(), source_ref: src.to_string() } };
+    let features = mk! { m::FeatureCohort { component_model: true, multi_value: true, bulk_memory: true, reference_types: true, simd: true, relaxed_simd: false, threads: false, tail_call: false, multi_memory: false, exceptions: false, gc: false, memory64: false, extended_const: false, function_references: false, custom_page_sizes: false, wide_arithmetic: false, component_async: false } };
+    let determinism = mk! { m::DeterminismProfile { fuel_interruption: true, nan_canonicalization: true, relaxed_simd_deterministic: true, memory_growth: wp::COMPONENT_FIXED_GROWTH.to_string(), table_growth: wp::COMPONENT_FIXED_GROWTH.to_string(), host_inputs: wp::COMPONENT_RECORDED_HOST_INPUTS.to_string() } };
+    let resources = mk! { m::ResourceLimits { fuel: wp::COMPONENT_FUEL_LIMIT, max_component_bytes: wp::COMPONENT_MAX_BYTES, max_wit_bytes: wp::COMPONENT_MAX_WIT_BYTES, max_memory_bytes: wp::COMPONENT_MAX_MEMORY_BYTES, max_table_elements: wp::COMPONENT_MAX_TABLE_ELEMENTS, max_instances: wp::COMPONENT_MAX_INSTANCES, max_memories: wp::COMPONENT_MAX_MEMORIES, max_tables: wp::COMPONENT_MAX_TABLES, max_stack_bytes: wp::COMPONENT_MAX_STACK_BYTES, max_hostcall_bytes: wp::COMPONENT_MAX_HOSTCALL_BYTES, max_result_bytes: wp::COMPONENT_MAX_RESULT_BYTES, max_concurrency: wp::COMPONENT_MAX_CONCURRENCY, max_imports: wp::COMPONENT_MAX_IMPORTS, max_exports: wp::COMPONENT_MAX_EXPORTS } };
+    let non_claims = wp::COMPONENT_NON_CLAIMS
+        .iter()
+        .map(|e| (*e).to_string())
+        .collect();
+    mk! { m::RuntimeProfile { profile_id: pid.to_string(), evidence_scope: m::EvidenceScope::Production, runtime_strategy: wp::COMPONENT_RUNTIME_STRATEGY.to_string(), toolchain, wit, features, determinism, resources, slicing: None, allowed_imports, allowed_wasi_interfaces: Vec::new(), non_claims } }
 }
 
-fn build_reviewed_profile(
-    profile_id: &str,
-    wit_package: &str,
-    wit_world: &str,
-    wit_source_ref: &str,
-    allowed_imports: Vec<String>,
-) -> RuntimeProfile {
-    RuntimeProfile {
-        profile_id: profile_id.to_string(),
-        evidence_scope: EvidenceScope::Production,
-        runtime_strategy: wp::COMPONENT_RUNTIME_STRATEGY.to_string(),
-        toolchain: ToolchainCohort {
-            wasmtime: wp::COMPONENT_WASMTIME_VERSION.to_string(),
-            wasm_tools: wp::COMPONENT_WASM_TOOLS_VERSION.to_string(),
-            wasmparser: wp::COMPONENT_WASMPARSER_VERSION.to_string(),
-            wit_bindgen: wp::COMPONENT_WIT_BINDGEN_VERSION.to_string(),
-            wasmtime_wasi: wp::COMPONENT_WASMTIME_WASI_VERSION.to_string(),
-            wasi_package: wp::COMPONENT_WASI_PACKAGE_VERSION.to_string(),
-        },
-        wit: WitCohort {
-            package: wit_package.to_string(),
-            world: wit_world.to_string(),
-            source_ref: wit_source_ref.to_string(),
-        },
-        features: reviewed_feature_cohort(),
-        determinism: DeterminismProfile {
-            fuel_interruption: true,
-            nan_canonicalization: true,
-            relaxed_simd_deterministic: true,
-            memory_growth: wp::COMPONENT_FIXED_GROWTH.to_string(),
-            table_growth: wp::COMPONENT_FIXED_GROWTH.to_string(),
-            host_inputs: wp::COMPONENT_RECORDED_HOST_INPUTS.to_string(),
-        },
-        resources: ResourceLimits {
-            fuel: wp::COMPONENT_FUEL_LIMIT,
-            max_component_bytes: wp::COMPONENT_MAX_BYTES,
-            max_wit_bytes: wp::COMPONENT_MAX_WIT_BYTES,
-            max_memory_bytes: wp::COMPONENT_MAX_MEMORY_BYTES,
-            max_table_elements: wp::COMPONENT_MAX_TABLE_ELEMENTS,
-            max_instances: wp::COMPONENT_MAX_INSTANCES,
-            max_memories: wp::COMPONENT_MAX_MEMORIES,
-            max_tables: wp::COMPONENT_MAX_TABLES,
-            max_stack_bytes: wp::COMPONENT_MAX_STACK_BYTES,
-            max_hostcall_bytes: wp::COMPONENT_MAX_HOSTCALL_BYTES,
-            max_result_bytes: wp::COMPONENT_MAX_RESULT_BYTES,
-            max_concurrency: wp::COMPONENT_MAX_CONCURRENCY,
-            max_imports: wp::COMPONENT_MAX_IMPORTS,
-            max_exports: wp::COMPONENT_MAX_EXPORTS,
-        },
-        slicing: None,
-        allowed_imports,
-        allowed_wasi_interfaces: Vec::new(),
-        non_claims: wp::COMPONENT_NON_CLAIMS
-            .iter()
-            .map(|e| (*e).to_string())
-            .collect(),
-    }
+pub fn admit_cairn_profile_export(e: wc::model::ProfileExport) -> BRes<Rp> {
+    Ok(wp::admit_export(e)?)
 }
 
-/// Validate and admit a decoded Nickel [`ProfileExport`] through Aspen's WASM policy core.
-pub fn admit_cairn_profile_export(
-    exported: ProfileExport,
-) -> Result<RuntimeProfile, AuthorityBridgeError> {
-    Ok(wp::admit_export(exported)?)
-}
-
-/// Deterministically validate a WASM Cairn Operation Pack against a reviewed [`RuntimeProfile`],
-/// materialization facts, parsed [`ArtifactFacts`], and explicit per-import [`ImportGrant`]s.
 pub fn admit_cairn_operation_pack<F>(
     pack_id: &str,
-    profile: &RuntimeProfile,
-    materialization: MaterializationAdmission,
-    facts: &ArtifactFacts,
-    grants: &[ImportGrant],
-    admit_declared_surface: F,
-) -> Result<(ExecutionPlan, CairnPackAdmissionReceipt), AuthorityBridgeError>
+    p: &Rp,
+    mat: Mat,
+    facts: &Facts,
+    grants: &[Grant],
+    admit: F,
+) -> BRes<(wc::admission::ExecutionPlan, CairnPackAdmissionReceipt)>
 where
-    F: FnOnce(
-        &RuntimeProfile,
-        &MaterializationAdmission,
-        &ArtifactFacts,
-    ) -> molten_wasm_policy_core::component::model::Result<()>,
+    F: FnOnce(&Rp, &Mat, &Facts) -> wc::model::Result<()>,
 {
-    let trimmed_id = pack_id.trim();
-    if trimmed_id.is_empty() {
+    let id = pack_id.trim();
+    if id.is_empty() {
         return Err(AuthorityBridgeError::EmptyPackId);
     }
-    wp::validate_runtime(profile)?;
-    let plan = plan_execution(
-        profile,
-        materialization,
-        facts,
-        grants,
-        admit_declared_surface,
-    )?;
-    let mut hasher = blake3::Hasher::new_derive_key(CAIRN_PACK_ADMISSION_DOMAIN);
-    hasher.update(trimmed_id.as_bytes());
-    for f in [
+    wp::validate_runtime(p)?;
+    let plan = wc::admission::plan_execution(p, mat, facts, grants, admit)?;
+    let mut h = blake3::Hasher::new_derive_key(CAIRN_PACK_ADMISSION_DOMAIN);
+    h.update(id.as_bytes());
+    let refs = [
         &plan.component_ref,
         &plan.wit_ref,
         &plan.profile_ref,
         &plan.runtime_configuration_ref,
-    ] {
-        hasher.update(b"\0");
-        hasher.update(f.as_bytes());
+    ];
+    for f in refs {
+        h.update(b"\0");
+        h.update(f.as_bytes());
     }
-    let admission_digest = Blake3Hex64::hash_bytes(hasher.finalize().as_bytes());
-    let receipt = CairnPackAdmissionReceipt {
-        pack_id: trimmed_id.to_string(),
-        component_ref: plan.component_ref.clone(),
-        wit_ref: plan.wit_ref.clone(),
-        profile_ref: plan.profile_ref.clone(),
-        runtime_configuration_ref: plan.runtime_configuration_ref.clone(),
-        imports: plan.imports.clone(),
-        capabilities: plan.capabilities.clone(),
-        admission_digest,
-    };
-    Ok((plan, receipt))
+    let rcpt = mk! { CairnPackAdmissionReceipt { pack_id: id.to_string(), component_ref: plan.component_ref.clone(), wit_ref: plan.wit_ref.clone(), profile_ref: plan.profile_ref.clone(), runtime_configuration_ref: plan.runtime_configuration_ref.clone(), imports: plan.imports.clone(), capabilities: plan.capabilities.clone(), admission_digest: Blake3Hex64::hash_bytes(h.finalize().as_bytes()) } };
+    Ok((plan, rcpt))
+}
+
+copy_enum! { pub DrainStagesStatus { Complete, Incomplete } }
+
+// r[impl kiln2.triad_native.aspen_service_fsm_host_drain]
+data_enum! { pub DrainSupervisionFault {
+    RaftQuorumLost { healthy_voters: u16, required_quorum: u16 }, WatchdogSupervisionFailed { detail: String },
+    RestartBudgetExhausted { attempts: u64, max_attempts: u64 }, OutOfOrderPhaseTransition { from: String, to: String },
+} }
+
+impl HostDrainServiceFsm {
+    pub fn start(host: &str, plan_id: &Blake3Hex64) -> SRes<Self> {
+        let (service_id, pid) = (format!("svc:drain-{host}"), plan_id.to_wire());
+        let [auth, pol, res, eff] =
+            ["authority", "policy", "resource", "effect"].map(|k| fsm_ref(k, host, &pid));
+        let rp = roster::service_restart_policy_value(
+            &mk! { roster::ServiceRestartPolicyInput { policy_id: format!("restart:{host}"), max_attempts: DRAIN_FSM_DEFAULT_MAX_RESTARTS, window_steps: 8, backoff_steps: 1, resource_refs: vec![res.clone()] } },
+        )?;
+        let m = roster::service_manifest_value(
+            &mk! { roster::ServiceManifestInput { service_id: service_id.clone(), owner_authority_ref: auth.clone(), target_ref: fsm_ref("target", host, &pid), dependencies: Vec::new(), provided_assertion_refs: vec![fsm_ref("drain-plan", host, &pid)], restart_policy_ref: pb::canonical_hash(&rp), policy_refs: vec![pol.clone()], resource_refs: vec![res.clone()], effect_profile_refs: vec![eff] } },
+        )?;
+        let (fsm_state, last_fsm_ref) = bootstrap_draining_fsm(host, &pid, &auth, &pol, &res)?;
+        let mut c = mk! { Self { host: host.to_string(), plan_tag: pid, service_id, fsm_state, phase: Ps::Ready, manifest_ref: pb::canonical_hash(&m), manifest: m, restart_policy: rp, last_fsm_ref, step: 1, supervision_healthy: true, last_receipt: empty_receipt(host) } };
+        let r =
+            phases::transition_receipt(&c.phase_in(Ps::Degraded, Pa::Degrade, "sdlc.drain.start"))?;
+        c.phase = Ps::Degraded;
+        c.finish_ok("stop", &r.receipt_ref, &r.decision, r.diagnostics)?;
+        Ok(c)
+    }
+
+    const_getters! {
+        pub fn is_healthy(&self) -> bool { self.supervision_healthy }
+        pub fn last_receipt(&self) -> &Dsr { &self.last_receipt }
+    }
+
+    pub fn evaluate_phase_transition(h: &str, from: Ps, to: Ps, act: Pa, step: u64) -> SRes<PTr> {
+        let t = fsm_ref("phase-check", h, act.as_str());
+        let inp = mk! { phases::TransitionInput { entity_kind: Ek::Service, entity_id: format!("svc:drain-{h}"), from_state: from, to_state: to, action: act, cause: format!("sdlc.drain.phase.{}", act.as_str()), policy_refs: vec![t.clone()], resource_refs: vec![t.clone()], evidence_refs: vec![t], supervisor_ref: None, logical_step: step } };
+        phases::transition_receipt(&inp)
+    }
+
+    pub fn observe_stage(&mut self, stage: DrainStage, status: DrainStageStatus) -> SRes<Dsr> {
+        if matches!(
+            status,
+            DrainStageStatus::Uncertain | DrainStageStatus::Failed
+        ) {
+            return self.halt_on_fault(&Fault::WatchdogSupervisionFailed {
+                detail: format!("stage {stage:?} {status:?}"),
+            });
+        }
+        self.step = self.step.saturating_add(1);
+        let inp = mk! { phases::TransitionInput { from_state: Ps::Ready, ..self.phase_in(self.phase, Pa::Degrade, &format!("sdlc.drain.stage.{stage:?}")) } };
+        self.finish_ok(
+            "status",
+            &phases::trace_event(&inp)?.event_ref,
+            "pass",
+            Vec::new(),
+        )
+    }
+
+    pub fn record_claims_transferred(&mut self) -> SRes<Dsr> {
+        self.step = self.step.saturating_add(1);
+        let r = phases::transition_receipt(&self.phase_in(
+            Ps::Stopping,
+            Pa::Stop,
+            "sdlc.drain.transfer-claims",
+        ))?;
+        self.phase = Ps::Stopping;
+        self.finish_ok("stop", &r.receipt_ref, &r.decision, r.diagnostics)
+    }
+
+    pub fn verify_evacuation(&mut self, rem: usize, stages: DrainStagesStatus) -> SRes<Dsr> {
+        self.step = self.step.saturating_add(1);
+        let ev = mk! { fsm::Event { pending_inbox: u64::try_from(rem).unwrap_or(u64::MAX), drain_bound: 0, ..base_event("drain-complete", &self.fsm_state) } };
+        let tr = fsm::evaluate_transition(&self.fsm_state, &ev)?;
+        let ok = tr.decision == "pass"
+            && stages == DrainStagesStatus::Complete
+            && self.supervision_healthy;
+        let to = if ok { Ps::Stopped } else { self.phase };
+        let r = phases::transition_receipt(&self.phase_in(
+            to,
+            Pa::Stop,
+            "sdlc.drain.verify-evacuation",
+        ))?;
+        let mut diag = tr.diagnostics;
+        diag.extend(r.diagnostics);
+        if ok {
+            (self.fsm_state, self.last_fsm_ref, self.phase) =
+                (tr.next_state, tr.transition_ref, Ps::Stopped);
+        }
+        self.finish_ok(
+            "stop",
+            &r.receipt_ref,
+            if ok { "pass" } else { "deny" },
+            diag,
+        )
+    }
+
+    pub fn halt_on_fault(&mut self, fault: &Fault) -> SRes<Dsr> {
+        self.supervision_healthy = false;
+        self.step = self.step.saturating_add(1);
+        let tr =
+            fsm::evaluate_transition(&self.fsm_state, &base_event("failure", &self.fsm_state))?;
+        (self.fsm_state, self.last_fsm_ref) = (tr.next_state, tr.transition_ref);
+        let label = fault_label(fault);
+        let r = phases::transition_receipt(&self.phase_in(Ps::Failed, Pa::Fail, &label))?;
+        self.phase = Ps::Failed;
+        let (rep, sup, mut diag) = self.run_watchdog(fault)?;
+        diag.push(label);
+        self.finish(
+            "fail",
+            &r.receipt_ref,
+            "deny",
+            Some(rep.clone()),
+            vec![rep, sup],
+            diag,
+        )
+    }
+
+    fn tag(&self, k: &str) -> String {
+        fsm_ref(k, &self.host, &self.plan_tag)
+    }
+
+    fn phase_in(&self, to_state: Ps, action: Pa, cause: &str) -> phases::TransitionInput {
+        mk! { phases::TransitionInput { entity_kind: Ek::Service, entity_id: self.service_id.clone(), from_state: self.phase, to_state, action, cause: cause.to_string(), policy_refs: vec![self.tag("policy")], resource_refs: vec![self.tag("resource")], evidence_refs: vec![self.last_fsm_ref.clone()], supervisor_ref: None, logical_step: self.step } }
+    }
+
+    fn finish_ok(&mut self, op: &str, p_ref: &str, dec: &str, diag: Vec<String>) -> SRes<Dsr> {
+        self.finish(op, p_ref, dec, None, Vec::new(), diag)
+    }
+
+    fn finish(
+        &mut self,
+        op: &str,
+        p_ref: &str,
+        dec: &str,
+        sup_r: Option<String>,
+        sup: Vec<String>,
+        diag: Vec<String>,
+    ) -> SRes<Dsr> {
+        let val = roster::service_lifecycle_receipt_value(
+            &mk! { roster::ServiceLifecycleReceiptInput { operation: op.to_string(), decision: dec.to_string(), service_id: self.service_id.clone(), manifest_ref: Some(self.manifest_ref.clone()), status_ref: None, authority_refs: vec![self.tag("authority")], resource_refs: vec![self.tag("resource")], effect_profile_refs: vec![self.tag("effect")], supervision_refs: sup, diagnostics: diag.clone() } },
+        )?;
+        let lc = pb::canonical_hash(&val);
+        let nc: Vec<String> = DRAIN_FSM_NON_CLAIMS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let packed = rec!["kiln2.aspen.service-fsm-drain-receipt.v1"; pb::string(&self.host), pb::string(&self.fsm_state.state_name), pb::string(&self.last_fsm_ref), pb::string(p_ref), pb::string(&lc), pb::string(sup_r.as_deref().unwrap_or("none")), pb::string(dec), pb::sequence(diag.iter().map(pb::string).collect()), pb::sequence(nc.iter().map(pb::string).collect())];
+        let rcpt = mk! { ServiceFsmDrainReceipt { host: self.host.clone(), fsm_state: self.fsm_state.state_name.clone(), fsm_transition_ref: self.last_fsm_ref.clone(), phase_receipt_ref: p_ref.to_string(), lifecycle_receipt_ref: lc, supervision_report_ref: sup_r, decision: dec.to_string(), diagnostics: diag, receipt_digest: Blake3Hex64::hash_bytes(&encode_canonical(&packed)), non_claims: nc } };
+        self.last_receipt = rcpt.clone();
+        Ok(rcpt)
+    }
+
+    fn run_watchdog(&self, fault: &Fault) -> SRes<(String, String, Vec<String>)> {
+        let (attempts, max_r) = map_match!(fault => { Fault::RestartBudgetExhausted { attempts, max_attempts } => (*attempts, *max_attempts), _ => (DRAIN_FSM_DEFAULT_MAX_RESTARTS, DRAIN_FSM_DEFAULT_MAX_RESTARTS) });
+        let [auth, pol, res, eff] =
+            ["authority", "policy", "resource", "effect"].map(|k| self.tag(k));
+        let sup_id = format!("supervisor:{}", self.host);
+        let owned = watchdog::service_owned_state_value(
+            &mk! { watchdog::ServiceOwnedStateInput { service_id: self.service_id.clone(), manifest_ref: Some(self.manifest_ref.clone()), owned_assertion_refs: vec![self.last_fsm_ref.clone()], observer_refs: Vec::new(), live_ref_refs: Vec::new(), exposed_ref_refs: Vec::new(), pending_effect_refs: Vec::new(), foreign_ref_claims: Vec::new() } },
+        )?;
+        let link = roster::service_link_value(
+            &mk! { roster::ServiceLinkInput { supervisor_id: sup_id.clone(), parent_service_id: self.service_id.clone(), child_service_id: self.service_id.clone(), propagation: "restart".to_string(), policy_refs: vec![pol.clone()] } },
+        )?;
+        let mon = roster::service_monitor_value(
+            &mk! { roster::ServiceMonitorInput { monitor_id: format!("monitor:{}", self.host), service_id: self.service_id.clone(), observer_ref: auth.clone(), notification_policy: "failure".to_string(), policy_refs: vec![pol.clone()] } },
+        )?;
+        let ev = mk! { watchdog::ServiceSupervisionEvidenceInput { authority_refs: vec![auth], resource_refs: vec![res], revocation_refs: Vec::new(), retention_policy_refs: vec![pol.clone()], prior_lifecycle_refs: vec![self.last_fsm_ref.clone()], effect_log_refs: vec![eff] } };
+        let suite = watchdog::service_supervision_suite_value(
+            &mk! { watchdog::ServiceSupervisionSuiteInput { manifest: self.manifest.clone(), links: vec![link], monitors: vec![mon], restart_policy: self.restart_policy.clone(), owned_state: owned, restart_attempt: attempts, logical_step: self.step, evidence: ev } },
+        )?;
+        let run = watchdog::run_service_supervision_suite_value(&suite)?;
+        let gate_ev = [watchdog::gate_service_supervision_report(&run.value)?.receipt_ref];
+        let policy = mk! { phases::SupervisorPolicy { supervisor_id: sup_id, strategy: phases::RestartStrategy::Bounded, restart_window: Some(mk! { phases::RestartWindow { start_step: 0, end_step: self.step.saturating_add(8), max_restarts: max_r } }), policy_refs: vec![pol] } };
+        let sup = phases::supervisor_decision_receipt(
+            &mk! { phases::SupervisorDecisionInput { policy: &policy, child_id: &self.service_id, child_failure_ref: &run.report_ref, restart_count_in_window: attempts, logical_step: self.step, evidence_refs: &gate_ev } },
+        )?;
+        Ok((run.report_ref, sup.receipt_ref, sup.diagnostics))
+    }
+}
+
+fn bootstrap_draining_fsm(
+    host: &str,
+    pid: &str,
+    auth: &str,
+    pol: &str,
+    res: &str,
+) -> SRes<(fsm::State, String)> {
+    let [start_r, lock_r, shut_r] = ["startup", "lock", "shutdown"].map(|k| fsm_ref(k, host, pid));
+    let mut st = mk! { fsm::State { state_name: "uninitialized".to_string(), state_ref: fsm_ref("init-state", host, pid), startup_ref: None, service_lock_ref: None, supervisor_policy_ref: None, heartbeat_count: 0, restart_count: 0 } };
+    let steps = [
+        raw_event("init", None, None),
+        raw_event("startup", Some(start_r.clone()), None),
+        raw_event(
+            "acquire-service-lock",
+            Some(start_r.clone()),
+            Some(lock_r.clone()),
+        ),
+        mk! { fsm::Event { authority_refs: vec![auth.to_string()], policy_refs: vec![pol.to_string()], resource_refs: vec![res.to_string()], ..raw_event("serve", Some(start_r.clone()), Some(lock_r.clone())) } },
+        mk! { fsm::Event { shutdown_ref: Some(shut_r), ..raw_event("shutdown-requested", Some(start_r), Some(lock_r)) } },
+    ];
+    let mut last_ref = String::new();
+    for ev in &steps {
+        let tr = fsm::evaluate_transition(&st, ev)?;
+        (st, last_ref) = (tr.next_state, tr.transition_ref);
+    }
+    Ok((st, last_ref))
+}
+
+fn base_event(n: &str, st: &fsm::State) -> fsm::Event {
+    raw_event(n, st.startup_ref.clone(), st.service_lock_ref.clone())
+}
+fn raw_event(n: &str, s: Option<String>, l: Option<String>) -> fsm::Event {
+    mk! { fsm::Event { event_name: n.to_string(), startup_ref: s, service_lock_ref: l, supervisor_policy_ref: None, heartbeat_tick: 0, max_heartbeat_gap: 1, pending_inbox: 0, drain_bound: 0, max_restarts: DRAIN_FSM_DEFAULT_MAX_RESTARTS, stale_lock_observed: false, duplicate_runner_observed: false, shutdown_ref: None, authority_refs: Vec::new(), policy_refs: Vec::new(), resource_refs: Vec::new() } }
+}
+fn empty_receipt(h: &str) -> Dsr {
+    mk! { ServiceFsmDrainReceipt { host: h.to_string(), fsm_state: String::new(), fsm_transition_ref: String::new(), phase_receipt_ref: String::new(), lifecycle_receipt_ref: String::new(), supervision_report_ref: None, decision: String::new(), diagnostics: Vec::new(), receipt_digest: Blake3Hex64::hash_bytes(&[]), non_claims: DRAIN_FSM_NON_CLAIMS.iter().map(|s| (*s).to_string()).collect() } }
+}
+fn fsm_ref(k: &str, h: &str, t: &str) -> String {
+    pb::canonical_hash(&rec!["kiln2-drain-fsm-ref"; pb::string(k), pb::string(h), pb::string(t)])
+}
+fn fault_label(fault: &Fault) -> String {
+    map_match!(fault => {
+        Fault::RaftQuorumLost { healthy_voters, required_quorum } => format!("raft-quorum-lost:{healthy_voters}<{required_quorum}"),
+        Fault::WatchdogSupervisionFailed { detail } => format!("watchdog-supervision-failed:{detail}"),
+        Fault::RestartBudgetExhausted { attempts, max_attempts } => format!("restart-budget-exhausted:{attempts}/{max_attempts}"),
+        Fault::OutOfOrderPhaseTransition { from, to } => format!("out-of-order-phase-transition:{from}->{to}"),
+    })
 }

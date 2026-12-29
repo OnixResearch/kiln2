@@ -1,785 +1,527 @@
-//! Pure `#![no_std]` Aspen Dataspace actor compiling `kiln-domain` SDLC state machines.
-//!
-//! Wraps [`ClaimRegistry`], [`HostDrainState`], and [`MergeGateVerdict`] inside an authoritative
-//! [`SdlcDataspaceActor`] backed by Aspen's [`RuntimeState`]. Every state transition commits
-//! canonical packed Preserves ([`PackedValue`]) assertions and computes deterministic
-//! [`molten_dataspace_core`] assertion references and [`Blake3Hex64`] state digests.
+//! Pure `#![no_std]` Aspen Dataspace actor compiling `kiln-domain` SDLC state machines with
+//! `molten-fastpath-core` narrow claim admission and `molten-service-fsm-core` host-drain FSM.
 
-use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::format;
-use alloc::string::{String, ToString};
-use alloc::vec;
-use alloc::vec::Vec;
-
-use kiln_domain::{
-    Blake3Hex64, ClaimError, ClaimId, ClaimLease, ClaimRegistry, ClaimRequest, ClaimScope,
-    ClaimTransferOutcome, DrainError, DrainOutcome, DrainStage, DrainStageStatus, HostDrainPlan,
-    HostDrainRequest, HostDrainState, MergeGateVerdict, MergeTrainError, MergeTrainInput,
-    encode_claim_preserves, evaluate_merge_gate,
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    format,
+    string::{String, ToString},
+    vec::Vec,
 };
-use molten_dataspace_core::dataspace::RuntimeState;
-use molten_dataspace_core::datum::RuntimeValue;
-use molten_dataspace_core::denial::DataspaceError;
-use molten_dataspace_core::journal::{RuntimeAssertion, RuntimeStep, RuntimeTurnCause};
-use molten_preserves_core::build::{bool_value, record, sequence, string, u64_value};
-use molten_preserves_core::model::PackedValue;
-use molten_preserves_core::writer::encode_canonical;
-use molten_raft_core::model::RaftEngineProfile;
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
+use kiln_domain as kd;
+use molten_dataspace_core::{
+    dataspace::RuntimeState,
+    datum::RuntimeValue,
+    denial::DataspaceError,
+    journal::{RuntimeAssertion, RuntimeStep, RuntimeTurnCause},
+};
+use molten_preserves_core::{build as pb, model::PackedValue, writer::encode_canonical};
+use molten_raft_core::{model::RaftEngineProfile, multiraft::MultiRaftRoutingKey as RKey};
+use molten_service_fsm_core::{denial::ServiceFsmError, phases};
+
+use crate::authority::{
+    DrainStagesStatus as Dss, DrainSupervisionFault, HostDrainServiceFsm,
+    ServiceFsmDrainReceipt as Dsr,
+};
 use crate::partitions::{
-    PartitionError, PartitionTransportFrame, SdlcPartition, SdlcPartitionRouter,
+    ClaimsFastPathClassifier, ClaimsFastPathDecision as Fpd, PartitionError,
+    PartitionTransportFrame as Frame, SdlcPartition as Sp, SdlcPartitionRouter as Router,
     encode_partition_transport_frame, validate_partition_transport_frame,
 };
 
-/// Canonical command vocabulary accepted by [`SdlcDataspaceActor::apply`].
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub enum SdlcCommand {
-    AcquireClaim(ClaimRequest),
-    RecordTouched {
-        claim_id: ClaimId,
-        expected_fence: u64,
-        units: BTreeSet<ClaimScope>,
-    },
-    RenewClaim {
-        claim_id: ClaimId,
-        expected_fence: u64,
-        extend_ms: u64,
-        now_ms: u64,
-    },
-    TransferClaimHost {
-        claim_id: ClaimId,
-        expected_fence: u64,
-        destination_host: String,
-    },
-    ReleaseClaim {
-        claim_id: ClaimId,
-        expected_fence: u64,
-    },
-    StartDrain(HostDrainRequest),
-    ObserveDrainStage {
-        host: String,
-        stage: DrainStage,
-        status: DrainStageStatus,
-    },
-    TransferDrainClaims {
-        host: String,
-    },
-    VerifyDrainEvacuation {
-        host: String,
-    },
-    RecordMergeVerdict(MergeGateVerdict),
-}
+type ARes<T> = Result<T, ActorError>;
+type Rcpt = SdlcTransitionReceipt;
+type Out = SdlcTransitionOutcome;
+type Ae = ActorError;
+type Key = AssertionKey;
+type Cmd = SdlcCommand;
+
+data_enum! { #[serde(deny_unknown_fields)] pub SdlcCommand {
+    AcquireClaim(kd::ClaimRequest), RecordTouched { claim_id: kd::ClaimId, expected_fence: u64, units: BTreeSet<kd::ClaimScope> },
+    RenewClaim { claim_id: kd::ClaimId, expected_fence: u64, extend_ms: u64, now_ms: u64 },
+    TransferClaimHost { claim_id: kd::ClaimId, expected_fence: u64, destination_host: String },
+    ReleaseClaim { claim_id: kd::ClaimId, expected_fence: u64 }, StartDrain(kd::HostDrainRequest),
+    ObserveDrainStage { host: String, stage: kd::DrainStage, status: kd::DrainStageStatus },
+    TransferDrainClaims { host: String }, VerifyDrainEvacuation { host: String }, RecordMergeVerdict(kd::MergeGateVerdict),
+} }
 
 impl SdlcCommand {
-    /// Deterministic Multi-Raft [`SdlcPartition`] owning this command.
-    pub const fn partition(&self) -> SdlcPartition {
-        match self {
-            Self::AcquireClaim(_)
-            | Self::RecordTouched { .. }
-            | Self::RenewClaim { .. }
-            | Self::TransferClaimHost { .. }
-            | Self::ReleaseClaim { .. } => SdlcPartition::Claims,
-            Self::StartDrain(_)
-            | Self::ObserveDrainStage { .. }
-            | Self::TransferDrainClaims { .. }
-            | Self::VerifyDrainEvacuation { .. } => SdlcPartition::HostDrains,
-            Self::RecordMergeVerdict(_) => SdlcPartition::MergeTrain,
-        }
+    pub const fn partition(&self) -> Sp {
+        map_match!(self => {
+            Self::AcquireClaim(_) | Self::RecordTouched { .. } | Self::RenewClaim { .. } | Self::TransferClaimHost { .. } | Self::ReleaseClaim { .. } => Sp::Claims,
+            Self::StartDrain(_) | Self::ObserveDrainStage { .. } | Self::TransferDrainClaims { .. } | Self::VerifyDrainEvacuation { .. } => Sp::HostDrains,
+            Self::RecordMergeVerdict(_) => Sp::MergeTrain,
+        })
     }
-
     const fn cause_label(&self) -> &'static str {
-        match self {
-            Self::AcquireClaim(_) => "sdlc.claim.acquire",
-            Self::RecordTouched { .. } => "sdlc.claim.record-touched",
-            Self::RenewClaim { .. } => "sdlc.claim.renew",
-            Self::TransferClaimHost { .. } => "sdlc.claim.transfer-host",
-            Self::ReleaseClaim { .. } => "sdlc.claim.release",
-            Self::StartDrain(_) => "sdlc.drain.start",
-            Self::ObserveDrainStage { .. } => "sdlc.drain.observe-stage",
-            Self::TransferDrainClaims { .. } => "sdlc.drain.transfer-claims",
-            Self::VerifyDrainEvacuation { .. } => "sdlc.drain.verify-evacuation",
-            Self::RecordMergeVerdict(_) => "sdlc.merge.record-verdict",
-        }
+        map_match!(self => {
+            Self::AcquireClaim(_) => "sdlc.claim.acquire", Self::RecordTouched { .. } => "sdlc.claim.record-touched",
+            Self::RenewClaim { .. } => "sdlc.claim.renew", Self::TransferClaimHost { .. } => "sdlc.claim.transfer-host",
+            Self::ReleaseClaim { .. } => "sdlc.claim.release", Self::StartDrain(_) => "sdlc.drain.start",
+            Self::ObserveDrainStage { .. } => "sdlc.drain.observe-stage", Self::TransferDrainClaims { .. } => "sdlc.drain.transfer-claims",
+            Self::VerifyDrainEvacuation { .. } => "sdlc.drain.verify-evacuation", Self::RecordMergeVerdict(_) => "sdlc.merge.record-verdict",
+        })
     }
 }
 
-/// Typed transition outcome returned inside [`SdlcTransitionReceipt`].
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum SdlcTransitionOutcome {
-    ClaimAcquired(ClaimLease),
-    ClaimTouched(ClaimLease),
-    ClaimRenewed(ClaimLease),
-    ClaimTransferred(ClaimTransferOutcome),
-    ClaimReleased(ClaimLease),
-    DrainStarted(HostDrainPlan),
-    DrainStageObserved {
-        host: String,
-        stage: DrainStage,
-        status: DrainStageStatus,
-        outcome: DrainOutcome,
-    },
-    DrainClaimsTransferred {
-        host: String,
-        destination_host: String,
-        transferred_count: usize,
-    },
-    DrainEvacuationVerified {
-        host: String,
-        ready_for_maintenance: bool,
-    },
-    MergeVerdictRecorded(MergeGateVerdict),
+data_enum! { pub SdlcTransitionOutcome {
+    ClaimAcquired(kd::ClaimLease), ClaimTouched(kd::ClaimLease), ClaimRenewed(kd::ClaimLease),
+    ClaimTransferred(kd::ClaimTransferOutcome), ClaimReleased(kd::ClaimLease), DrainStarted(kd::HostDrainPlan),
+    DrainStageObserved { host: String, stage: kd::DrainStage, status: kd::DrainStageStatus, outcome: kd::DrainOutcome },
+    DrainClaimsTransferred { host: String, destination_host: String, transferred_count: usize },
+    DrainEvacuationVerified { host: String, ready_for_maintenance: bool }, MergeVerdictRecorded(kd::MergeGateVerdict),
+} }
+
+plain_struct! {
+    pub SdlcTransitionReceipt { pub partition: Sp, pub sequence: u64, pub emitted_assertion: PackedValue, pub assertion_ref: String, pub value_ref: String, pub assertion_digest: kd::Blake3Hex64, pub state_digest: kd::Blake3Hex64, pub live_assertion_count: usize, pub outcome: Out }
+    pub SdlcDataspaceActor { actor_id: String, partitions: Router, fastpath: ClaimsFastPathClassifier, last_fastpath: Option<Fpd>, dataspace: RuntimeState, claims: kd::ClaimRegistry, drains: BTreeMap<String, kd::HostDrainState>, drain_fsms: BTreeMap<String, HostDrainServiceFsm>, merge_verdicts: BTreeMap<String, kd::MergeGateVerdict>, assertions: BTreeMap<Key, RuntimeValue>, sequence: u64 }
 }
 
-/// Authoritative transition receipt carrying the emitted Aspen [`PackedValue`] assertion,
-/// `molten_dataspace_core` assertion/value refs, and resulting [`Blake3Hex64`] state digest.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SdlcTransitionReceipt {
-    pub partition: SdlcPartition,
-    pub sequence: u64,
-    pub emitted_assertion: PackedValue,
-    pub assertion_ref: String,
-    pub value_ref: String,
-    pub assertion_digest: Blake3Hex64,
-    pub state_digest: Blake3Hex64,
-    pub live_assertion_count: usize,
-    pub outcome: SdlcTransitionOutcome,
+dto! {
+    pub SdlcDataspaceSnapshot { pub cluster_id: String, pub actor_id: String, pub sequence: u64, pub current_fence: u64, pub active_claims: Vec<kd::ClaimLease>, pub host_drains: BTreeMap<String, kd::HostDrainState>, pub merge_verdicts: BTreeMap<String, kd::MergeGateVerdict>, pub dataspace_snapshot_ref: String, pub state_digest: kd::Blake3Hex64, pub assertion_count: usize }
 }
 
-/// Read-only projection DTO emitted by [`SdlcDataspaceActor::snapshot`] for `kiln-projections`.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SdlcDataspaceSnapshot {
-    pub cluster_id: String,
-    pub actor_id: String,
-    pub sequence: u64,
-    pub current_fence: u64,
-    pub active_claims: Vec<ClaimLease>,
-    pub host_drains: BTreeMap<String, HostDrainState>,
-    pub merge_verdicts: BTreeMap<String, MergeGateVerdict>,
-    pub dataspace_snapshot_ref: String,
-    pub state_digest: Blake3Hex64,
-    pub assertion_count: usize,
-}
+err_enum! { pub ActorError {
+    EmptyActorId => "actor_id must not be empty", DrainNotFound(String) => "host drain not found for host `{0}`",
+    DrainAlreadyActive(String) => "host `{0}` already has an active or halted drain", EmptyMergeVerdictChangeId => "merge verdict change_id must not be empty",
+    Claim(#[from] kd::ClaimError) => "claim FSM error: {0}", Drain(#[from] kd::DrainError) => "host drain FSM error: {0}",
+    MergeTrain(#[from] kd::MergeTrainError) => "merge-train gate error: {0}", Dataspace(#[from] DataspaceError) => "Aspen dataspace kernel error: {0}",
+    Partition(#[from] PartitionError) => "Multi-Raft partition error: {0}", ServiceFsm(#[from] ServiceFsmError) => "Aspen service FSM error: {0}",
+} }
 
-/// Typed fail-closed error emitted by [`SdlcDataspaceActor`].
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
-pub enum ActorError {
-    #[error("actor_id must not be empty")]
-    EmptyActorId,
-    #[error("host drain not found for host `{0}`")]
-    DrainNotFound(String),
-    #[error("host `{0}` already has an active or halted drain")]
-    DrainAlreadyActive(String),
-    #[error("merge verdict change_id must not be empty")]
-    EmptyMergeVerdictChangeId,
-    #[error("claim FSM error: {0}")]
-    Claim(#[from] ClaimError),
-    #[error("host drain FSM error: {0}")]
-    Drain(#[from] DrainError),
-    #[error("merge-train gate error: {0}")]
-    MergeTrain(#[from] MergeTrainError),
-    #[error("Aspen dataspace kernel error: {0}")]
-    Dataspace(#[from] DataspaceError),
-    #[error("Multi-Raft partition error: {0}")]
-    Partition(#[from] PartitionError),
-}
-
-fn encode_scopes(scopes: &BTreeSet<ClaimScope>) -> PackedValue {
-    sequence(
-        scopes
-            .iter()
-            .map(|s| record("claim-scope", vec![string(&s.target), string(&s.unit)]))
+fn encode_scopes(s: &BTreeSet<kd::ClaimScope>) -> PackedValue {
+    pb::sequence(
+        s.iter()
+            .map(|x| rec!["claim-scope"; pb::string(&x.target), pb::string(&x.unit)])
             .collect(),
     )
 }
 
-/// Encode a live [`ClaimLease`] into a canonical Aspen [`PackedValue`] dataspace assertion.
-pub fn encode_claim_assertion(lease: &ClaimLease) -> PackedValue {
-    let (_, domain_id) = encode_claim_preserves(lease);
-    record(
-        "kiln2.aspen.claim-lease.v1",
-        vec![
-            string(&lease.id.0),
-            string(&lease.holder.session_id),
-            string(&lease.holder.host),
-            encode_scopes(&lease.scopes),
-            encode_scopes(&lease.touched_units),
-            string(&lease.purpose),
-            u64_value(lease.fence),
-            u64_value(u64::from(lease.renewals)),
-            u64_value(lease.created_at_ms),
-            u64_value(lease.expires_at_ms),
-            string(domain_id.digest.to_wire()),
-        ],
-    )
+pub fn encode_claim_assertion(l: &kd::ClaimLease) -> PackedValue {
+    let (_, id) = kd::encode_claim_preserves(l);
+    rec!["kiln2.aspen.claim-lease.v1"; pb::string(&l.id.0), pb::string(&l.holder.session_id), pb::string(&l.holder.host), encode_scopes(&l.scopes), encode_scopes(&l.touched_units), pb::string(&l.purpose), pb::u64_value(l.fence), pb::u64_value(u64::from(l.renewals)), pb::u64_value(l.created_at_ms), pb::u64_value(l.expires_at_ms), pb::string(id.digest.to_wire())]
 }
 
-/// Encode a released [`ClaimLease`] transition marker into a canonical Aspen [`PackedValue`].
-pub fn encode_claim_released_assertion(lease: &ClaimLease) -> PackedValue {
-    record(
-        "kiln2.aspen.claim-released.v1",
-        vec![
-            string(&lease.id.0),
-            string(&lease.holder.session_id),
-            string(&lease.holder.host),
-            u64_value(lease.fence),
-        ],
-    )
+pub fn encode_claim_released_assertion(l: &kd::ClaimLease) -> PackedValue {
+    rec!["kiln2.aspen.claim-released.v1"; pb::string(&l.id.0), pb::string(&l.holder.session_id), pb::string(&l.holder.host), pb::u64_value(l.fence)]
 }
 
-/// Encode a [`HostDrainState`] into a canonical Aspen [`PackedValue`] dataspace assertion.
-pub fn encode_drain_assertion(drain: &HostDrainState) -> PackedValue {
-    let stages = drain
+pub fn encode_drain_assertion(d: &kd::HostDrainState) -> PackedValue {
+    let stages = d
         .plan
         .stages
         .iter()
-        .map(|s| string(drain_stage_label(*s)))
+        .map(|s| pb::string(drain_stage_label(*s)))
         .collect();
-    let statuses = drain
-        .stage_status
-        .iter()
-        .map(|(s, st)| {
-            record(
-                "drain-stage-status",
-                vec![
-                    string(drain_stage_label(*s)),
-                    string(drain_stage_status_label(*st)),
-                ],
-            )
-        })
-        .collect();
-    record(
-        "kiln2.aspen.host-drain.v1",
-        vec![
-            string(drain.plan.plan_id.to_wire()),
-            string(&drain.plan.host),
-            string(&drain.plan.destination_host),
-            string(drain_outcome_label(drain.outcome)),
-            u64_value(drain.plan.created_at_ms),
-            sequence(stages),
-            sequence(statuses),
-            sequence(drain.plan.movable_guest_ids.iter().map(string).collect()),
-            sequence(drain.plan.pinned_workload_ids.iter().map(string).collect()),
-        ],
-    )
+    let statuses = d.stage_status.iter().map(|(s, st)| rec!["drain-stage-status"; pb::string(drain_stage_label(*s)), pb::string(drain_stage_status_label(*st))]).collect();
+    rec!["kiln2.aspen.host-drain.v1"; pb::string(d.plan.plan_id.to_wire()), pb::string(&d.plan.host), pb::string(&d.plan.destination_host), pb::string(drain_outcome_label(d.outcome)), pb::u64_value(d.plan.created_at_ms), pb::sequence(stages), pb::sequence(statuses), pb::sequence(d.plan.movable_guest_ids.iter().map(pb::string).collect()), pb::sequence(d.plan.pinned_workload_ids.iter().map(pb::string).collect())]
 }
 
-/// Encode a [`MergeGateVerdict`] into a canonical Aspen [`PackedValue`] dataspace assertion
-/// matching `kiln_domain::encode_merge_verdict_preserves`.
-pub fn encode_merge_verdict_assertion(verdict: &MergeGateVerdict) -> PackedValue {
-    let reasons: Vec<PackedValue> = verdict.reasons.iter().map(string).collect();
-    record(
-        "kiln2.merge-verdict.v1",
-        vec![
-            string(&verdict.change_id),
-            bool_value(verdict.admitted),
-            string(verdict.gate_digest.to_wire()),
-            sequence(reasons),
-        ],
-    )
+pub fn encode_merge_verdict_assertion(v: &kd::MergeGateVerdict) -> PackedValue {
+    rec!["kiln2.merge-verdict.v1"; pb::string(&v.change_id), pb::bool_value(v.admitted), pb::string(v.gate_digest.to_wire()), pb::sequence(v.reasons.iter().map(pb::string).collect())]
 }
 
-const fn drain_stage_label(stage: DrainStage) -> &'static str {
-    match stage {
-        DrainStage::CordonHost => "cordon_host",
-        DrainStage::TransferRaftLeaders => "transfer_raft_leaders",
-        DrainStage::EvacuateGuests => "evacuate_guests",
-        DrainStage::TransferAgentClaims => "transfer_agent_claims",
-        DrainStage::StopPinnedWorkloads => "stop_pinned_workloads",
-        DrainStage::VerifyEvacuation => "verify_evacuation",
-    }
+const fn drain_stage_label(s: kd::DrainStage) -> &'static str {
+    map_match!(s => { kd::DrainStage::CordonHost => "cordon_host", kd::DrainStage::TransferRaftLeaders => "transfer_raft_leaders", kd::DrainStage::EvacuateGuests => "evacuate_guests", kd::DrainStage::TransferAgentClaims => "transfer_agent_claims", kd::DrainStage::StopPinnedWorkloads => "stop_pinned_workloads", kd::DrainStage::VerifyEvacuation => "verify_evacuation" })
 }
-
-const fn drain_stage_status_label(status: DrainStageStatus) -> &'static str {
-    match status {
-        DrainStageStatus::Pending => "pending",
-        DrainStageStatus::InProgress => "in_progress",
-        DrainStageStatus::Completed => "completed",
-        DrainStageStatus::Uncertain => "uncertain",
-        DrainStageStatus::Failed => "failed",
-    }
+const fn drain_stage_status_label(s: kd::DrainStageStatus) -> &'static str {
+    map_match!(s => { kd::DrainStageStatus::Pending => "pending", kd::DrainStageStatus::InProgress => "in_progress", kd::DrainStageStatus::Completed => "completed", kd::DrainStageStatus::Uncertain => "uncertain", kd::DrainStageStatus::Failed => "failed" })
 }
-
-const fn drain_outcome_label(outcome: DrainOutcome) -> &'static str {
-    match outcome {
-        DrainOutcome::InProgress => "in_progress",
-        DrainOutcome::EvacuatedReadyForMaintenance => "evacuated_ready_for_maintenance",
-        DrainOutcome::HaltedUncertain => "halted_uncertain",
-        DrainOutcome::Failed => "failed",
-    }
+const fn drain_outcome_label(o: kd::DrainOutcome) -> &'static str {
+    map_match!(o => { kd::DrainOutcome::InProgress => "in_progress", kd::DrainOutcome::EvacuatedReadyForMaintenance => "evacuated_ready_for_maintenance", kd::DrainOutcome::HaltedUncertain => "halted_uncertain", kd::DrainOutcome::Failed => "failed" })
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum AssertionKey {
-    Claim(ClaimId),
+    Claim(kd::ClaimId),
     Drain(String),
     Verdict(String),
 }
 
 impl AssertionKey {
-    const fn partition(&self) -> SdlcPartition {
-        match self {
-            Self::Claim(_) => SdlcPartition::Claims,
-            Self::Drain(_) => SdlcPartition::HostDrains,
-            Self::Verdict(_) => SdlcPartition::MergeTrain,
-        }
+    const fn partition(&self) -> Sp {
+        map_match!(self => { Self::Claim(_) => Sp::Claims, Self::Drain(_) => Sp::HostDrains, Self::Verdict(_) => Sp::MergeTrain })
     }
-}
-
-/// Pure `#![no_std]` Aspen Multi-Raft Dataspace actor hosting `kiln-domain` SDLC state machines.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SdlcDataspaceActor {
-    actor_id: String,
-    partitions: SdlcPartitionRouter,
-    dataspace: RuntimeState,
-    claims: ClaimRegistry,
-    drains: BTreeMap<String, HostDrainState>,
-    merge_verdicts: BTreeMap<String, MergeGateVerdict>,
-    assertions: BTreeMap<AssertionKey, RuntimeValue>,
-    sequence: u64,
 }
 
 impl SdlcDataspaceActor {
-    /// Construct a fresh [`SdlcDataspaceActor`] bound to `cluster_id` using Aspen's dynamic
-    /// Multi-Raft profile at generation `1`.
-    pub fn new(cluster_id: &str, actor_id: &str, seed: u64) -> Result<Self, ActorError> {
-        let partitions = SdlcPartitionRouter::new(cluster_id, RaftEngineProfile::Dynamic, 1)?;
-        Self::with_partition_router(actor_id, seed, partitions)
+    pub fn new(cid: &str, id: &str, seed: u64) -> ARes<Self> {
+        Self::with_partition_router(id, seed, Router::new(cid, RaftEngineProfile::Dynamic, 1)?)
     }
 
-    /// Construct a fresh [`SdlcDataspaceActor`] with a pre-configured [`SdlcPartitionRouter`].
-    pub fn with_partition_router(
-        actor_id: &str,
-        seed: u64,
-        partitions: SdlcPartitionRouter,
-    ) -> Result<Self, ActorError> {
-        let trimmed = actor_id.trim();
-        if trimmed.is_empty() {
-            return Err(ActorError::EmptyActorId);
+    pub fn with_partition_router(id: &str, seed: u64, partitions: Router) -> ARes<Self> {
+        let t = id.trim();
+        if t.is_empty() {
+            return Err(Ae::EmptyActorId);
         }
-        Ok(Self {
-            actor_id: trimmed.to_string(),
-            partitions,
-            dataspace: RuntimeState::new(seed),
-            claims: ClaimRegistry::new(),
-            drains: BTreeMap::new(),
-            merge_verdicts: BTreeMap::new(),
-            assertions: BTreeMap::new(),
-            sequence: 0,
-        })
+        let fastpath = ClaimsFastPathClassifier::new(&partitions)?;
+        Ok(
+            mk! { Self { actor_id: t.to_string(), partitions, fastpath, last_fastpath: None, dataspace: RuntimeState::new(seed), claims: kd::ClaimRegistry::new(), drains: BTreeMap::new(), drain_fsms: BTreeMap::new(), merge_verdicts: BTreeMap::new(), assertions: BTreeMap::new(), sequence: 0 } },
+        )
     }
 
-    /// Execute one authoritative [`SdlcCommand`], committing canonical Preserves assertions into
-    /// Aspen's [`RuntimeState`] and returning a deterministic [`SdlcTransitionReceipt`].
-    pub fn apply(&mut self, command: SdlcCommand) -> Result<SdlcTransitionReceipt, ActorError> {
-        let cause = command.cause_label();
-        match command.partition() {
-            SdlcPartition::Claims => self.apply_claim_command(cause, command),
-            SdlcPartition::HostDrains => self.apply_drain_command(cause, command),
-            SdlcPartition::MergeTrain | SdlcPartition::CairnChanges => {
-                self.apply_verdict_command(cause, command)
-            }
-        }
+    pub fn apply(&mut self, cmd: Cmd) -> ARes<Rcpt> {
+        let c = cmd.cause_label();
+        map_match!(cmd.partition() => { Sp::Claims => self.apply_claim(c, cmd), Sp::HostDrains => self.apply_drain(c, cmd), Sp::MergeTrain | Sp::CairnChanges => self.apply_verdict(c, cmd) })
     }
 
-    /// Evaluate a [`MergeTrainInput`] through `kiln_domain::evaluate_merge_gate` and commit the
-    /// resulting [`MergeGateVerdict`] as an Aspen dataspace assertion.
-    pub fn evaluate_and_record_merge(
-        &mut self,
-        input: &MergeTrainInput,
-    ) -> Result<SdlcTransitionReceipt, ActorError> {
-        self.apply(SdlcCommand::RecordMergeVerdict(evaluate_merge_gate(input)?))
+    pub fn evaluate_and_record_merge(&mut self, i: &kd::MergeTrainInput) -> ARes<Rcpt> {
+        self.apply(Cmd::RecordMergeVerdict(kd::evaluate_merge_gate(i)?))
     }
 
-    /// Produce a deterministic read-only [`SdlcDataspaceSnapshot`] for `kiln-projections`.
     pub fn snapshot(&self) -> SdlcDataspaceSnapshot {
-        let snap = self.dataspace.snapshot();
-        SdlcDataspaceSnapshot {
-            cluster_id: self.partitions.cluster_id().to_string(),
-            actor_id: self.actor_id.clone(),
-            sequence: self.sequence,
-            current_fence: self.claims.current_fence(),
-            active_claims: self.claims.active_claims().cloned().collect(),
-            host_drains: self.drains.clone(),
-            merge_verdicts: self.merge_verdicts.clone(),
-            dataspace_snapshot_ref: snap.snapshot_ref(),
-            state_digest: Blake3Hex64::hash_bytes(&snap.canonical_bytes()),
-            assertion_count: self.dataspace.live_assertions().len(),
-        }
+        let s = self.dataspace.snapshot();
+        mk! { SdlcDataspaceSnapshot { cluster_id: self.partitions.cluster_id().to_string(), actor_id: self.actor_id.clone(), sequence: self.sequence, current_fence: self.claims.current_fence(), active_claims: self.claims.active_claims().cloned().collect(), host_drains: self.drains.clone(), merge_verdicts: self.merge_verdicts.clone(), dataspace_snapshot_ref: s.snapshot_ref(), state_digest: kd::Blake3Hex64::hash_bytes(&s.canonical_bytes()), assertion_count: self.dataspace.live_assertions().len() } }
     }
 
-    pub const fn claims(&self) -> &ClaimRegistry {
-        &self.claims
+    const_getters! {
+        pub fn claims(&self) -> &kd::ClaimRegistry { &self.claims }
+        pub fn host_drains(&self) -> &BTreeMap<String, kd::HostDrainState> { &self.drains }
+        pub fn merge_verdicts(&self) -> &BTreeMap<String, kd::MergeGateVerdict> { &self.merge_verdicts }
+        pub fn dataspace(&self) -> &RuntimeState { &self.dataspace }
+        pub fn partitions(&self) -> &Router { &self.partitions }
+        pub fn fastpath(&self) -> &ClaimsFastPathClassifier { &self.fastpath }
+        pub fn last_fastpath_decision(&self) -> Option<&Fpd> { self.last_fastpath.as_ref() }
+        pub fn sequence(&self) -> u64 { self.sequence }
     }
-
-    pub const fn host_drains(&self) -> &BTreeMap<String, HostDrainState> {
-        &self.drains
+    ref_getters! {
+        pub fn host_drain(&self, h: &str) -> Option<&kd::HostDrainState> { self.drains.get(h) }
+        pub fn merge_verdict(&self, id: &str) -> Option<&kd::MergeGateVerdict> { self.merge_verdicts.get(id) }
+        pub fn last_drain_fsm_receipt(&self, h: &str) -> Option<&Dsr> { self.drain_fsms.get(h).map(HostDrainServiceFsm::last_receipt) }
     }
-
-    pub fn host_drain(&self, host: &str) -> Option<&HostDrainState> {
-        self.drains.get(host)
-    }
-
-    pub const fn merge_verdicts(&self) -> &BTreeMap<String, MergeGateVerdict> {
-        &self.merge_verdicts
-    }
-
-    pub fn merge_verdict(&self, change_id: &str) -> Option<&MergeGateVerdict> {
-        self.merge_verdicts.get(change_id)
-    }
-
-    pub const fn dataspace(&self) -> &RuntimeState {
-        &self.dataspace
-    }
-
-    pub const fn partitions(&self) -> &SdlcPartitionRouter {
-        &self.partitions
-    }
-
-    pub const fn partitions_mut(&mut self) -> &mut SdlcPartitionRouter {
+    pub const fn partitions_mut(&mut self) -> &mut Router {
         &mut self.partitions
     }
-
-    pub const fn sequence(&self) -> u64 {
-        self.sequence
+    pub const fn fastpath_mut(&mut self) -> &mut ClaimsFastPathClassifier {
+        &mut self.fastpath
     }
 
-    /// Encode a transition receipt's canonical Preserves assertion into a validated Multi-Raft
-    /// [`PartitionTransportFrame`] scoped to `receipt.partition`.
-    // r[impl kiln2.triad_native.live_aspen_lattice_dispatch]
-    pub fn encode_receipt_transport_frame(
+    // r[impl kiln2.triad_native.aspen_fastpath_claim_admission]
+    pub fn evaluate_claim_fastpath_envelope(&mut self, cmd: &Cmd, k: &RKey, b: &str) -> Fpd {
+        let (seq, f) = (
+            self.sequence.saturating_add(1),
+            self.claims.current_fence().saturating_add(1),
+        );
+        self.fastpath
+            .classify_and_admit(&self.partitions, &self.claims, cmd, (k, b), seq, f)
+    }
+
+    // r[impl kiln2.triad_native.aspen_service_fsm_host_drain]
+    pub fn observe_drain_supervision_fault(
+        &mut self,
+        host: &str,
+        fault: &DrainSupervisionFault,
+    ) -> ARes<Dsr> {
+        let fsm = self
+            .drain_fsms
+            .get_mut(host)
+            .ok_or_else(|| Ae::DrainNotFound(host.to_string()))?;
+        let rcpt = fsm.halt_on_fault(fault)?;
+        let d = self.drain_mut(host)?;
+        d.outcome = kd::DrainOutcome::HaltedUncertain;
+        let val = RuntimeValue::new(encode_drain_assertion(d));
+        self.replace(Key::Drain(host.to_string()), val, "sdlc.drain.halt")?;
+        Ok(rcpt)
+    }
+
+    // r[impl kiln2.triad_native.aspen_service_fsm_host_drain]
+    pub fn evaluate_drain_phase_transition(
         &self,
-        receipt: &SdlcTransitionReceipt,
-    ) -> Result<PartitionTransportFrame, ActorError> {
-        let bytes = encode_canonical(&receipt.emitted_assertion);
-        Ok(encode_partition_transport_frame(
-            &self.partitions,
-            receipt.partition,
-            &bytes,
+        h: &str,
+        f: phases::State,
+        t: phases::State,
+        a: phases::Action,
+    ) -> ARes<phases::TransitionReceipt> {
+        Ok(HostDrainServiceFsm::evaluate_phase_transition(
+            h,
+            f,
+            t,
+            a,
+            self.sequence.saturating_add(1),
         )?)
     }
 
-    /// Validate an incoming [`PartitionTransportFrame`] fail-closed against this actor's router.
     // r[impl kiln2.triad_native.live_aspen_lattice_dispatch]
-    pub fn validate_transport_frame(
-        &self,
-        frame: &PartitionTransportFrame,
-    ) -> Result<(), ActorError> {
-        Ok(validate_partition_transport_frame(&self.partitions, frame)?)
+    pub fn encode_receipt_transport_frame(&self, r: &Rcpt) -> ARes<Frame> {
+        Ok(encode_partition_transport_frame(
+            &self.partitions,
+            r.partition,
+            &encode_canonical(&r.emitted_assertion),
+        )?)
+    }
+    // r[impl kiln2.triad_native.live_aspen_lattice_dispatch]
+    pub fn validate_transport_frame(&self, f: &Frame) -> ARes<()> {
+        Ok(validate_partition_transport_frame(&self.partitions, f)?)
     }
 
-    fn apply_claim_command(
-        &mut self,
-        cause: &str,
-        command: SdlcCommand,
-    ) -> Result<SdlcTransitionReceipt, ActorError> {
-        use SdlcCommand as C;
-        use SdlcTransitionOutcome as O;
-        let (lease, outcome) = match command {
-            C::ReleaseClaim {
-                claim_id,
-                expected_fence,
-            } => {
-                return self.apply_release_claim(cause, &claim_id, expected_fence);
-            }
-            C::AcquireClaim(req) => {
-                let lease = self.claims.claim(req)?;
-                self.reconcile_expired_claim_assertions(cause)?;
-                (lease.clone(), O::ClaimAcquired(lease))
-            }
-            C::RecordTouched {
-                claim_id,
-                expected_fence,
-                units,
-            } => {
-                let lease = self
-                    .claims
-                    .record_touched(&claim_id, expected_fence, units)?
-                    .clone();
-                (lease.clone(), O::ClaimTouched(lease))
-            }
-            C::RenewClaim {
-                claim_id,
-                expected_fence,
-                extend_ms,
-                now_ms,
-            } => {
-                let lease = self
-                    .claims
-                    .renew(&claim_id, expected_fence, extend_ms, now_ms)?;
-                self.reconcile_expired_claim_assertions(cause)?;
-                (lease.clone(), O::ClaimRenewed(lease))
-            }
-            C::TransferClaimHost {
-                claim_id,
-                expected_fence,
-                destination_host,
-            } => {
-                let xfer =
-                    self.claims
-                        .transfer_host(&claim_id, expected_fence, &destination_host)?;
-                let lease = self
-                    .claims
-                    .active_claims()
-                    .find(|l| l.id == claim_id)
-                    .cloned()
-                    .ok_or_else(|| ClaimError::NotFound(claim_id.0.clone()))?;
-                (lease, O::ClaimTransferred(xfer))
-            }
-            _ => return Err(ActorError::EmptyActorId),
-        };
-        let packed = encode_claim_assertion(&lease);
-        self.commit_assertion(AssertionKey::Claim(lease.id), packed, cause, outcome)
-    }
-
-    fn apply_release_claim(
-        &mut self,
-        cause: &str,
-        claim_id: &ClaimId,
-        expected_fence: u64,
-    ) -> Result<SdlcTransitionReceipt, ActorError> {
-        let released = self.claims.release(claim_id, expected_fence)?;
-        if let Some(prev) = self
-            .assertions
-            .remove(&AssertionKey::Claim(claim_id.clone()))
+    fn apply_claim(&mut self, cause: &str, cmd: Cmd) -> ARes<Rcpt> {
+        let (k, b) = (
+            self.partitions.routing_key(Sp::Claims)?,
+            self.partitions.group_binding_ref(Sp::Claims)?.to_string(),
+        );
+        let prep = self
+            .fastpath
+            .prepare_claim(&self.partitions, &self.claims, &cmd, &k, &b);
+        let (rcpt, fence) = if let Cmd::ReleaseClaim {
+            claim_id: id,
+            expected_fence: f,
+        } = cmd
         {
-            self.apply_runtime_step(false, prev, cause)?;
+            (self.apply_release(cause, &id, f)?, f)
+        } else {
+            let (l, out) = self.mutate_claim(cause, cmd)?;
+            let f = l.fence;
+            (
+                self.commit(
+                    Key::Claim(l.id.clone()),
+                    encode_claim_assertion(&l),
+                    cause,
+                    out,
+                )?,
+                f,
+            )
+        };
+        self.last_fastpath =
+            Some(
+                self.fastpath
+                    .finalize_prepared(&self.partitions, prep, rcpt.sequence, fence),
+            );
+        Ok(rcpt)
+    }
+
+    fn mutate_claim(&mut self, cause: &str, cmd: Cmd) -> ARes<(kd::ClaimLease, Out)> {
+        map_match!(cmd => {
+            Cmd::AcquireClaim(r) => { let l = self.claims.claim(r)?; self.reconcile_expired(cause)?; Ok((l.clone(), Out::ClaimAcquired(l))) },
+            Cmd::RecordTouched { claim_id: id, expected_fence: f, units: u } => { let l = self.claims.record_touched(&id, f, u)?.clone(); Ok((l.clone(), Out::ClaimTouched(l))) },
+            Cmd::RenewClaim { claim_id: id, expected_fence: f, extend_ms: e, now_ms: n } => { let l = self.claims.renew(&id, f, e, n)?; self.reconcile_expired(cause)?; Ok((l.clone(), Out::ClaimRenewed(l))) },
+            Cmd::TransferClaimHost { claim_id: id, expected_fence: f, destination_host: d } => {
+                let x = self.claims.transfer_host(&id, f, &d)?;
+                let l = self.claims.active_claims().find(|l| l.id == id).cloned().ok_or_else(|| kd::ClaimError::NotFound(id.0.clone()))?;
+                Ok((l, Out::ClaimTransferred(x)))
+            },
+            _ => Err(Ae::EmptyActorId),
+        })
+    }
+
+    fn apply_release(&mut self, cause: &str, id: &kd::ClaimId, f: u64) -> ARes<Rcpt> {
+        let rel = self.claims.release(id, f)?;
+        if let Some(prev) = self.assertions.remove(&Key::Claim(id.clone())) {
+            self.step(false, prev, cause)?;
         }
-        let marker = RuntimeValue::new(encode_claim_released_assertion(&released));
-        Ok(self.finalize_receipt(
-            SdlcPartition::Claims,
-            &marker,
-            SdlcTransitionOutcome::ClaimReleased(released),
+        Ok(self.finalize(
+            Sp::Claims,
+            &RuntimeValue::new(encode_claim_released_assertion(&rel)),
+            Out::ClaimReleased(rel),
         ))
     }
 
-    fn apply_drain_command(
-        &mut self,
-        cause: &str,
-        command: SdlcCommand,
-    ) -> Result<SdlcTransitionReceipt, ActorError> {
-        use SdlcCommand as C;
-        use SdlcTransitionOutcome as O;
-        match command {
-            C::StartDrain(req) => {
-                let plan = HostDrainPlan::plan(&req)?;
-                if self.drains.get(&plan.host).is_some_and(|e| {
+    fn apply_drain(&mut self, cause: &str, cmd: Cmd) -> ARes<Rcpt> {
+        match cmd {
+            Cmd::StartDrain(req) => {
+                let plan = kd::HostDrainPlan::plan(&req)?;
+                let active = self.drains.get(&plan.host).is_some_and(|e| {
                     matches!(
                         e.outcome,
-                        DrainOutcome::InProgress | DrainOutcome::HaltedUncertain
+                        kd::DrainOutcome::InProgress | kd::DrainOutcome::HaltedUncertain
                     )
-                }) {
-                    return Err(ActorError::DrainAlreadyActive(plan.host));
+                });
+                if active {
+                    return Err(Ae::DrainAlreadyActive(plan.host));
                 }
-                let state = HostDrainState::start(plan.clone());
-                self.drains.insert(plan.host.clone(), state.clone());
-                let packed = encode_drain_assertion(&state);
-                self.commit_assertion(
-                    AssertionKey::Drain(plan.host.clone()),
-                    packed,
-                    cause,
-                    O::DrainStarted(plan),
-                )
+                self.drain_fsms.insert(
+                    plan.host.clone(),
+                    HostDrainServiceFsm::start(&plan.host, &plan.plan_id)?,
+                );
+                let st = kd::HostDrainState::start(plan.clone());
+                self.drains.insert(plan.host.clone(), st.clone());
+                self.commit_drain(plan.host.clone(), &st, cause, Out::DrainStarted(plan))
             }
-            C::ObserveDrainStage {
+            Cmd::ObserveDrainStage {
                 host,
                 stage,
                 status,
-            } => self.apply_drain_mutation(cause, &host, |d, _| {
+            } => {
+                let d = self.drain_mut(&host)?;
                 d.observe_stage(stage, status)?;
-                Ok(O::DrainStageObserved {
-                    host: host.clone(),
-                    stage,
-                    status,
-                    outcome: d.outcome,
-                })
-            }),
-            C::VerifyDrainEvacuation { host } => self.apply_drain_mutation(cause, &host, |d, c| {
-                d.verify_evacuation(c)?;
-                Ok(O::DrainEvacuationVerified {
-                    host: host.clone(),
-                    ready_for_maintenance: d.ready_for_maintenance(),
-                })
-            }),
-            C::TransferDrainClaims { host } => self.apply_transfer_drain_claims(cause, &host),
-            _ => Err(ActorError::EmptyActorId),
+                let (out, snap) = (
+                    Out::DrainStageObserved {
+                        host: host.clone(),
+                        stage,
+                        status,
+                        outcome: d.outcome,
+                    },
+                    d.clone(),
+                );
+                if let Some(fsm) = self.drain_fsms.get_mut(&host) {
+                    fsm.observe_stage(stage, status)?;
+                }
+                self.commit_drain(host, &snap, cause, out)
+            }
+            Cmd::VerifyDrainEvacuation { host } => self.verify_drain(cause, &host),
+            Cmd::TransferDrainClaims { host } => self.transfer_drain_claims(cause, &host),
+            _ => Err(Ae::EmptyActorId),
         }
     }
 
-    fn apply_transfer_drain_claims(
+    fn drain_mut(&mut self, h: &str) -> ARes<&mut kd::HostDrainState> {
+        self.drains
+            .get_mut(h)
+            .ok_or_else(|| Ae::DrainNotFound(h.to_string()))
+    }
+    fn ensure_healthy(&self, h: &str) -> ARes<()> {
+        if self.drain_fsms.get(h).is_some_and(|f| !f.is_healthy()) {
+            return Err(Ae::Drain(kd::DrainError::DrainHalted));
+        }
+        Ok(())
+    }
+    fn commit_drain(
         &mut self,
+        h: String,
+        st: &kd::HostDrainState,
         cause: &str,
-        host: &str,
-    ) -> Result<SdlcTransitionReceipt, ActorError> {
-        let ids: Vec<ClaimId> = self
+        out: Out,
+    ) -> ARes<Rcpt> {
+        self.commit(Key::Drain(h), encode_drain_assertion(st), cause, out)
+    }
+
+    fn verify_drain(&mut self, cause: &str, h: &str) -> ARes<Rcpt> {
+        self.ensure_healthy(h)?;
+        let rem = self.claims.claims_on_host(h).len();
+        let d = self
+            .drains
+            .get_mut(h)
+            .ok_or_else(|| Ae::DrainNotFound(h.to_string()))?;
+        d.verify_evacuation(&self.claims)?;
+        let (ready, snap) = (d.ready_for_maintenance(), d.clone());
+        if let Some(fsm) = self.drain_fsms.get_mut(h) {
+            fsm.verify_evacuation(
+                rem,
+                if ready {
+                    Dss::Complete
+                } else {
+                    Dss::Incomplete
+                },
+            )?;
+        }
+        self.commit_drain(
+            h.to_string(),
+            &snap,
+            cause,
+            Out::DrainEvacuationVerified {
+                host: h.to_string(),
+                ready_for_maintenance: ready,
+            },
+        )
+    }
+
+    fn transfer_drain_claims(&mut self, cause: &str, h: &str) -> ARes<Rcpt> {
+        self.ensure_healthy(h)?;
+        let ids: Vec<kd::ClaimId> = self
             .claims
-            .claims_on_host(host)
+            .claims_on_host(h)
             .into_iter()
             .map(|l| l.id.clone())
             .collect();
-        let (transferred_count, destination_host, updated) = {
-            let d = self
-                .drains
-                .get_mut(host)
-                .ok_or_else(|| ActorError::DrainNotFound(host.to_string()))?;
-            let count = d.transfer_all_host_claims(&mut self.claims)?;
-            (count, d.plan.destination_host.clone(), d.clone())
-        };
+        let d = self
+            .drains
+            .get_mut(h)
+            .ok_or_else(|| Ae::DrainNotFound(h.to_string()))?;
+        let (count, dest, snap) = (
+            d.transfer_all_host_claims(&mut self.claims)?,
+            d.plan.destination_host.clone(),
+            d.clone(),
+        );
         for id in ids {
             let found = self.claims.active_claims().find(|l| l.id == id).cloned();
-            if let Some(lease) = found {
-                let val = RuntimeValue::new(encode_claim_assertion(&lease));
-                self.replace_assertion(AssertionKey::Claim(id), val, cause)?;
+            if let Some(l) = found {
+                self.replace(
+                    Key::Claim(id),
+                    RuntimeValue::new(encode_claim_assertion(&l)),
+                    cause,
+                )?;
             }
         }
-        let outcome = SdlcTransitionOutcome::DrainClaimsTransferred {
-            host: host.to_string(),
-            destination_host,
-            transferred_count,
-        };
-        self.commit_assertion(
-            AssertionKey::Drain(host.to_string()),
-            encode_drain_assertion(&updated),
-            cause,
-            outcome,
-        )
-    }
-
-    fn apply_verdict_command(
-        &mut self,
-        cause: &str,
-        command: SdlcCommand,
-    ) -> Result<SdlcTransitionReceipt, ActorError> {
-        let SdlcCommand::RecordMergeVerdict(verdict) = command else {
-            return Err(ActorError::EmptyActorId);
-        };
-        if verdict.change_id.trim().is_empty() {
-            return Err(ActorError::EmptyMergeVerdictChangeId);
+        if let Some(fsm) = self.drain_fsms.get_mut(h) {
+            fsm.record_claims_transferred()?;
         }
-        let key = AssertionKey::Verdict(verdict.change_id.clone());
-        let packed = encode_merge_verdict_assertion(&verdict);
-        self.merge_verdicts
-            .insert(verdict.change_id.clone(), verdict.clone());
-        self.commit_assertion(
-            key,
-            packed,
+        self.commit_drain(
+            h.to_string(),
+            &snap,
             cause,
-            SdlcTransitionOutcome::MergeVerdictRecorded(verdict),
+            Out::DrainClaimsTransferred {
+                host: h.to_string(),
+                destination_host: dest,
+                transferred_count: count,
+            },
         )
     }
 
-    fn apply_drain_mutation(
-        &mut self,
-        cause: &str,
-        host: &str,
-        mutate: impl FnOnce(
-            &mut HostDrainState,
-            &ClaimRegistry,
-        ) -> Result<SdlcTransitionOutcome, ActorError>,
-    ) -> Result<SdlcTransitionReceipt, ActorError> {
-        let (outcome, updated) = {
-            let d = self
-                .drains
-                .get_mut(host)
-                .ok_or_else(|| ActorError::DrainNotFound(host.to_string()))?;
-            (mutate(d, &self.claims)?, d.clone())
+    fn apply_verdict(&mut self, cause: &str, cmd: Cmd) -> ARes<Rcpt> {
+        let Cmd::RecordMergeVerdict(v) = cmd else {
+            return Err(Ae::EmptyActorId);
         };
-        self.commit_assertion(
-            AssertionKey::Drain(host.to_string()),
-            encode_drain_assertion(&updated),
-            cause,
-            outcome,
-        )
+        if v.change_id.trim().is_empty() {
+            return Err(Ae::EmptyMergeVerdictChangeId);
+        }
+        let (k, p) = (
+            Key::Verdict(v.change_id.clone()),
+            encode_merge_verdict_assertion(&v),
+        );
+        self.merge_verdicts.insert(v.change_id.clone(), v.clone());
+        self.commit(k, p, cause, Out::MergeVerdictRecorded(v))
     }
 
-    fn commit_assertion(
-        &mut self,
-        key: AssertionKey,
-        packed: PackedValue,
-        cause: &str,
-        outcome: SdlcTransitionOutcome,
-    ) -> Result<SdlcTransitionReceipt, ActorError> {
-        let partition = key.partition();
-        let value = RuntimeValue::new(packed);
-        self.replace_assertion(key, value.clone(), cause)?;
-        Ok(self.finalize_receipt(partition, &value, outcome))
+    fn commit(&mut self, k: Key, p: PackedValue, cause: &str, out: Out) -> ARes<Rcpt> {
+        let (part, val) = (k.partition(), RuntimeValue::new(p));
+        self.replace(k, val.clone(), cause)?;
+        Ok(self.finalize(part, &val, out))
     }
 
-    fn replace_assertion(
-        &mut self,
-        key: AssertionKey,
-        next: RuntimeValue,
-        cause: &str,
-    ) -> Result<(), ActorError> {
-        if let Some(prev) = self.assertions.remove(&key)
+    fn replace(&mut self, k: Key, next: RuntimeValue, cause: &str) -> ARes<()> {
+        if let Some(prev) = self.assertions.remove(&k)
             && prev != next
         {
-            self.apply_runtime_step(false, prev, cause)?;
+            self.step(false, prev, cause)?;
         }
-        self.apply_runtime_step(true, next.clone(), cause)?;
-        self.assertions.insert(key, next);
+        self.step(true, next.clone(), cause)?;
+        self.assertions.insert(k, next);
         Ok(())
     }
 
-    fn reconcile_expired_claim_assertions(&mut self, cause: &str) -> Result<(), ActorError> {
-        let active: BTreeSet<ClaimId> = self.claims.active_claims().map(|l| l.id.clone()).collect();
-        let stale: Vec<AssertionKey> = self
+    fn reconcile_expired(&mut self, cause: &str) -> ARes<()> {
+        let active: BTreeSet<kd::ClaimId> =
+            self.claims.active_claims().map(|l| l.id.clone()).collect();
+        let stale: Vec<Key> = self
             .assertions
             .keys()
-            .filter(|k| matches!(k, AssertionKey::Claim(id) if !active.contains(id)))
+            .filter(|k| matches!(k, Key::Claim(id) if !active.contains(id)))
             .cloned()
             .collect();
-        for key in stale {
-            if let Some(prev) = self.assertions.remove(&key) {
-                self.apply_runtime_step(false, prev, cause)?;
+        for k in stale {
+            if let Some(prev) = self.assertions.remove(&k) {
+                self.step(false, prev, cause)?;
             }
         }
         Ok(())
     }
 
-    fn apply_runtime_step(
-        &mut self,
-        is_assert: bool,
-        value: RuntimeValue,
-        cause: &str,
-    ) -> Result<(), ActorError> {
+    fn step(&mut self, is_assert: bool, value: RuntimeValue, cause: &str) -> ARes<()> {
         let actor = self.actor_id.clone();
-        let (step, suffix) = if is_assert {
+        let (step, sfx) = if is_assert {
             (RuntimeStep::Assert { actor, value }, "")
         } else {
             (RuntimeStep::Retract { actor, value }, ".retract")
         };
-        let label = format!("{cause}{suffix}#{}", self.sequence + 1);
-        self.dataspace
-            .apply_step_with_cause(&step, &RuntimeTurnCause::external(&label))?;
+        self.dataspace.apply_step_with_cause(
+            &step,
+            &RuntimeTurnCause::external(&format!("{cause}{sfx}#{}", self.sequence + 1)),
+        )?;
         Ok(())
     }
 
-    fn finalize_receipt(
-        &mut self,
-        partition: SdlcPartition,
-        emitted: &RuntimeValue,
-        outcome: SdlcTransitionOutcome,
-    ) -> SdlcTransitionReceipt {
+    fn finalize(&mut self, partition: Sp, emitted: &RuntimeValue, outcome: Out) -> Rcpt {
         self.sequence = self.sequence.saturating_add(1);
-        let assertion = RuntimeAssertion {
-            actor: self.actor_id.clone(),
-            value: emitted.clone(),
-            facet: None,
-        };
-        SdlcTransitionReceipt {
-            partition,
-            sequence: self.sequence,
-            emitted_assertion: emitted.as_packed().clone(),
-            assertion_ref: assertion.assertion_ref(),
-            value_ref: emitted.value_ref().to_string(),
-            assertion_digest: Blake3Hex64::hash_bytes(emitted.canonical_bytes()),
-            state_digest: Blake3Hex64::hash_bytes(&self.dataspace.snapshot().canonical_bytes()),
-            live_assertion_count: self.dataspace.live_assertions().len(),
-            outcome,
-        }
+        let a = mk! { RuntimeAssertion { actor: self.actor_id.clone(), value: emitted.clone(), facet: None } };
+        mk! { SdlcTransitionReceipt { partition, sequence: self.sequence, emitted_assertion: emitted.as_packed().clone(), assertion_ref: a.assertion_ref(), value_ref: emitted.value_ref().to_string(), assertion_digest: kd::Blake3Hex64::hash_bytes(emitted.canonical_bytes()), state_digest: kd::Blake3Hex64::hash_bytes(&self.dataspace.snapshot().canonical_bytes()), live_assertion_count: self.dataspace.live_assertions().len(), outcome } }
     }
 }

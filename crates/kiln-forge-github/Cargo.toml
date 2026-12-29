@@ -11,6 +11,7 @@ publish.workspace = true
 bounded-http-core = { workspace = true }
 hmac = { workspace = true }
 kiln-domain = { workspace = true, features = ["std"] }
+molten-vcs-core = { workspace = true }
 replay-ledger-core = { workspace = true }
 secret-screen-core = { workspace = true }
 serde = { workspace = true, features = ["std"] }

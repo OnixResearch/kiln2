@@ -33,6 +33,13 @@ molten-dataspace-core = { path = "../aspen/crates/molten-dataspace-core" }
 molten-raft-core = { path = "../aspen/crates/molten-raft-core" }
 molten-capability-authority-core = { path = "../aspen/crates/molten-capability-authority-core" }
 molten-wasm-policy-core = { path = "../aspen/crates/molten-wasm-policy-core" }
+molten-retention-core = { path = "../aspen/crates/molten-retention-core" }
+molten-coordination-core = { path = "../aspen/crates/molten-coordination-core" }
+molten-vault-core = { path = "../aspen/crates/molten-vault-core" }
+molten-fastpath-core = { path = "../aspen/crates/molten-fastpath-core" }
+molten-service-fsm-core = { path = "../aspen/crates/molten-service-fsm-core" }
+molten-job-dag-core = { path = "../aspen/crates/molten-job-dag-core" }
+molten-vcs-core = { path = "../aspen/crates/molten-vcs-core" }
 
 # Lattice pure workflow & control spine (pinned in cohort-pins.json)
 lattice-workflow-contract = { path = "../lattice/crates/lattice-workflow-contract" }

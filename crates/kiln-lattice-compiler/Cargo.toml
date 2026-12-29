@@ -16,6 +16,7 @@ host-control-core = { workspace = true }
 kiln-domain = { workspace = true, features = ["std"] }
 lattice-core = { workspace = true }
 lattice-workflow-contract = { workspace = true }
+molten-job-dag-core = { workspace = true }
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true, features = ["std"] }

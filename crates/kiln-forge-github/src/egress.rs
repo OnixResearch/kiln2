@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::GithubForgeError;
 use crate::ingress::{
-    admit_post_request, check_public_host, screen_untrusted_text, validate_commit_sha,
-    validate_repo_full_name, validate_text,
+    admit_post_request, check_github_oid, check_github_text, check_public_host, gh_dto, mk,
+    screen_untrusted_text, validate_repo_full_name,
 };
 
 pub const MAX_COMMIT_STATUS_DESCRIPTION_CHARS: usize = 140;
@@ -19,52 +19,22 @@ pub const DEFAULT_GITHUB_API_HOST: &str = "api.github.com";
 pub const DEFAULT_GITHUB_CREDENTIAL_SLOT: &str = "kiln2.github.bearer";
 pub const DEFAULT_MAX_EGRESS_BODY_BYTES: u64 = 262_144;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GithubCommitState {
-    Pending,
-    Success,
-    Failure,
-    Error,
+macro_rules! gh_enum {
+    ($($n:ident { $($v:ident),+ $(,)? })*) => {$(
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $n { $($v,)+ }
+    )*};
 }
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GithubCommitStatusEgress {
-    pub state: GithubCommitState,
-    pub context: String,
-    pub description: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub target_url: Option<String>,
+gh_enum! {
+    GithubCommitState { Pending, Success, Failure, Error }
+    GithubCheckRunStatus { Completed }
+    GithubCheckRunConclusion { Success, Failure, Cancelled, Neutral }
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GithubCheckRunStatus {
-    Completed,
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GithubCheckRunConclusion {
-    Success,
-    Failure,
-    Cancelled,
-    Neutral,
-}
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GithubCheckRunOutput {
-    pub title: String,
-    pub summary: String,
-    pub text: String,
-}
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GithubCheckRunEgress {
-    pub name: String,
-    pub head_sha: String,
-    pub status: GithubCheckRunStatus,
-    pub conclusion: GithubCheckRunConclusion,
-    pub external_id: String,
-    pub output: GithubCheckRunOutput,
+gh_dto! {
+    pub struct GithubCommitStatusEgress { pub state: GithubCommitState, pub context: String, pub description: String, #[serde(skip_serializing_if = "Option::is_none")] pub target_url: Option<String> }
+    pub struct GithubCheckRunOutput { pub title: String, pub summary: String, pub text: String }
+    pub struct GithubCheckRunEgress { pub name: String, pub head_sha: String, pub status: GithubCheckRunStatus, pub conclusion: GithubCheckRunConclusion, pub external_id: String, pub output: GithubCheckRunOutput }
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GithubEgressTarget {
@@ -76,13 +46,7 @@ pub struct GithubEgressTarget {
 }
 impl GithubEgressTarget {
     pub fn github_com(repo: impl Into<String>, credential_slot: impl Into<String>) -> Self {
-        Self {
-            api_base_url: DEFAULT_GITHUB_API_BASE_URL.into(),
-            allowed_hosts: vec![DEFAULT_GITHUB_API_HOST.into()],
-            repo: repo.into(),
-            credential_slot: credential_slot.into(),
-            extra_public_headers: Vec::new(),
-        }
+        mk! { Self { api_base_url: DEFAULT_GITHUB_API_BASE_URL.into(), allowed_hosts: vec![DEFAULT_GITHUB_API_HOST.into()], repo: repo.into(), credential_slot: credential_slot.into(), extra_public_headers: Vec::new(), } }
     }
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -136,11 +100,9 @@ impl GithubTransportAdapter for BoundedLoopbackGithubTransport {
             });
         }
         self.dispatched.push(req.clone());
-        Ok(GithubEgressResponse {
-            status: self.status.unwrap_or(201),
-            request_identity_hex: req.identity().to_hex(),
-            idempotency_key: req.idempotency().map(|id| id.as_str().to_string()),
-        })
+        Ok(
+            mk! { GithubEgressResponse { status: self.status.unwrap_or(201), request_identity_hex: req.identity().to_hex(), idempotency_key: req.idempotency().map(|id| id.as_str().to_string()), } },
+        )
     }
 }
 #[derive(Clone, Debug)]
@@ -177,9 +139,9 @@ impl<T: GithubTransportAdapter> GithubEgressClient<T> {
     }
 }
 fn validate_verdict_hygiene(v: &MergeGateVerdict) -> Result<(), GithubForgeError> {
-    validate_text("verdict.change_id", &v.change_id, false)?;
+    check_github_text("verdict.change_id", &v.change_id, false)?;
     for r in &v.reasons {
-        validate_text("verdict.reasons", r, true)?;
+        check_github_text("verdict.reasons", r, true)?;
     }
     Ok(())
 }
@@ -193,7 +155,7 @@ pub fn project_commit_status(
     context: &str,
     target_url: Option<&str>,
 ) -> Result<GithubCommitStatusEgress, GithubForgeError> {
-    validate_text("context", context, false)?;
+    check_github_text("context", context, false)?;
     validate_verdict_hygiene(verdict)?;
     let target_url = match target_url {
         Some(raw) => {
@@ -221,12 +183,9 @@ pub fn project_commit_status(
     } else {
         raw
     };
-    Ok(GithubCommitStatusEgress {
-        state,
-        context: context.to_string(),
-        description,
-        target_url,
-    })
+    Ok(
+        mk! { GithubCommitStatusEgress { state, context: context.to_string(), description, target_url } },
+    )
 }
 pub fn render_commit_status_json(
     verdict: &MergeGateVerdict,
@@ -240,8 +199,8 @@ pub fn project_check_run(
     check_name: &str,
     head_sha: &str,
 ) -> Result<GithubCheckRunEgress, GithubForgeError> {
-    validate_text("check_name", check_name, false)?;
-    validate_commit_sha("head_sha", head_sha)?;
+    check_github_text("check_name", check_name, false)?;
+    check_github_oid("head_sha", head_sha)?;
     validate_verdict_hygiene(verdict)?;
     let (id, wire) = (&verdict.change_id, verdict.gate_digest.to_wire());
     let (conclusion, title, text) = if verdict.admitted {
@@ -271,18 +230,9 @@ pub fn project_check_run(
         "change_id={id} admitted={} gate_digest={wire}",
         verdict.admitted
     );
-    Ok(GithubCheckRunEgress {
-        name: check_name.to_string(),
-        head_sha: head_sha.to_string(),
-        status: GithubCheckRunStatus::Completed,
-        conclusion,
-        external_id: wire,
-        output: GithubCheckRunOutput {
-            title,
-            summary,
-            text,
-        },
-    })
+    Ok(
+        mk! { GithubCheckRunEgress { name: check_name.to_string(), head_sha: head_sha.to_string(), status: GithubCheckRunStatus::Completed, conclusion, external_id: wire, output: mk! { GithubCheckRunOutput { title, summary, text } }, } },
+    )
 }
 pub fn render_check_run_json(
     verdict: &MergeGateVerdict,
@@ -299,7 +249,7 @@ fn build_egress_request(
     body_json: String,
 ) -> Result<CanonicalRequest, GithubForgeError> {
     validate_repo_full_name(&target.repo)?;
-    validate_text("credential_slot", &target.credential_slot, false)?;
+    check_github_text("credential_slot", &target.credential_slot, false)?;
     if target.allowed_hosts.is_empty() {
         return Err(DestinationError::HostDenied.into());
     }
@@ -323,15 +273,14 @@ fn build_egress_request(
         "authorization",
         &target.credential_slot,
     )?];
-    let dest = (
-        "kiln2-github-api-egress",
-        target.allowed_hosts.as_slice(),
-        Some(443),
-        DEFAULT_MAX_EGRESS_BODY_BYTES,
-    );
     Ok(admit_post_request(
         &url,
-        dest,
+        (
+            "kiln2-github-api-egress",
+            target.allowed_hosts.as_slice(),
+            Some(443),
+            DEFAULT_MAX_EGRESS_BODY_BYTES,
+        ),
         ("operation", op_name),
         ("verdict.gate_digest", &gate_wire),
         (pub_hdrs, auth),
@@ -346,10 +295,14 @@ pub fn build_commit_status_request(
     context: &str,
     target_url: Option<&str>,
 ) -> Result<CanonicalRequest, GithubForgeError> {
-    validate_commit_sha("head_sha", head_sha)?;
-    let body = render_commit_status_json(verdict, context, target_url)?;
-    let path = format!("/repos/{}/statuses/{head_sha}", target.repo);
-    build_egress_request(target, &path, "github.egress.commit_status", verdict, body)
+    check_github_oid("head_sha", head_sha)?;
+    build_egress_request(
+        target,
+        &format!("/repos/{}/statuses/{head_sha}", target.repo),
+        "github.egress.commit_status",
+        verdict,
+        render_commit_status_json(verdict, context, target_url)?,
+    )
 }
 pub fn build_check_run_request(
     target: &GithubEgressTarget,
@@ -357,7 +310,11 @@ pub fn build_check_run_request(
     check_name: &str,
     head_sha: &str,
 ) -> Result<CanonicalRequest, GithubForgeError> {
-    let body = render_check_run_json(verdict, check_name, head_sha)?;
-    let path = format!("/repos/{}/check-runs", target.repo);
-    build_egress_request(target, &path, "github.egress.check_run", verdict, body)
+    build_egress_request(
+        target,
+        &format!("/repos/{}/check-runs", target.repo),
+        "github.egress.check_run",
+        verdict,
+        render_check_run_json(verdict, check_name, head_sha)?,
+    )
 }

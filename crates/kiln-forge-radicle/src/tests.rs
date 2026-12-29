@@ -597,3 +597,166 @@ fn authorized_radicle_egress_plan_rejects_mismatched_receipt_and_shell_metachars
     assert!(transport.dispatched().is_empty());
     Ok(())
 }
+
+#[test]
+// r[verify kiln2.triad_native.aspen_vcs_core_forge_unification.accepted]
+// r[verify kiln2.triad_native.aspen_vcs_core_forge_unification.rejected]
+fn molten_vcs_core_validates_radicle_cob_record_and_rejects_tampered_or_oversized()
+-> Result<(), RadicleForgeError> {
+    use molten_vcs_core::{
+        CobRecord, MAX_COB_PAYLOAD_BYTES, VcsDigest, VcsModelError, VcsStateError,
+    };
+
+    let payload_json = r#"{"verdict":"admitted","change":"wave6"}"#.to_string();
+    let payload_digest = VcsDigest::of_bytes(payload_json.as_bytes());
+    let cob = CobRecord {
+        repo: "OnixResearch/kiln2".to_string(),
+        cob_type: "xyz.radicle.review".to_string(),
+        object_id: TEST_PATCH_ID.to_string(),
+        epoch: 1,
+        actor_id: "onix-agent".to_string(),
+        payload_digest: payload_digest.clone(),
+        payload_json,
+        updated_log_index: 1,
+        updated_term: 1,
+    };
+    assert_eq!(
+        crate::validate_radicle_cob_record(TEST_RID, &cob)?,
+        payload_digest
+    );
+
+    // Tampered payload digest fails closed.
+    let mut bad_digest = cob.clone();
+    bad_digest.payload_digest = VcsDigest::of_bytes(b"forged");
+    assert!(matches!(
+        crate::validate_radicle_cob_record(TEST_RID, &bad_digest),
+        Err(RadicleForgeError::VcsState(
+            VcsStateError::CobPayloadDigestMismatch { .. }
+        ))
+    ));
+
+    // Malformed JSON payload fails closed.
+    let bad_json_body = "{not-json".to_string();
+    let mut bad_json = cob.clone();
+    bad_json.payload_digest = VcsDigest::of_bytes(bad_json_body.as_bytes());
+    bad_json.payload_json = bad_json_body;
+    assert!(matches!(
+        crate::validate_radicle_cob_record(TEST_RID, &bad_json),
+        Err(RadicleForgeError::VcsState(VcsStateError::Model(
+            VcsModelError::Serialization { .. }
+        )))
+    ));
+
+    // Oversized COB payload fails closed.
+    let big_body = format!("\"{}\"", "a".repeat(MAX_COB_PAYLOAD_BYTES + 1));
+    let mut big_cob = cob.clone();
+    big_cob.payload_digest = VcsDigest::of_bytes(big_body.as_bytes());
+    big_cob.payload_json = big_body;
+    assert!(matches!(
+        crate::validate_radicle_cob_record(TEST_RID, &big_cob),
+        Err(RadicleForgeError::VcsState(VcsStateError::Model(
+            VcsModelError::PayloadTooLarge { .. }
+        )))
+    ));
+
+    // Secret leaked inside COB JSON fails closed.
+    let secret_body = format!(r#"{{"token":"{}"}}"#, sample_secret_token());
+    let mut secret_cob = cob;
+    secret_cob.payload_digest = VcsDigest::of_bytes(secret_body.as_bytes());
+    secret_cob.payload_json = secret_body;
+    assert_eq!(
+        crate::validate_radicle_cob_record(TEST_RID, &secret_cob),
+        Err(RadicleForgeError::SecretScreenViolation {
+            field: "cob.payload_json"
+        })
+    );
+    Ok(())
+}
+
+#[test]
+// r[verify kiln2.triad_native.aspen_vcs_core_forge_unification.accepted]
+// r[verify kiln2.triad_native.aspen_vcs_core_forge_unification.rejected]
+fn molten_vcs_core_validates_radicle_workspace_lease_commit_tree_and_receipt_non_claims()
+-> Result<(), RadicleForgeError> {
+    use molten_vcs_core::{
+        OverlayDelta, VcsBlob, VcsCommit, VcsFileMode, VcsModelError, VcsStateError, VcsTree,
+        VcsTreeEntry, VirtualWorkspaceLease,
+    };
+
+    let blob = VcsBlob::from_bytes(b"pub fn radicle() {}\n".to_vec());
+    let entry = VcsTreeEntry::new(
+        "src/lib.rs".to_string(),
+        blob.digest,
+        VcsFileMode::Regular,
+        blob.size_bytes,
+    )?;
+    let tree = VcsTree::from_entries(vec![entry])?;
+    let commit = VcsCommit::new(
+        Vec::new(),
+        tree.digest.clone(),
+        "onix-bot".to_string(),
+        1_700_000_000,
+        "Radicle patch commit".to_string(),
+        Some(TEST_HEAD_OID.to_string()),
+    )?;
+    let lease = VirtualWorkspaceLease {
+        workspace_id: "ws-radicle-1".to_string(),
+        repo: "OnixResearch/kiln2".to_string(),
+        base_ref: "refs/heads/main".to_string(),
+        base_commit: commit.commit_digest.clone(),
+        agent_id: "agent-alpha".to_string(),
+        fence_token: 1,
+        acquired_tick: 10,
+        expires_at_tick: 100,
+        active: true,
+        last_flush_commit: None,
+        accumulated_delta: OverlayDelta::default(),
+    };
+    assert_eq!(
+        crate::validate_radicle_workspace_publication(TEST_RID, &lease, &commit, &tree)?,
+        commit.commit_digest
+    );
+
+    // Invalid ref name (traversal) fails closed.
+    let mut bad_ref = lease.clone();
+    bad_ref.base_ref = "refs/heads/../escape".to_string();
+    assert!(matches!(
+        crate::validate_radicle_workspace_publication(TEST_RID, &bad_ref, &commit, &tree),
+        Err(RadicleForgeError::VcsModel(
+            VcsModelError::InvalidIdentifier { .. }
+        ))
+    ));
+
+    // Inactive lease & zero/inverted TTL fail closed.
+    let mut inactive = lease.clone();
+    inactive.active = false;
+    assert!(matches!(
+        crate::validate_radicle_workspace_publication(TEST_RID, &inactive, &commit, &tree),
+        Err(RadicleForgeError::VcsState(
+            VcsStateError::WorkspaceInactive { .. }
+        ))
+    ));
+    let mut bad_ttl = lease;
+    bad_ttl.expires_at_tick = bad_ttl.acquired_tick;
+    assert!(matches!(
+        crate::validate_radicle_workspace_publication(TEST_RID, &bad_ttl, &commit, &tree),
+        Err(RadicleForgeError::VcsState(
+            VcsStateError::InvalidLeaseTtl { .. }
+        ))
+    ));
+
+    // AuthorizedPublicationReceipt carries mandatory non-empty non_claims.
+    let auth = OperatorAuthorityAttestation {
+        explicit_operator_authority: true,
+        operator_attestation: "Operator approved publication".to_string(),
+        operator_id: Some("britton".to_string()),
+    };
+    let receipt = authorize_publication(
+        &auth,
+        &RadicleMutationCommand::SyncSeedNode {
+            rid: TEST_RID.to_string(),
+        },
+    )?;
+    assert!(!receipt.non_claims().is_empty());
+    Ok(())
+}

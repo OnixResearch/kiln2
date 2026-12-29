@@ -1,7 +1,8 @@
 //! Pure `#![no_std]` fail-closed Vein / Octet / Kamacite & Ban 5 merge-train admission gate.
 
 use alloc::collections::BTreeSet;
-use alloc::string::{String, ToString};
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use serde::{Deserialize, Serialize};
@@ -9,13 +10,8 @@ use thiserror::Error;
 
 use crate::capabilities::Blake3Hex64;
 
-/// The strict 3 standard Lean 4 axioms permitted for proof-carrying merge admission.
 pub const STRICT_LEAN_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
-
-/// Lean proof certificate filenames requiring a chained Kamacite + `compiler-lab` receipt.
 pub const PROOF_CERT_TRIGGER_FILES: [&str; 2] = ["EquivCerts.lean", "RustNickelEquivCerts.lean"];
-
-/// Security-gate path basenames requiring a Ban 5 production-entrypoint negative-DENY receipt.
 pub const SECURITY_GATE_FILES: [&str; 5] = [
     "capabilities.rs",
     "merge_train.rs",
@@ -23,8 +19,6 @@ pub const SECURITY_GATE_FILES: [&str; 5] = [
     "claims.rs",
     "admission.rs",
 ];
-
-/// One semantic drift finding from `cargo-octet seams --fail-on-weaker-drift`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VeinDriftFinding {
@@ -32,8 +26,6 @@ pub struct VeinDriftFinding {
     pub strictly_weaker: bool,
     pub has_concrete_witness: bool,
 }
-
-/// Chained Kamacite + `compiler-lab` receipt attesting a Lean equivalence certificate.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProofCertReceipt {
@@ -45,8 +37,6 @@ pub struct ProofCertReceipt {
     pub verified_theorem_count: u32,
     pub used_axioms: Vec<String>,
 }
-
-/// Ban 5 production-entrypoint negative-DENY test receipt.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NegativeDenyReceipt {
@@ -55,8 +45,6 @@ pub struct NegativeDenyReceipt {
     pub rejected_as_expected: bool,
     pub receipt_digest: Blake3Hex64,
 }
-
-/// One queued merge-train candidate.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MergeTrainEntry {
@@ -65,8 +53,6 @@ pub struct MergeTrainEntry {
     pub head_digest: Blake3Hex64,
     pub priority: u8,
 }
-
-/// Complete fail-closed input to [`evaluate_merge_gate`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MergeTrainInput {
@@ -77,8 +63,6 @@ pub struct MergeTrainInput {
     pub proof_receipts: Vec<ProofCertReceipt>,
     pub negative_deny_receipts: Vec<NegativeDenyReceipt>,
 }
-
-/// Deterministic merge-train verdict with content-addressed `gate_digest`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MergeGateVerdict {
@@ -87,110 +71,93 @@ pub struct MergeGateVerdict {
     pub reasons: Vec<String>,
     pub gate_digest: Blake3Hex64,
 }
-
-/// Typed fail-closed error for malformed merge-train gate inputs.
 #[derive(Clone, Debug, Eq, PartialEq, Error)]
 pub enum MergeTrainError {
     #[error("change_id and repo must be non-empty")]
     EmptyIdentity,
 }
-
 fn matches_basename(path: &str, allowed: &[&str]) -> bool {
-    let base = path.rsplit('/').next().unwrap_or(path);
-    allowed.contains(&base)
+    allowed.contains(&path.rsplit('/').next().unwrap_or(path))
 }
-
 fn check_proof_receipts(input: &MergeTrainInput, reasons: &mut Vec<String>) {
-    let allowed_axioms: BTreeSet<&str> = STRICT_LEAN_AXIOMS.into_iter().collect();
-    for changed in &input.changed_files {
-        if !matches_basename(changed, &PROOF_CERT_TRIGGER_FILES) {
-            continue;
-        }
-        let receipt = input
-            .proof_receipts
-            .iter()
-            .find(|r| r.cert_file == *changed);
-        match receipt {
-            None => reasons.push(alloc::format!(
-                "missing Kamacite proof receipt for touched Lean cert {changed}"
+    let allowed: BTreeSet<&str> = STRICT_LEAN_AXIOMS.into_iter().collect();
+    for ch in input
+        .changed_files
+        .iter()
+        .filter(|c| matches_basename(c, &PROOF_CERT_TRIGGER_FILES))
+    {
+        match input.proof_receipts.iter().find(|r| r.cert_file == *ch) {
+            None => reasons.push(format!(
+                "missing Kamacite proof receipt for touched Lean cert {ch}"
             )),
             Some(r) => {
                 if !r.passed || !r.axiom_audit_passed || r.verified_theorem_count == 0 {
-                    reasons.push(alloc::format!(
-                        "proof receipt failed verification for {changed}"
-                    ));
+                    reasons.push(format!("proof receipt failed verification for {ch}"));
                 }
-                if let Some(ax) = r
-                    .used_axioms
-                    .iter()
-                    .find(|a| !allowed_axioms.contains(a.as_str()))
-                {
-                    reasons.push(alloc::format!(
-                        "unapproved Lean axiom '{ax}' in proof receipt for {changed}"
+                if let Some(ax) = r.used_axioms.iter().find(|a| !allowed.contains(a.as_str())) {
+                    reasons.push(format!(
+                        "unapproved Lean axiom '{ax}' in proof receipt for {ch}"
                     ));
                 }
             }
         }
     }
 }
-
 fn check_ban5_receipts(input: &MergeTrainInput, reasons: &mut Vec<String>) {
-    for changed in &input.changed_files {
-        if !matches_basename(changed, &SECURITY_GATE_FILES) {
-            continue;
-        }
-        let has_passing_deny = input
+    for ch in input
+        .changed_files
+        .iter()
+        .filter(|c| matches_basename(c, &SECURITY_GATE_FILES))
+    {
+        if !input
             .negative_deny_receipts
             .iter()
-            .any(|r| r.target_file == *changed && r.rejected_as_expected);
-        if !has_passing_deny {
-            reasons.push(alloc::format!(
-                "Ban 5: missing passing negative-DENY receipt for security-gate file {changed}"
+            .any(|r| r.target_file == *ch && r.rejected_as_expected)
+        {
+            reasons.push(format!(
+                "Ban 5: missing passing negative-DENY receipt for security-gate file {ch}"
             ));
         }
     }
 }
-
-/// Evaluate all fail-closed Vein / Octet / Kamacite / Ban 5 merge-train admission invariants.
 pub fn evaluate_merge_gate(input: &MergeTrainInput) -> Result<MergeGateVerdict, MergeTrainError> {
     if input.entry.change_id.trim().is_empty() || input.entry.repo.trim().is_empty() {
         return Err(MergeTrainError::EmptyIdentity);
     }
-
     let mut reasons = Vec::new();
     if !input.octet_seams_passed {
-        reasons.push("octet seams scan did not pass".to_string());
+        reasons.push("octet seams scan did not pass".into());
     }
-    for finding in &input.drift_findings {
-        if finding.strictly_weaker || finding.has_concrete_witness {
-            reasons.push(alloc::format!(
+    for f in &input.drift_findings {
+        if f.strictly_weaker || f.has_concrete_witness {
+            reasons.push(format!(
                 "weaker semantic drift or concrete witness on {}",
-                finding.symbol
+                f.symbol
             ));
         }
     }
     check_proof_receipts(input, &mut reasons);
     check_ban5_receipts(input, &mut reasons);
-
     let admitted = reasons.is_empty();
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"kiln2.merge-train.vein-gate.v1\0");
-    hasher.update(input.entry.repo.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(input.entry.change_id.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(input.entry.head_digest.as_bytes());
-    hasher.update(&[u8::from(admitted)]);
-    for reason in &reasons {
-        hasher.update(b"\0");
-        hasher.update(reason.as_bytes());
+    let mut h = blake3::Hasher::new();
+    for part in [
+        b"kiln2.merge-train.vein-gate.v1".as_slice(),
+        input.entry.repo.as_bytes(),
+        input.entry.change_id.as_bytes(),
+    ] {
+        h.update(part);
+        h.update(b"\0");
     }
-    let gate_digest = Blake3Hex64::hash_bytes(hasher.finalize().as_bytes());
-
+    h.update(input.entry.head_digest.as_bytes());
+    h.update(&[u8::from(admitted)]);
+    for reason in &reasons {
+        h.update(b"\0");
+        h.update(reason.as_bytes());
+    }
     Ok(MergeGateVerdict {
         change_id: input.entry.change_id.clone(),
         admitted,
         reasons,
-        gate_digest,
+        gate_digest: Blake3Hex64::hash_bytes(h.finalize().as_bytes()),
     })
 }

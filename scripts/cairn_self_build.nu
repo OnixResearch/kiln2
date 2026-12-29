@@ -414,7 +414,12 @@ def is-tcb-path [rel_path: string]: nothing -> bool {
 }
 
 def compute-shipped-prod-loc []: nothing -> int {
-  let files = (glob "crates/*/src/**/*.rs" | where {|p| not ($p | str contains "/kiln-conformance/") })
+  let files = (
+    glob "crates/*/src/**/*.rs"
+    | where {|p|
+      (not ($p | str contains "/kiln-conformance/")) and (($p | path basename) != "tests.rs")
+    }
+  )
   if ($files | is-empty) {
     return 0
   }

@@ -1,52 +1,45 @@
-//! Fail-closed operator publication guard and receipt-gated non-shell `rad` egress plans.
+//! Fail-closed operator publication guard, `molten_vcs_core` workspace/commit verification,
+//! and receipt-gated non-shell `rad` egress plans.
 
 use kiln_domain::{ArgvSafe, Blake3Hex64, MergeGateVerdict};
+use molten_vcs_core::{
+    VcsCommit, VcsDigest, VcsModelError, VcsStateError, VcsTree, VirtualWorkspaceLease,
+    validate_identifier, validate_ref_name, validate_repo_name,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::RadicleForgeError;
 use crate::ingress::{
-    feed_field, feed_fields, hash_to_blake3_hex64, invalid_field, validate_clean_text,
-    validate_cob_type, validate_hex_oid, validate_rid,
+    check_radicle_text, mk, rad_dto, require_radicle_oid, screen_untrusted_text, validate_cob_type,
+    validate_rid, vcs_digest_to_blake3,
 };
 
 pub const RADICLE_CLI_BINARY: &str = "rad";
 const SHELL_METACHARS: &[char] = &[';', '|', '&', '$', '`', '<', '>', '\n', '\r', '\0'];
+const PUBLICATION_NON_CLAIM: &str =
+    "local publication receipt does not claim remote Radicle seed gossip consensus";
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PublicationAuthorization {
-    pub explicit_operator_authority: bool,
-    pub operator_attestation: String,
-    #[serde(default)]
-    pub operator_id: Option<String>,
+rad_dto! {
+    #[derive(Default)] pub struct PublicationAuthorization {
+        pub explicit_operator_authority: bool, pub operator_attestation: String,
+        #[serde(default)] pub operator_id: Option<String>,
+    }
 }
 pub type OperatorAuthorityAttestation = PublicationAuthorization;
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "command", rename_all = "snake_case")]
-pub enum RadicleMutationCommand {
-    PublishPatch {
-        rid: String,
-        patch_id: String,
-        revision_id: String,
-    },
-    PostPatchVerdict {
-        rid: String,
-        patch_id: String,
-        verdict: MergeGateVerdict,
-    },
-    MergePatch {
-        rid: String,
-        patch_id: String,
-        head_oid: String,
-    },
-    SyncSeedNode {
-        rid: String,
-    },
-    UpdateCob {
-        rid: String,
-        cob_type: String,
-        object_id: String,
-    },
+
+macro_rules! rad_cmd {
+    ($($v:ident { $($f:ident : $t:ty),+ $(,)? }),+ $(,)?) => {
+        #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+        #[serde(tag = "command", rename_all = "snake_case")]
+        pub enum RadicleMutationCommand { $($v { $($f: $t,)+ },)+ }
+    };
+}
+rad_cmd! {
+    PublishPatch { rid: String, patch_id: String, revision_id: String },
+    PostPatchVerdict { rid: String, patch_id: String, verdict: MergeGateVerdict },
+    MergePatch { rid: String, patch_id: String, head_oid: String },
+    SyncSeedNode { rid: String },
+    UpdateCob { rid: String, cob_type: String, object_id: String },
 }
 impl RadicleMutationCommand {
     pub const fn kind_str(&self) -> &'static str {
@@ -115,55 +108,66 @@ enum CmdSpec<'a> {
     Verdict(&'a str, &'a MergeGateVerdict),
     Sync,
 }
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct AuthorizedPublicationReceipt {
-    command_kind: &'static str,
-    rid: String,
-    operator_attestation: String,
-    operator_id: Option<String>,
-    authorization_digest: Blake3Hex64,
+macro_rules! rad_ro {
+    ($($n:ident { $($f:ident : $t:ty => $g:ident -> $rt:ty : $s:ident => $body:expr),+ $(,)? })*) => {$(
+        #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+        pub struct $n { $($f: $t,)+ }
+        impl $n { $(pub fn $g(&self) -> $rt { let $s = self; $body })+ }
+    )*};
 }
-impl AuthorizedPublicationReceipt {
-    pub const fn command_kind(&self) -> &'static str {
-        self.command_kind
+rad_ro! {
+    AuthorizedPublicationReceipt {
+        command_kind: &'static str => command_kind -> &'static str : s => s.command_kind,
+        rid: String => rid -> &str : s => &s.rid,
+        operator_attestation: String => operator_attestation -> &str : s => &s.operator_attestation,
+        operator_id: Option<String> => operator_id -> Option<&str> : s => s.operator_id.as_deref(),
+        non_claims: Vec<String> => non_claims -> &[String] : s => &s.non_claims,
+        authorization_digest: Blake3Hex64 => authorization_digest -> Blake3Hex64 : s => s.authorization_digest,
     }
-    pub fn rid(&self) -> &str {
-        &self.rid
-    }
-    pub fn operator_attestation(&self) -> &str {
-        &self.operator_attestation
-    }
-    pub fn operator_id(&self) -> Option<&str> {
-        self.operator_id.as_deref()
-    }
-    pub const fn authorization_digest(&self) -> Blake3Hex64 {
-        self.authorization_digest
+    RadicleEgressCommandPlan {
+        binary: &'static str => binary -> &'static str : s => s.binary,
+        argv: Vec<String> => argv -> &[String] : s => &s.argv,
+        rid: String => rid -> &str : s => &s.rid,
+        command_kind: &'static str => command_kind -> &'static str : s => s.command_kind,
+        authorization_digest: Blake3Hex64 => authorization_digest -> Blake3Hex64 : s => s.authorization_digest,
     }
 }
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct RadicleEgressCommandPlan {
-    binary: &'static str,
-    argv: Vec<String>,
-    rid: String,
-    command_kind: &'static str,
-    authorization_digest: Blake3Hex64,
-}
-impl RadicleEgressCommandPlan {
-    pub const fn binary(&self) -> &'static str {
-        self.binary
+/// Validate a Radicle copy-on-write [`VirtualWorkspaceLease`] alongside its [`VcsCommit`] and
+/// [`VcsTree`] through `molten_vcs_core`, returning the verified canonical commit [`VcsDigest`].
+// r[impl kiln2.triad_native.aspen_vcs_core_forge_unification]
+pub fn validate_radicle_workspace_publication(
+    rid: &str,
+    lease: &VirtualWorkspaceLease,
+    commit: &VcsCommit,
+    tree: &VcsTree,
+) -> Result<VcsDigest, RadicleForgeError> {
+    validate_rid("rid", rid)?;
+    validate_identifier("workspace_id", &lease.workspace_id)?;
+    validate_repo_name(&lease.repo)?;
+    validate_ref_name(&lease.base_ref)?;
+    validate_identifier("agent_id", &lease.agent_id)?;
+    if !lease.active {
+        return Err(VcsStateError::WorkspaceInactive {
+            workspace_id: lease.workspace_id.clone(),
+        }
+        .into());
     }
-    pub fn argv(&self) -> &[String] {
-        &self.argv
+    if lease.fence_token == 0 || lease.expires_at_tick <= lease.acquired_tick {
+        return Err(VcsStateError::InvalidLeaseTtl {
+            workspace_id: lease.workspace_id.clone(),
+        }
+        .into());
     }
-    pub fn rid(&self) -> &str {
-        &self.rid
+    lease.accumulated_delta.validate()?;
+    tree.verify()?;
+    commit.verify()?;
+    if commit.tree_digest != tree.digest {
+        return Err(mk! { VcsModelError::TreeDigestMismatch { expected: commit.tree_digest.clone(), actual: tree.digest.clone() } }
+        .into());
     }
-    pub const fn command_kind(&self) -> &'static str {
-        self.command_kind
-    }
-    pub const fn authorization_digest(&self) -> Blake3Hex64 {
-        self.authorization_digest
-    }
+    screen_untrusted_text("commit.author", &commit.author)?;
+    screen_untrusted_text("commit.message", &commit.message)?;
+    Ok(commit.commit_digest.clone())
 }
 fn validate_command(cmd: &RadicleMutationCommand) -> Result<(), RadicleForgeError> {
     validate_rid("command.rid", cmd.rid())?;
@@ -172,15 +176,15 @@ fn validate_command(cmd: &RadicleMutationCommand) -> Result<(), RadicleForgeErro
             if a.4 {
                 validate_cob_type(a.0, a.3)?;
             } else {
-                validate_hex_oid(a.0, a.3)?;
+                require_radicle_oid(a.0, a.3)?;
             }
-            validate_hex_oid(b.0, b.3)
+            require_radicle_oid(b.0, b.3)
         }
         CmdSpec::Verdict(patch_id, v) => {
-            validate_hex_oid("command.patch_id", patch_id)?;
-            validate_clean_text("command.verdict.change_id", &v.change_id, false)?;
+            require_radicle_oid("command.patch_id", patch_id)?;
+            check_radicle_text("command.verdict.change_id", &v.change_id, false)?;
             for r in &v.reasons {
-                validate_clean_text("command.verdict.reasons", r, true)?;
+                check_radicle_text("command.verdict.reasons", r, true)?;
             }
             Ok(())
         }
@@ -191,41 +195,32 @@ fn compute_authorization_digest(
     cmd: &RadicleMutationCommand,
     attestation: &str,
     operator_id: Option<&str>,
+    non_claims: &[String],
 ) -> Result<Blake3Hex64, RadicleForgeError> {
-    let mut h = blake3::Hasher::new();
-    feed_fields(
-        &mut h,
-        &[
-            (b"domain", b"kiln2.forge.radicle.publication-auth.v1"),
-            (b"command_kind", cmd.kind_str().as_bytes()),
-            (b"rid", cmd.rid().as_bytes()),
-        ],
-    );
+    let mut parts: Vec<&[u8]> = vec![cmd.kind_str().as_bytes(), cmd.rid().as_bytes()];
+    let admitted_byte: [u8; 1];
     match cmd.spec() {
         CmdSpec::Pair(_, a, b) => {
-            feed_fields(&mut h, &[(a.2, a.3.as_bytes()), (b.2, b.3.as_bytes())]);
+            parts.extend_from_slice(&[a.2, a.3.as_bytes(), b.2, b.3.as_bytes()]);
         }
         CmdSpec::Verdict(p, v) => {
-            feed_fields(
-                &mut h,
-                &[
-                    (b"patch_id", p.as_bytes()),
-                    (b"change_id", v.change_id.as_bytes()),
-                    (b"admitted", &[u8::from(v.admitted)]),
-                    (b"gate_digest", v.gate_digest.as_bytes()),
-                ],
-            );
-            for r in &v.reasons {
-                feed_field(&mut h, b"reason", r.as_bytes());
-            }
+            admitted_byte = [u8::from(v.admitted)];
+            parts.extend_from_slice(&[
+                p.as_bytes(),
+                v.change_id.as_bytes(),
+                &admitted_byte,
+                v.gate_digest.as_bytes(),
+            ]);
+            parts.extend(v.reasons.iter().map(String::as_bytes));
         }
         CmdSpec::Sync => {}
     }
-    feed_field(&mut h, b"operator_attestation", attestation.as_bytes());
+    parts.push(attestation.as_bytes());
     if let Some(op_id) = operator_id {
-        feed_field(&mut h, b"operator_id", op_id.as_bytes());
+        parts.push(op_id.as_bytes());
     }
-    hash_to_blake3_hex64(&h)
+    parts.extend(non_claims.iter().map(String::as_bytes));
+    vcs_digest_to_blake3(b"kiln2.forge.radicle.publication-auth.v1\0", &parts)
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct OperatorPublicationGuard;
@@ -245,24 +240,26 @@ impl OperatorPublicationGuard {
         if attestation.is_empty() {
             return Err(RadicleForgeError::EmptyOperatorAttestation);
         }
-        validate_clean_text("operator_attestation", attestation, false)?;
+        check_radicle_text("operator_attestation", attestation, false)?;
         let operator_id = match auth.operator_id.as_deref() {
             Some(raw) => {
                 let t = raw.trim();
-                validate_clean_text("operator_id", t, false)?;
+                check_radicle_text("operator_id", t, false)?;
                 Some(t.to_string())
             }
             None => None,
         };
         validate_command(command)?;
-        let digest = compute_authorization_digest(command, attestation, operator_id.as_deref())?;
-        Ok(AuthorizedPublicationReceipt {
-            command_kind: command.kind_str(),
-            rid: command.rid().to_string(),
-            operator_attestation: attestation.to_string(),
-            operator_id,
-            authorization_digest: digest,
-        })
+        let non_claims = vec![PUBLICATION_NON_CLAIM.to_string()];
+        let authorization_digest = compute_authorization_digest(
+            command,
+            attestation,
+            operator_id.as_deref(),
+            &non_claims,
+        )?;
+        Ok(
+            mk! { AuthorizedPublicationReceipt { command_kind: command.kind_str(), rid: command.rid().to_string(), operator_attestation: attestation.to_string(), operator_id, non_claims, authorization_digest, } },
+        )
     }
 }
 pub fn authorize_publication(
@@ -272,23 +269,20 @@ pub fn authorize_publication(
     OperatorPublicationGuard::new().authorize(auth, command)
 }
 fn check_no_shell_metachars(field: &'static str, value: &str) -> Result<(), RadicleForgeError> {
-    if value.chars().any(|ch| SHELL_METACHARS.contains(&ch)) {
-        return invalid_field(field, "contains forbidden shell metacharacters");
-    }
-    Ok(())
+    (!value.chars().any(|ch| SHELL_METACHARS.contains(&ch)))
+        .then_some(())
+        .ok_or(mk! { RadicleForgeError::InvalidField { field, reason: "contains forbidden shell metacharacters" } })
 }
 fn safe_argv_token(field: &'static str, value: &str) -> Result<String, RadicleForgeError> {
     check_no_shell_metachars(field, value)?;
     ArgvSafe::parse(value)
         .map(|t| t.as_str().to_string())
-        .map_err(|_| RadicleForgeError::InvalidField {
-            field,
-            reason: "failed ArgvSafe token validation",
+        .map_err(|_| {
+            mk! { RadicleForgeError::InvalidField { field, reason: "failed ArgvSafe token validation" } }
         })
 }
 fn rad_argv(sub: [&str; 2], rid: &str, f1: (&str, &str), f2: (&str, &str)) -> Vec<String> {
-    let [s0, s1] = sub;
-    [s0, s1, "--repo", rid, f1.0, f1.1, f2.0, f2.1]
+    [sub[0], sub[1], "--repo", rid, f1.0, f1.1, f2.0, f2.1]
         .into_iter()
         .map(str::to_string)
         .collect()
@@ -298,26 +292,33 @@ pub fn build_authorized_radicle_egress_plan(
     command: &RadicleMutationCommand,
 ) -> Result<RadicleEgressCommandPlan, RadicleForgeError> {
     validate_command(command)?;
+    if receipt.non_claims().is_empty() || receipt.non_claims().iter().any(|c| c.trim().is_empty()) {
+        return Err(
+            mk! { RadicleForgeError::InvalidField { field: "receipt.non_claims", reason: "publication receipt requires non-empty non_claims" } },
+        );
+    }
     let expected = compute_authorization_digest(
         command,
         receipt.operator_attestation(),
         receipt.operator_id(),
+        receipt.non_claims(),
     )?;
     if receipt.command_kind() != command.kind_str()
         || receipt.rid() != command.rid()
         || receipt.authorization_digest() != expected
     {
-        return invalid_field(
-            "receipt.authorization_digest",
-            "receipt does not match authorized Radicle mutation command",
+        return Err(
+            mk! { RadicleForgeError::InvalidField { field: "receipt.authorization_digest", reason: "receipt does not match authorized Radicle mutation command" } },
         );
     }
     let rid = safe_argv_token("command.rid", command.rid())?;
     let argv = match command.spec() {
-        CmdSpec::Pair(sub, a, b) => {
-            let (v1, v2) = (safe_argv_token(a.0, a.3)?, safe_argv_token(b.0, b.3)?);
-            rad_argv(sub, &rid, (a.1, &v1), (b.1, &v2))
-        }
+        CmdSpec::Pair(sub, a, b) => rad_argv(
+            sub,
+            &rid,
+            (a.1, &safe_argv_token(a.0, a.3)?),
+            (b.1, &safe_argv_token(b.0, b.3)?),
+        ),
         CmdSpec::Verdict(patch_id, v) => {
             check_no_shell_metachars("command.verdict.change_id", &v.change_id)?;
             for r in &v.reasons {
@@ -342,13 +343,9 @@ pub fn build_authorized_radicle_egress_plan(
             .map(str::to_string)
             .collect(),
     };
-    Ok(RadicleEgressCommandPlan {
-        binary: RADICLE_CLI_BINARY,
-        argv,
-        rid,
-        command_kind: command.kind_str(),
-        authorization_digest: receipt.authorization_digest(),
-    })
+    Ok(
+        mk! { RadicleEgressCommandPlan { binary: RADICLE_CLI_BINARY, argv, rid, command_kind: command.kind_str(), authorization_digest: receipt.authorization_digest(), } },
+    )
 }
 pub trait RadiclePublicationTransport {
     fn dispatch_plan(
@@ -371,9 +368,8 @@ impl RadiclePublicationTransport for BoundedLoopbackRadiclePublicationTransport 
         plan: &RadicleEgressCommandPlan,
     ) -> Result<Blake3Hex64, RadicleForgeError> {
         if plan.binary() != RADICLE_CLI_BINARY || plan.argv().is_empty() {
-            return invalid_field(
-                "plan.binary",
-                "only direct non-empty 'rad' command plans are admitted",
+            return Err(
+                mk! { RadicleForgeError::InvalidField { field: "plan.binary", reason: "only direct non-empty 'rad' command plans are admitted" } },
             );
         }
         self.dispatched.push(plan.clone());

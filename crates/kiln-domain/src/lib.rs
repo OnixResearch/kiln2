@@ -16,18 +16,21 @@ pub mod preserves;
 pub mod rsi;
 
 pub use authority::{
-    AdmittedHostControlTarget, ConsumeOnceReplayLedger, HostControlAdmissionError,
-    HostControlTargetDescriptor, ReplayConsumptionInput, ReplayGuardError, ReplayNamespace,
-    RevocationGuardError, RevocationPolicyGuard, ScopedReplayGuard, admit_host_control_label,
-    admit_host_control_target, admit_host_topology_snapshot,
+    AdmittedHostControlTarget, AuthorizedFetch, ConsumeOnceReplayLedger, HostControlAdmissionError,
+    HostControlTargetDescriptor, MachineRevocation, PrincipalRevocation, PutSecretInput,
+    ReplayConsumptionInput, ReplayGuardError, ReplayNamespace, RevocationGuardError,
+    RevocationPolicyGuard, RotationNotification, ScopedReplayGuard, SecretAcl, SecretCatalog,
+    SecretError, SecretId, SecretMetadata, SecretPlaintext, SecretScope, VaultAuthorityGuard,
+    VaultGuardError, VaultRevealReceipt, admit_host_control_label, admit_host_control_target,
+    admit_host_topology_snapshot,
 };
 
 pub use bao_cas::{
     BAO_ATTESTATION_SCHEMA, BAO_CAS_PLAN_SCHEMA, BAO_CHUNK_BYTES, BaoAttestationEnvelope,
-    BaoCasError, BaoCasObjectSpec, BaoCasPlan, BaoRangeRequest, DEFAULT_ASPEN_LEASE_TTL_SECS,
-    MAX_ASPEN_LEASE_TTL_SECS, MAX_BAO_ARTIFACT_BYTES, MAX_BAO_PLAN_CHUNKS,
-    canonical_bao_attestation_signing_bytes, plan_bao_cas_object, validate_bao_range_pull,
-    verify_bao_attestation,
+    BaoCasError, BaoCasObjectSpec, BaoCasPlan, BaoLeasePin, BaoRangeRequest,
+    DEFAULT_ASPEN_LEASE_TTL_SECS, MAX_ASPEN_LEASE_TTL_SECS, MAX_BAO_ARTIFACT_BYTES,
+    MAX_BAO_PLAN_CHUNKS, canonical_bao_attestation_signing_bytes, plan_bao_cas_object,
+    validate_bao_range_pull, verify_bao_attestation,
 };
 pub use capabilities::{
     ArgvSafe, Blake3Hex64, CapabilityError, DirectLanIrohUri, PinnedTrustRoot, SafeAbsPath,
@@ -47,8 +50,9 @@ pub use merge_train::{
     ProofCertReceipt, STRICT_LEAN_AXIOMS, VeinDriftFinding, evaluate_merge_gate,
 };
 pub use ouroboros::{
-    CAIRN_CHANNEL_PREFIX, CAIRN_ONLY_SELF_BUILD_SCHEMA, CONSTITUTIONAL_TCB_FILES,
-    CONSTITUTIONAL_TCB_PREFIXES, CairnChangeAuthorization, CairnSelfBuildVerdict,
+    Blake3EvidenceReceiptPort, CAIRN_CHANNEL_PREFIX, CAIRN_ONLY_SELF_BUILD_SCHEMA,
+    CONSTITUTIONAL_TCB_FILES, CONSTITUTIONAL_TCB_PREFIXES, CairnChangeAuthorization,
+    CairnSelfBuildVerdict, EvidenceReceipt, EvidenceReceiptError, EvidenceReceiptPort,
     MAX_AUTONOMOUS_ATTEMPTS_PER_FINGERPRINT, OUROBOROS_CHANNEL_PREFIX,
     OUROBOROS_CONSTITUTION_SCHEMA, OuroborosCandidate, OuroborosDecision, OuroborosError,
     OuroborosVerdict, TcbApprovalAttestation, evaluate_cairn_only_self_build,
@@ -60,5 +64,5 @@ pub use rsi::{
     AntiGoodhartRsiInput, MIN_PAIRED_SEEDS, PairedTrialSample, ParetoVerdict,
     REQUIRED_MUTANT_KILL_BPS, RSI_PROMOTION_SCHEMA, RsiError, RsiMetricsVector,
     RsiPromotionVerdict, RsiVerificationEvidence, evaluate_anti_goodhart_rsi_gate,
-    evaluate_pareto_dominance,
+    evaluate_pareto_dominance, verify_ouroboros_rsi_evidence_chain,
 };

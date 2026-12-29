@@ -7,8 +7,8 @@ use replay_ledger_core::ReplayReceipt;
 
 use crate::error::RadicleForgeError;
 use crate::ingress::{
-    RadicleEventPayload, RadicleIngressEvent, check_raw_payload, invalid_field,
-    translate_radicle_event, translate_radicle_json,
+    RadicleEventPayload, RadicleIngressEvent, check_raw_payload, translate_radicle_event,
+    translate_radicle_json,
 };
 
 kiln_domain::define_scoped_replay_guard!(
@@ -70,7 +70,10 @@ pub fn ingest_radicle_frame_once(
     check_raw_payload(frame)?;
     let trimmed = frame.trim_ascii();
     if trimmed.is_empty() {
-        return invalid_field("frame", "Radicle event frame must not be empty");
+        return Err(RadicleForgeError::InvalidField {
+            field: "frame",
+            reason: "Radicle event frame must not be empty",
+        });
     }
     translate_radicle_json_once(guard, trimmed)
 }

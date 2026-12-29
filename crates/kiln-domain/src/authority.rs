@@ -1,18 +1,20 @@
 //! Pure `#![no_std]` authority wrappers over `replay-ledger-core`, `revocation-view-core`,
-//! and `host-control-core`.
-//!
-//! Provides fail-closed consume-once replay admission, revocation currentness and credential
-//! lookup enforcement, and host-control label/topology target admission without clocks, I/O,
-//! or non-deterministic hash collections.
+//! `host-control-core`, and `molten-vault-core` (`SecretCatalog`).
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::marker::PhantomData;
 
 use host_control_core::validation::{FieldName, normalized_adapter_field};
 use host_control_core::{
     AdapterContractError, HostControlError, HostSelector, HostSelectorDraft, HostTopologySnapshot,
     HostTopologySnapshotDraft, TopologyCommand, TopologyCommandDraft,
+};
+pub use molten_vault_core::{
+    AuthorizedFetch, MachineRevocation, PrincipalRevocation, PutSecretInput, RotationNotification,
+    SecretAcl, SecretCatalog, SecretError, SecretId, SecretMetadata, SecretPlaintext, SecretScope,
+    VaultRevealReceipt,
 };
 use replay_ledger_core::{
     ActorDigest, AdmissionError as ReplayAdmissionError, AttemptIdentity, AuthorityGeneration,
@@ -30,25 +32,19 @@ use revocation_view_core::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::capabilities::is_control_or_nul;
+use crate::capabilities::{domain_hash_parts, is_control_or_nul};
 
 const REPLAY_DEFAULT_GENERATION: u64 = 1;
 const HOST_LABEL_FIELD: FieldName = FieldName::new("host_label");
 
-/// Domain namespace partitioning consume-once replay slots.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReplayNamespace {
-    /// GitHub webhook `X-GitHub-Delivery` identifiers.
     GithubWebhookDelivery,
-    /// Radicle patch and COB event identifiers/receipts.
     RadicleCobEvent,
-    /// Claim host-transfer tokens.
     ClaimTransferToken,
 }
-
 impl ReplayNamespace {
-    /// Stable domain-separation tag for deterministic namespace digests.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::GithubWebhookDelivery => "kiln2.replay.github_webhook_delivery.v1",
@@ -57,256 +53,187 @@ impl ReplayNamespace {
         }
     }
 }
-
-/// Borrowed inputs for one consume-once replay admission check.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReplayConsumptionInput<'a> {
-    /// Logical replay namespace.
     pub namespace: ReplayNamespace,
-    /// Tenant scope (e.g., forge name, repository ID, or claim ID).
     pub tenant: &'a str,
-    /// Actor scope (e.g., ingress adapter, author DID, or holder host).
     pub actor: &'a str,
-    /// Operation profile (e.g., webhook event kind or claim transfer).
     pub operation: &'a str,
-    /// Unique consume-once nonce (delivery ID, event receipt, or transfer token).
     pub nonce: &'a str,
-    /// Canonical request payload bytes bound to the nonce.
     pub request_payload: &'a [u8],
-    /// Positive authority generation (`>= 1`).
     pub generation: u64,
 }
-
-/// Fail-closed error surface for [`ConsumeOnceReplayLedger`].
 #[derive(Clone, Debug, Eq, PartialEq, Error)]
 pub enum ReplayGuardError {
-    /// Required replay scope field was empty or whitespace-only.
     #[error("replay scope field '{field}' must not be empty")]
     EmptyField { field: &'static str },
-    /// `replay-ledger-core` rejected scope or generation admission.
     #[error("replay scope admission failed: {0:?}")]
     Admission(ReplayAdmissionError),
-    /// Ledger gate is quarantined and refuses all new admissions.
     #[error("replay ledger is quarantined: {0:?}")]
     Quarantined(QuarantineReason),
-    /// Exact duplicate replay consumption was rejected.
     #[error("duplicate replay consumption rejected")]
     DuplicateConsumption,
-    /// Nonce slot was previously bound to a different request identity.
     #[error("conflicting replay nonce reuse rejected")]
     ConflictingNonceReuse,
-    /// Slot already holds an active reservation.
     #[error("replay slot is already reserved")]
     AlreadyReserved,
-    /// Slot is in a terminal cancelled state.
     #[error("replay slot was previously cancelled")]
     PreviouslyCancelled,
-    /// Slot is in an uncertain terminal state and requires reconciliation.
     #[error("replay slot is uncertain and requires reconciliation")]
     UncertainState,
-    /// Underlying slot observation was unavailable.
     #[error("replay slot state unavailable")]
     StateUnavailable,
-    /// Pure `replay-ledger-core` state transition failed.
     #[error("replay transition failed: {0:?}")]
     Transition(TransitionError),
-    /// Metadata-only replay receipt projection failed.
     #[error("replay receipt projection failed: {0:?}")]
     Receipt(ReceiptError),
 }
-
 /// Pure deterministic consume-once replay ledger backed by `replay-ledger-core`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConsumeOnceReplayLedger {
     records: BTreeMap<ReplaySlotIdentity, ReplayRecord>,
     gate: GateStatus,
 }
-
 impl Default for ConsumeOnceReplayLedger {
     fn default() -> Self {
         Self::new()
     }
 }
-
-fn domain_hash_32(domain: &[u8], payload: &[u8]) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(domain);
-    hasher.update(&[0u8]);
-    hasher.update(payload);
-    *hasher.finalize().as_bytes()
-}
-
-fn hd<T>(
-    tag: &[u8],
+fn rhd<T>(
+    sub: &[u8],
     data: &[u8],
     ctor: fn([u8; 32]) -> Result<T, ReplayAdmissionError>,
 ) -> Result<T, ReplayGuardError> {
-    ctor(domain_hash_32(tag, data)).map_err(ReplayGuardError::Admission)
+    let digest = domain_hash_parts(&[b"kiln2.replay.", sub, b".v1\0", data]);
+    ctor(digest).map_err(ReplayGuardError::Admission)
 }
-
 fn build_replay_scope(
-    input: ReplayConsumptionInput<'_>,
+    i: ReplayConsumptionInput<'_>,
 ) -> Result<(ReplayScope, AttemptIdentity, OutcomeDigest), ReplayGuardError> {
-    for (field, value) in [
-        ("tenant", input.tenant),
-        ("actor", input.actor),
-        ("operation", input.operation),
-        ("nonce", input.nonce),
+    for (field, val) in [
+        ("tenant", i.tenant),
+        ("actor", i.actor),
+        ("operation", i.operation),
+        ("nonce", i.nonce),
     ] {
-        if value.trim().is_empty() {
+        if val.trim().is_empty() {
             return Err(ReplayGuardError::EmptyField { field });
         }
     }
     let scope = ReplayScope::new(ReplayScopeInput {
-        tenant: hd(
-            b"kiln2.replay.tenant.v1",
-            input.tenant.as_bytes(),
-            TenantDigest::new,
-        )?,
-        actor: hd(
-            b"kiln2.replay.actor.v1",
-            input.actor.as_bytes(),
-            ActorDigest::new,
-        )?,
-        operation_profile: hd(
-            b"kiln2.replay.operation.v1",
-            input.operation.as_bytes(),
+        tenant: rhd(b"tenant", i.tenant.as_bytes(), TenantDigest::new)?,
+        actor: rhd(b"actor", i.actor.as_bytes(), ActorDigest::new)?,
+        operation_profile: rhd(
+            b"operation",
+            i.operation.as_bytes(),
             OperationProfileDigest::new,
         )?,
-        request: hd(
-            b"kiln2.replay.request.v1",
-            input.request_payload,
-            RequestDigest::new,
-        )?,
-        nonce: hd(
-            b"kiln2.replay.nonce.v1",
-            input.nonce.as_bytes(),
-            NonceDigest::new,
-        )?,
-        generation: AuthorityGeneration::new(input.generation)
-            .map_err(ReplayGuardError::Admission)?,
-        namespace: hd(
-            b"kiln2.replay.namespace.v1",
-            input.namespace.as_str().as_bytes(),
+        request: rhd(b"request", i.request_payload, RequestDigest::new)?,
+        nonce: rhd(b"nonce", i.nonce.as_bytes(), NonceDigest::new)?,
+        generation: AuthorityGeneration::new(i.generation).map_err(ReplayGuardError::Admission)?,
+        namespace: rhd(
+            b"namespace",
+            i.namespace.as_str().as_bytes(),
             LedgerNamespaceDigest::new,
         )?,
     });
     let id = scope.record_identity();
-    let attempt = hd(
-        b"kiln2.replay.attempt.v1",
-        id.as_bytes(),
-        AttemptIdentity::new,
-    )?;
-    let outcome = hd(
-        b"kiln2.replay.outcome.v1",
-        id.as_bytes(),
-        OutcomeDigest::new,
-    )?;
-    Ok((scope, attempt, outcome))
+    Ok((
+        scope,
+        rhd(b"attempt", id.as_bytes(), AttemptIdentity::new)?,
+        rhd(b"outcome", id.as_bytes(), OutcomeDigest::new)?,
+    ))
 }
-
 impl ConsumeOnceReplayLedger {
-    /// Create an empty, open consume-once replay ledger.
     pub const fn new() -> Self {
         Self {
             records: BTreeMap::new(),
             gate: GateStatus::Open,
         }
     }
-
-    /// Return the current adapter gate status.
     pub const fn gate_status(&self) -> GateStatus {
         self.gate
     }
-
-    /// Transition the gate to quarantined; an already quarantined gate retains its first reason.
     pub fn quarantine(&mut self, reason: QuarantineReason) {
         self.gate = quarantine_gate(self.gate, reason);
     }
-
-    /// Return the number of consumed replay slots tracked in memory.
     pub fn len(&self) -> usize {
         self.records.len()
     }
-
-    /// Return `true` when no replay slots have been recorded.
     pub fn is_empty(&self) -> bool {
         self.records.is_empty()
     }
-
-    /// Report whether a derived slot identity has already been recorded.
     pub fn contains_slot(&self, slot: ReplaySlotIdentity) -> bool {
         self.records.contains_key(&slot)
     }
-
-    /// Enforce strict consume-once admission for `input`, returning a deterministic
-    /// [`ReplayReceipt`] on first use and failing closed on duplicates or conflicts.
     pub fn consume_once(
         &mut self,
         input: ReplayConsumptionInput<'_>,
     ) -> Result<ReplayReceipt, ReplayGuardError> {
+        use ConsumptionDecision as D;
+        use ReplayGuardError as E;
         if let GateStatus::Quarantined(reason) = self.gate {
-            return Err(ReplayGuardError::Quarantined(reason));
+            return Err(E::Quarantined(reason));
         }
-
         let (scope, attempt, outcome) = build_replay_scope(input)?;
         let slot = scope.slot_identity();
-        let observation = self
+        let obs = self
             .records
             .get(&slot)
             .copied()
             .map_or(SlotObservation::Empty, SlotObservation::Present);
-
-        let reserve_cmd = match plan_consumption(scope, attempt, observation) {
-            ConsumptionDecision::First { command } => command,
-            ConsumptionDecision::ExactDuplicate { .. } => {
-                return Err(ReplayGuardError::DuplicateConsumption);
-            }
-            ConsumptionDecision::Conflict => return Err(ReplayGuardError::ConflictingNonceReuse),
-            ConsumptionDecision::Reserved { .. } => return Err(ReplayGuardError::AlreadyReserved),
-            ConsumptionDecision::Cancelled => return Err(ReplayGuardError::PreviouslyCancelled),
-            ConsumptionDecision::Uncertain => return Err(ReplayGuardError::UncertainState),
-            ConsumptionDecision::StateUnavailable => {
-                return Err(ReplayGuardError::StateUnavailable);
-            }
+        let cmd = match plan_consumption(scope, attempt, obs) {
+            D::First { command } => command,
+            D::ExactDuplicate { .. } => return Err(E::DuplicateConsumption),
+            D::Conflict => return Err(E::ConflictingNonceReuse),
+            D::Reserved { .. } => return Err(E::AlreadyReserved),
+            D::Cancelled => return Err(E::PreviouslyCancelled),
+            D::Uncertain => return Err(E::UncertainState),
+            D::StateUnavailable => return Err(E::StateUnavailable),
         };
-
-        let reserved = reserve_cmd.replacement();
-        let commit_cmd =
-            plan_commit(reserved, attempt, outcome).map_err(ReplayGuardError::Transition)?;
-        let committed = commit_cmd.replacement();
-        let receipt = project_receipt(
-            committed,
-            CommitObservation::Applied {
-                version: committed.version(),
-                durability: DurabilityObservation::Synchronized,
-            },
-        )
-        .map_err(ReplayGuardError::Receipt)?;
-
+        let committed = plan_commit(cmd.replacement(), attempt, outcome)
+            .map_err(E::Transition)?
+            .replacement();
+        let applied = CommitObservation::Applied {
+            version: committed.version(),
+            durability: DurabilityObservation::Synchronized,
+        };
+        let receipt = project_receipt(committed, applied).map_err(E::Receipt)?;
         self.records.insert(slot, committed);
         Ok(receipt)
     }
-
-    /// Consume a GitHub webhook delivery ID once.
+    fn consume_fields(
+        &mut self,
+        namespace: ReplayNamespace,
+        (tenant, actor, operation): (&str, &str, &str),
+        nonce: &str,
+        request_payload: &[u8],
+        generation: u64,
+    ) -> Result<ReplayReceipt, ReplayGuardError> {
+        self.consume_once(ReplayConsumptionInput {
+            namespace,
+            tenant,
+            actor,
+            operation,
+            nonce,
+            request_payload,
+            generation,
+        })
+    }
     pub fn consume_webhook_delivery(
         &mut self,
         event_name: &str,
         delivery_id: &str,
         payload: &[u8],
     ) -> Result<ReplayReceipt, ReplayGuardError> {
-        self.consume_once(ReplayConsumptionInput {
-            namespace: ReplayNamespace::GithubWebhookDelivery,
-            tenant: "github",
-            actor: "webhook-ingress",
-            operation: event_name,
-            nonce: delivery_id,
-            request_payload: payload,
-            generation: REPLAY_DEFAULT_GENERATION,
-        })
+        self.consume_fields(
+            ReplayNamespace::GithubWebhookDelivery,
+            ("github", "webhook-ingress", event_name),
+            delivery_id,
+            payload,
+            REPLAY_DEFAULT_GENERATION,
+        )
     }
-
-    /// Consume a Radicle patch or COB event ID/receipt once.
     pub fn consume_radicle_event(
         &mut self,
         rid: &str,
@@ -315,18 +242,14 @@ impl ConsumeOnceReplayLedger {
         event_id: &str,
         payload: &[u8],
     ) -> Result<ReplayReceipt, ReplayGuardError> {
-        self.consume_once(ReplayConsumptionInput {
-            namespace: ReplayNamespace::RadicleCobEvent,
-            tenant: rid,
-            actor: author_did,
-            operation: event_kind,
-            nonce: event_id,
-            request_payload: payload,
-            generation: REPLAY_DEFAULT_GENERATION,
-        })
+        self.consume_fields(
+            ReplayNamespace::RadicleCobEvent,
+            (rid, author_did, event_kind),
+            event_id,
+            payload,
+            REPLAY_DEFAULT_GENERATION,
+        )
     }
-
-    /// Consume a claim host-transfer token once under its monotonic fence generation.
     pub fn consume_claim_transfer_token(
         &mut self,
         claim_id: &str,
@@ -335,18 +258,15 @@ impl ConsumeOnceReplayLedger {
         fence_generation: u64,
         destination_host: &str,
     ) -> Result<ReplayReceipt, ReplayGuardError> {
-        self.consume_once(ReplayConsumptionInput {
-            namespace: ReplayNamespace::ClaimTransferToken,
-            tenant: claim_id,
-            actor: holder_host,
-            operation: "claim.transfer_host",
-            nonce: transfer_token,
-            request_payload: destination_host.as_bytes(),
-            generation: fence_generation,
-        })
+        self.consume_fields(
+            ReplayNamespace::ClaimTransferToken,
+            (claim_id, holder_host, "claim.transfer_host"),
+            transfer_token,
+            destination_host.as_bytes(),
+            fence_generation,
+        )
     }
 }
-
 /// Pure `#![no_std]` namespace-scoped consume-once replay guard backed by `replay-ledger-core`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScopedReplayGuard<M = ()> {
@@ -355,16 +275,12 @@ pub struct ScopedReplayGuard<M = ()> {
     last_receipt: Option<ReplayReceipt>,
     _marker: PhantomData<M>,
 }
-
 impl ScopedReplayGuard {
-    /// Create a fresh, open replay guard bound to `namespace`.
     pub const fn new(namespace: ReplayNamespace) -> Self {
         Self::new_scoped(namespace)
     }
 }
-
 impl<M> ScopedReplayGuard<M> {
-    /// Create a fresh, open marker-scoped replay guard bound to `namespace`.
     pub const fn new_scoped(namespace: ReplayNamespace) -> Self {
         Self {
             namespace,
@@ -373,13 +289,9 @@ impl<M> ScopedReplayGuard<M> {
             _marker: PhantomData,
         }
     }
-
-    /// Return the fixed [`ReplayNamespace`] enforced by this guard.
     pub const fn namespace(&self) -> ReplayNamespace {
         self.namespace
     }
-
-    /// Enforce strict consume-once admission within this guard's namespace.
     pub fn record(
         &mut self,
         tenant: &str,
@@ -389,173 +301,108 @@ impl<M> ScopedReplayGuard<M> {
         request_payload: &[u8],
         generation: u64,
     ) -> Result<ReplayReceipt, ReplayGuardError> {
-        let receipt = self.ledger.consume_once(ReplayConsumptionInput {
-            namespace: self.namespace,
-            tenant,
-            actor,
-            operation,
+        let r = self.ledger.consume_fields(
+            self.namespace,
+            (tenant, actor, operation),
             nonce,
             request_payload,
             generation,
-        })?;
-        if receipt.state != ReplayStateClass::Committed {
+        )?;
+        if r.state != ReplayStateClass::Committed {
             return Err(ReplayGuardError::UncertainState);
         }
-        self.last_receipt = Some(receipt);
-        Ok(receipt)
+        self.last_receipt = Some(r);
+        Ok(r)
     }
-
-    /// Return the number of unique replay slots admitted so far.
     pub fn consumed_count(&self) -> usize {
         self.ledger.len()
     }
-
-    /// Return `true` when no replay slots have been admitted.
     pub fn is_empty(&self) -> bool {
         self.ledger.is_empty()
     }
-
-    /// Return the most recent [`ReplayReceipt`] recorded by this guard.
     pub const fn last_receipt(&self) -> Option<ReplayReceipt> {
         self.last_receipt
     }
-
-    /// Quarantine the underlying replay ledger so all subsequent admissions fail closed.
     pub fn quarantine(&mut self, reason: QuarantineReason) {
         self.ledger.quarantine(reason);
     }
 }
-
-/// Declare a marker-scoped replay guard newtype delegating bookkeeping to [`ScopedReplayGuard`].
 #[macro_export]
 macro_rules! define_scoped_replay_guard {
     ($(#[$meta:meta])* $vis:vis struct $name:ident ($domain:ident, $ns:expr);) => {
-        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-        $vis struct $domain;
-
-        $(#[$meta])*
-        #[derive(Clone, Debug, Eq, PartialEq)]
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)] $vis struct $domain;
+        $(#[$meta])* #[derive(Clone, Debug, Eq, PartialEq)]
         $vis struct $name($crate::ScopedReplayGuard<$domain>);
-
-        impl Default for $name {
-            fn default() -> Self {
-                Self::new()
-            }
-        }
-
+        impl Default for $name { fn default() -> Self { Self::new() } }
         impl ::core::ops::Deref for $name {
             type Target = $crate::ScopedReplayGuard<$domain>;
-            fn deref(&self) -> &Self::Target {
-                &self.0
-            }
+            fn deref(&self) -> &Self::Target { &self.0 }
         }
-
         impl ::core::ops::DerefMut for $name {
-            fn deref_mut(&mut self) -> &mut Self::Target {
-                &mut self.0
-            }
+            fn deref_mut(&mut self) -> &mut Self::Target { &mut self.0 }
         }
-
         impl $name {
-            /// Create a fresh, open replay guard bound to its fixed namespace.
-            pub const fn new() -> Self {
-                Self($crate::ScopedReplayGuard::new_scoped($ns))
-            }
+            pub const fn new() -> Self { Self($crate::ScopedReplayGuard::new_scoped($ns)) }
         }
     };
 }
-
-/// Fail-closed error surface for [`RevocationPolicyGuard`].
 #[derive(Clone, Debug, Eq, PartialEq, Error)]
 pub enum RevocationGuardError {
-    /// Required revocation label or credential identifier was empty.
     #[error("revocation field '{field}' must not be empty")]
     EmptyField { field: &'static str },
-    /// `revocation-view-core` rejected snapshot or digest admission.
     #[error("revocation admission failed: {0:?}")]
     Admission(RevocationAdmissionError),
-    /// Revocation snapshot failed currentness policy (stale, expired, partial, or unverified).
     #[error("revocation snapshot failed currentness policy: {0:?}")]
     SnapshotNotCurrent(CurrentnessDecision),
-    /// Credential identifier is explicitly revoked in the current snapshot.
     #[error("credential is revoked")]
     CredentialRevoked,
 }
-
-/// Pure fail-closed revocation currentness and lookup policy guard backed by
-/// `revocation-view-core`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RevocationPolicyGuard {
     source: SourceDigest,
     minimum_generation: SourceGeneration,
 }
-
 impl RevocationPolicyGuard {
-    /// Construct a policy guard from already-admitted `revocation-view-core` primitives.
     pub const fn new(source: SourceDigest, minimum_generation: SourceGeneration) -> Self {
         Self {
             source,
             minimum_generation,
         }
     }
-
-    /// Construct a policy guard from a non-empty source label and minimum generation (`>= 1`).
-    pub fn for_source_label(
-        source_label: &str,
-        minimum_generation: u64,
-    ) -> Result<Self, RevocationGuardError> {
-        if source_label.trim().is_empty() {
-            return Err(RevocationGuardError::EmptyField {
+    pub fn for_source_label(label: &str, min_gen: u64) -> Result<Self, RevocationGuardError> {
+        use RevocationGuardError as E;
+        if label.trim().is_empty() {
+            return Err(E::EmptyField {
                 field: "source_label",
             });
         }
-        let source = SourceDigest::new(domain_hash_32(
-            b"kiln2.revocation.source.v1",
-            source_label.as_bytes(),
-        ))
-        .map_err(RevocationGuardError::Admission)?;
-        let minimum_generation =
-            SourceGeneration::new(minimum_generation).map_err(RevocationGuardError::Admission)?;
+        let d = domain_hash_parts(&[b"kiln2.revocation.source.v1\0", label.as_bytes()]);
         Ok(Self {
-            source,
-            minimum_generation,
+            source: SourceDigest::new(d).map_err(E::Admission)?,
+            minimum_generation: SourceGeneration::new(min_gen).map_err(E::Admission)?,
         })
     }
-
-    /// Derive a canonical [`RevocationEntryDigest`] from a non-empty credential identifier.
-    pub fn derive_entry_digest(
-        credential_id: &str,
-    ) -> Result<RevocationEntryDigest, RevocationGuardError> {
-        if credential_id.trim().is_empty() {
-            return Err(RevocationGuardError::EmptyField {
+    pub fn derive_entry_digest(id: &str) -> Result<RevocationEntryDigest, RevocationGuardError> {
+        use RevocationGuardError as E;
+        if id.trim().is_empty() {
+            return Err(E::EmptyField {
                 field: "credential_id",
             });
         }
-        RevocationEntryDigest::new(domain_hash_32(
-            b"kiln2.revocation.entry.v1",
-            credential_id.as_bytes(),
-        ))
-        .map_err(RevocationGuardError::Admission)
+        let d = domain_hash_parts(&[b"kiln2.revocation.entry.v1\0", id.as_bytes()]);
+        RevocationEntryDigest::new(d).map_err(E::Admission)
     }
-
-    /// Admit and canonicalize a raw [`SnapshotInput`] via `revocation-view-core`.
     pub fn admit_snapshot(
         input: SnapshotInput,
     ) -> Result<RevocationSnapshot, RevocationGuardError> {
         RevocationSnapshot::admit(input).map_err(RevocationGuardError::Admission)
     }
-
-    /// Return the required revocation source digest.
     pub const fn source(&self) -> SourceDigest {
         self.source
     }
-
-    /// Return the oldest admitted source generation.
     pub const fn minimum_generation(&self) -> SourceGeneration {
         self.minimum_generation
     }
-
-    /// Build a [`CurrentnessRequirement`] at an explicit caller-supplied Unix timestamp.
     pub const fn requirement_at(&self, current_time: UnixTime) -> CurrentnessRequirement {
         CurrentnessRequirement {
             source: self.source,
@@ -563,145 +410,169 @@ impl RevocationPolicyGuard {
             current_time,
         }
     }
-
-    /// Verify that `snapshot` satisfies source, generation, effective-window, completeness,
-    /// and authenticity currentness requirements at `current_time`.
     pub fn verify_currentness(
         &self,
-        snapshot: &RevocationSnapshot,
-        current_time: UnixTime,
+        snap: &RevocationSnapshot,
+        now: UnixTime,
     ) -> Result<(), RevocationGuardError> {
-        match evaluate_currentness(snapshot, self.requirement_at(current_time)) {
+        match evaluate_currentness(snap, self.requirement_at(now)) {
             CurrentnessDecision::Admitted => Ok(()),
             decision => Err(RevocationGuardError::SnapshotNotCurrent(decision)),
         }
     }
-
-    /// Fail closed if `snapshot` is not current or if `identifier` is revoked.
     pub fn admit_credential_digest(
         &self,
-        snapshot: &RevocationSnapshot,
-        current_time: UnixTime,
-        identifier: RevocationEntryDigest,
+        snap: &RevocationSnapshot,
+        now: UnixTime,
+        id: RevocationEntryDigest,
     ) -> Result<(), RevocationGuardError> {
-        match lookup(snapshot, self.requirement_at(current_time), identifier) {
+        match lookup(snap, self.requirement_at(now), id) {
             LookupDecision::NotRevoked => Ok(()),
             LookupDecision::Revoked => Err(RevocationGuardError::CredentialRevoked),
-            LookupDecision::Unknown(reason) => {
-                Err(RevocationGuardError::SnapshotNotCurrent(reason))
-            }
+            LookupDecision::Unknown(r) => Err(RevocationGuardError::SnapshotNotCurrent(r)),
         }
     }
-
-    /// Fail closed if `snapshot` is not current or if `credential_id` is revoked.
     pub fn admit_credential_id(
         &self,
-        snapshot: &RevocationSnapshot,
-        current_time: UnixTime,
-        credential_id: &str,
+        snap: &RevocationSnapshot,
+        now: UnixTime,
+        id: &str,
     ) -> Result<(), RevocationGuardError> {
-        let digest = Self::derive_entry_digest(credential_id)?;
-        self.admit_credential_digest(snapshot, current_time, digest)
+        self.admit_credential_digest(snap, now, Self::derive_entry_digest(id)?)
     }
 }
-
-/// Fail-closed error surface for host-control label and topology target admission.
+#[derive(Clone, Debug, Eq, PartialEq, Error)]
+pub enum VaultGuardError {
+    #[error("vault revocation check failed: {0}")]
+    Revocation(#[from] RevocationGuardError),
+    #[error("vault catalog rejected request: {0}")]
+    Vault(SecretError),
+}
+/// Pure `#![no_std]` zero-plaintext secret-lease and revocation guard over `molten-vault-core`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultAuthorityGuard {
+    catalog: SecretCatalog,
+}
+impl VaultAuthorityGuard {
+    pub const fn new() -> Self {
+        Self {
+            catalog: SecretCatalog::new(),
+        }
+    }
+    pub const fn catalog(&self) -> &SecretCatalog {
+        &self.catalog
+    }
+    pub fn put_or_rotate(
+        &mut self,
+        input: PutSecretInput<'_>,
+    ) -> Result<RotationNotification, VaultGuardError> {
+        self.catalog
+            .put_or_rotate(input)
+            .map_err(VaultGuardError::Vault)
+    }
+    pub fn revoke_principal(
+        &mut self,
+        principal: &str,
+        actor: &str,
+        reason: &str,
+        now_ms: u64,
+    ) -> Result<MachineRevocation, VaultGuardError> {
+        self.catalog
+            .revoke_machine(principal, actor, reason, now_ms)
+            .map_err(VaultGuardError::Vault)
+    }
+    pub fn is_principal_revoked(&self, principal: &str) -> bool {
+        self.catalog.is_machine_revoked(principal)
+    }
+    pub fn list_metadata(&self) -> Vec<SecretMetadata> {
+        self.catalog.list_metadata()
+    }
+    // r[impl kiln2.domain_authority.aspen_vault_and_evidence_proof_delegation]
+    pub fn admit_secret_lease(
+        &mut self,
+        id: &SecretId,
+        principal: &str,
+        unit: &str,
+        revocation_guard: &RevocationPolicyGuard,
+        snapshot: &RevocationSnapshot,
+        now_ms: u64,
+    ) -> Result<AuthorizedFetch, VaultGuardError> {
+        revocation_guard.admit_credential_id(
+            snapshot,
+            UnixTime::from_seconds(now_ms / 1_000),
+            principal,
+        )?;
+        self.catalog
+            .authorize_fetch(id, principal, unit, now_ms)
+            .map_err(VaultGuardError::Vault)
+    }
+}
 #[derive(Clone, Debug, Eq, PartialEq, Error)]
 pub enum HostControlAdmissionError {
-    /// Label or field failed `host-control-core` adapter contract validation.
     #[error("host-control adapter contract rejected field: {0}")]
     Contract(AdapterContractError),
-    /// Host selector or topology descriptor failed `host-control-core` validation.
     #[error("host-control topology admission failed: {0:?}")]
     HostControl(HostControlError),
-    /// Label contained ASCII control characters or tripped `secret-screen-core`.
     #[error("host-control label rejected: {reason}")]
     UnsafeLabel { reason: &'static str },
 }
-
-/// Borrowed descriptor for admitting one host-control topology target and operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HostControlTargetDescriptor<'a> {
-    /// Target host identity.
     pub host_id: &'a str,
-    /// Target host resource identity.
     pub resource_id: &'a str,
-    /// Target resource kind label (`workspace`, `tab`, `pane`, or `agent`).
     pub kind: &'a str,
-    /// Selector lifetime (`live` or `durable`).
     pub lifetime: &'a str,
-    /// Observed topology revision.
     pub revision: u64,
-    /// Requested host-control operation (`focus`, `rename`, `close`, `read`, `send`, etc.).
     pub operation: &'a str,
-    /// Optional target label (validated and checked for rename collisions).
     pub label: Option<&'a str>,
 }
-
-/// Admitted host-control selector, command, and optional sanitized label.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AdmittedHostControlTarget {
-    /// Validated `host-control-core` selector.
     pub selector: HostSelector,
-    /// Validated `host-control-core` topology command.
     pub command: TopologyCommand,
-    /// Normalized, secret-screened target label when supplied.
     pub label: Option<String>,
 }
-
-/// Admit and normalize a host-control label via `host-control-core` and `secret-screen-core`.
 pub fn admit_host_control_label(label: &str) -> Result<String, HostControlAdmissionError> {
-    let normalized = normalized_adapter_field(HOST_LABEL_FIELD, label)
-        .map_err(HostControlAdmissionError::Contract)?;
+    use HostControlAdmissionError as E;
+    let normalized = normalized_adapter_field(HOST_LABEL_FIELD, label).map_err(E::Contract)?;
     if normalized.chars().any(is_control_or_nul) {
-        return Err(HostControlAdmissionError::UnsafeLabel {
+        return Err(E::UnsafeLabel {
             reason: "contains forbidden control characters",
         });
     }
     if secret_screen_core::is_secret_value(&normalized) {
-        return Err(HostControlAdmissionError::UnsafeLabel {
+        return Err(E::UnsafeLabel {
             reason: "tripped secret-screen hygiene policy",
         });
     }
     Ok(normalized)
 }
-
-/// Validate a `host-control-core` topology snapshot from a borrowed draft.
 pub fn admit_host_topology_snapshot(
     draft: HostTopologySnapshotDraft<'_>,
 ) -> Result<HostTopologySnapshot, HostControlAdmissionError> {
     HostTopologySnapshot::validate(draft).map_err(HostControlAdmissionError::HostControl)
 }
-
-/// Validate a host-control target descriptor and operation against an admitted topology snapshot.
 pub fn admit_host_control_target(
     snapshot: &HostTopologySnapshot,
-    descriptor: HostControlTargetDescriptor<'_>,
+    d: HostControlTargetDescriptor<'_>,
 ) -> Result<AdmittedHostControlTarget, HostControlAdmissionError> {
+    use HostControlAdmissionError::HostControl as Hc;
     let selector = HostSelector::validate(HostSelectorDraft {
-        host_id: descriptor.host_id,
-        resource_id: descriptor.resource_id,
-        kind: descriptor.kind,
-        lifetime: descriptor.lifetime,
-        revision: descriptor.revision,
+        host_id: d.host_id,
+        resource_id: d.resource_id,
+        kind: d.kind,
+        lifetime: d.lifetime,
+        revision: d.revision,
     })
-    .map_err(HostControlAdmissionError::HostControl)?;
-
-    let label = match descriptor.label {
-        Some(raw) => Some(admit_host_control_label(raw)?),
-        None => None,
+    .map_err(Hc)?;
+    let label = d.label.map(admit_host_control_label).transpose()?;
+    let draft = TopologyCommandDraft {
+        operation: d.operation,
+        selector: Some(&selector),
+        label: label.as_deref(),
     };
-
-    let command = TopologyCommand::validate(
-        snapshot,
-        TopologyCommandDraft {
-            operation: descriptor.operation,
-            selector: Some(&selector),
-            label: label.as_deref(),
-        },
-    )
-    .map_err(HostControlAdmissionError::HostControl)?;
-
+    let command = TopologyCommand::validate(snapshot, draft).map_err(Hc)?;
     Ok(AdmittedHostControlTarget {
         selector,
         command,
@@ -711,8 +582,10 @@ pub fn admit_host_control_target(
 
 #[cfg(test)]
 mod tests {
+    use alloc::collections::BTreeSet;
     use alloc::format;
 
+    use molten_vault_core::{ClusterKek, EnvelopeEntropy, SealRequest, seal_secret};
     use replay_ledger_core::{ReplayStateClass, validate_receipt_labels};
     use revocation_view_core::{AuthenticityObservation, CompletenessObservation, EntryLimit};
 
@@ -965,6 +838,115 @@ mod tests {
                 CurrentnessDecision::Unauthenticated
             ))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn negative_deny_vault_authority_guard_blocks_revoked_principals_and_redacts_plaintext()
+    -> Result<(), VaultGuardError> {
+        let secret_marker = "TOP-SECRET-VAULT-VALUE-NEVER-ECHO";
+        let plaintext = SecretPlaintext::new(secret_marker.as_bytes().to_vec());
+        assert!(!format!("{plaintext:?}").contains(secret_marker));
+
+        let kek = ClusterKek::from_bytes([0x5a; 32]);
+        let id = SecretId::new(SecretScope::Shared, "kiln2-forge", "webhook-hmac")
+            .map_err(VaultGuardError::Vault)?;
+        let envelope = seal_secret(SealRequest {
+            kek: &kek,
+            id: &id,
+            version: 1,
+            plaintext: plaintext.as_bytes(),
+            entropy: EnvelopeEntropy {
+                dek: [0x11; 32],
+                nonce: [0x22; 12],
+                dek_nonce: [0x33; 12],
+            },
+            now_ms: 1_500_000,
+        })
+        .map_err(VaultGuardError::Vault)?;
+
+        let mut allowed_machines = BTreeSet::new();
+        allowed_machines.insert("aspen1".into());
+        allowed_machines.insert("aspen2".into());
+        let mut allowed_units = BTreeSet::new();
+        allowed_units.insert("kiln-forge.service".into());
+
+        let mut vault = VaultAuthorityGuard::new();
+        vault.put_or_rotate(PutSecretInput {
+            id: id.clone(),
+            envelope,
+            acl: SecretAcl {
+                allowed_machines,
+                allowed_units,
+                max_lease_secs: 3_600,
+                allow_offline_cache: false,
+            },
+            actor: "operator-1",
+            now_ms: 1_500_000,
+        })?;
+
+        let rev_guard = RevocationPolicyGuard::for_source_label("kiln2-vault-ca", 2)?;
+        let current_snap = sample_snapshot(
+            &rev_guard,
+            2,
+            &["aspen2"],
+            CompletenessObservation::Complete,
+            AuthenticityObservation::Verified,
+        )?;
+
+        let admitted = vault.admit_secret_lease(
+            &id,
+            "aspen1",
+            "kiln-forge.service",
+            &rev_guard,
+            &current_snap,
+            1_500_000,
+        )?;
+        assert!(!format!("{admitted:?}").contains(secret_marker));
+        assert!(!format!("{vault:?}").contains(secret_marker));
+        assert!(!format!("{:?}", vault.list_metadata()).contains(secret_marker));
+
+        assert_eq!(
+            vault.admit_secret_lease(
+                &id,
+                "aspen2",
+                "kiln-forge.service",
+                &rev_guard,
+                &current_snap,
+                1_500_000,
+            ),
+            Err(VaultGuardError::Revocation(
+                RevocationGuardError::CredentialRevoked
+            ))
+        );
+
+        assert_eq!(
+            vault.admit_secret_lease(
+                &id,
+                "aspen1",
+                "kiln-forge.service",
+                &rev_guard,
+                &current_snap,
+                2_005_000,
+            ),
+            Err(VaultGuardError::Revocation(
+                RevocationGuardError::SnapshotNotCurrent(CurrentnessDecision::Expired)
+            ))
+        );
+
+        vault.revoke_principal("aspen1", "operator-1", "compromised host", 1_600_000)?;
+        assert!(vault.is_principal_revoked("aspen1"));
+        assert!(matches!(
+            vault.admit_secret_lease(
+                &id,
+                "aspen1",
+                "kiln-forge.service",
+                &rev_guard,
+                &current_snap,
+                1_600_000,
+            ),
+            Err(VaultGuardError::Vault(SecretError::MachineRevoked(_)))
+        ));
         Ok(())
     }
 

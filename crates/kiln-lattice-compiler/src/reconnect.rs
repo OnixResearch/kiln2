@@ -7,65 +7,37 @@ pub use lattice_core::guest_reconnect::{
     ReconnectRequest, admit_initial_binding, begin_reconnect, compute_handoff_token,
     confirm_reconnect, fence_frame, mark_reconnect_uncertain, verify_handoff_token,
 };
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
-/// Two-phase pending guest evacuation journaled prior to destination transport handshake.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PendingDrainReconnect {
-    pub plan_id: Blake3Hex64,
-    pub source_host: String,
-    pub previous_epoch: u64,
-    pub previous_placement_fence: u64,
-    pub previous_epoch_receipt: String,
-    pub request: ReconnectRequest,
-    pub handoff_token: String,
-    pub pending_binding: GuestSessionBinding,
+use crate::{dto, err_enum};
+
+dto! {
+    /// Two-phase pending guest evacuation journaled prior to destination transport handshake.
+    pub struct PendingDrainReconnect {
+        pub plan_id: Blake3Hex64, pub source_host: String, pub previous_epoch: u64,
+        pub previous_placement_fence: u64, pub previous_epoch_receipt: String,
+        pub request: ReconnectRequest, pub handoff_token: String, pub pending_binding: GuestSessionBinding,
+    }
+    /// Finalized monotonic `(epoch, placement_fence)` receipt emitted once destination reconnect completes cleanly.
+    pub struct DrainGuestReconnectReceipt {
+        pub plan_id: Blake3Hex64, pub source_host: String, pub destination_host: String, pub guest_id: String,
+        pub previous_epoch: u64, pub previous_placement_fence: u64, pub previous_epoch_receipt: String,
+        pub new_epoch: u64, pub new_placement_fence: u64, pub new_epoch_receipt: String,
+        pub handoff_token: String, pub binding: GuestSessionBinding, pub receipt_digest: Blake3Hex64,
+    }
 }
 
-/// Finalized monotonic `(epoch, placement_fence)` receipt emitted once destination reconnect
-/// completes cleanly during a host drain.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DrainGuestReconnectReceipt {
-    pub plan_id: Blake3Hex64,
-    pub source_host: String,
-    pub destination_host: String,
-    pub guest_id: String,
-    pub previous_epoch: u64,
-    pub previous_placement_fence: u64,
-    pub previous_epoch_receipt: String,
-    pub new_epoch: u64,
-    pub new_placement_fence: u64,
-    pub new_epoch_receipt: String,
-    pub handoff_token: String,
-    pub binding: GuestSessionBinding,
-    pub receipt_digest: Blake3Hex64,
+err_enum! {
+    /// Typed fail-closed error for host-drain guest reconnect operations.
+    pub enum DrainReconnectError {
+        #[error("guest `{guest_id}` is not listed in host drain plan `{plan_id}`")] GuestNotInDrainPlan { guest_id: String, plan_id: Blake3Hex64 },
+        #[error("binding host `{binding_host}` does not match drain source host `{plan_host}`")] SourceHostMismatch { binding_host: String, plan_host: String },
+        #[error("epoch overflow advancing past {current_epoch}")] EpochOverflow { current_epoch: u64 },
+        #[error("guest reconnect refused by Lattice core: {0:?}")] Refused(ReconnectRefusal),
+    }
 }
-
-/// Typed fail-closed error for host-drain guest reconnect operations.
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
-pub enum DrainReconnectError {
-    #[error("guest `{guest_id}` is not listed in host drain plan `{plan_id}`")]
-    GuestNotInDrainPlan {
-        guest_id: String,
-        plan_id: Blake3Hex64,
-    },
-    #[error("binding host `{binding_host}` does not match drain source host `{plan_host}`")]
-    SourceHostMismatch {
-        binding_host: String,
-        plan_host: String,
-    },
-    #[error("epoch overflow advancing past {current_epoch}")]
-    EpochOverflow { current_epoch: u64 },
-    #[error("guest reconnect refused by Lattice core: {0:?}")]
-    Refused(ReconnectRefusal),
-}
-
 impl From<ReconnectRefusal> for DrainReconnectError {
-    fn from(value: ReconnectRefusal) -> Self {
-        Self::Refused(value)
+    fn from(v: ReconnectRefusal) -> Self {
+        Self::Refused(v)
     }
 }
 

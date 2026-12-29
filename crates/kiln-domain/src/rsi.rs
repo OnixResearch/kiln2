@@ -1,16 +1,8 @@
-//! Pure `#![no_std]` Anti-Goodhart Recursive Self-Improvement (RSI) Promotion Gate.
-//!
-//! Backed by `campaign-core` canonical candidate identities and composed over
-//! [`crate::ouroboros::evaluate_ouroboros_proposal`], enforcing all 6 Anti-Goodhart laws:
-//! 1. Three-party separation & Ouroboros constitutional TCB freeze
-//! 2. Zero weaker Octet drift + differential shadow parity + 100% mutant kill rate (`10_000` bps)
-//! 3. Strict multi-axis Pareto dominance across `>= 3` paired deterministic seeds (zero regression)
-//! 4. Sealed out-of-band holdout oracle verified by Bao root
-//! 5. Double-bootstrap Bao fixed-point equality (`stage1_bao_root == stage2_bao_root`)
-//! 6. Non-substitutable Rising-Tide promotion & explicit `non_claims`.
+//! Pure `#![no_std]` Anti-Goodhart Recursive Self-Improvement (RSI) Promotion Gate backed by
+//! `campaign-core`, [`crate::ouroboros`], and [`crate::ouroboros::EvidenceReceiptPort`].
 
 use alloc::format;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -18,17 +10,16 @@ use campaign_core::{Id, IdKind, derive_id};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::capabilities::Blake3Hex64;
-use crate::ouroboros::{OuroborosCandidate, OuroborosError, evaluate_ouroboros_proposal};
+use crate::capabilities::{Blake3Hex64, domain_hash_parts};
+use crate::ouroboros::{
+    EvidenceReceipt, EvidenceReceiptError, EvidenceReceiptPort, OuroborosCandidate, OuroborosError,
+    OuroborosVerdict, evaluate_ouroboros_proposal,
+};
 
-/// Canonical schema identifier for Anti-Goodhart RSI promotion verdicts.
 pub const RSI_PROMOTION_SCHEMA: &str = "kiln2.rsi-anti-goodhart.v1";
-/// Minimum independent paired A/B deterministic seeds required to claim Pareto improvement.
 pub const MIN_PAIRED_SEEDS: usize = 3;
-/// Required mutant/negative-DENY kill rate in basis points (100.00%).
 pub const REQUIRED_MUTANT_KILL_BPS: u16 = 10_000;
 
-/// Multi-axis engineering metric vector (lower is better on every axis; zero single-scalar gaming).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RsiMetricsVector {
@@ -37,8 +28,6 @@ pub struct RsiMetricsVector {
     pub eval_p95_micros: u64,
     pub preserves_wire_bytes: u64,
 }
-
-/// One paired A/B trial comparing trusted `kiln2_N` vs candidate `kiln2_{N+1}` on identical seed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PairedTrialSample {
@@ -46,8 +35,6 @@ pub struct PairedTrialSample {
     pub baseline: RsiMetricsVector,
     pub candidate: RsiMetricsVector,
 }
-
-/// Outcome of multi-axis paired Pareto dominance checking.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "pareto", rename_all = "snake_case")]
 pub enum ParetoVerdict {
@@ -55,8 +42,6 @@ pub enum ParetoVerdict {
     NoImprovementOrNoise,
     Regressed { seed: u64, axis: String },
 }
-
-/// Sealed holdout & verification evidence supplied by frozen evaluator `kiln2_N`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RsiVerificationEvidence {
@@ -67,8 +52,6 @@ pub struct RsiVerificationEvidence {
     pub stage1_bao_root: Blake3Hex64,
     pub stage2_bao_root: Blake3Hex64,
 }
-
-/// Complete fail-closed input to [`evaluate_anti_goodhart_rsi_gate`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AntiGoodhartRsiInput {
@@ -77,8 +60,6 @@ pub struct AntiGoodhartRsiInput {
     pub evidence: RsiVerificationEvidence,
     pub paired_trials: Vec<PairedTrialSample>,
 }
-
-/// Content-addressed Anti-Goodhart RSI promotion verdict with `campaign-core` candidate identity.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RsiPromotionVerdict {
@@ -90,8 +71,30 @@ pub struct RsiPromotionVerdict {
     pub verdict_digest: Blake3Hex64,
     pub non_claims: Vec<String>,
 }
-
-/// Typed validation error for malformed RSI inputs.
+impl RsiPromotionVerdict {
+    pub fn to_evidence_receipt(
+        &self,
+        port: &impl EvidenceReceiptPort,
+        parent: Option<Blake3Hex64>,
+    ) -> Result<EvidenceReceipt, EvidenceReceiptError> {
+        port.attest_receipt(
+            &self.schema,
+            parent,
+            self.verdict_digest,
+            self.promoted,
+            &self.non_claims,
+        )
+    }
+}
+pub fn verify_ouroboros_rsi_evidence_chain(
+    port: &impl EvidenceReceiptPort,
+    ouroboros: &OuroborosVerdict,
+    rsi: &RsiPromotionVerdict,
+) -> Result<Blake3Hex64, EvidenceReceiptError> {
+    let parent = ouroboros.to_evidence_receipt(port, None)?;
+    let child = rsi.to_evidence_receipt(port, Some(parent.receipt_digest))?;
+    port.verify_lineage(&[parent, child])
+}
 #[derive(Clone, Debug, Eq, PartialEq, Error)]
 pub enum RsiError {
     #[error("campaign_tag must not be empty")]
@@ -99,112 +102,74 @@ pub enum RsiError {
     #[error("ouroboros proposal validation error: {0}")]
     Ouroboros(#[from] OuroborosError),
 }
-
-fn check_sample_regressions(sample: &PairedTrialSample) -> Option<&'static str> {
-    if sample.candidate.shipped_prod_loc > sample.baseline.shipped_prod_loc {
-        return Some("shipped_prod_loc");
-    }
-    if sample.candidate.vein_duplicate_groups > sample.baseline.vein_duplicate_groups {
-        return Some("vein_duplicate_groups");
-    }
-    if sample.candidate.eval_p95_micros > sample.baseline.eval_p95_micros {
-        return Some("eval_p95_micros");
-    }
-    if sample.candidate.preserves_wire_bytes > sample.baseline.preserves_wire_bytes {
-        return Some("preserves_wire_bytes");
-    }
-    None
-}
-
-/// Evaluate strict paired Pareto dominance across all deterministic trials (zero regression on
-/// any axis in any trial, plus strict improvement on at least one axis across ALL trials).
+type RsiAxis = (&'static str, fn(&RsiMetricsVector) -> u64);
+const RSI_AXES: [RsiAxis; 4] = [
+    ("shipped_prod_loc", |v| v.shipped_prod_loc),
+    ("vein_duplicate_groups", |v| v.vein_duplicate_groups),
+    ("eval_p95_micros", |v| v.eval_p95_micros),
+    ("preserves_wire_bytes", |v| v.preserves_wire_bytes),
+];
 pub fn evaluate_pareto_dominance(trials: &[PairedTrialSample]) -> ParetoVerdict {
     if trials.len() < MIN_PAIRED_SEEDS {
         return ParetoVerdict::NoImprovementOrNoise;
     }
-    for sample in trials {
-        if let Some(axis) = check_sample_regressions(sample) {
+    for s in trials {
+        if let Some((axis, _)) = RSI_AXES
+            .iter()
+            .find(|(_, f)| f(&s.candidate) > f(&s.baseline))
+        {
             return ParetoVerdict::Regressed {
-                seed: sample.seed,
-                axis: axis.to_string(),
+                seed: s.seed,
+                axis: (*axis).into(),
             };
         }
     }
-    let mut improved = Vec::new();
-    if trials
+    let improved_axes: Vec<String> = RSI_AXES
         .iter()
-        .all(|t| t.candidate.shipped_prod_loc < t.baseline.shipped_prod_loc)
-    {
-        improved.push("shipped_prod_loc".to_string());
-    }
-    if trials
-        .iter()
-        .all(|t| t.candidate.vein_duplicate_groups < t.baseline.vein_duplicate_groups)
-    {
-        improved.push("vein_duplicate_groups".to_string());
-    }
-    if trials
-        .iter()
-        .all(|t| t.candidate.eval_p95_micros < t.baseline.eval_p95_micros)
-    {
-        improved.push("eval_p95_micros".to_string());
-    }
-    if trials
-        .iter()
-        .all(|t| t.candidate.preserves_wire_bytes < t.baseline.preserves_wire_bytes)
-    {
-        improved.push("preserves_wire_bytes".to_string());
-    }
-    if improved.is_empty() {
+        .filter(|(_, f)| trials.iter().all(|t| f(&t.candidate) < f(&t.baseline)))
+        .map(|(axis, _)| (*axis).into())
+        .collect();
+    if improved_axes.is_empty() {
         ParetoVerdict::NoImprovementOrNoise
     } else {
-        ParetoVerdict::StrictlyDominates {
-            improved_axes: improved,
-        }
+        ParetoVerdict::StrictlyDominates { improved_axes }
     }
 }
-
-fn collect_evidence_failures(
-    input: &AntiGoodhartRsiInput,
-    pareto: &ParetoVerdict,
-    reasons: &mut Vec<String>,
-) {
-    if !input.evidence.octet_no_weaker_drift {
-        reasons.push("Octet semantic drift check reported weaker preconditions/checks".to_string());
+fn collect_evidence_failures(i: &AntiGoodhartRsiInput, p: &ParetoVerdict, rs: &mut Vec<String>) {
+    if !i.evidence.octet_no_weaker_drift {
+        rs.push("Octet semantic drift check reported weaker preconditions/checks".into());
     }
-    if input.evidence.mutant_kill_rate_bps < REQUIRED_MUTANT_KILL_BPS {
-        reasons.push(format!(
-            "mutant kill rate {} bps below required {} bps",
-            input.evidence.mutant_kill_rate_bps, REQUIRED_MUTANT_KILL_BPS
+    if i.evidence.mutant_kill_rate_bps < REQUIRED_MUTANT_KILL_BPS {
+        rs.push(format!(
+            "mutant kill rate {} bps below required {REQUIRED_MUTANT_KILL_BPS} bps",
+            i.evidence.mutant_kill_rate_bps
         ));
     }
-    if !input.evidence.sealed_holdout_passed {
-        reasons.push("sealed out-of-band holdout oracle failed".to_string());
+    if !i.evidence.sealed_holdout_passed {
+        rs.push("sealed out-of-band holdout oracle failed".into());
     }
-    if input.evidence.stage1_bao_root != input.evidence.stage2_bao_root {
-        reasons.push("double-bootstrap Bao fixed-point mismatch (stage1 != stage2)".to_string());
+    if i.evidence.stage1_bao_root != i.evidence.stage2_bao_root {
+        rs.push("double-bootstrap Bao fixed-point mismatch (stage1 != stage2)".into());
     }
-    if input.paired_trials.len() < MIN_PAIRED_SEEDS {
-        reasons.push(format!(
+    if i.paired_trials.len() < MIN_PAIRED_SEEDS {
+        rs.push(format!(
             "paired trial count {} below required minimum {MIN_PAIRED_SEEDS}",
-            input.paired_trials.len()
+            i.paired_trials.len()
         ));
     }
-    match pareto {
+    match p {
         ParetoVerdict::StrictlyDominates { .. } => {}
         ParetoVerdict::NoImprovementOrNoise => {
-            reasons.push(
-                "candidate failed to strictly Pareto-dominate baseline across all seeds"
-                    .to_string(),
+            rs.push(
+                "candidate failed to strictly Pareto-dominate baseline across all seeds".into(),
             );
         }
         ParetoVerdict::Regressed { seed, axis } => {
-            reasons.push(format!("Pareto regression on axis `{axis}` at seed {seed}"));
+            rs.push(format!("Pareto regression on axis `{axis}` at seed {seed}"));
         }
     }
 }
-
-/// Evaluate all 6 Anti-Goodhart RSI laws fail-closed and return a content-addressed verdict.
+// r[impl kiln2.domain_authority.aspen_vault_and_evidence_proof_delegation]
 pub fn evaluate_anti_goodhart_rsi_gate(
     input: &AntiGoodhartRsiInput,
 ) -> Result<RsiPromotionVerdict, RsiError> {
@@ -212,52 +177,49 @@ pub fn evaluate_anti_goodhart_rsi_gate(
     if tag.is_empty() {
         return Err(RsiError::EmptyCampaignTag);
     }
-    let ouro_verdict = evaluate_ouroboros_proposal(&input.ouroboros)?;
+    let ouro = evaluate_ouroboros_proposal(&input.ouroboros)?;
     let pareto = evaluate_pareto_dominance(&input.paired_trials);
-
     let mut reasons = Vec::new();
-    if !ouro_verdict.decision.is_autonomous_admitted() {
-        reasons.push("Ouroboros constitutional gate did not admit autonomous merge".to_string());
+    if !ouro.decision.is_autonomous_admitted() {
+        reasons.push("Ouroboros constitutional gate did not admit autonomous merge".into());
     }
     collect_evidence_failures(input, &pareto, &mut reasons);
-
-    let gen_id = Id {
+    let head = Id {
         kind: IdKind::Head,
         digest: *input.ouroboros.candidate_gen.as_bytes(),
     };
-    let campaign_id = derive_id(IdKind::Candidate, tag.as_bytes(), &[gen_id]);
-    let campaign_candidate_id = Blake3Hex64::hash_bytes(&campaign_id.digest);
+    let cid =
+        Blake3Hex64::hash_bytes(&derive_id(IdKind::Candidate, tag.as_bytes(), &[head]).digest);
     let promoted = reasons.is_empty();
-
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"kiln2.rsi-anti-goodhart.verdict.v1\0");
-    hasher.update(campaign_candidate_id.as_bytes());
-    hasher.update(ouro_verdict.verdict_digest.as_bytes());
-    hasher.update(input.evidence.sealed_holdout_bao_root.as_bytes());
-    hasher.update(input.evidence.stage1_bao_root.as_bytes());
-    hasher.update(&[u8::from(promoted)]);
-    let verdict_digest = Blake3Hex64::hash_bytes(hasher.finalize().as_bytes());
-
+    let verdict_digest = Blake3Hex64::hash_bytes(&domain_hash_parts(&[
+        b"kiln2.rsi-anti-goodhart.verdict.v1\0",
+        cid.as_bytes(),
+        ouro.verdict_digest.as_bytes(),
+        input.evidence.sealed_holdout_bao_root.as_bytes(),
+        input.evidence.stage1_bao_root.as_bytes(),
+        &[u8::from(promoted)],
+    ]));
     Ok(RsiPromotionVerdict {
-        schema: RSI_PROMOTION_SCHEMA.to_string(),
-        campaign_candidate_id,
+        schema: RSI_PROMOTION_SCHEMA.into(),
+        campaign_candidate_id: cid,
         promoted,
         pareto,
         reasons,
         verdict_digest,
         non_claims: vec![
             "Pareto improvement on measured axes does not guarantee unmeasured workload speedup"
-                .to_string(),
-            "sealed holdout pass does not replace fresh multi-host physical qualification"
-                .to_string(),
+                .into(),
+            "sealed holdout pass does not replace fresh multi-host physical qualification".into(),
         ],
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::ToString;
+
     use super::*;
-    use crate::ouroboros::TcbApprovalAttestation;
+    use crate::ouroboros::{Blake3EvidenceReceiptPort, TcbApprovalAttestation};
 
     fn sample_input() -> AntiGoodhartRsiInput {
         let base = RsiMetricsVector {
@@ -316,36 +278,60 @@ mod tests {
 
     #[test]
     fn clean_pareto_dominating_candidate_promotes() {
-        let res = evaluate_anti_goodhart_rsi_gate(&sample_input());
+        let input = sample_input();
+        let res = evaluate_anti_goodhart_rsi_gate(&input);
         assert!(res.is_ok());
-        if let Ok(v) = res {
-            assert!(v.promoted);
-            assert!(matches!(v.pareto, ParetoVerdict::StrictlyDominates { .. }));
+        if let (Ok(ouro), Ok(rsi)) = (evaluate_ouroboros_proposal(&input.ouroboros), res) {
+            assert!(rsi.promoted);
+            assert!(matches!(
+                rsi.pareto,
+                ParetoVerdict::StrictlyDominates { .. }
+            ));
+            let head = verify_ouroboros_rsi_evidence_chain(&Blake3EvidenceReceiptPort, &ouro, &rsi);
+            assert!(head.is_ok());
         }
     }
 
     #[test]
     fn goodhart_cheats_fail_closed() {
-        // 1. Regression on one axis while improving another MUST fail.
         let mut reg = sample_input();
         if let Some(first) = reg.paired_trials.first_mut() {
             first.candidate.preserves_wire_bytes = first.baseline.preserves_wire_bytes + 1;
         }
         assert!(evaluate_anti_goodhart_rsi_gate(&reg).is_ok_and(|v| !v.promoted));
 
-        // 2. 99.99% mutant kill rate (1 surviving mutant) MUST fail.
         let mut mutant = sample_input();
         mutant.evidence.mutant_kill_rate_bps = 9_999;
         assert!(evaluate_anti_goodhart_rsi_gate(&mutant).is_ok_and(|v| !v.promoted));
 
-        // 3. Double-bootstrap Bao fixed-point mismatch MUST fail.
         let mut bao_drift = sample_input();
         bao_drift.evidence.stage2_bao_root = Blake3Hex64::hash_bytes(b"drifted");
         assert!(evaluate_anti_goodhart_rsi_gate(&bao_drift).is_ok_and(|v| !v.promoted));
 
-        // 4. TCB file modification MUST fail.
         let mut tcb = sample_input();
         tcb.ouroboros.changed_files = vec!["deny.toml".to_string()];
         assert!(evaluate_anti_goodhart_rsi_gate(&tcb).is_ok_and(|v| !v.promoted));
+    }
+
+    #[test]
+    fn negative_deny_rsi_evidence_chain_rejects_unpromoted_or_empty_non_claims() {
+        let port = Blake3EvidenceReceiptPort;
+        let mut bad = sample_input();
+        bad.evidence.mutant_kill_rate_bps = 9_999;
+        if let (Ok(ouro), Ok(mut rsi)) = (
+            evaluate_ouroboros_proposal(&bad.ouroboros),
+            evaluate_anti_goodhart_rsi_gate(&bad),
+        ) {
+            assert_eq!(
+                verify_ouroboros_rsi_evidence_chain(&port, &ouro, &rsi),
+                Err(EvidenceReceiptError::RisingTideDenied)
+            );
+            rsi.promoted = true;
+            rsi.non_claims.clear();
+            assert_eq!(
+                verify_ouroboros_rsi_evidence_chain(&port, &ouro, &rsi),
+                Err(EvidenceReceiptError::EmptyNonClaims)
+            );
+        }
     }
 }

@@ -739,3 +739,125 @@ fn ingress_rejects_loopback_webhook_and_secret_bearing_header_without_mutating_r
     assert!(guard.is_empty());
     Ok(())
 }
+
+#[test]
+// r[verify kiln2.triad_native.aspen_vcs_core_forge_unification.accepted]
+// r[verify kiln2.triad_native.aspen_vcs_core_forge_unification.rejected]
+fn molten_vcs_core_validates_github_commits_trees_and_refs() -> Result<(), GithubForgeError> {
+    use molten_vcs_core::{
+        VcsBlob, VcsCommit, VcsDigest, VcsFileMode, VcsModelError, VcsTree, VcsTreeEntry,
+    };
+
+    let blob = VcsBlob::from_bytes(b"fn main() {}\n".to_vec());
+    let entry = VcsTreeEntry::new(
+        "src/main.rs".to_string(),
+        blob.digest,
+        VcsFileMode::Regular,
+        blob.size_bytes,
+    )?;
+    let tree = VcsTree::from_entries(vec![entry])?;
+    let commit = VcsCommit::new(
+        Vec::new(),
+        tree.digest.clone(),
+        "onix-bot".to_string(),
+        1_700_000_000,
+        "Wave 6 VCS core check".to_string(),
+        Some(TEST_SHA.to_string()),
+    )?;
+    assert_eq!(
+        crate::validate_github_commit_metadata(
+            "OnixResearch/kiln2",
+            "refs/heads/main",
+            &commit,
+            &tree
+        )?,
+        commit.commit_digest
+    );
+    for bad_ref in ["main", "refs/heads/../escape", "refs/heads/feat@{0}"] {
+        assert!(matches!(
+            crate::validate_github_commit_metadata("OnixResearch/kiln2", bad_ref, &commit, &tree),
+            Err(GithubForgeError::VcsModel(
+                VcsModelError::InvalidIdentifier { .. }
+            ))
+        ));
+    }
+    let mut bad_commit = commit.clone();
+    bad_commit.commit_digest = VcsDigest::of_bytes(b"tampered");
+    assert!(matches!(
+        crate::validate_github_commit_metadata(
+            "OnixResearch/kiln2",
+            "refs/heads/main",
+            &bad_commit,
+            &tree
+        ),
+        Err(GithubForgeError::VcsModel(
+            VcsModelError::CommitDigestMismatch { .. }
+        ))
+    ));
+    let other_tree = VcsTree::from_entries(Vec::new())?;
+    assert!(matches!(
+        crate::validate_github_commit_metadata(
+            "OnixResearch/kiln2",
+            "refs/heads/main",
+            &commit,
+            &other_tree
+        ),
+        Err(GithubForgeError::VcsModel(
+            VcsModelError::TreeDigestMismatch { .. }
+        ))
+    ));
+    Ok(())
+}
+
+#[test]
+// r[verify kiln2.triad_native.aspen_vcs_core_forge_unification.rejected]
+fn molten_vcs_core_rejects_malformed_github_oids_and_traversal_refs_without_replay_mutation()
+-> Result<(), GithubForgeError> {
+    let secret = b"kiln2-vcs-secret";
+    let mut guard = GithubWebhookReplayGuard::new();
+    let bad_ref_body = serde_json::json!({
+        "action": "synchronize",
+        "number": 42,
+        "repository": { "full_name": "OnixResearch/kiln2" },
+        "pull_request": {
+            "title": "Clean",
+            "body": "Clean",
+            "draft": false,
+            "head": { "sha": TEST_SHA, "ref": "../escape" },
+            "base": { "sha": TEST_SHA, "ref": "main" },
+            "user": { "login": "onix-bot" }
+        }
+    })
+    .to_string()
+    .into_bytes();
+    let bad_ref_req = signed_request("pull_request", "deliv-bad-ref", secret, bad_ref_body)?;
+    assert!(matches!(
+        ingest_webhook_once(
+            &mut guard,
+            &bad_ref_req,
+            secret,
+            DEFAULT_MAX_WEBHOOK_BODY_BYTES
+        ),
+        Err(GithubForgeError::InvalidField {
+            field: "pull_request.head.ref",
+            ..
+        })
+    ));
+    assert!(guard.is_empty());
+
+    assert!(matches!(
+        GitRevision::new("head_sha", TEST_SHA.to_ascii_uppercase()),
+        Err(GithubForgeError::InvalidField {
+            field: "head_sha",
+            ..
+        })
+    ));
+    assert!(matches!(
+        GitRevision::new("head_sha", "0123456789abcdef".to_string()),
+        Err(GithubForgeError::InvalidField {
+            field: "head_sha",
+            ..
+        })
+    ));
+    Ok(())
+}

@@ -30,16 +30,18 @@ pub use compiler::{
     sdlc_capability_profile,
 };
 pub use dag::{
-    AdmittedSdlcDag, Bottleneck, CAIRN_CHANGES_PARTITION_NAME,
-    CAIRN_DAG_SUBMISSION_ENVELOPE_SCHEMA, CairnDagSubmissionEnvelope, DagError, ExecutionGraphEdge,
-    ExecutionGraphNode, ExecutionGraphPlan, ExecutionGraphTopology, ExecutionGroup,
-    GraphDiagnostic, GraphDiagnosticCode, ResumeDecision, SDLC_EXECUTION_DAG_SCHEMA,
-    SdlcExecutionDag, SdlcExecutionDagSummary, StepAction, StepState, StepTransitionError,
-    admit_graph, admit_sdlc_dag, build_cairn_submission_envelope, compile_cairn_execution_dag,
-    compile_drain_execution_dag, compile_merge_batch_dag, compile_workflow_execution_dag,
+    AdmittedSdlcDag, AmbientTokenOrder, Bottleneck, CAIRN_CHANGES_PARTITION_NAME,
+    CAIRN_DAG_SUBMISSION_ENVELOPE_SCHEMA, CairnDagSubmissionEnvelope, DagError, DependencyOracle,
+    ExecutionGraphEdge, ExecutionGraphNode, ExecutionGraphPlan, ExecutionGraphTopology,
+    ExecutionGroup, GraphDiagnostic, GraphDiagnosticCode, JobDag, JobDagError, JobEdge, JobNode,
+    MoltenExecutionPlan, MoltenPackedValue, ResumeDecision, SDLC_EXECUTION_DAG_SCHEMA,
+    SdlcAmbientTokenOrder, SdlcDependencyOracle, SdlcExecutionDag, SdlcExecutionDagSummary,
+    StepAction, StepState, StepTransitionError, admit_graph, admit_molten_node, admit_sdlc_dag,
+    build_cairn_submission_envelope, compile_cairn_execution_dag, compile_drain_execution_dag,
+    compile_merge_batch_dag, compile_workflow_execution_dag, dependencies_ready,
     direct_dependencies, direct_dependents, is_terminal_state, ready_nodes, resume_decision,
-    transition_step_state, validate_cairn_submission_envelope, validate_graph_topology,
-    would_create_cycle,
+    schedule_molten_topology, transition_step_state, validate_cairn_submission_envelope,
+    validate_graph_topology, validate_node_id, would_create_cycle,
 };
 pub use host_topology::{
     HOST_CONTROL_PROTOCOL_VERSION, HOST_EVACUATION_TOPOLOGY_SCHEMA, HostControlEnvelope,
@@ -104,6 +106,23 @@ pub(crate) fn b3_init(domain: &[u8], parts: &[&[u8]]) -> blake3::Hasher {
 pub(crate) fn b3_done(h: &blake3::Hasher) -> kiln_domain::Blake3Hex64 {
     kiln_domain::Blake3Hex64::hash_bytes(h.finalize().as_bytes())
 }
+
+macro_rules! dto {
+    ($($(#[$m:meta])* pub struct $name:ident { $($(#[$fm:meta])* pub $f:ident : $t:ty),* $(,)? })*) => {$(
+        $(#[$m])* #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+        #[serde(deny_unknown_fields)] pub struct $name { $($(#[$fm])* pub $f: $t,)* }
+    )*};
+}
+macro_rules! mk {
+    ($($t:ident)::+ { $($k:ident $(: $v:expr)?),* $(,)? }) => { $($t)::+ { $($k $(: $v)?),* } };
+}
+macro_rules! err_enum {
+    ($(#[$m:meta])* pub enum $name:ident { $($(#[$vm:meta])* $v:ident $(($($t:tt)*))? $({ $($f:tt)* })?),* $(,)? }) => {
+        $(#[$m])* #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+        pub enum $name { $($(#[$vm])* $v $(($($t)*))? $({ $($f)* })?,)* }
+    };
+}
+pub(crate) use {dto, err_enum, mk};
 
 #[cfg(test)]
 mod tests {

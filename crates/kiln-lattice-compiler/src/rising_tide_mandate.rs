@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::promotion::{MIN_MULTI_HOST_PHYSICAL_HOSTS, PromotionProfile};
+use crate::{dto, mk};
 
 /// Canonical Valence Evidence IR bundle schema identifier.
 pub const VALENCE_EVIDENCE_ENVELOPE_SCHEMA: &str = "valence.evidence-bundle.v1";
@@ -50,23 +51,10 @@ macro_rules! wire_enum {
     };
 }
 
-macro_rules! dto {
-    ($($(#[$m:meta])* pub struct $name:ident { $($(#[$fm:meta])* pub $f:ident : $t:ty),* $(,)? })*) => {$(
-        $(#[$m])*
-        #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-        #[serde(deny_unknown_fields)]
-        pub struct $name { $($(#[$fm])* pub $f: $t,)* }
-    )*};
-}
-
 macro_rules! deny {
     ($v:expr, $c:expr, $s:expr, $($arg:tt)+) => {
         push_v($v, $c, $s, format!($($arg)+))
     };
-}
-
-macro_rules! mk {
-    ($($t:ident)::+ { $($k:ident $(: $v:expr)?),* $(,)? }) => { $($t)::+ { $($k $(: $v)?),* } };
 }
 
 macro_rules! h_put {

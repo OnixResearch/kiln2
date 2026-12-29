@@ -190,3 +190,75 @@ r[kiln2.triad_native.live_fleet_cli_transport.rejected]
 - WHEN `kiln-cli` evaluates the response or transport error
 - THEN it MUST fail closed with a structured error and `ExitCode::FAILURE`
 - AND MUST NEVER silently fall back to an empty in-memory `SdlcDataspaceActor` snapshot.
+
+### Requirement: Pure `#![no_std]` `molten-fastpath-core` narrow claim admission with fail-closed Multi-Raft fallback
+
+r[kiln2.triad_native.aspen_fastpath_claim_admission] `kiln-aspen-actors` MUST integrate Aspen's `#![no_std]` `molten-fastpath-core` (`default-features = false`, without `test-fixtures`) to classify and admit non-conflicting narrow claim operations on the `claims` Multi-Raft partition (`CLAIMS_GROUP_ID = MultiRaftGroupId::KilnFleet`) with deterministic BLAKE3 fast-path receipts and mandatory non-empty `non_claims`. Any conflicting scope overlap, whole-repo `.` claim, cross-host `TransferClaimHost` migration, stale generation, or Multi-Raft partition/view transition MUST fall back fail-closed to full Multi-Raft consensus without emitting a fast-path admission receipt. Integration MUST preserve `#![no_std]` + `alloc`, `--pure-core` (4/7 pure-core crates), `#![forbid(unsafe_code)]`, `<= 8` workspace crates, `<= 12_000` shipped prod LOC (targeting net subtractive compression), `0` CVEs, `0` `deny.toml` ignores (`ignore = []`), and `0` Octet/Vein findings.
+
+#### Scenario: Non-conflicting narrow claim on stable `claims` partition admits via fast-path with deterministic receipt
+
+r[kiln2.triad_native.aspen_fastpath_claim_admission.accepted]
+- GIVEN a stable `SdlcPartition::Claims` partition binding `(group_id, profile, generation, group_binding_ref)` and a narrow, non-overlapping `SdlcCommand::AcquireClaim` or `RenewClaim` request verified as commutative by `molten-fastpath-core`
+- WHEN `SdlcDataspaceActor` evaluates fast-path admission under `cargo check -p kiln-aspen-actors --no-default-features --locked`
+- THEN `kiln-aspen-actors` MUST admit the narrow claim via `molten-fastpath-core`, emit a deterministic BLAKE3 fast-path receipt with non-empty `non_claims`, advance fencing tokens monotonically, and pass `cargo-octet guard --pure-core` with `0` findings.
+
+#### Scenario: Contention, whole-repo `.` claim, or partition transition falls back fail-closed to full Multi-Raft consensus
+
+r[kiln2.triad_native.aspen_fastpath_claim_admission.rejected]
+- GIVEN a claim operation on `SdlcPartition::Claims` that overlaps an active scope, targets whole-repo `.`, initiates a `TransferClaimHost` migration, carries a mismatched `(group_id, generation, group_binding_ref)`, or arrives during an active Raft Section 4.1 reconfiguration or view-change succession
+- WHEN `SdlcDataspaceActor` evaluates fast-path admission through `molten-fastpath-core`
+- THEN fast-path admission MUST be rejected fail closed with a typed fallback reason routing the command strictly to full Multi-Raft consensus, without emitting a fast-path receipt or weakening claim exclusivity.
+
+### Requirement: Pure `#![no_std]` `molten-service-fsm-core` host-drain and service lifecycle transitions
+
+r[kiln2.triad_native.aspen_service_fsm_host_drain] `kiln-aspen-actors` MUST delegate host-drain and service lifecycle state transitions (`StartDrain`, `ObserveDrainStage`, `TransferDrainClaims`, `VerifyDrainEvacuation`) to Aspen's `#![no_std]` `molten-service-fsm-core` (`fsm`, `phases`, `watchdog`, `roster`), emitting canonical BLAKE3 transition receipts carrying mandatory non-empty `non_claims` and enforcing fail-closed `DrainOutcome::HaltedUncertain` halts upon any Raft quorum breach, `watchdog` supervision failure, restart-budget exhaustion, or `DrainStageStatus::Uncertain` observation. `kiln-aspen-actors` MUST remain `#![no_std]` + `alloc` and `--pure-core` (zero ambient clocks, zero I/O, `#![forbid(unsafe_code)]`) while achieving net subtractive shipped prod LOC compression within `<= 12_000` prod LOC, `<= 8` workspace crates, `0` CVEs / `0` `deny.toml` ignores, and `0` Octet/Vein findings.
+
+#### Scenario: Healthy ordered host drain completes through `molten-service-fsm-core` with canonical BLAKE3 transition receipts
+
+r[kiln2.triad_native.aspen_service_fsm_host_drain.accepted]
+- GIVEN an admitted `HostDrainRequest` with healthy Raft quorum, intact `FleetDisruptionBudget`, and healthy `molten-service-fsm-core` `roster` and `watchdog` supervision state
+- WHEN `SdlcDataspaceActor` advances every planned drain phase through `molten-service-fsm-core::{fsm, phases}`, transfers all host claims, and executes `VerifyDrainEvacuation`
+- THEN each transition MUST emit a canonical BLAKE3 `molten-service-fsm-core` receipt with non-empty `non_claims`, `DrainOutcome::EvacuatedReadyForMaintenance` MUST be reached only after zero claims remain on the drained host, and `kiln-aspen-actors` MUST pass `--no-default-features` and `cargo-octet guard --pure-core` with net negative LOC delta.
+
+#### Scenario: Quorum loss, supervision watchdog failure, or `Uncertain` stage halts fail closed in `HaltedUncertain`
+
+r[kiln2.triad_native.aspen_service_fsm_host_drain.rejected]
+- GIVEN a host-drain actor transition observing a Raft quorum loss, a `molten-service-fsm-core::watchdog` supervision/restart-budget failure, an out-of-order phase transition, remaining active host claims at `VerifyDrainEvacuation`, or `DrainStageStatus::Uncertain`
+- WHEN `SdlcDataspaceActor` evaluates the transition through `molten-service-fsm-core`
+- THEN the FSM MUST halt fail closed in `DrainOutcome::HaltedUncertain` (or return a typed `ActorError` / `DrainError`), MUST emit a canonical halt receipt with non-empty `non_claims`, and MUST NOT report `EvacuatedReadyForMaintenance`.
+
+### Requirement: Pure `#![no_std]` `molten-job-dag-core` scheduling and ambient-token refusal in `kiln-lattice-compiler`
+
+r[kiln2.triad_native.aspen_job_dag_compiler_delegation] `kiln-lattice-compiler/src/dag.rs` MUST delegate deterministic workflow DAG scheduling, acyclicity/dependency readiness planning, and ambient-token refusal checks (`AmbientTokenOrder`, typed `JobDagError`) to Aspen's `#![no_std]` `molten-job-dag-core` (`default-features = false`). Every admitted `CairnDagSubmissionEnvelope` MUST carry mandatory non-empty `non_claims`, valid `aspen.ncl` `cairn-changes` partition bindings, and zero forbidden shell-glue executables (`sh`, `bash`, `zsh`, `dash`, `python`, `python3`). Delegation MUST preserve `--pure-core` isolation on `kiln-lattice-compiler` (4/7 pure-core crates), `#![no_std]` + `alloc` in `kiln-domain` and `kiln-aspen-actors`, `#![forbid(unsafe_code)]`, `<= 8` workspace crates, `<= 12_000` shipped prod LOC (targeting net subtractive compression), `0` CVEs, `0` `deny.toml` ignores (`ignore = []`), and `0` Octet/Vein findings.
+
+#### Scenario: Acyclic, ambient-token-free, non-shell-glue workflow compiles through `molten-job-dag-core`
+
+r[kiln2.triad_native.aspen_job_dag_compiler_delegation.accepted]
+- GIVEN a compiled Cairn, host-drain, or merge-train workflow DAG with acyclic dependencies, direct non-shell-glue executables (`kiln2`, `cargo`, `lattice`, `nu`, `mantle`), zero ambient tokens, valid `aspen.ncl` `cairn-changes` bindings, and non-empty `non_claims`
+- WHEN `kiln-lattice-compiler/src/dag.rs` schedules the workflow and checks ambient tokens through `molten-job-dag-core`
+- THEN it MUST emit a deterministic `SdlcExecutionDag` and content-addressed `CairnDagSubmissionEnvelope` with non-empty `non_claims`, pass `cargo-octet guard --pure-core` with `0` findings, and achieve net subtractive shipped prod LOC.
+
+#### Scenario: Ambient token, cyclic dependency, forbidden shell glue, or missing `non_claims` fails closed with `JobDagError`
+
+r[kiln2.triad_native.aspen_job_dag_compiler_delegation.rejected]
+- GIVEN a workflow DAG containing a refused ambient token flagged by `AmbientTokenOrder`, a dependency cycle or unknown node, a forbidden shell-glue executable (`sh`, `bash`, `python3`), a mismatched `aspen.ncl` partition binding, or empty `non_claims`
+- WHEN `kiln-lattice-compiler/src/dag.rs` evaluates the workflow via `molten-job-dag-core`
+- THEN admission MUST fail closed mapping the typed `JobDagError` into `DagError` without emitting any `SdlcExecutionDag` or `CairnDagSubmissionEnvelope`.
+
+### Requirement: Unified `#![no_std]` `molten-vcs-core` commit, OID, ref, COB, and CoW workspace validation across forges
+
+r[kiln2.triad_native.aspen_vcs_core_forge_unification] `kiln-forge-github` and `kiln-forge-radicle` MUST delegate commit, tree, OID, and ref-name validation (`VcsCommit`, `VcsTree`, `VcsDigest`, `validate_git_oid`, `validate_ref_name`) and Radicle COB plus copy-on-write virtual workspace metadata (`CobRecord`, `VirtualWorkspaceLease`) to Aspen's `#![no_std]` `molten-vcs-core` (`default-features = false`), eliminating duplicate per-forge validation helpers (`0` Vein clone diagnostics) and achieving net subtractive shipped production LOC within `<= 12_000` prod LOC and `<= 8` workspace crates. Both forge crates MUST preserve `#![forbid(unsafe_code)]`, zero `git2`, zero `libpijul`, zero `reqwest`, zero `openssl-sys`, zero SQLite, zero `.py`/`.sh` glue, `0` CVEs, `0` `deny.toml` ignores (`ignore = []`), `0` Octet/Vein findings, and mandatory non-empty `non_claims` on emitted forge/qualification receipts.
+
+#### Scenario: Valid GitHub and Radicle commits, refs, COBs, and CoW workspace metadata pass unified `molten-vcs-core` validation
+
+r[kiln2.triad_native.aspen_vcs_core_forge_unification.accepted]
+- GIVEN a valid GitHub webhook/egress payload with canonical 40-hex Git OID (`validate_git_oid`), valid ref name (`validate_ref_name`), and `VcsCommit`/`VcsTree`/`VcsDigest` metadata, alongside a valid Radicle patch/COB frame carrying a valid `CobRecord`, `VirtualWorkspaceLease`, and `AuthorizedPublicationReceipt`
+- WHEN `kiln-forge-github` and `kiln-forge-radicle` validate ingress and egress records through `molten-vcs-core`
+- THEN both forge crates MUST admit the records with deterministic `VcsDigest` bindings, zero duplicate OID/ref validator clones in `vein`, `0` CVEs, and `0` `deny.toml` ignores.
+
+#### Scenario: Malformed Git OID, traversal ref name, invalid `VcsCommit`/`VcsTree`, or tampered COB/CoW metadata fails closed
+
+r[kiln2.triad_native.aspen_vcs_core_forge_unification.rejected]
+- GIVEN a GitHub or Radicle payload carrying an uppercase/truncated/non-hex Git OID, a traversal or control-byte ref name (`../`, `..`, NUL/newline), an invalid `VcsCommit` or `VcsTree` entry, an oversized or malformed Radicle `CobRecord`, or an invalid `VirtualWorkspaceLease`
+- WHEN `kiln-forge-github` or `kiln-forge-radicle` validates the payload through `molten-vcs-core`
+- THEN validation MUST fail closed with a typed `GithubForgeError` or `RadicleForgeError` without mutating replay ledgers or emitting outbound forge requests or `rad` egress plans.

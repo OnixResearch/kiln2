@@ -15,6 +15,59 @@
 
 extern crate alloc;
 
+macro_rules! mk {
+    ($($t:ident)::+ { $($k:ident $(: $v:expr)?),* $(,)? }) => { $($t)::+ { $($k $(: $v)?),* } };
+    ($($t:ident)::+ { $($k:ident $(: $v:expr)?),*, ..$rest:expr }) => { $($t)::+ { $($k $(: $v)?),*, ..$rest } };
+}
+macro_rules! rec {
+    ($l:expr; $($e:expr),* $(,)?) => { molten_preserves_core::build::record($l, alloc::vec![$($e),*]) };
+}
+macro_rules! dto {
+    ($($(#[$sm:meta])* $vis:vis $name:ident { $($(#[$m:meta])* $fv:vis $f:ident : $t:ty),* $(,)? })*) => {$(
+        #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        $(#[$sm])*
+        $vis struct $name { $($(#[$m])* $fv $f: $t,)* }
+    )*};
+}
+macro_rules! plain_struct {
+    ($($(#[$sm:meta])* $vis:vis $name:ident { $($fv:vis $f:ident : $t:ty),* $(,)? })*) => {$(
+        #[derive(Clone, Debug, Eq, PartialEq)]
+        $(#[$sm])*
+        $vis struct $name { $($fv $f: $t,)* }
+    )*};
+}
+macro_rules! err_enum {
+    ($vis:vis $name:ident { $($v:ident $( ( $($t:tt)* ) )? $( { $($ft:tt)* } )? => $msg:literal),* $(,)? }) => {
+        #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+        $vis enum $name { $(#[error($msg)] $v $( ( $($t)* ) )? $( { $($ft)* } )?,)* }
+    };
+}
+macro_rules! data_enum {
+    ($(#[$em:meta])* $vis:vis $name:ident { $($v:ident $( ( $($t:tt)* ) )? $( { $($ft:tt)* } )?),* $(,)? }) => {
+        #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+        $(#[$em])*
+        $vis enum $name { $($v $( ( $($t)* ) )? $( { $($ft)* } )?,)* }
+    };
+}
+macro_rules! const_getters {
+    ($($vis:vis fn $name:ident(&$this:ident) -> $ret:ty { $body:expr })*) => { $($vis const fn $name(&$this) -> $ret { $body })* };
+}
+macro_rules! ref_getters {
+    ($($vis:vis fn $name:ident(&$this:ident $(, $a:ident : $at:ty)*) -> $ret:ty { $body:expr })*) => { $($vis fn $name(&$this $(, $a: $at)*) -> $ret { $body })* };
+}
+macro_rules! copy_enum {
+    ($(#[$em:meta])* $vis:vis $name:ident { $($v:ident),* $(,)? }) => {
+        #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        $(#[$em])*
+        $vis enum $name { $($v,)* }
+    };
+}
+macro_rules! map_match {
+    ($val:expr => { $($p:pat $(if $g:expr)? => $r:expr),* $(,)? }) => { match $val { $($p $(if $g)? => $r,)* } };
+}
+
 pub mod actor;
 pub mod authority;
 pub mod partitions;
@@ -25,16 +78,20 @@ pub use actor::{
     encode_drain_assertion, encode_merge_verdict_assertion,
 };
 pub use authority::{
-    AuthorityBridgeError, CAIRN_PACK_ADMISSION_DOMAIN, CairnPackAdmissionReceipt, SdlcDevAuthority,
-    SdlcProductionAuthority, admit_cairn_operation_pack, admit_cairn_profile_export,
-    aspen_ref_to_blake3, blake3_to_aspen_ref, issue_cluster_join_token,
-    reviewed_cairn_component_profile, reviewed_cairn_effects_profile,
+    AuthorityBridgeError, CAIRN_PACK_ADMISSION_DOMAIN, CairnPackAdmissionReceipt,
+    DRAIN_FSM_DEFAULT_MAX_RESTARTS, DRAIN_FSM_NON_CLAIMS, DrainStagesStatus, DrainSupervisionFault,
+    HostDrainServiceFsm, SdlcDevAuthority, SdlcProductionAuthority, ServiceFsmDrainReceipt,
+    admit_cairn_operation_pack, admit_cairn_profile_export, aspen_ref_to_blake3,
+    blake3_to_aspen_ref, issue_cluster_join_token, reviewed_cairn_component_profile,
+    reviewed_cairn_effects_profile,
 };
 pub use partitions::{
-    CAIRN_CHANGES_GROUP_ID, CLAIMS_GROUP_ID, HOST_DRAINS_GROUP_ID, MERGE_TRAIN_GROUP_ID,
-    PARTITION_TRANSPORT_FRAME_SCHEMA, PartitionError, PartitionSummary, PartitionTransportFrame,
-    SDLC_PARTITION_BINDING_DOMAIN, SdlcPartition, SdlcPartitionRouter,
-    encode_partition_transport_frame, validate_partition_transport_frame,
+    CAIRN_CHANGES_GROUP_ID, CLAIMS_FASTPATH_APP_SCHEMA, CLAIMS_FASTPATH_CMD_SCHEMA,
+    CLAIMS_FASTPATH_CONTRACT_DOMAIN, CLAIMS_FASTPATH_DEFAULT_INFLIGHT_BOUND, CLAIMS_GROUP_ID,
+    ClaimsFastPathClassifier, ClaimsFastPathDecision, FastPathClaimReceipt, FastPathFallbackReason,
+    HOST_DRAINS_GROUP_ID, MERGE_TRAIN_GROUP_ID, PARTITION_TRANSPORT_FRAME_SCHEMA, PartitionError,
+    PartitionSummary, PartitionTransportFrame, SDLC_PARTITION_BINDING_DOMAIN, SdlcPartition,
+    SdlcPartitionRouter, encode_partition_transport_frame, validate_partition_transport_frame,
 };
 
 #[cfg(test)]
@@ -892,6 +949,438 @@ mod tests {
             validate_partition_transport_frame(&router, &tampered_digest),
             Err(PartitionError::TransportFrameDigestMismatch { .. })
         ));
+        Ok(())
+    }
+
+    fn narrow_claim_cmd(session: &str, host: &str, unit: &str, now_ms: u64) -> SdlcCommand {
+        let mut scopes = BTreeSet::new();
+        scopes.insert(ClaimScope {
+            target: "OnixResearch/kiln2".to_string(),
+            unit: unit.to_string(),
+        });
+        SdlcCommand::AcquireClaim(ClaimRequest {
+            holder: HolderId {
+                session_id: session.to_string(),
+                host: host.to_string(),
+            },
+            scopes,
+            purpose: "narrow fastpath test".to_string(),
+            lease_ms: 60_000,
+            now_ms,
+            force_whole: false,
+            whole_reason: None,
+        })
+    }
+
+    // r[verify kiln2.triad_native.aspen_fastpath_claim_admission.accepted]
+    #[test]
+    fn fastpath_admits_non_conflicting_narrow_claims_with_deterministic_receipts_and_non_claims()
+    -> Result<(), ActorError> {
+        assert!(!molten_fastpath_core::is_loopback_harness(
+            molten_fastpath_core::envelope::SelectionMode::Production
+        ));
+        let mut a = SdlcDataspaceActor::new("kiln-prod", "fp-actor", 11)?;
+        let mut b = SdlcDataspaceActor::new("kiln-prod", "fp-actor", 11)?;
+
+        let r1a = a.apply(narrow_claim_cmd(
+            "s1",
+            "aspen1",
+            "crates/kiln-domain",
+            1_000,
+        ))?;
+        let d1a = a.last_fastpath_decision().cloned();
+        let r1b = b.apply(narrow_claim_cmd(
+            "s1",
+            "aspen1",
+            "crates/kiln-domain",
+            1_000,
+        ))?;
+        let d1b = b.last_fastpath_decision().cloned();
+        assert_eq!(d1a, d1b);
+        let Some(ClaimsFastPathDecision::FastPathAdmitted(fp1)) = d1a else {
+            return Err(ActorError::EmptyActorId);
+        };
+        assert_eq!(fp1.partition, SdlcPartition::Claims);
+        assert_eq!(fp1.group_id, CLAIMS_GROUP_ID.as_label());
+        assert_eq!(fp1.fencing_epoch, 1);
+        assert!(!fp1.non_claims.is_empty());
+        let SdlcTransitionOutcome::ClaimAcquired(lease1) = r1a.outcome else {
+            return Err(ActorError::EmptyActorId);
+        };
+        assert_eq!(lease1.fence, 1);
+        assert_eq!(r1a.assertion_digest, r1b.assertion_digest);
+
+        // Second disjoint narrow claim also admits on fast-path with monotonic fence.
+        let r2 = a.apply(narrow_claim_cmd(
+            "s2",
+            "aspen2",
+            "crates/kiln-projections",
+            2_000,
+        ))?;
+        let Some(ClaimsFastPathDecision::FastPathAdmitted(fp2)) = a.last_fastpath_decision() else {
+            return Err(ActorError::EmptyActorId);
+        };
+        assert_eq!(fp2.fencing_epoch, 2);
+        assert!(!fp2.non_claims.is_empty());
+        assert_ne!(fp2.receipt_digest, fp1.receipt_digest);
+        assert!(matches!(
+            r2.outcome,
+            SdlcTransitionOutcome::ClaimAcquired(_)
+        ));
+
+        // Narrow renew & release also admit on fast-path with monotonic fencing.
+        let renewed = a.apply(SdlcCommand::RenewClaim {
+            claim_id: lease1.id.clone(),
+            expected_fence: lease1.fence,
+            extend_ms: 60_000,
+            now_ms: 3_000,
+        })?;
+        let Some(ClaimsFastPathDecision::FastPathAdmitted(fp3)) = a.last_fastpath_decision() else {
+            return Err(ActorError::EmptyActorId);
+        };
+        let SdlcTransitionOutcome::ClaimRenewed(renewed_lease) = renewed.outcome else {
+            return Err(ActorError::EmptyActorId);
+        };
+        assert!(renewed_lease.fence > lease1.fence);
+        assert_eq!(fp3.fencing_epoch, renewed_lease.fence);
+        assert!(!fp3.non_claims.is_empty());
+        Ok(())
+    }
+
+    // r[verify kiln2.triad_native.aspen_fastpath_claim_admission.rejected]
+    #[test]
+    fn fastpath_falls_back_fail_closed_on_contention_whole_repo_and_host_transfer()
+    -> Result<(), ActorError> {
+        let mut actor = SdlcDataspaceActor::new("kiln-prod", "fp-deny", 13)?;
+        actor.partitions_mut().attach_ha_membership(
+            SdlcPartition::Claims,
+            vec!["n1".to_string(), "n2".to_string(), "n3".to_string()],
+            Vec::new(),
+            Vec::new(),
+        )?;
+        let acq = actor.apply(narrow_claim_cmd(
+            "s1",
+            "aspen1",
+            "crates/kiln-domain",
+            1_000,
+        ))?;
+        let SdlcTransitionOutcome::ClaimAcquired(lease) = acq.outcome else {
+            return Err(ActorError::EmptyActorId);
+        };
+        let valid_key = actor.partitions().routing_key(SdlcPartition::Claims)?;
+        let valid_bind = actor
+            .partitions()
+            .group_binding_ref(SdlcPartition::Claims)?
+            .to_string();
+
+        // 1. Overlapping scope (exact & hierarchical prefix) -> ScopeContention fallback.
+        let overlap_cmd = narrow_claim_cmd("s2", "aspen2", "crates", 1_100);
+        assert!(matches!(
+            actor.evaluate_claim_fastpath_envelope(&overlap_cmd, &valid_key, &valid_bind),
+            ClaimsFastPathDecision::FullConsensusFallback {
+                reason: FastPathFallbackReason::ScopeContention,
+                non_claims,
+            } if !non_claims.is_empty()
+        ));
+
+        // 2. Whole-repo `.` claim -> WholeRepoClaim fallback (even when valid via full Multi-Raft).
+        let mut whole_scopes = BTreeSet::new();
+        whole_scopes.insert(ClaimScope {
+            target: "OnixResearch/other-repo".to_string(),
+            unit: ".".to_string(),
+        });
+        actor.apply(SdlcCommand::AcquireClaim(ClaimRequest {
+            holder: HolderId {
+                session_id: "s-whole".to_string(),
+                host: "aspen2".to_string(),
+            },
+            scopes: whole_scopes,
+            purpose: "workspace mechanical fmt".to_string(),
+            lease_ms: 60_000,
+            now_ms: 1_200,
+            force_whole: true,
+            whole_reason: Some("mechanical fmt across workspace".to_string()),
+        }))?;
+        assert!(matches!(
+            actor.last_fastpath_decision(),
+            Some(ClaimsFastPathDecision::FullConsensusFallback {
+                reason: FastPathFallbackReason::WholeRepoClaim,
+                non_claims,
+            }) if !non_claims.is_empty()
+        ));
+
+        // 3. Cross-host TransferClaimHost -> CrossHostTransfer fallback.
+        actor.apply(SdlcCommand::TransferClaimHost {
+            claim_id: lease.id,
+            expected_fence: lease.fence,
+            destination_host: "aspen2".to_string(),
+        })?;
+        assert!(matches!(
+            actor.last_fastpath_decision(),
+            Some(ClaimsFastPathDecision::FullConsensusFallback {
+                reason: FastPathFallbackReason::CrossHostTransfer,
+                non_claims,
+            }) if !non_claims.is_empty()
+        ));
+        Ok(())
+    }
+
+    // r[verify kiln2.triad_native.aspen_fastpath_claim_admission.rejected]
+    #[test]
+    fn fastpath_falls_back_fail_closed_on_binding_mismatch_reconfig_and_view_change()
+    -> Result<(), ActorError> {
+        use molten_fastpath_core::succession::RecoveryAction;
+
+        let mut actor = SdlcDataspaceActor::new("kiln-prod", "fp-deny-trans", 14)?;
+        actor.partitions_mut().attach_ha_membership(
+            SdlcPartition::Claims,
+            vec!["n1".to_string(), "n2".to_string(), "n3".to_string()],
+            Vec::new(),
+            Vec::new(),
+        )?;
+        let valid_key = actor.partitions().routing_key(SdlcPartition::Claims)?;
+        let valid_bind = actor
+            .partitions()
+            .group_binding_ref(SdlcPartition::Claims)?
+            .to_string();
+
+        // 1. Mismatched (group_id / generation / group_binding_ref) -> PartitionBindingMismatch.
+        let disjoint = narrow_claim_cmd("s3", "aspen3", "crates/kiln-cli", 1_300);
+        let wrong_key = actor.partitions().routing_key(SdlcPartition::HostDrains)?;
+        let wrong_bind = actor
+            .partitions()
+            .group_binding_ref(SdlcPartition::HostDrains)?
+            .to_string();
+        assert!(matches!(
+            actor.evaluate_claim_fastpath_envelope(&disjoint, &wrong_key, &valid_bind),
+            ClaimsFastPathDecision::FullConsensusFallback {
+                reason: FastPathFallbackReason::PartitionBindingMismatch,
+                ..
+            }
+        ));
+        assert!(matches!(
+            actor.evaluate_claim_fastpath_envelope(&disjoint, &valid_key, &wrong_bind),
+            ClaimsFastPathDecision::FullConsensusFallback {
+                reason: FastPathFallbackReason::PartitionBindingMismatch,
+                ..
+            }
+        ));
+
+        // 2. Active Raft §4.1 membership reconfiguration -> MembershipReconfiguration fallback.
+        actor.partitions_mut().propose_membership_change(
+            SdlcPartition::Claims,
+            ProposeConfigRequest {
+                log_index: 5,
+                term: 2,
+                commit_index: 4,
+                commit_term: 2,
+                change: ConfigChange::AddLearner("n4".to_string()),
+                next_config_ref: REF_A.to_string(),
+            },
+        )?;
+        assert!(matches!(
+            actor.evaluate_claim_fastpath_envelope(&disjoint, &valid_key, &valid_bind),
+            ClaimsFastPathDecision::FullConsensusFallback {
+                reason: FastPathFallbackReason::MembershipReconfiguration,
+                ..
+            }
+        ));
+        actor
+            .partitions_mut()
+            .commit_membership_change(SdlcPartition::Claims, 5)?;
+
+        // 3. Active view-change succession -> ViewChangeInProgress fallback until resumed.
+        actor
+            .fastpath_mut()
+            .apply_recovery_action(&RecoveryAction::BeginViewChange { new_base_view: 2 })?;
+        assert!(matches!(
+            actor.evaluate_claim_fastpath_envelope(&disjoint, &valid_key, &valid_bind),
+            ClaimsFastPathDecision::FullConsensusFallback {
+                reason: FastPathFallbackReason::ViewChangeInProgress,
+                ..
+            }
+        ));
+        actor
+            .fastpath_mut()
+            .apply_recovery_action(&RecoveryAction::AgreeRecoverySet {
+                commands: BTreeSet::new(),
+            })?;
+        actor
+            .fastpath_mut()
+            .apply_recovery_action(&RecoveryAction::CommitRecoveryMarker {
+                marker_ref: REF_B.to_string(),
+            })?;
+        actor
+            .fastpath_mut()
+            .apply_recovery_action(&RecoveryAction::ResumeNormalView {
+                new_acceleration_view: 2,
+            })?;
+        assert!(matches!(
+            actor.evaluate_claim_fastpath_envelope(&disjoint, &valid_key, &valid_bind),
+            ClaimsFastPathDecision::FastPathAdmitted(_)
+        ));
+        Ok(())
+    }
+
+    fn sample_drain_req(host: &str, dest: &str, now_ms: u64) -> HostDrainRequest {
+        HostDrainRequest {
+            host: host.to_string(),
+            destination_host: dest.to_string(),
+            reason: "service fsm drain test".to_string(),
+            budget: FleetDisruptionBudget {
+                total_hosts: 3,
+                currently_unavailable: 0,
+                max_unavailable: 1,
+                min_available: 2,
+            },
+            raft_voters_total: 3,
+            raft_voters_healthy_after_drain: 2,
+            movable_guest_ids: vec!["guest-1".to_string()],
+            pinned_workload_ids: Vec::new(),
+            allow_pinned_stop: false,
+            now_ms,
+        }
+    }
+
+    // r[verify kiln2.triad_native.aspen_service_fsm_host_drain.accepted]
+    #[test]
+    fn service_fsm_host_drain_emits_canonical_blake3_receipts_and_completes_cleanly()
+    -> Result<(), ActorError> {
+        let mut actor = SdlcDataspaceActor::new("kiln-prod", "fsm-drain", 21)?;
+        actor.apply(narrow_claim_cmd(
+            "s1",
+            "aspen1",
+            "crates/kiln-aspen-actors",
+            1_000,
+        ))?;
+        actor.apply(SdlcCommand::StartDrain(sample_drain_req(
+            "aspen1", "aspen2", 2_000,
+        )))?;
+
+        let start_rcpt = actor
+            .last_drain_fsm_receipt("aspen1")
+            .cloned()
+            .ok_or_else(|| ActorError::DrainNotFound("aspen1".to_string()))?;
+        assert_eq!(start_rcpt.fsm_state, "draining");
+        assert_eq!(start_rcpt.decision, "pass");
+        assert!(start_rcpt.fsm_transition_ref.starts_with("blake3:"));
+        assert!(start_rcpt.phase_receipt_ref.starts_with("blake3:"));
+        assert!(start_rcpt.lifecycle_receipt_ref.starts_with("blake3:"));
+        assert!(!start_rcpt.non_claims.is_empty());
+
+        for stage in [
+            DrainStage::CordonHost,
+            DrainStage::TransferRaftLeaders,
+            DrainStage::EvacuateGuests,
+        ] {
+            actor.apply(SdlcCommand::ObserveDrainStage {
+                host: "aspen1".to_string(),
+                stage,
+                status: DrainStageStatus::Completed,
+            })?;
+        }
+        actor.apply(SdlcCommand::TransferDrainClaims {
+            host: "aspen1".to_string(),
+        })?;
+        assert!(actor.claims().claims_on_host("aspen1").is_empty());
+        let verified = actor.apply(SdlcCommand::VerifyDrainEvacuation {
+            host: "aspen1".to_string(),
+        })?;
+        assert_eq!(
+            verified.outcome,
+            SdlcTransitionOutcome::DrainEvacuationVerified {
+                host: "aspen1".to_string(),
+                ready_for_maintenance: true,
+            }
+        );
+        let done_rcpt = actor
+            .last_drain_fsm_receipt("aspen1")
+            .ok_or_else(|| ActorError::DrainNotFound("aspen1".to_string()))?;
+        assert_eq!(done_rcpt.fsm_state, "stopped");
+        assert_eq!(done_rcpt.decision, "pass");
+        assert_ne!(done_rcpt.receipt_digest, start_rcpt.receipt_digest);
+        assert!(!done_rcpt.non_claims.is_empty());
+        Ok(())
+    }
+
+    // r[verify kiln2.triad_native.aspen_service_fsm_host_drain.rejected]
+    #[test]
+    fn service_fsm_host_drain_halts_fail_closed_on_quorum_watchdog_restart_budget_and_phase_order()
+    -> Result<(), ActorError> {
+        let mut actor = SdlcDataspaceActor::new("kiln-prod", "fsm-deny", 22)?;
+
+        // 1. Out-of-order lifecycle phase transition is denied by molten-service-fsm-core::phases.
+        let bad_phase = actor.evaluate_drain_phase_transition(
+            "aspen1",
+            molten_service_fsm_core::phases::State::Declared,
+            molten_service_fsm_core::phases::State::Stopped,
+            molten_service_fsm_core::phases::Action::Stop,
+        )?;
+        assert_eq!(bad_phase.decision, "deny");
+        assert!(!bad_phase.diagnostics.is_empty());
+
+        // 2. Raft quorum loss mid-drain -> HaltedUncertain + watchdog supervision receipt + non_claims.
+        actor.apply(SdlcCommand::StartDrain(sample_drain_req(
+            "aspen1", "aspen2", 2_000,
+        )))?;
+        let quorum_halt = actor.observe_drain_supervision_fault(
+            "aspen1",
+            &DrainSupervisionFault::RaftQuorumLost {
+                healthy_voters: 1,
+                required_quorum: 2,
+            },
+        )?;
+        assert_eq!(quorum_halt.fsm_state, "failed");
+        assert_eq!(quorum_halt.decision, "deny");
+        assert!(
+            quorum_halt
+                .supervision_report_ref
+                .as_deref()
+                .is_some_and(|r| r.starts_with("blake3:"))
+        );
+        assert!(!quorum_halt.non_claims.is_empty());
+        assert_eq!(
+            actor.host_drain("aspen1").map(|d| d.outcome),
+            Some(DrainOutcome::HaltedUncertain)
+        );
+        assert_eq!(
+            actor.apply(SdlcCommand::VerifyDrainEvacuation {
+                host: "aspen1".to_string()
+            }),
+            Err(ActorError::Drain(DrainError::DrainHalted))
+        );
+
+        // 3. Restart-budget exhaustion -> HaltedUncertain + watchdog restart denial diagnostic.
+        actor.apply(SdlcCommand::StartDrain(sample_drain_req(
+            "aspen2", "aspen3", 3_000,
+        )))?;
+        let budget_halt = actor.observe_drain_supervision_fault(
+            "aspen2",
+            &DrainSupervisionFault::RestartBudgetExhausted {
+                attempts: 2,
+                max_attempts: 2,
+            },
+        )?;
+        assert_eq!(budget_halt.fsm_state, "failed");
+        assert_eq!(budget_halt.decision, "deny");
+        assert!(
+            budget_halt
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("restart budget exhausted"))
+        );
+        assert!(budget_halt.supervision_report_ref.is_some());
+        assert!(!budget_halt.non_claims.is_empty());
+        assert_eq!(
+            actor.host_drain("aspen2").map(|d| d.outcome),
+            Some(DrainOutcome::HaltedUncertain)
+        );
+        assert_eq!(
+            actor.apply(SdlcCommand::VerifyDrainEvacuation {
+                host: "aspen2".to_string()
+            }),
+            Err(ActorError::Drain(DrainError::DrainHalted))
+        );
         Ok(())
     }
 }

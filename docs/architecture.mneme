@@ -1,4 +1,4 @@
-# OnixResearch/kiln2 architectural contracts, 8-crate layers, 7 native pillars, and Anti-Goodhart RSI invariants.
+# OnixResearch/kiln2 architectural contracts, 8-crate layers, 7 native pillars, Anti-Goodhart RSI, and single-writer cutover invariants.
 # Checked zero-write via `mneme check docs/architecture.mneme --strict --json`.
 
 scope project:kiln2-architecture
@@ -6,9 +6,12 @@ scope project:kiln2-architecture
 declare functional crate_layer
 declare functional native_pillar
 declare functional cairn_only_self_build
+declare functional single_writer_cutover
+declare functional legacy_archival_gate
 declare inertial unsafe_policy
 declare inertial cve_ignore_policy
 declare inertial rsi_policy
+declare inertial cutover_rollout_policy
 
 propose c_domain: kiln-domain crate_layer pure-no-std-core source "Cargo.toml"
 ratify c_domain by architecture-owner because "Pure no_std SDLC domain authority: capabilities, claims, drain, merge-train, Bao/CAS, Ouroboros constitution, and Anti-Goodhart RSI"
@@ -58,11 +61,22 @@ ratify p_mneme by architecture-owner because "Zero-write epistemic architecture 
 propose p_cairn_self_build: kiln2 cairn_only_self_build ouroboros-cairn-channels-only source "workflows/cairn-self-build.ncl"
 ratify p_cairn_self_build by architecture-owner because "kiln2 builds itself exclusively via verified Cairn changes under ouroboros/cairn-* channels"
 
+propose p_single_writer_cutover: kiln2 single_writer_cutover single-writer-epoch-fence source "docs/cutover-runbook.md"
+ratify p_single_writer_cutover by architecture-owner because "Production writes activate on kiln2 only after legacy kiln-fleet and forge write tokens are revoked under strictly monotonic kiln2_epoch > legacy_epoch fencing, Phase 2 five-domain shadow parity, dual-track Rising-Tide qualification, and verified 4-step staging rollback drill"
+
+propose p_legacy_archival: legacy-kiln legacy_archival_gate seven-day-soak-and-16kib-bao-archive source "docs/cutover-runbook.md"
+ratify p_legacy_archival by architecture-owner because "OnixResearch/kiln systemd decommission and read-only archival require >= 7 clean soak days with zero rollback triggers, single-trunk onix-deploy removal, and a 16 KiB Bao-verified immutable archive receipt bundle"
+
 event e_invariants at 2026-12-28T00:00:00Z accepted {
   sets repo unsafe_policy forbidden;
   sets repo cve_ignore_policy zero;
   sets repo rsi_policy anti-goodhart-pareto-and-tcb-freeze;
 }
 
+event e_cutover_policy at 2026-12-28T01:00:00Z accepted {
+  sets repo cutover_rollout_policy onix-deploy-single-trunk-rollout;
+}
+
 rule pure_core_crate(C) :- assertion(C, crate_layer, "pure-no-std-core", A).
 rule all_native_pillars(P) :- assertion(P, native_pillar, Role, A).
+rule single_writer_authority(S, Mode) :- assertion(S, single_writer_cutover, Mode, A).

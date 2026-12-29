@@ -1,8 +1,11 @@
-//! Phase 2 five-domain differential shadow-parity qualification and dual-track
-//! Rising-Tide (`ChaosControlVm` + `FleetMultiHost`) qualification gates.
+//! Phase 2 five-domain differential shadow-parity qualification, dual-track
+//! Rising-Tide (`ChaosControlVm` + `FleetMultiHost`) qualification, and Wave 5
+//! single-writer production cutover / legacy archival gates.
 //!
-//! Enforces `r[kiln2.rising_tide.shadow_parity_qualification]` and
-//! `r[kiln2.rising_tide.chaoscontrol_vm_and_multihost_evidence]` fail-closed without
+//! Enforces `r[kiln2.rising_tide.shadow_parity_qualification]`,
+//! `r[kiln2.rising_tide.chaoscontrol_vm_and_multihost_evidence]`,
+//! `r[kiln2.rising_tide.single_writer_cutover_gate]`, and
+//! `r[kiln2.rising_tide.onix_deploy_rollout_and_rollback_drill]` fail-closed without
 //! touching production crates or adding workspace crates.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -851,4 +854,258 @@ impl DigestBuf {
     fn finish(self) -> Blake3Hex64 {
         Blake3Hex64::hash_bytes(&self.0)
     }
+}
+
+/// Canonical schema identifier for Wave 5 single-writer production cutover gate reports.
+pub const SINGLE_WRITER_CUTOVER_SCHEMA: &str = "kiln2.single-writer-cutover.v1";
+
+/// Exact ordered 4-step staging rollback drill required prior to single-writer cutover.
+pub const REQUIRED_ROLLBACK_DRILL_STEPS: [&str; 4] = [
+    "revoke_kiln2_write_credentials",
+    "switch_kiln2_read_only_shadow",
+    "reconcile_journal",
+    "restore_legacy_kiln_single_writer",
+];
+
+/// Minimum clean production soak duration (in days) required before Phase 4 legacy archival.
+pub const MIN_ARCHIVAL_SOAK_DAYS: u64 = 7;
+
+/// Maximum `<host> system` claim lease duration (in minutes) allowed for single-trunk `onix-deploy`.
+pub const MAX_SYSTEM_CLAIM_MINUTES: u64 = 30;
+
+const REQUIRED_DEPLOY_TOOL: &str = "onix-deploy";
+const REQUIRED_DEPLOY_BRANCH: &str = "main";
+
+/// Production cutover phase evaluated by [`evaluate_single_writer_cutover`].
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CutoverPhase {
+    SingleWriterActivation,
+    LegacyArchival,
+}
+
+impl CutoverPhase {
+    /// Canonical snake-case wire label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SingleWriterActivation => "single_writer_activation",
+            Self::LegacyArchival => "legacy_archival",
+        }
+    }
+}
+
+impl fmt::Display for CutoverPhase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Legacy writer revocation and strictly monotonic epoch fence evidence for single-writer handoff.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CutoverAuthorityEvidence {
+    pub legacy_writer_revoked: bool,
+    pub legacy_forge_tokens_revoked: bool,
+    pub legacy_epoch: u64,
+    pub kiln2_epoch: u64,
+}
+
+/// Single-trunk `onix-deploy` deployment provenance for NixOS host cutover and decommission.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OnixDeployProvenance {
+    pub deploy_tool: String,
+    pub deploy_branch: String,
+    pub system_claim_minutes: u64,
+    pub prev_gen_rollback_enabled: bool,
+}
+
+/// Input bundle submitted to [`evaluate_single_writer_cutover`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SingleWriterCutoverInput {
+    pub shadow_parity: ShadowParityQualificationReport,
+    pub dual_track: DualTrackQualificationReport,
+    pub authority: CutoverAuthorityEvidence,
+    pub rollback_drill_steps: Vec<String>,
+    pub deploy: OnixDeployProvenance,
+    pub phase: CutoverPhase,
+    pub soak_days: u64,
+    pub rollback_triggers: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_bao_root: Option<Blake3Hex64>,
+    pub non_claims: Vec<String>,
+}
+
+/// Deterministic, content-addressed Wave 5 single-writer cutover / archival verdict.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SingleWriterCutoverReport {
+    pub schema: String,
+    pub phase: CutoverPhase,
+    pub admitted: bool,
+    pub violation_codes: Vec<String>,
+    pub verdict_digest: Blake3Hex64,
+    pub non_claims: Vec<String>,
+}
+
+impl SingleWriterCutoverReport {
+    /// Returns `true` only when the verdict is admitted with zero violation codes.
+    pub fn is_admitted(&self) -> bool {
+        self.admitted && self.violation_codes.is_empty()
+    }
+
+    /// Returns `true` when `violation_codes` contains `code`.
+    pub fn has_violation(&self, code: &str) -> bool {
+        self.violation_codes.iter().any(|entry| entry == code)
+    }
+}
+
+/// Evaluate Wave 5 single-writer cutover (`SingleWriterActivation`) or Phase 4 legacy archival
+/// (`LegacyArchival`) fail-closed across shadow parity, dual-track qualification, monotonic epoch
+/// fencing, ordered 4-step rollback drill, single-trunk `onix-deploy` provenance, and soak gates.
+pub fn evaluate_single_writer_cutover(
+    input: &SingleWriterCutoverInput,
+) -> SingleWriterCutoverReport {
+    let mut violations: BTreeSet<&'static str> = BTreeSet::new();
+
+    validate_cutover_qualifications(input, &mut violations);
+    validate_cutover_authority_and_drill(input, &mut violations);
+    validate_cutover_deploy_and_archival(input, &mut violations);
+
+    let violation_codes: Vec<String> = violations.into_iter().map(str::to_owned).collect();
+    let admitted = violation_codes.is_empty();
+    let verdict_digest = compute_cutover_digest(input, admitted, &violation_codes);
+
+    SingleWriterCutoverReport {
+        schema: SINGLE_WRITER_CUTOVER_SCHEMA.to_owned(),
+        phase: input.phase,
+        admitted,
+        violation_codes,
+        verdict_digest,
+        non_claims: input.non_claims.clone(),
+    }
+}
+
+fn validate_cutover_qualifications(
+    input: &SingleWriterCutoverInput,
+    violations: &mut BTreeSet<&'static str>,
+) {
+    if !input.shadow_parity.is_admitted()
+        || input.shadow_parity.schema != SHADOW_PARITY_QUALIFICATION_SCHEMA
+        || input.shadow_parity.domain_outcomes.len() != ShadowParityDomain::ALL.len()
+    {
+        violations.insert("E_CUTOVER_SHADOW_PARITY_NOT_ADMITTED");
+    }
+
+    if !input.dual_track.is_admitted() || input.dual_track.schema != DUAL_TRACK_QUALIFICATION_SCHEMA
+    {
+        violations.insert("E_CUTOVER_DUAL_TRACK_NOT_ADMITTED");
+    }
+    if !input.dual_track.track_a_chaoscontrol_admitted
+        || !input.dual_track.missing_fault_categories.is_empty()
+    {
+        violations.insert("E_CUTOVER_CHAOSCONTROL_REQUIRED");
+    }
+    if !input.dual_track.track_b_multihost_admitted
+        || input.dual_track.distinct_physical_host_count < MIN_MULTI_HOST_PHYSICAL_HOSTS
+    {
+        violations.insert("E_CUTOVER_MULTIHOST_FLOOR_REQUIRED");
+    }
+}
+
+fn validate_cutover_authority_and_drill(
+    input: &SingleWriterCutoverInput,
+    violations: &mut BTreeSet<&'static str>,
+) {
+    if !input.authority.legacy_writer_revoked {
+        violations.insert("E_CUTOVER_LEGACY_WRITER_ACTIVE");
+    }
+    if !input.authority.legacy_forge_tokens_revoked {
+        violations.insert("E_CUTOVER_LEGACY_FORGE_TOKENS_ACTIVE");
+    }
+    if input.authority.kiln2_epoch <= input.authority.legacy_epoch {
+        violations.insert("E_CUTOVER_NON_MONOTONIC_EPOCH");
+    }
+
+    let steps_match = input.rollback_drill_steps.len() == REQUIRED_ROLLBACK_DRILL_STEPS.len()
+        && input
+            .rollback_drill_steps
+            .iter()
+            .zip(REQUIRED_ROLLBACK_DRILL_STEPS.iter())
+            .all(|(actual, expected)| actual.trim() == *expected);
+    if !steps_match {
+        violations.insert("E_CUTOVER_ROLLBACK_DRILL_INVALID");
+    }
+}
+
+fn validate_cutover_deploy_and_archival(
+    input: &SingleWriterCutoverInput,
+    violations: &mut BTreeSet<&'static str>,
+) {
+    if input.deploy.deploy_tool.trim() != REQUIRED_DEPLOY_TOOL {
+        violations.insert("E_CUTOVER_DEPLOY_TOOL_FORBIDDEN");
+    }
+    if input.deploy.deploy_branch.trim() != REQUIRED_DEPLOY_BRANCH {
+        violations.insert("E_CUTOVER_DEPLOY_BRANCH_NOT_MAIN");
+    }
+    if input.deploy.system_claim_minutes == 0
+        || input.deploy.system_claim_minutes > MAX_SYSTEM_CLAIM_MINUTES
+    {
+        violations.insert("E_CUTOVER_SYSTEM_CLAIM_EXCEEDS_CAP");
+    }
+    if !input.deploy.prev_gen_rollback_enabled {
+        violations.insert("E_CUTOVER_PREV_GEN_ROLLBACK_DISABLED");
+    }
+    if !has_non_empty_non_claims(&input.non_claims) {
+        violations.insert("E_CUTOVER_MISSING_NON_CLAIMS");
+    }
+
+    if input.phase == CutoverPhase::LegacyArchival {
+        if input.soak_days < MIN_ARCHIVAL_SOAK_DAYS {
+            violations.insert("E_CUTOVER_ARCHIVAL_SOAK_INCOMPLETE");
+        }
+        if input.rollback_triggers > 0 {
+            violations.insert("E_CUTOVER_ARCHIVAL_ROLLBACK_TRIGGERED");
+        }
+        if input.archive_bao_root.is_none() {
+            violations.insert("E_CUTOVER_ARCHIVAL_BAO_ROOT_MISSING");
+        }
+    }
+}
+
+fn compute_cutover_digest(
+    input: &SingleWriterCutoverInput,
+    admitted: bool,
+    violation_codes: &[String],
+) -> Blake3Hex64 {
+    let mut buf = DigestBuf::new(b"kiln2.single-writer-cutover.v1\0");
+    buf.push_str(input.phase.as_str());
+    buf.push_bytes(input.shadow_parity.qualification_digest.as_bytes());
+    buf.push_bytes(input.dual_track.qualification_digest.as_bytes());
+    buf.push_bool(input.authority.legacy_writer_revoked);
+    buf.push_bool(input.authority.legacy_forge_tokens_revoked);
+    buf.push_u64(input.authority.legacy_epoch);
+    buf.push_u64(input.authority.kiln2_epoch);
+    buf.push_usize(input.rollback_drill_steps.len());
+    for step in &input.rollback_drill_steps {
+        buf.push_str(step.trim());
+    }
+    buf.push_str(input.deploy.deploy_tool.trim());
+    buf.push_str(input.deploy.deploy_branch.trim());
+    buf.push_u64(input.deploy.system_claim_minutes);
+    buf.push_bool(input.deploy.prev_gen_rollback_enabled);
+    buf.push_u64(input.soak_days);
+    buf.push_u64(input.rollback_triggers);
+    match &input.archive_bao_root {
+        None => buf.push_bool(false),
+        Some(root) => {
+            buf.push_bool(true);
+            buf.push_bytes(root.as_bytes());
+        }
+    }
+    buf.push_bool(admitted);
+    buf.push_strings(violation_codes);
+    buf.push_sorted_trimmed(&input.non_claims);
+    buf.finish()
 }

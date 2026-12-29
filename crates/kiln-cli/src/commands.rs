@@ -47,10 +47,23 @@ macro_rules! val_enum {
         pub enum $name { $($(#[$m])* $v,)* }
     )*};
 }
+pub const SINGLE_WRITER_CUTOVER_SCHEMA: &str = "kiln2.single-writer-cutover.v1";
+pub const REQUIRED_ROLLBACK_DRILL_STEPS: [&str; 4] = [
+    "revoke_kiln2_write_credentials",
+    "switch_kiln2_read_only_shadow",
+    "reconcile_journal",
+    "restore_legacy_kiln_single_writer",
+];
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NativeLayerStatus {
     Native,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CutoverPhase {
+    SingleWriterActivation,
+    LegacyArchival,
 }
 dto! {
     pub DrainPlanBundle { pub schema: String, pub plan: dom::HostDrainPlan, pub lattice_workflow_identity: String, pub lattice_workflow: lat::CompiledWorkflow }
@@ -58,6 +71,7 @@ dto! {
     pub McpToolDescriptor { pub name: String, pub read_only: bool, pub backed_by: String, pub description: String }
     pub McpSurfaceDescriptor { pub schema: String, pub tools: Vec<McpToolDescriptor> }
     pub TriadStatusReport { pub schema: String, pub cluster_id: String, pub mantle: NativeLayerStatus, pub lattice: NativeLayerStatus, pub aspen_molten: NativeLayerStatus, pub bao_cas: NativeLayerStatus, pub cairn: NativeLayerStatus, pub kamacite: NativeLayerStatus, pub mneme: NativeLayerStatus, pub bao_chunk_bytes: u64, pub store_prefix: String, pub aspen_partitions: Vec<String>, pub lattice_workflows: Vec<String>, pub rising_tide_mandate_enforced: bool, pub dataspace_state_digest: Blake3Hex64 }
+    pub SingleWriterCutoverVerdict { pub schema: String, pub phase: CutoverPhase, pub admitted: bool, pub legacy_epoch: u64, pub kiln2_epoch: u64, #[serde(skip_serializing_if = "Option::is_none")] pub shadow_parity_digest: Option<Blake3Hex64>, #[serde(skip_serializing_if = "Option::is_none")] pub archive_bao_root: Option<Blake3Hex64>, pub violation_codes: Vec<String>, pub non_claims: Vec<String>, pub verdict_digest: Blake3Hex64 }
 }
 val_enum! {
     RisingTideProfileArg { #[default] FleetMultiHost, ChaosControlVm, HermeticLocalVm }
@@ -73,6 +87,11 @@ cli_args! {
     CasPlanArgs { #[arg(long)] bao_root: String, #[arg(long)] total_bytes: u64, #[arg(long)] store_path: Option<String>, #[arg(long, default_value_t = dom::DEFAULT_ASPEN_LEASE_TTL_SECS)] ttl_secs: u64, #[arg(long, default_value = "blob-ticket-local")] pull_source: String, #[arg(long)] allow_unsigned_pull: bool }
     RsiGateArgs { #[arg(long)] campaign_tag: String, #[command(flatten)] common: OuroborosGateCommon, #[arg(long)] holdout_bao_root: String, #[arg(long)] stage1_bao_root: String, #[arg(long)] stage2_bao_root: String, #[arg(long, default_value_t = dom::REQUIRED_MUTANT_KILL_BPS)] mutant_kill_bps: u16, #[arg(long, default_value_t = 11_500)] baseline_loc: u64, #[arg(long, default_value_t = 11_400)] candidate_loc: u64, #[arg(long, default_value_t = 450)] baseline_p95: u64, #[arg(long, default_value_t = 400)] candidate_p95: u64, #[arg(long, default_value_t = 3)] seeds: u16, #[arg(long)] octet_no_weaker_drift: bool, #[arg(long)] sealed_holdout_passed: bool }
     CairnBuildGateArgs { #[arg(long)] change_id: String, #[command(flatten)] common: OuroborosGateCommon, #[arg(long)] cairn_receipt: String, #[arg(long = "footprint")] footprint: Vec<String>, #[arg(long, default_value_t = 0)] prior_attempts: u32, #[arg(long)] merge_safety_passed: bool, #[arg(long)] contracts_verified: bool }
+    CutoverQualificationArgs { #[arg(long, default_value = "")] shadow_parity_digest: String, #[arg(long)] shadow_parity_admitted: bool, #[arg(long, default_value_t = 0)] fresh_physical_hosts: u16, #[arg(long)] chaoscontrol_vm_passed: bool }
+    CutoverAuthorityArgs { #[arg(long)] legacy_writer_revoked: bool, #[arg(long)] legacy_forge_tokens_revoked: bool, #[arg(long, default_value_t = 0)] legacy_epoch: u64, #[arg(long, default_value_t = 0)] kiln2_epoch: u64 }
+    CutoverDeployArgs { #[arg(long, default_value = "")] deploy_tool: String, #[arg(long, default_value = "")] deploy_branch: String, #[arg(long, default_value_t = 0)] system_claim_minutes: u64, #[arg(long)] prev_gen_rollback_enabled: bool }
+    CutoverArchivalArgs { #[arg(long)] archival_requested: bool, #[arg(long, default_value_t = 0)] soak_days: u64, #[arg(long, default_value_t = 0)] rollback_triggers: u64, #[arg(long)] archive_bao_root: Option<String> }
+    CutoverGateArgs { #[command(flatten)] qual: CutoverQualificationArgs, #[command(flatten)] auth: CutoverAuthorityArgs, #[command(flatten)] deploy: CutoverDeployArgs, #[command(flatten)] archival: CutoverArchivalArgs, #[arg(long = "rollback-step")] rollback_drill_steps: Vec<String>, #[arg(long = "non-claim")] non_claims: Vec<String> }
 }
 pub(crate) fn b3(bytes: &[u8]) -> Blake3Hex64 {
     Blake3Hex64::hash_bytes(bytes)
@@ -209,6 +228,92 @@ pub fn run_cairn_build_gate(a: CairnBuildGateArgs) -> Result<dom::CairnSelfBuild
     let auth = mk! { dom::CairnChangeAuthorization { change_id: a.change_id, cairn_receipt_hash: parse_b3(&a.cairn_receipt)?, declared_footprint: a.footprint, merge_safety_passed: a.merge_safety_passed, contracts_verified: a.contracts_verified } };
     Ok(dom::evaluate_cairn_only_self_build(&cand, &auth)?)
 }
+macro_rules! mcp_rows {
+    ($($e:expr),* $(,)?) => { [$($e),*] };
+}
+fn cutover_verdict_digest(
+    a: &CutoverGateArgs,
+    phase: CutoverPhase,
+    shadow: Option<Blake3Hex64>,
+    archive: Option<Blake3Hex64>,
+    v: &[String],
+) -> Blake3Hex64 {
+    let (q, au, d, ar) = (&a.qual, &a.auth, &a.deploy, &a.archival);
+    let payload = (
+        SINGLE_WRITER_CUTOVER_SCHEMA,
+        phase,
+        v.is_empty(),
+        (
+            shadow,
+            q.shadow_parity_admitted,
+            q.fresh_physical_hosts,
+            q.chaoscontrol_vm_passed,
+        ),
+        (
+            au.legacy_writer_revoked,
+            au.legacy_forge_tokens_revoked,
+            au.legacy_epoch,
+            au.kiln2_epoch,
+        ),
+        (
+            &d.deploy_tool,
+            &d.deploy_branch,
+            d.system_claim_minutes,
+            d.prev_gen_rollback_enabled,
+        ),
+        (
+            ar.archival_requested,
+            ar.soak_days,
+            ar.rollback_triggers,
+            archive,
+        ),
+        (&a.rollback_drill_steps, v, &a.non_claims),
+    );
+    b3(&serde_json::to_vec(&payload).unwrap_or_default())
+}
+// r[impl kiln2.rising_tide.single_writer_cutover_gate]
+// r[impl kiln2.rising_tide.onix_deploy_rollout_and_rollback_drill]
+pub fn run_cutover_gate(a: CutoverGateArgs) -> SingleWriterCutoverVerdict {
+    let (q, au, d, ar) = (&a.qual, &a.auth, &a.deploy, &a.archival);
+    let shadow = parse_b3(&q.shadow_parity_digest).ok();
+    let raw_bao = ar.archive_bao_root.as_deref();
+    let archive = raw_bao.and_then(|s| parse_b3(s).ok());
+    let drill = a.rollback_drill_steps.len() == REQUIRED_ROLLBACK_DRILL_STEPS.len()
+        && a.rollback_drill_steps
+            .iter()
+            .zip(REQUIRED_ROLLBACK_DRILL_STEPS)
+            .all(|(got, want)| got == want);
+    let claim = (1..=30).contains(&d.system_claim_minutes);
+    let nc = !a.non_claims.is_empty() && a.non_claims.iter().all(|s| !s.trim().is_empty());
+    let req = ar.archival_requested;
+    let checks = mcp_rows! {
+        (shadow.is_some(), "shadow_parity_digest_invalid"), (q.shadow_parity_admitted, "shadow_parity_not_admitted"),
+        (q.fresh_physical_hosts >= 2, "fresh_physical_hosts_below_minimum"), (q.chaoscontrol_vm_passed, "chaoscontrol_vm_not_passed"),
+        (au.legacy_writer_revoked, "legacy_writer_not_revoked"), (au.legacy_forge_tokens_revoked, "legacy_forge_tokens_not_revoked"),
+        (au.kiln2_epoch > au.legacy_epoch, "kiln2_epoch_not_strictly_greater"), (drill, "rollback_drill_sequence_invalid"),
+        (d.deploy_tool == "onix-deploy", "deploy_tool_not_onix_deploy"), (d.deploy_branch == "main", "deploy_branch_not_main"),
+        (claim, "system_claim_minutes_out_of_range"), (d.prev_gen_rollback_enabled, "prev_gen_rollback_disabled"),
+        (!req || ar.soak_days >= 7, "archival_soak_days_below_minimum"), (!req || ar.rollback_triggers == 0, "archival_rollback_triggers_nonzero"),
+        (!req || archive.is_some(), "archival_bao_root_missing_or_invalid"), (nc, "non_claims_missing_or_blank"),
+    };
+    let violation_codes: Vec<String> = checks
+        .into_iter()
+        .filter(|(ok, _)| !ok)
+        .map(|(_, code)| code.to_owned())
+        .collect();
+    let phase = if req {
+        CutoverPhase::LegacyArchival
+    } else {
+        CutoverPhase::SingleWriterActivation
+    };
+    let verdict_digest = cutover_verdict_digest(&a, phase, shadow, archive, &violation_codes);
+    mk! { SingleWriterCutoverVerdict {
+        schema: SINGLE_WRITER_CUTOVER_SCHEMA.to_owned(), phase, admitted: violation_codes.is_empty(),
+        legacy_epoch: a.auth.legacy_epoch, kiln2_epoch: a.auth.kiln2_epoch,
+        shadow_parity_digest: shadow, archive_bao_root: archive,
+        violation_codes, non_claims: a.non_claims, verdict_digest
+    } }
+}
 pub fn triad_status_from_snap(s: &SdlcDataspaceSnapshot) -> TriadStatusReport {
     let wfs = "pre-commit ci-verify host-drain-evacuate ouroboros-bootstrap ouroboros-self-heal ouroboros-rollout mantle-cas-bao rsi-campaign cairn-self-build";
     let n = NativeLayerStatus::Native;
@@ -222,9 +327,6 @@ pub fn triad_status_from_snap(s: &SdlcDataspaceSnapshot) -> TriadStatusReport {
         rising_tide_mandate_enforced: true, dataspace_state_digest: s.state_digest
     } }
 }
-macro_rules! mcp_rows {
-    ($($e:expr),* $(,)?) => { [$($e),*] };
-}
 pub fn describe_mcp_surface() -> McpSurfaceDescriptor {
     let rows = mcp_rows! {
         ("kiln2_status", "project_fleet_status", "Status"), ("kiln2_claims", "project_claims", "Claims"),
@@ -234,6 +336,7 @@ pub fn describe_mcp_surface() -> McpSurfaceDescriptor {
         ("kiln2_cas_plan", dom::BAO_CAS_PLAN_SCHEMA, "16 KiB Bao CAS"), ("kiln2_rsi_gate", dom::RSI_PROMOTION_SCHEMA, "Anti-Goodhart RSI"),
         ("kiln2_cairn_build_gate", dom::CAIRN_ONLY_SELF_BUILD_SCHEMA, "Cairn self-build"),
         ("kiln2_ouroboros_daemon", crate::ouroboros_daemon::OUROBOROS_DAEMON_CYCLE_SCHEMA, "Ouroboros daemon"),
+        ("kiln2_cutover_gate", SINGLE_WRITER_CUTOVER_SCHEMA, "Single-writer cutover"),
     };
     let t = |(n, b, d): (&str, &str, &str)| mk! { McpToolDescriptor { name: n.to_owned(), read_only: true, backed_by: b.to_owned(), description: d.to_owned() } };
     mk! { McpSurfaceDescriptor { schema: "kiln2.mcp-surface.v1".to_owned(), tools: rows.into_iter().map(t).collect() } }
@@ -354,7 +457,7 @@ mod tests {
         );
 
         let mcp = describe_mcp_surface();
-        assert_eq!(mcp.tools.len(), 12);
+        assert_eq!(mcp.tools.len(), 13);
         assert!(mcp.tools.iter().all(|t| t.read_only));
         assert!(
             mcp.tools
@@ -367,6 +470,7 @@ mod tests {
         assert!(mcp.tools.iter().any(|t| t.name == "kiln2_rsi_gate"));
         assert!(mcp.tools.iter().any(|t| t.name == "kiln2_cairn_build_gate"));
         assert!(mcp.tools.iter().any(|t| t.name == "kiln2_ouroboros_daemon"));
+        assert!(mcp.tools.iter().any(|t| t.name == "kiln2_cutover_gate"));
         Ok(())
     }
 
@@ -649,5 +753,199 @@ mod tests {
             vec!["crates/kiln-cli/src/main.rs".to_owned()]
         );
         Ok(())
+    }
+
+    fn clean_cutover_args() -> CutoverGateArgs {
+        CutoverGateArgs {
+            qual: CutoverQualificationArgs {
+                shadow_parity_digest: Blake3Hex64::hash_bytes(b"shadow-parity-phase2").to_wire(),
+                shadow_parity_admitted: true,
+                fresh_physical_hosts: 2,
+                chaoscontrol_vm_passed: true,
+            },
+            auth: CutoverAuthorityArgs {
+                legacy_writer_revoked: true,
+                legacy_forge_tokens_revoked: true,
+                legacy_epoch: 10,
+                kiln2_epoch: 11,
+            },
+            deploy: CutoverDeployArgs {
+                deploy_tool: "onix-deploy".to_owned(),
+                deploy_branch: "main".to_owned(),
+                system_claim_minutes: 25,
+                prev_gen_rollback_enabled: true,
+            },
+            archival: CutoverArchivalArgs {
+                archival_requested: false,
+                soak_days: 0,
+                rollback_triggers: 0,
+                archive_bao_root: None,
+            },
+            rollback_drill_steps: REQUIRED_ROLLBACK_DRILL_STEPS
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            non_claims: vec![
+                "cutover gate verifies attested receipts and does not probe live host kernels"
+                    .to_owned(),
+            ],
+        }
+    }
+
+    #[test]
+    fn cutover_gate_admits_clean_activation_and_archival_deterministically() {
+        let first = run_cutover_gate(clean_cutover_args());
+        let second = run_cutover_gate(clean_cutover_args());
+        assert_eq!(first, second);
+        assert_eq!(first.schema, SINGLE_WRITER_CUTOVER_SCHEMA);
+        assert_eq!(first.phase, CutoverPhase::SingleWriterActivation);
+        assert!(first.admitted);
+        assert!(first.violation_codes.is_empty());
+        assert!(first.shadow_parity_digest.is_some());
+
+        let mut archival = clean_cutover_args();
+        archival.archival.archival_requested = true;
+        archival.archival.soak_days = 7;
+        archival.archival.rollback_triggers = 0;
+        archival.archival.archive_bao_root =
+            Some(Blake3Hex64::hash_bytes(b"legacy-kiln-archive-16kib-bao").to_wire());
+        let arch_verdict = run_cutover_gate(archival);
+        assert!(arch_verdict.admitted);
+        assert_eq!(arch_verdict.phase, CutoverPhase::LegacyArchival);
+        assert!(arch_verdict.violation_codes.is_empty());
+        assert!(arch_verdict.archive_bao_root.is_some());
+        assert_ne!(first.verdict_digest, arch_verdict.verdict_digest);
+    }
+
+    fn assert_cutover_denied(mutate: fn(&mut CutoverGateArgs), code: &str) {
+        let mut args = clean_cutover_args();
+        mutate(&mut args);
+        let v = run_cutover_gate(args);
+        assert!(!v.admitted, "expected denial for {code}");
+        assert!(
+            v.violation_codes.iter().any(|c| c == code),
+            "expected {code} in {:?}",
+            v.violation_codes
+        );
+    }
+
+    #[test]
+    fn cutover_gate_denies_qualification_and_exclusivity_violations() {
+        assert_cutover_denied(
+            |a| a.qual.shadow_parity_digest = "not-a-digest".to_owned(),
+            "shadow_parity_digest_invalid",
+        );
+        assert_cutover_denied(
+            |a| a.qual.shadow_parity_admitted = false,
+            "shadow_parity_not_admitted",
+        );
+        assert_cutover_denied(
+            |a| a.qual.fresh_physical_hosts = 1,
+            "fresh_physical_hosts_below_minimum",
+        );
+        assert_cutover_denied(
+            |a| a.qual.chaoscontrol_vm_passed = false,
+            "chaoscontrol_vm_not_passed",
+        );
+        assert_cutover_denied(
+            |a| a.auth.legacy_writer_revoked = false,
+            "legacy_writer_not_revoked",
+        );
+        assert_cutover_denied(
+            |a| a.auth.legacy_forge_tokens_revoked = false,
+            "legacy_forge_tokens_not_revoked",
+        );
+        assert_cutover_denied(
+            |a| a.auth.kiln2_epoch = a.auth.legacy_epoch,
+            "kiln2_epoch_not_strictly_greater",
+        );
+        assert_cutover_denied(
+            |a| a.auth.kiln2_epoch = a.auth.legacy_epoch - 1,
+            "kiln2_epoch_not_strictly_greater",
+        );
+    }
+
+    #[test]
+    fn cutover_gate_denies_rollback_and_deploy_violations() {
+        assert_cutover_denied(
+            |a| a.rollback_drill_steps.clear(),
+            "rollback_drill_sequence_invalid",
+        );
+        assert_cutover_denied(
+            |a| {
+                a.rollback_drill_steps.pop();
+            },
+            "rollback_drill_sequence_invalid",
+        );
+        assert_cutover_denied(
+            |a| a.rollback_drill_steps.push("extra_step".to_owned()),
+            "rollback_drill_sequence_invalid",
+        );
+        assert_cutover_denied(
+            |a| a.rollback_drill_steps.reverse(),
+            "rollback_drill_sequence_invalid",
+        );
+        assert_cutover_denied(
+            |a| a.deploy.deploy_tool = "switch-to-configuration".to_owned(),
+            "deploy_tool_not_onix_deploy",
+        );
+        assert_cutover_denied(
+            |a| a.deploy.deploy_branch = "feat/cutover".to_owned(),
+            "deploy_branch_not_main",
+        );
+        assert_cutover_denied(
+            |a| a.deploy.system_claim_minutes = 0,
+            "system_claim_minutes_out_of_range",
+        );
+        assert_cutover_denied(
+            |a| a.deploy.system_claim_minutes = 31,
+            "system_claim_minutes_out_of_range",
+        );
+        assert_cutover_denied(
+            |a| a.deploy.prev_gen_rollback_enabled = false,
+            "prev_gen_rollback_disabled",
+        );
+    }
+
+    #[test]
+    fn cutover_gate_denies_archival_and_non_claim_violations() {
+        assert_cutover_denied(
+            |a| {
+                a.archival.archival_requested = true;
+                a.archival.soak_days = 6;
+                a.archival.archive_bao_root = Some(Blake3Hex64::hash_bytes(b"bao-root").to_wire());
+            },
+            "archival_soak_days_below_minimum",
+        );
+        assert_cutover_denied(
+            |a| {
+                a.archival.archival_requested = true;
+                a.archival.soak_days = 7;
+                a.archival.rollback_triggers = 1;
+                a.archival.archive_bao_root = Some(Blake3Hex64::hash_bytes(b"bao-root").to_wire());
+            },
+            "archival_rollback_triggers_nonzero",
+        );
+        assert_cutover_denied(
+            |a| {
+                a.archival.archival_requested = true;
+                a.archival.soak_days = 7;
+                a.archival.archive_bao_root = None;
+            },
+            "archival_bao_root_missing_or_invalid",
+        );
+        assert_cutover_denied(
+            |a| {
+                a.archival.archival_requested = true;
+                a.archival.soak_days = 7;
+                a.archival.archive_bao_root = Some("bad-bao".to_owned());
+            },
+            "archival_bao_root_missing_or_invalid",
+        );
+        assert_cutover_denied(|a| a.non_claims.clear(), "non_claims_missing_or_blank");
+        assert_cutover_denied(
+            |a| a.non_claims = vec!["   ".to_owned()],
+            "non_claims_missing_or_blank",
+        );
     }
 }

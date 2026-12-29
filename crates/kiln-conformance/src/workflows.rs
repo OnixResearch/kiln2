@@ -261,7 +261,7 @@ pub fn verify_kamacite_mneme_and_rsi_native(root: &Path) -> Result<(), Conforman
 
 /// Verify Cairn-Only Self-Build invariants: orchestrator script, zero-shell-glue Lattice DAG,
 /// pre-commit hook wiring, `mantle.ncl` declaration, `schema_version = 1` claim-units manifest,
-/// and seeded active Cairn backlog.
+/// and seeded active or archived Cairn backlog.
 pub fn verify_cairn_only_self_build(root: &Path) -> Result<(), ConformanceError> {
     verify_cairn_self_build_workflow_and_hooks(root)?;
     verify_cairn_self_build_manifests_and_backlog(root)
@@ -330,18 +330,28 @@ fn verify_cairn_self_build_manifests_and_backlog(root: &Path) -> Result<(), Conf
     }
 
     let changes_dir = root.join(".cairn/changes");
-    let has_seeded_cairn = fs::read_dir(&changes_dir)
-        .map_err(|err| ConformanceError::Io {
-            path: changes_dir.clone(),
-            message: err.to_string(),
-        })?
-        .filter_map(Result::ok)
-        .any(|entry| entry.path().join("footprint.json").is_file());
-    if !has_seeded_cairn {
+    let archive_dir = root.join(".cairn/archive");
+    let has_cairn_footprint =
+        dir_has_cairn_footprint(&changes_dir)? || dir_has_cairn_footprint(&archive_dir)?;
+    if !has_cairn_footprint {
         return Err(ConformanceError::InvariantViolation(
-            ".cairn/changes/ must contain at least one seeded self-build Cairn with footprint.json"
+            ".cairn/changes/ or .cairn/archive/ must contain at least one Cairn with footprint.json"
                 .to_string(),
         ));
     }
     Ok(())
+}
+
+fn dir_has_cairn_footprint(dir: &Path) -> Result<bool, ConformanceError> {
+    if !dir.is_dir() {
+        return Ok(false);
+    }
+    let has_footprint = fs::read_dir(dir)
+        .map_err(|err| ConformanceError::Io {
+            path: dir.to_path_buf(),
+            message: err.to_string(),
+        })?
+        .filter_map(Result::ok)
+        .any(|entry| entry.path().join("footprint.json").is_file());
+    Ok(has_footprint)
 }

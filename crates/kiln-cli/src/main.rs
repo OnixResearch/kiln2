@@ -41,6 +41,7 @@ enum Command {
     RsiGate(cmd::RsiGateArgs),
     CairnBuildGate(cmd::CairnBuildGateArgs),
     OuroborosDaemon(ouroboros_daemon::OuroborosDaemonArgs),
+    CutoverGate(cmd::CutoverGateArgs),
     TriadStatus,
     McpDescribe,
     McpServe {
@@ -100,6 +101,10 @@ fn dispatch(cli: Cli) -> Result<DispatchOutput, cmd::CliError> {
         Command::OuroborosDaemon(a) => {
             let r = ouroboros_daemon::run_ouroboros_daemon_cycle(a)?;
             out(&r, r.admitted())
+        }
+        Command::CutoverGate(a) => {
+            let v = cmd::run_cutover_gate(a);
+            out(&v, v.admitted)
         }
         Command::McpDescribe => out(&cmd::describe_mcp_surface(), true),
         Command::McpServe { dev_domain } => {
@@ -425,12 +430,13 @@ mod tests {
         let mcp_out = dispatch(Cli::try_parse_from(["kiln2", "mcp-describe"])?)?;
         assert_eq!(mcp_out.exit_code, ExitCode::SUCCESS);
         let mcp: crate::commands::McpSurfaceDescriptor = serde_json::from_str(&mcp_out.stdout)?;
-        assert_eq!(mcp.tools.len(), 12);
+        assert_eq!(mcp.tools.len(), 13);
         assert!(mcp.tools.iter().all(|t| t.read_only));
         assert!(mcp.tools.iter().any(|t| t.name == "kiln2_cas_plan"));
         assert!(mcp.tools.iter().any(|t| t.name == "kiln2_rsi_gate"));
         assert!(mcp.tools.iter().any(|t| t.name == "kiln2_cairn_build_gate"));
         assert!(mcp.tools.iter().any(|t| t.name == "kiln2_ouroboros_daemon"));
+        assert!(mcp.tools.iter().any(|t| t.name == "kiln2_cutover_gate"));
         Ok(())
     }
 
@@ -652,6 +658,113 @@ mod tests {
             let cli = Cli::try_parse_from(argv)?;
             assert!(matches!(dispatch(cli), Err(cmd::CliError::Transport(_))));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cli_cutover_gate_exits_zero_on_admitted_cutover_and_archival_and_nonzero_on_denial()
+    -> TestResult {
+        let shadow = "b3:1111111111111111111111111111111111111111111111111111111111111111";
+        let bao = "b3:2222222222222222222222222222222222222222222222222222222222222222";
+        let base =
+            |tool: &'static str, epoch: &'static str, step1: &'static str, step4: &'static str| {
+                vec![
+                    "kiln2",
+                    "cutover-gate",
+                    "--shadow-parity-digest",
+                    shadow,
+                    "--shadow-parity-admitted",
+                    "--fresh-physical-hosts",
+                    "2",
+                    "--chaoscontrol-vm-passed",
+                    "--legacy-writer-revoked",
+                    "--legacy-forge-tokens-revoked",
+                    "--legacy-epoch",
+                    "10",
+                    "--kiln2-epoch",
+                    epoch,
+                    "--deploy-tool",
+                    tool,
+                    "--deploy-branch",
+                    "main",
+                    "--system-claim-minutes",
+                    "20",
+                    "--prev-gen-rollback-enabled",
+                    "--rollback-step",
+                    step1,
+                    "--rollback-step",
+                    "switch_kiln2_read_only_shadow",
+                    "--rollback-step",
+                    "reconcile_journal",
+                    "--rollback-step",
+                    step4,
+                    "--non-claim",
+                    "cutover gate evaluates receipts only",
+                ]
+            };
+
+        let ok = dispatch(Cli::try_parse_from(base(
+            "onix-deploy",
+            "11",
+            "revoke_kiln2_write_credentials",
+            "restore_legacy_kiln_single_writer",
+        ))?)?;
+        assert_eq!(ok.exit_code, ExitCode::SUCCESS);
+        let verdict: cmd::SingleWriterCutoverVerdict = serde_json::from_str(&ok.stdout)?;
+        assert!(verdict.admitted);
+        assert_eq!(verdict.phase, cmd::CutoverPhase::SingleWriterActivation);
+        assert!(verdict.violation_codes.is_empty());
+
+        let mut arch_argv = base(
+            "onix-deploy",
+            "11",
+            "revoke_kiln2_write_credentials",
+            "restore_legacy_kiln_single_writer",
+        );
+        arch_argv.extend([
+            "--archival-requested",
+            "--soak-days",
+            "7",
+            "--rollback-triggers",
+            "0",
+            "--archive-bao-root",
+            bao,
+        ]);
+        let arch_ok = dispatch(Cli::try_parse_from(arch_argv)?)?;
+        assert_eq!(arch_ok.exit_code, ExitCode::SUCCESS);
+        let arch_v: cmd::SingleWriterCutoverVerdict = serde_json::from_str(&arch_ok.stdout)?;
+        assert!(arch_v.admitted);
+        assert_eq!(arch_v.phase, cmd::CutoverPhase::LegacyArchival);
+
+        let bad_tool = dispatch(Cli::try_parse_from(base(
+            "switch-to-configuration",
+            "11",
+            "revoke_kiln2_write_credentials",
+            "restore_legacy_kiln_single_writer",
+        ))?)?;
+        assert_eq!(bad_tool.exit_code, ExitCode::FAILURE);
+
+        let bad_epoch = dispatch(Cli::try_parse_from(base(
+            "onix-deploy",
+            "10",
+            "revoke_kiln2_write_credentials",
+            "restore_legacy_kiln_single_writer",
+        ))?)?;
+        assert_eq!(bad_epoch.exit_code, ExitCode::FAILURE);
+
+        let bad_order = dispatch(Cli::try_parse_from(base(
+            "onix-deploy",
+            "11",
+            "restore_legacy_kiln_single_writer",
+            "revoke_kiln2_write_credentials",
+        ))?)?;
+        assert_eq!(bad_order.exit_code, ExitCode::FAILURE);
+
+        let empty = dispatch(Cli::try_parse_from(["kiln2", "cutover-gate"])?)?;
+        assert_eq!(empty.exit_code, ExitCode::FAILURE);
+        let empty_v: cmd::SingleWriterCutoverVerdict = serde_json::from_str(&empty.stdout)?;
+        assert!(!empty_v.admitted);
+        assert!(!empty_v.violation_codes.is_empty());
         Ok(())
     }
 }

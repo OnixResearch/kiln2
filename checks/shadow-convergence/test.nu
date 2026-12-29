@@ -353,15 +353,26 @@ def main [] {
         let f_mneme = ($base | upsert governance.mneme_strict_consistent false | upsert governance.mneme_diagnostics_count 1)
         $passed = ($passed | append (assert-deny $verify_script $tmp_dir "deny_mneme_check_failed" $f_mneme ["E_MNEME_CHECK_FAILED"]))
 
-        # 29. Verify honest live baseline bundle fails closed under --strict (if present)
+        # 29. Verify checked-in live qualification bundle under --strict matches its recorded verdict
         let live_bundle = ($root | path join "evidence" "phase2-dual-track-qualification.json")
         if ($live_bundle | path exists) {
+            let expected_admitted = ((open $live_bundle).admitted? | default false)
             let live_res = (^nu $verify_script --bundle $live_bundle --strict --json | complete)
             let live_doc = (try { $live_res.stdout | from json } catch { null })
-            if ($live_res.exit_code == 0) or ($live_doc == null) or (($live_doc.admitted? | default true) != false) {
-                error make { msg: "[FAIL] live baseline bundle unexpectedly passed --strict despite inactive host services" }
+            if $live_doc == null {
+                error make { msg: "[FAIL] live bundle verification did not emit valid JSON verdict" }
             }
-            $passed = ($passed | append $"PASS [DENY-LIVE] honest live baseline bundle fails closed under --strict [violations=($live_doc.violation_count)]")
+            if $expected_admitted {
+                if ($live_res.exit_code != 0) or (($live_doc.admitted? | default false) != true) or (($live_doc.violation_count? | default (-1)) != 0) or (($live_doc.admitted_qualification_digest? | default null) == null) {
+                    error make { msg: $"[FAIL] admitted live bundle failed --strict verification: ($live_res.stdout)" }
+                }
+                $passed = ($passed | append $"PASS [ADMIT-LIVE] live two-host dual-track bundle passes --strict [hosts=($live_doc.fresh_physical_host_count), digest=($live_doc.admitted_qualification_digest)]")
+            } else {
+                if ($live_res.exit_code == 0) or (($live_doc.admitted? | default true) != false) {
+                    error make { msg: "[FAIL] non-admitted live bundle unexpectedly passed --strict" }
+                }
+                $passed = ($passed | append $"PASS [DENY-LIVE] honest live baseline bundle fails closed under --strict [violations=($live_doc.violation_count)]")
+            }
         }
 
         for line in $passed {

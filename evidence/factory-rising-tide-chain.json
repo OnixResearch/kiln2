@@ -1,6 +1,6 @@
 {
   "schema": "kiln2.factory-rising-tide-chain.v1",
-  "recorded_utc": "2026-12-29T21:02:27Z",
+  "recorded_utc": "2026-12-29T23:54:09Z",
   "repository": "OnixResearch/kiln2",
   "change_id": "factory-rising-tide-hil-and-chaoscontrol-stage",
   "deploy_backend": "mantle",
@@ -105,15 +105,15 @@
       "scope_statement_blake3": "b3:d7765810ec7e4c250afc9246fceb3492035c5b80fdfe4655e37e432da9a67747"
     },
     "cutover_gate_honest_live": {
-      "exit_code": 1,
-      "admitted": false,
-      "violation_codes": [
-        "shadow_parity_not_admitted",
-        "fresh_physical_hosts_below_minimum",
-        "legacy_writer_not_revoked",
-        "legacy_forge_tokens_not_revoked"
-      ],
-      "verdict_digest": "b3:e5507b87e4eb87b685f4e36700ef3bd120f3a118746be486cde1ada10c8c817a"
+      "exit_code": 0,
+      "admitted": true,
+      "legacy_epoch": 1,
+      "kiln2_epoch": 2,
+      "revocation_receipt_digest": "b3:8729ede5b892cb5049f8c1b478aebc384e8d36b1eb8d93454ac64c33940e6ec8",
+      "receipt_path": "evidence/phase2-cutover-gate-receipt.json",
+      "receipt_file_blake3": "b3:a16cffc5fe0f7f88d21b026c71778ba9bea3409dde9ec840be2b12c12c3e456b",
+      "violation_codes": [],
+      "verdict_digest": "b3:203add8e9090a09ec0144c9e3e04d4c52b24e5fd8e1185bd642273693a981982"
     },
     "negative_deny_rising_tide": [
       {
@@ -230,8 +230,8 @@
   "promoted": true,
   "non_claims": [
     "Track A deterministic_chaoscontrol_vm passed live on /dev/kvm (bugs_found=0, exit_code=0), and Track B fresh_physical_host passed live across britton-desktop and aspen3 (5/5 domains, NRestarts=0); Track A and Track B remain strictly non-substitutable.",
-    "Single-writer production cutover via kiln2 cutover-gate still intentionally fails closed until the operator issues signed aspen-vault legacy-epoch revocation receipts.",
-    "aspen3 was roaming off home LAN so Iroh QUIC transport traversed Tailscale; molten and aspen-vault binaries adopted into /mantle/store remain glibc-linked pending static musl rebuilds and onix-deploy codification."
+    "kiln2 cutover-gate admitted single-writer activation (epoch 1 -> 2) with a real Ed25519 aspen-vault revocation receipt verified identically across both physical hosts; legacy kiln-fleet.service remains co-resident on ports 9420/9421 for MCP claim-write compatibility until full API migration completes.",
+    "Persistent host units live in /usr/local/lib/systemd/system and /etc/systemd/system.control (surviving reboot and OnixOS activations); molten and aspen-vault binaries adopted into /mantle/store remain glibc-linked while kiln2 is 100% static x86_64-unknown-linux-musl."
   ],
-  "chain_digest": "b3:6fcd27362d87088ed96e69a5a8f677b888c8b419627891756e590cc251437658"
+  "chain_digest": "b3:9e52c1af6394a606b5f435e88c5a7889a97a2e2a4f1f6b76d392972c068021d5"
 }

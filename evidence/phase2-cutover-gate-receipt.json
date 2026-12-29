@@ -1,0 +1,14 @@
+{
+  "schema": "kiln2.single-writer-cutover.v1",
+  "phase": "single_writer_activation",
+  "admitted": true,
+  "legacy_epoch": 1,
+  "kiln2_epoch": 2,
+  "shadow_parity_digest": "b3:5e0a73956d5e3362c9aa6d61ea0bccca01e3568c40cbe049a8b62b67f9326d0d",
+  "revocation_receipt_digest": "b3:8729ede5b892cb5049f8c1b478aebc384e8d36b1eb8d93454ac64c33940e6ec8",
+  "violation_codes": [],
+  "non_claims": [
+    "cutover-gate verdict verifies live two-host Track A+B qualification and Ed25519 aspen-vault epoch-1 revocation receipt; legacy kiln-fleet.service remains co-resident for MCP claim-write compatibility until full API cutover"
+  ],
+  "verdict_digest": "b3:203add8e9090a09ec0144c9e3e04d4c52b24e5fd8e1185bd642273693a981982"
+}

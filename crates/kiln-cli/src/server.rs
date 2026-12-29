@@ -466,4 +466,130 @@ mod tests {
         assert_eq!(frame.partition, SdlcPartition::Claims);
         Ok(())
     }
+
+    fn loopback_http_get(addr: SocketAddr, path: &str) -> Result<(u16, String), Box<dyn Error>> {
+        let mut last_err = None;
+        let mut sock = None;
+        for _ in 0..200 {
+            match TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
+                Ok(stream) => {
+                    sock = Some(stream);
+                    break;
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+        let Some(mut sock) = sock else {
+            return Err(last_err.map_or_else(|| te("loopback connect failed").into(), Into::into));
+        };
+        sock.set_read_timeout(Some(Duration::from_secs(3)))?;
+        sock.set_write_timeout(Some(Duration::from_secs(3)))?;
+        let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        sock.write_all(req.as_bytes())?;
+        let mut raw = Vec::new();
+        sock.read_to_end(&mut raw)?;
+        let text = String::from_utf8(raw)?;
+        let (head, body) = text
+            .split_once("\r\n\r\n")
+            .ok_or_else(|| te("malformed loopback HTTP response"))?;
+        let code = http_tok(head)
+            .and_then(|v| v.parse::<u16>().ok())
+            .ok_or_else(|| te("malformed loopback HTTP status"))?;
+        Ok((code, body.to_owned()))
+    }
+
+    #[test]
+    fn shadow_readonly_fails_closed_for_non_shadow_clusters() {
+        let shadow_cfg = FleetServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            generation: 1,
+            max_requests: 1,
+            shadow_readonly: true,
+        };
+        assert!(matches!(
+            serve_fleet_http(&shadow_cfg, &LiveEndpoints::default(), "onix-prod"),
+            Err(CliError::Transport(_))
+        ));
+        assert!(matches!(
+            serve_fleet_http(&shadow_cfg, &LiveEndpoints::default(), "shadow/onix-prod"),
+            Err(CliError::Transport(_))
+        ));
+
+        let non_shadow_cfg = FleetServerConfig {
+            shadow_readonly: false,
+            ..shadow_cfg
+        };
+        assert!(matches!(
+            serve_fleet_http(
+                &non_shadow_cfg,
+                &LiveEndpoints::default(),
+                "shadow-onix-prod"
+            ),
+            Err(CliError::Transport(_))
+        ));
+    }
+
+    #[test]
+    fn shadow_readonly_serves_loopback_health_and_status() -> TestResult {
+        let probe = TcpListener::bind("127.0.0.1:0")?;
+        let addr = probe.local_addr()?;
+        drop(probe);
+
+        let cfg = FleetServerConfig {
+            bind: addr.to_string(),
+            generation: 1,
+            max_requests: 2,
+            shadow_readonly: true,
+        };
+        let handle = std::thread::spawn(move || {
+            serve_fleet_http(&cfg, &LiveEndpoints::default(), "shadow-onix-prod")
+        });
+
+        let (health_code, health_body) = loopback_http_get(addr, "/v1/health")?;
+        assert_eq!(health_code, 200);
+        let health: serde_json::Value = serde_json::from_str(&health_body)?;
+        assert_eq!(
+            health.get("status").and_then(serde_json::Value::as_str),
+            Some("ok")
+        );
+        assert_eq!(
+            health.get("mode").and_then(serde_json::Value::as_str),
+            Some("read_only_shadow")
+        );
+        assert_eq!(
+            health.get("cluster").and_then(serde_json::Value::as_str),
+            Some("shadow-onix-prod")
+        );
+        assert_eq!(
+            health
+                .get("schema_blake3")
+                .and_then(serde_json::Value::as_str),
+            Some(proj::COCKPIT_DTO_SCHEMA_BLAKE3)
+        );
+
+        let (status_code, status_body) = loopback_http_get(addr, "/v1/status")?;
+        assert_eq!(status_code, 200);
+        let fleet: proj::FleetStatusView = serde_json::from_str(&status_body)?;
+        assert_eq!(fleet.cluster_id, "shadow-onix-prod");
+
+        let summary = handle
+            .join()
+            .map_err(|_| te("shadow-readonly loopback server thread panicked"))??;
+        assert_eq!(
+            summary.get("bound").and_then(serde_json::Value::as_str),
+            Some(addr.to_string().as_str())
+        );
+        assert_eq!(
+            summary.get("cluster").and_then(serde_json::Value::as_str),
+            Some("shadow-onix-prod")
+        );
+        assert_eq!(
+            summary.get("served").and_then(serde_json::Value::as_u64),
+            Some(2)
+        );
+        Ok(())
+    }
 }

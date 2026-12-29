@@ -7,6 +7,12 @@ let NonEmptyString =
   std.contract.from_predicate (fun s => std.is_string s && std.string.length s > 0)
 in
 
+let ShadowClusterId =
+  std.contract.from_predicate (fun s =>
+    std.is_string s && std.string.is_match "^shadow-[a-z0-9-]+$" s
+  )
+in
+
 let ShadowNamespace =
   std.contract.from_predicate (fun s =>
     std.is_string s && std.string.is_match "^shadow/.+" s
@@ -35,11 +41,15 @@ let MantleShadowDeploy = {
   onixos_module | std.contract.Equal "onix/kiln2-shadow",
   service_id | std.contract.Equal "kiln2-shadow",
   package | std.contract.Equal "kiln2",
+  binary_target | std.contract.Equal "x86_64-unknown-linux-musl",
   adopt_script | std.contract.Equal "scripts/mantle_adopt_kiln2.nu",
   deploy_command | NonEmptyString,
   rollback_command | NonEmptyString,
+  shadow_cluster_id | ShadowClusterId,
   shadow_namespace | ShadowNamespace,
+  shadow_readonly | std.contract.Equal true,
   read_only_shadow | std.contract.Equal true,
+  max_requests | std.contract.Equal 0,
   write_credentials_attached | std.contract.Equal false,
   required_soak_hours | AtLeast 72,
   required_physical_hosts | AtLeast 2,
@@ -49,6 +59,8 @@ let MantleShadowDeploy = {
     aspen_endpoint | NonEmptyString,
     lattice_endpoint | NonEmptyString,
     generation | AtLeast 1,
+    shadow_readonly | std.contract.Equal true,
+    max_requests | std.contract.Equal 0,
     mode | std.contract.Equal "longrun",
     restart | std.contract.Equal "always",
   },
@@ -64,11 +76,15 @@ in
   onixos_module = "onix/kiln2-shadow",
   service_id = "kiln2-shadow",
   package = "kiln2",
+  binary_target = "x86_64-unknown-linux-musl",
   adopt_script = "scripts/mantle_adopt_kiln2.nu",
   deploy_command = "onix deploy <host>",
   rollback_command = "onix activate --rollback",
+  shadow_cluster_id = "shadow-onix-prod",
   shadow_namespace = "shadow/onix-prod",
+  shadow_readonly = true,
   read_only_shadow = true,
+  max_requests = 0,
   write_credentials_attached = false,
   required_soak_hours = 72,
   required_physical_hosts = 2,
@@ -78,6 +94,8 @@ in
     aspen_endpoint = "https://aspen.onix.internal:8443",
     lattice_endpoint = "https://lattice.onix.internal:8443",
     generation = 1,
+    shadow_readonly = true,
+    max_requests = 0,
     mode = "longrun",
     restart = "always",
   },

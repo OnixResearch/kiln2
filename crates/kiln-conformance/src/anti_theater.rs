@@ -350,14 +350,6 @@ fn is_ident_continue(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
 }
 
-fn is_expr_char(ch: char) -> bool {
-    is_ident_continue(ch) || ch == '.'
-}
-
-fn is_binding_subj_char(ch: char) -> bool {
-    is_ident_continue(ch) || matches!(ch, '.' | '(' | ')')
-}
-
 fn starts_at_word_boundary(text: &str, byte_idx: usize) -> bool {
     text.get(..byte_idx)
         .and_then(|prefix| prefix.chars().next_back())
@@ -496,7 +488,11 @@ fn parse_expected_hash_binding(after_let: &str) -> Option<(&str, &str)> {
         .strip_prefix('&')
         .unwrap_or(inner.trim())
         .trim();
-    if !subj.is_empty() && subj.chars().all(is_binding_subj_char) {
+    if !subj.is_empty()
+        && subj
+            .chars()
+            .all(|ch| is_ident_continue(ch) || matches!(ch, '.' | '(' | ')'))
+    {
         Some((var, subj))
     } else {
         None
@@ -562,7 +558,8 @@ fn find_inline_hash_call(args: &str) -> Option<(&str, usize, usize)> {
                         .strip_prefix('&')
                         .unwrap_or(inner.trim())
                         .trim();
-                    if !subj.is_empty() && subj.chars().all(is_expr_char) {
+                    if !subj.is_empty() && subj.chars().all(|ch| is_ident_continue(ch) || ch == '.')
+                    {
                         return Some((subj, start, end_idx));
                     }
                 }

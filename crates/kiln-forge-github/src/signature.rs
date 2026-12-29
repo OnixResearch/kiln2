@@ -1,6 +1,6 @@
 //! Constant-time HMAC-SHA256 verification for GitHub `X-Hub-Signature-256` webhooks.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 

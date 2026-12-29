@@ -4,7 +4,7 @@ This runbook governs the fail-closed transition from legacy `OnixResearch/kiln` 
 
 - **Governing specs:** `r[kiln2.rising_tide.single_writer_cutover_gate]` and `r[kiln2.rising_tide.onix_deploy_rollout_and_rollback_drill]`
 - **Ratified Mneme contract:** `docs/architecture.mneme` (`scope project:kiln2-architecture`, `single-writer-epoch-fence`, `onix-deploy-single-trunk-rollout`, `seven-day-soak-and-16kib-bao-archive`)
-- **Mantle-native OnixOS deployment:** `deploy/kiln2-shadow.ncl` binds portable OnixOS module `onix/kiln2-shadow` (`deploy_backend = "mantle"`, `store_prefix = "/mantle/store"`, `nix_invocations_allowed = 0`).
+- **Mantle-native OnixOS deployment:** `deploy/kiln2-shadow.ncl` binds portable OnixOS module `onix/kiln2-shadow` (`deploy_backend = "mantle"`, `store_prefix = "/mantle/store"`, `nix_invocations_allowed = 0`, `binary_target = "x86_64-unknown-linux-musl"`, `shadow_cluster_id = "shadow-onix-prod"`, `shadow_namespace = "shadow/onix-prod"`, `shadow_readonly = true`, `max_requests = 0`).
 - **Command hygiene:** All operator commands below use Nushell (`nu`), `mantle`, `onix`, `kiln2`, `mneme`, and `lattice` only. Zero `nix` invocations, zero POSIX shell wrappers, zero ad-hoc `switch-to-configuration`, zero hardcoded host paths, and zero secrets.
 
 ---
@@ -13,14 +13,18 @@ This runbook governs the fail-closed transition from legacy `OnixResearch/kiln` 
 
 Do not start Phase 3 until every precondition below is satisfied and archived as deterministic receipts:
 
-1. **Phase 2 Five-Domain Shadow-Parity Receipt:**
-   - Obtain an admitted Phase 2 differential shadow-parity receipt digest (`Blake3Hex64`, 64 lowercase hex characters) proving zero divergence across all five domains:
+1. **Phase 2 Five-Domain Shadow-Parity Receipt & Live Soak Probing:**
+   - Run the read-only live 5-domain shadow-parity soak probe across the active shadow hosts (defaults to writing `evidence/phase2-live-five-domain-parity.json`, supports `--out <path>` and `--json`):
+     ```nu
+     nu scripts/shadow_soak_probe.nu --json
+     ```
+   - The probe queries both live physical hosts read-only (`kiln-fleet` vs `kiln2-shadow`), computes real systemd elapsed soak duration (`elapsed_soak_seconds` / `elapsed_soak_hours` against the 72-hour requirement), verifies zero external writes, and records a deterministic BLAKE3 `probe_receipt_digest` across all five domains:
      - `claims`
      - `host_drains`
      - `merge_train`
      - `cockpit_gui_dtos`
      - `cairn_lifecycle`
-   - Confirm `shadow_parity_admitted = true`.
+   - Obtain an admitted Phase 2 differential shadow-parity receipt digest (`Blake3Hex64`, 64 lowercase hex characters) proving zero divergence across all five domains and confirm `shadow_parity_admitted = true`.
 
 2. **Dual-Track Rising-Tide Promotion (No Substitution):**
    - **Track A (`fresh_physical_host >= 2`):** Passing multi-host physical qualification across at least two distinct routable physical hosts:
@@ -52,13 +56,20 @@ Do not start Phase 3 until every precondition below is satisfied and archived as
    - `<= 8` workspace crates, `<= 12_000` shipped production Rust LOC, `0` CVEs / `0` `deny.toml` ignores, zero `unsafe` / `.split_at(` / bug-class `#[allow]`, and zero forbidden shell glue.
 
 6. **Mantle-Native Zero-Nix Packaging & Portable Shadow Service Module:**
-   - Validate the Mantle-native shadow deployment manifest (`deploy/kiln2-shadow.ncl`, referencing portable OnixOS module `onix/kiln2-shadow`, `deploy_backend = "mantle"`, `nix_invocations_allowed = 0`, `store_prefix = "/mantle/store"`, `shadow_namespace = "shadow/onix-prod"`, `read_only_shadow = true`, `write_credentials_attached = false`, `required_soak_hours = 72`, `required_physical_hosts = 2`, `rollback_generation_retention = true`):
+   - Validate the Mantle-native shadow deployment manifest (`deploy/kiln2-shadow.ncl`, referencing portable OnixOS module `onix/kiln2-shadow`, `deploy_backend = "mantle"`, `nix_invocations_allowed = 0`, `store_prefix = "/mantle/store"`, `binary_target = "x86_64-unknown-linux-musl"`, `shadow_cluster_id = "shadow-onix-prod"`, `shadow_namespace = "shadow/onix-prod"`, `shadow_readonly = true`, `read_only_shadow = true`, `max_requests = 0`, `write_credentials_attached = false`, `required_soak_hours = 72`, `required_physical_hosts = 2`, `rollback_generation_retention = true`):
      ```nu
-     mantle eval deploy/kiln2-shadow.ncl
+     mantle eval --no-cache deploy/kiln2-shadow.ncl
      ```
-   - Build, adopt into Mantle store, verify offline SLSA-4 binary provenance (`mantle verify`), and emit the deterministic CycloneDX 1.5 SBOM (`mantle sbom`) with zero `nix` invocations:
+   - Keep the Aspen-safe cluster identifier and logical shadow namespace strictly separated:
+     - `shadow_cluster_id = "shadow-onix-prod"` (validated `^shadow-[a-z0-9-]+$`, zero `/`, rejecting production `"onix-prod"` and slash-delimited `"shadow/onix-prod"`): passed to `--cluster` and exported as `KILN2_SHADOW_CLUSTER_ID`.
+     - `shadow_namespace = "shadow/onix-prod"` (validated `^shadow/.+`): exported as `KILN2_SHADOW_NAMESPACE`.
+   - Confirm the portable shadow service launches with the exact read-only longrun flags (and zero write credentials):
      ```nu
-     nu scripts/mantle_adopt_kiln2.nu adopt
+     kiln2 --cluster shadow-onix-prod fleet-serve --shadow-readonly --bind 127.0.0.1:8096 --generation 1 --max-requests 0
+     ```
+   - Build the static musl `kiln2` binary (`--rust-target x86_64-unknown-linux-musl`, zero dynamic interpreter or legacy store ELF references), adopt into Mantle store, verify offline SLSA-4 binary provenance (`mantle verify`), and emit the deterministic CycloneDX 1.5 SBOM (`mantle sbom`) with zero `nix` invocations:
+     ```nu
+     nu scripts/mantle_adopt_kiln2.nu adopt --rust-target x86_64-unknown-linux-musl
      ```
 
 ---
@@ -127,7 +138,7 @@ Execute Phase 3 only after Sections 1 and 2 succeed with verifiable receipts:
 
 ## 4. Single-Trunk Mantle-Native OnixOS Host Rollout (`onix deploy` / `onix activate`)
 
-Every OnixOS fleet host cutover MUST deploy strictly through single-trunk Mantle-native `onix deploy` (Mantle backend by default, zero `nix` invocations) from `onix-core` `main`, consuming the portable `onix/kiln2-shadow` service module (`deploy/kiln2-shadow.ncl`) and Mantle-adopted `/mantle/store` binary produced by `nu scripts/mantle_adopt_kiln2.nu adopt`:
+Every OnixOS fleet host cutover MUST deploy strictly through single-trunk Mantle-native `onix deploy` (Mantle backend by default, zero `nix` invocations) from `onix-core` `main`, consuming the portable `onix/kiln2-shadow` service module (`deploy/kiln2-shadow.ncl`) and Mantle-adopted static musl `/mantle/store` binary produced by `nu scripts/mantle_adopt_kiln2.nu adopt --rust-target x86_64-unknown-linux-musl`:
 
 ```nu
 onix deploy <host>
@@ -140,7 +151,7 @@ onix activate --rollback
 ```
 
 **Mandatory rollout invariants (enforced by `kiln2 cutover-gate` and `deploy/kiln2-shadow.ncl`):**
-- `deploy_backend = "mantle"` with `nix_invocations_allowed = 0` and `store_prefix = "/mantle/store"` (portable `onix/kiln2-shadow` emits only `output.providers.service_management.system_services."kiln2-shadow"` with zero legacy platform leaves).
+- `deploy_backend = "mantle"` with `nix_invocations_allowed = 0`, `store_prefix = "/mantle/store"`, `binary_target = "x86_64-unknown-linux-musl"`, `shadow_cluster_id = "shadow-onix-prod"`, `shadow_namespace = "shadow/onix-prod"`, `shadow_readonly = true`, and `max_requests = 0` (portable `onix/kiln2-shadow` emits only `output.providers.service_management.system_services."kiln2-shadow"` with zero legacy platform leaves).
 - `deploy_tool = "onix-deploy"` (cutover-gate single-trunk admission token; ad-hoc `switch-to-configuration` from feature branches is strictly forbidden and fails closed).
 - `deploy_branch = "main"` in `onix-core`.
 - `<host> system` claim duration `<= 30m` (`1..=30` minutes) with an unconditional release trap on exit.

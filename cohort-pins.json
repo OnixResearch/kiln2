@@ -10,7 +10,7 @@
   "siblings": {
     "aspen": {
       "path": "../aspen",
-      "head": "48a8054daf755d768b4c7c389aeff56ede9c73e4",
+      "head": "19bf537232fc89cff4de3a23c7a74004fe046985",
       "crates": [
         "molten-preserves-core",
         "molten-dataspace-core",
@@ -21,7 +21,7 @@
     },
     "lattice": {
       "path": "../lattice",
-      "head": "1d844eaea3ffdba72367900e80b18e788a650cad",
+      "head": "0e5ec3a05cdcb2f51e8f01e42e0659b2cc708464",
       "crates": [
         "lattice-workflow-contract",
         "lattice-core"

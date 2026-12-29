@@ -1,0 +1,509 @@
+{
+  "schema": "kiln2.phase2-live-five-domain-parity.v1",
+  "recorded_utc": "2026-12-29T05:32:28Z",
+  "repository": "OnixResearch/kiln2",
+  "probe_mode": "read_only_live_two_host_shadow_parity",
+  "posix_shell_invocations": 0,
+  "external_write_count": 0,
+  "hosts": {
+    "britton-desktop": {
+      "host": "britton-desktop",
+      "transport": "local",
+      "observed_at_utc": "2026-12-29T05:32:28Z",
+      "systemd": {
+        "kiln2_shadow": {
+          "unit": "kiln2-shadow.service",
+          "scope": "user",
+          "active_state": "active",
+          "sub_state": "running",
+          "n_restarts": 0,
+          "active_enter_timestamp_utc": "2026-12-29T05:20:44Z",
+          "active_enter_timestamp_monotonic_us": 344441014762
+        },
+        "legacy_kiln_fleet": {
+          "unit": "kiln-fleet.service",
+          "scope": "system",
+          "active_state": "active",
+          "sub_state": "running",
+          "n_restarts": 1,
+          "active_enter_timestamp_utc": "2026-12-25T00:41:49Z",
+          "active_enter_timestamp_monotonic_us": 106258079
+        }
+      },
+      "soak": {
+        "active_enter_timestamp_utc": "2026-12-29T05:20:44Z",
+        "active_enter_timestamp_monotonic_us": 344441014762,
+        "elapsed_soak_seconds": 704.88,
+        "elapsed_soak_hours": 0.1958,
+        "n_restarts": 0,
+        "service_active": true,
+        "legacy_service_active": true,
+        "read_only_shadow": true,
+        "read_only_baseline_verified": true,
+        "external_write_count": 0
+      },
+      "legacy_kiln_fleet": {
+        "bind": "127.0.0.1:8095",
+        "machine": "britton-desktop",
+        "version": "0.1.0",
+        "ready": true,
+        "healthy": true,
+        "cluster_role": "follower",
+        "cluster_has_quorum": false,
+        "cluster_term": 121,
+        "cluster_commit_index": 46498,
+        "active_claims_count": 0,
+        "machines_total": 4,
+        "machines_draining_count": 0,
+        "machines_draining": [],
+        "merge_train_repository": "onixresearch/kiln",
+        "merge_train_target_branch": "dev",
+        "merge_train_paused": false,
+        "merge_train_queue_length": 0,
+        "merge_train_active_batch_present": false,
+        "merge_train_enqueued_total": 2,
+        "merge_train_landed_total": 0,
+        "cairn_changes_count": 431,
+        "cairn_repositories_count": 14
+      },
+      "kiln2_shadow": {
+        "bind": "127.0.0.1:8096",
+        "cluster": "shadow-onix-prod",
+        "mode": "read_only_shadow",
+        "status": "ok",
+        "schema_blake3_health": "f021d99e7fff8c90dbca3d987b07e1d21528955afa0a2a6eb0560eab2e48f8f0",
+        "schema_blake3_contract": "f021d99e7fff8c90dbca3d987b07e1d21528955afa0a2a6eb0560eab2e48f8f0",
+        "schema_blake3_stream": "f021d99e7fff8c90dbca3d987b07e1d21528955afa0a2a6eb0560eab2e48f8f0",
+        "schema_blake3_snapshot": "f021d99e7fff8c90dbca3d987b07e1d21528955afa0a2a6eb0560eab2e48f8f0",
+        "contract_schema": "kamacite.cockpit-gui-dto-contract.v1",
+        "identity_scheme": "kamacite-preserves-packed-canonical-v2",
+        "envelope_digest": "b3:a60d5e3d076f57978b8f26bce91c6c64be7d86b992ec9b6deae9ee08f9e5c731",
+        "frame_digest": "b3:d8527059595c2f2a5c0c1dde615d159a79bea54bcd0a5cc2f7a9f56021681733",
+        "state_digest": "b3:fd133e3d6eb612f13154a2c18370222675fb90baf3e7b772d41895aad7a04b27",
+        "sequence": 0,
+        "current_fence": 0,
+        "assertion_count": 0,
+        "active_claim_count": 0,
+        "status_active_claim_count": 0,
+        "active_drain_count": 0,
+        "stream_drains_count": 0,
+        "merge_verdict_count": 0,
+        "admitted_merge_count": 0,
+        "rejected_merge_count": 0,
+        "stream_merge_verdicts_count": 0,
+        "drains_view_blake3": "b3:85bafe0a01269f22af5b41b67a6e6c2b43eea4b59eecb2ddf1bcb3dc92ea74e1",
+        "merge_train_view_blake3": "b3:8c301f67d6e6e5b10d93f56b9ef36d77ebc436224f7f07e09e793c568943dd75"
+      },
+      "legacy_endpoint_blake3": {
+        "/v1/health": "b3:f6fb2c6c16242762734400ca1985b1caebb9379a0ae6d4f83412a802c093dc8f",
+        "/v1/claims": "b3:9de12c6af55e56df34c9ca5914889ba506e320673be412cfd56bdbc7f3f0ee13",
+        "/v1/machines": "b3:e4c20daacc653328b7737ebd4cea5e29962a3b111871313118b7a2dff4c5064e",
+        "/v1/merge-train/status": "b3:680093f4e912a618863e1016f5479074383d663789d438247be5cf13d4cfada2",
+        "/v1/cairn/changes": "b3:730c7b77aace8ce04aff5cfbd8ea575d789b77f153b2db117a95a552be475409"
+      },
+      "kiln2_endpoint_blake3": {
+        "/v1/health": "b3:06e65d5efcd3aa67982138e9e8940b430755b8534d710304def026a1239e06e2",
+        "/v1/status": "b3:36ec5e26450ce2526b9ba2625e8a27a7accccc6f1920cbddd936c16e9e56e782",
+        "/v1/claims": "b3:22fad2fdc09293f6264390db3f685b1a1bd19c61376ac7bf42ca81a3e66ba369",
+        "/v1/cockpit/contract": "b3:6eed109b9608916a4b3a37fa92222353b9789c108f13c6b8c80fbbdbfd42711a",
+        "/v1/cockpit/stream": "b3:57aae57e2903ebcd0f65d66a2cedcc1feea9444dc2dd0edb093e398f046bea68",
+        "/v1/snapshot": "b3:956f2a45f8283358691f80ffd7acdfa1c9cc567c57e062b6d8c464477ec28bd6"
+      }
+    },
+    "aspen3": {
+      "host": "aspen3",
+      "transport": "ssh",
+      "observed_at_utc": "2026-12-29T05:32:31Z",
+      "systemd": {
+        "kiln2_shadow": {
+          "unit": "kiln2-shadow.service",
+          "scope": "system",
+          "active_state": "active",
+          "sub_state": "running",
+          "n_restarts": 0,
+          "active_enter_timestamp_utc": "2026-12-29T05:21:08Z",
+          "active_enter_timestamp_monotonic_us": 135042567303
+        },
+        "legacy_kiln_fleet": {
+          "unit": "kiln-fleet.service",
+          "scope": "system",
+          "active_state": "active",
+          "sub_state": "running",
+          "n_restarts": 0,
+          "active_enter_timestamp_utc": "2026-12-27T15:50:16Z",
+          "active_enter_timestamp_monotonic_us": 36557468
+        }
+      },
+      "soak": {
+        "active_enter_timestamp_utc": "2026-12-29T05:21:08Z",
+        "active_enter_timestamp_monotonic_us": 135042567303,
+        "elapsed_soak_seconds": 683.71,
+        "elapsed_soak_hours": 0.1899,
+        "n_restarts": 0,
+        "service_active": true,
+        "legacy_service_active": true,
+        "read_only_shadow": true,
+        "read_only_baseline_verified": true,
+        "external_write_count": 0
+      },
+      "legacy_kiln_fleet": {
+        "bind": "127.0.0.1:8095",
+        "machine": "aspen3",
+        "version": "0.1.0",
+        "ready": true,
+        "healthy": true,
+        "cluster_role": "follower",
+        "cluster_has_quorum": false,
+        "cluster_term": 121,
+        "cluster_commit_index": 46498,
+        "active_claims_count": 0,
+        "machines_total": 4,
+        "machines_draining_count": 1,
+        "machines_draining": [
+          "britton-desktop"
+        ],
+        "merge_train_repository": "onixresearch/kiln",
+        "merge_train_target_branch": "dev",
+        "merge_train_paused": false,
+        "merge_train_queue_length": 0,
+        "merge_train_active_batch_present": false,
+        "merge_train_enqueued_total": 2,
+        "merge_train_landed_total": 0,
+        "cairn_changes_count": 0,
+        "cairn_repositories_count": 0
+      },
+      "kiln2_shadow": {
+        "bind": "127.0.0.1:8096",
+        "cluster": "shadow-onix-prod",
+        "mode": "read_only_shadow",
+        "status": "ok",
+        "schema_blake3_health": "f021d99e7fff8c90dbca3d987b07e1d21528955afa0a2a6eb0560eab2e48f8f0",
+        "schema_blake3_contract": "f021d99e7fff8c90dbca3d987b07e1d21528955afa0a2a6eb0560eab2e48f8f0",
+        "schema_blake3_stream": "f021d99e7fff8c90dbca3d987b07e1d21528955afa0a2a6eb0560eab2e48f8f0",
+        "schema_blake3_snapshot": "f021d99e7fff8c90dbca3d987b07e1d21528955afa0a2a6eb0560eab2e48f8f0",
+        "contract_schema": "kamacite.cockpit-gui-dto-contract.v1",
+        "identity_scheme": "kamacite-preserves-packed-canonical-v2",
+        "envelope_digest": "b3:a60d5e3d076f57978b8f26bce91c6c64be7d86b992ec9b6deae9ee08f9e5c731",
+        "frame_digest": "b3:d8527059595c2f2a5c0c1dde615d159a79bea54bcd0a5cc2f7a9f56021681733",
+        "state_digest": "b3:fd133e3d6eb612f13154a2c18370222675fb90baf3e7b772d41895aad7a04b27",
+        "sequence": 0,
+        "current_fence": 0,
+        "assertion_count": 0,
+        "active_claim_count": 0,
+        "status_active_claim_count": 0,
+        "active_drain_count": 0,
+        "stream_drains_count": 0,
+        "merge_verdict_count": 0,
+        "admitted_merge_count": 0,
+        "rejected_merge_count": 0,
+        "stream_merge_verdicts_count": 0,
+        "drains_view_blake3": "b3:85bafe0a01269f22af5b41b67a6e6c2b43eea4b59eecb2ddf1bcb3dc92ea74e1",
+        "merge_train_view_blake3": "b3:8c301f67d6e6e5b10d93f56b9ef36d77ebc436224f7f07e09e793c568943dd75"
+      },
+      "legacy_endpoint_blake3": {
+        "/v1/health": "b3:7f0c7b348accff52b495815c6fe5698af306bb82f89c375b39565141b079e02d",
+        "/v1/claims": "b3:9de12c6af55e56df34c9ca5914889ba506e320673be412cfd56bdbc7f3f0ee13",
+        "/v1/machines": "b3:17f97e7a21b70ee8475c0bb558b038b540849564933ae85b55f2c7ea03c84b04",
+        "/v1/merge-train/status": "b3:680093f4e912a618863e1016f5479074383d663789d438247be5cf13d4cfada2",
+        "/v1/cairn/changes": "b3:5621fc988dfd5b8a143623e58fcd9b408b93b10b6131e9d5c78e28ce1483e93c"
+      },
+      "kiln2_endpoint_blake3": {
+        "/v1/health": "b3:06e65d5efcd3aa67982138e9e8940b430755b8534d710304def026a1239e06e2",
+        "/v1/status": "b3:36ec5e26450ce2526b9ba2625e8a27a7accccc6f1920cbddd936c16e9e56e782",
+        "/v1/claims": "b3:22fad2fdc09293f6264390db3f685b1a1bd19c61376ac7bf42ca81a3e66ba369",
+        "/v1/cockpit/contract": "b3:6eed109b9608916a4b3a37fa92222353b9789c108f13c6b8c80fbbdbfd42711a",
+        "/v1/cockpit/stream": "b3:57aae57e2903ebcd0f65d66a2cedcc1feea9444dc2dd0edb093e398f046bea68",
+        "/v1/snapshot": "b3:956f2a45f8283358691f80ffd7acdfa1c9cc567c57e062b6d8c464477ec28bd6"
+      }
+    }
+  },
+  "cross_host_kiln2_parity": {
+    "local_host": "britton-desktop",
+    "remote_host": "aspen3",
+    "all_six_endpoints_exact_blake3_match": true,
+    "endpoints": {
+      "/v1/health": {
+        "local_blake3": "b3:06e65d5efcd3aa67982138e9e8940b430755b8534d710304def026a1239e06e2",
+        "remote_blake3": "b3:06e65d5efcd3aa67982138e9e8940b430755b8534d710304def026a1239e06e2",
+        "exact_match": true
+      },
+      "/v1/status": {
+        "local_blake3": "b3:36ec5e26450ce2526b9ba2625e8a27a7accccc6f1920cbddd936c16e9e56e782",
+        "remote_blake3": "b3:36ec5e26450ce2526b9ba2625e8a27a7accccc6f1920cbddd936c16e9e56e782",
+        "exact_match": true
+      },
+      "/v1/claims": {
+        "local_blake3": "b3:22fad2fdc09293f6264390db3f685b1a1bd19c61376ac7bf42ca81a3e66ba369",
+        "remote_blake3": "b3:22fad2fdc09293f6264390db3f685b1a1bd19c61376ac7bf42ca81a3e66ba369",
+        "exact_match": true
+      },
+      "/v1/cockpit/contract": {
+        "local_blake3": "b3:6eed109b9608916a4b3a37fa92222353b9789c108f13c6b8c80fbbdbfd42711a",
+        "remote_blake3": "b3:6eed109b9608916a4b3a37fa92222353b9789c108f13c6b8c80fbbdbfd42711a",
+        "exact_match": true
+      },
+      "/v1/cockpit/stream": {
+        "local_blake3": "b3:57aae57e2903ebcd0f65d66a2cedcc1feea9444dc2dd0edb093e398f046bea68",
+        "remote_blake3": "b3:57aae57e2903ebcd0f65d66a2cedcc1feea9444dc2dd0edb093e398f046bea68",
+        "exact_match": true
+      },
+      "/v1/snapshot": {
+        "local_blake3": "b3:956f2a45f8283358691f80ffd7acdfa1c9cc567c57e062b6d8c464477ec28bd6",
+        "remote_blake3": "b3:956f2a45f8283358691f80ffd7acdfa1c9cc567c57e062b6d8c464477ec28bd6",
+        "exact_match": true
+      }
+    }
+  },
+  "cockpit_contract_local": {
+    "schema_file": "contracts/cockpit-gui-dto/schema.json",
+    "manifest_file": "contracts/cockpit-gui-dto/manifest.json",
+    "schema_file_blake3": "f021d99e7fff8c90dbca3d987b07e1d21528955afa0a2a6eb0560eab2e48f8f0",
+    "manifest_schema_blake3": "f021d99e7fff8c90dbca3d987b07e1d21528955afa0a2a6eb0560eab2e48f8f0",
+    "expected_schema_blake3": "f021d99e7fff8c90dbca3d987b07e1d21528955afa0a2a6eb0560eab2e48f8f0",
+    "schema_blake3_match": true,
+    "schema_type_count": 17,
+    "manifest_exported_type_count": 17,
+    "expected_type_count": 17,
+    "type_count_match": true,
+    "exported_types": [
+      "VerificationClass",
+      "ReceiptVerdict",
+      "RisingTideReceiptSummary",
+      "FleetStatusView",
+      "CockpitSnapshotEnvelope",
+      "ClaimProjectionRow",
+      "ClaimsSummaryView",
+      "DrainStage",
+      "DrainStageStatus",
+      "DrainOutcome",
+      "DrainProjectionRow",
+      "DrainStatusView",
+      "MergeTrainRow",
+      "MergeTrainStatusView",
+      "CockpitStreamCursor",
+      "CockpitStreamDelta",
+      "CockpitStreamFrame"
+    ]
+  },
+  "local_cairn_validate": {
+    "command": "cairn validate --root . --strict",
+    "exit_code": 0,
+    "valid": true,
+    "findings_count": 0,
+    "issues_count": 0,
+    "specs_validated": 4,
+    "changes": 0,
+    "policy": "cairn-default",
+    "policy_blake3": "80c48ae02a5c9ff0c00c9481ec96257ca70c82ecb05c2997b5c92c02b65bef6c",
+    "receipt_hash": "e4bfc3449aa6195f55b504f514df0cb16d7153f70722bd34fcc20d76ae85a365",
+    "raw_blake3": "b3:5b7cfcf1b5571436ddbd6ece28b3f042bd3b6927d939f69fd3d970f40bad2f93"
+  },
+  "five_domain_parity": {
+    "claims": {
+      "domain": "claims",
+      "overall_verdict": "match",
+      "cross_host_kiln2_blake3_match": true,
+      "hosts": {
+        "britton-desktop": {
+          "legacy_active_claims": 0,
+          "kiln2_active_claims": 0,
+          "kiln2_status_active_claim_count": 0,
+          "legacy_claims_blake3": "b3:9de12c6af55e56df34c9ca5914889ba506e320673be412cfd56bdbc7f3f0ee13",
+          "kiln2_claims_blake3": "b3:22fad2fdc09293f6264390db3f685b1a1bd19c61376ac7bf42ca81a3e66ba369",
+          "verdict": "match",
+          "observation": "Both legacy :8095 and kiln2-shadow :8096 report 0 active claims (empty-set baseline parity)"
+        },
+        "aspen3": {
+          "legacy_active_claims": 0,
+          "kiln2_active_claims": 0,
+          "kiln2_status_active_claim_count": 0,
+          "legacy_claims_blake3": "b3:9de12c6af55e56df34c9ca5914889ba506e320673be412cfd56bdbc7f3f0ee13",
+          "kiln2_claims_blake3": "b3:22fad2fdc09293f6264390db3f685b1a1bd19c61376ac7bf42ca81a3e66ba369",
+          "verdict": "match",
+          "observation": "Both legacy :8095 and kiln2-shadow :8096 report 0 active claims (empty-set baseline parity)"
+        }
+      }
+    },
+    "host_drains": {
+      "domain": "host_drains",
+      "overall_verdict": "diverged",
+      "cross_host_kiln2_blake3_match": true,
+      "hosts": {
+        "britton-desktop": {
+          "legacy_machines_observed": 4,
+          "legacy_draining_count": 0,
+          "legacy_draining_machines": [],
+          "kiln2_active_drain_count": 0,
+          "kiln2_stream_drains_count": 0,
+          "legacy_machines_blake3": "b3:e4c20daacc653328b7737ebd4cea5e29962a3b111871313118b7a2dff4c5064e",
+          "kiln2_drains_view_blake3": "b3:85bafe0a01269f22af5b41b67a6e6c2b43eea4b59eecb2ddf1bcb3dc92ea74e1",
+          "verdict": "match",
+          "observation": "Both legacy :8095 [4 machines] and kiln2-shadow :8096 report 0 active drains"
+        },
+        "aspen3": {
+          "legacy_machines_observed": 4,
+          "legacy_draining_count": 1,
+          "legacy_draining_machines": [
+            "britton-desktop"
+          ],
+          "kiln2_active_drain_count": 0,
+          "kiln2_stream_drains_count": 0,
+          "legacy_machines_blake3": "b3:17f97e7a21b70ee8475c0bb558b038b540849564933ae85b55f2c7ea03c84b04",
+          "kiln2_drains_view_blake3": "b3:85bafe0a01269f22af5b41b67a6e6c2b43eea4b59eecb2ddf1bcb3dc92ea74e1",
+          "verdict": "diverged",
+          "observation": "Divergence: legacy :8095 reports 1 draining machines [britton-desktop] out of 4 vs kiln2-shadow :8096 0 active drains"
+        }
+      }
+    },
+    "merge_train": {
+      "domain": "merge_train",
+      "overall_verdict": "match",
+      "cross_host_kiln2_blake3_match": true,
+      "hosts": {
+        "britton-desktop": {
+          "legacy_repository": "onixresearch/kiln",
+          "legacy_target_branch": "dev",
+          "legacy_queue_length": 0,
+          "legacy_paused": false,
+          "legacy_active_batch_present": false,
+          "legacy_metrics_enqueued_total": 2,
+          "legacy_metrics_landed_total": 0,
+          "kiln2_merge_verdict_count": 0,
+          "kiln2_admitted_merge_count": 0,
+          "kiln2_rejected_merge_count": 0,
+          "legacy_merge_train_blake3": "b3:680093f4e912a618863e1016f5479074383d663789d438247be5cf13d4cfada2",
+          "kiln2_merge_train_view_blake3": "b3:8c301f67d6e6e5b10d93f56b9ef36d77ebc436224f7f07e09e793c568943dd75",
+          "verdict": "match",
+          "observation": "Legacy :8095 queue=0 paused=false matches kiln2-shadow :8096 merge_verdicts=0 at empty-queue baseline [legacy historical enqueued_total=2]"
+        },
+        "aspen3": {
+          "legacy_repository": "onixresearch/kiln",
+          "legacy_target_branch": "dev",
+          "legacy_queue_length": 0,
+          "legacy_paused": false,
+          "legacy_active_batch_present": false,
+          "legacy_metrics_enqueued_total": 2,
+          "legacy_metrics_landed_total": 0,
+          "kiln2_merge_verdict_count": 0,
+          "kiln2_admitted_merge_count": 0,
+          "kiln2_rejected_merge_count": 0,
+          "legacy_merge_train_blake3": "b3:680093f4e912a618863e1016f5479074383d663789d438247be5cf13d4cfada2",
+          "kiln2_merge_train_view_blake3": "b3:8c301f67d6e6e5b10d93f56b9ef36d77ebc436224f7f07e09e793c568943dd75",
+          "verdict": "match",
+          "observation": "Legacy :8095 queue=0 paused=false matches kiln2-shadow :8096 merge_verdicts=0 at empty-queue baseline [legacy historical enqueued_total=2]"
+        }
+      }
+    },
+    "cockpit_gui_dtos": {
+      "domain": "cockpit_gui_dtos",
+      "overall_verdict": "match",
+      "expected_schema_blake3": "f021d99e7fff8c90dbca3d987b07e1d21528955afa0a2a6eb0560eab2e48f8f0",
+      "expected_schema_type_count": 17,
+      "verified_schema_type_count": 17,
+      "cross_host_bit_for_bit_blake3_parity": true,
+      "hosts": {
+        "britton-desktop": {
+          "schema_blake3_contract": "f021d99e7fff8c90dbca3d987b07e1d21528955afa0a2a6eb0560eab2e48f8f0",
+          "schema_blake3_stream": "f021d99e7fff8c90dbca3d987b07e1d21528955afa0a2a6eb0560eab2e48f8f0",
+          "expected_schema_blake3": "f021d99e7fff8c90dbca3d987b07e1d21528955afa0a2a6eb0560eab2e48f8f0",
+          "schema_blake3_exact_match": true,
+          "contract_schema": "kamacite.cockpit-gui-dto-contract.v1",
+          "identity_scheme": "kamacite-preserves-packed-canonical-v2",
+          "verified_schema_type_count": 17,
+          "envelope_digest": "b3:a60d5e3d076f57978b8f26bce91c6c64be7d86b992ec9b6deae9ee08f9e5c731",
+          "frame_digest": "b3:d8527059595c2f2a5c0c1dde615d159a79bea54bcd0a5cc2f7a9f56021681733",
+          "contract_body_blake3": "b3:6eed109b9608916a4b3a37fa92222353b9789c108f13c6b8c80fbbdbfd42711a",
+          "stream_body_blake3": "b3:57aae57e2903ebcd0f65d66a2cedcc1feea9444dc2dd0edb093e398f046bea68",
+          "verdict": "match"
+        },
+        "aspen3": {
+          "schema_blake3_contract": "f021d99e7fff8c90dbca3d987b07e1d21528955afa0a2a6eb0560eab2e48f8f0",
+          "schema_blake3_stream": "f021d99e7fff8c90dbca3d987b07e1d21528955afa0a2a6eb0560eab2e48f8f0",
+          "expected_schema_blake3": "f021d99e7fff8c90dbca3d987b07e1d21528955afa0a2a6eb0560eab2e48f8f0",
+          "schema_blake3_exact_match": true,
+          "contract_schema": "kamacite.cockpit-gui-dto-contract.v1",
+          "identity_scheme": "kamacite-preserves-packed-canonical-v2",
+          "verified_schema_type_count": 17,
+          "envelope_digest": "b3:a60d5e3d076f57978b8f26bce91c6c64be7d86b992ec9b6deae9ee08f9e5c731",
+          "frame_digest": "b3:d8527059595c2f2a5c0c1dde615d159a79bea54bcd0a5cc2f7a9f56021681733",
+          "contract_body_blake3": "b3:6eed109b9608916a4b3a37fa92222353b9789c108f13c6b8c80fbbdbfd42711a",
+          "stream_body_blake3": "b3:57aae57e2903ebcd0f65d66a2cedcc1feea9444dc2dd0edb093e398f046bea68",
+          "verdict": "match"
+        }
+      }
+    },
+    "cairn_lifecycle": {
+      "domain": "cairn_lifecycle",
+      "overall_verdict": "diverged",
+      "kiln2_cairn_validate": {
+        "valid": true,
+        "findings_count": 0,
+        "specs_validated": 4,
+        "changes": 0,
+        "receipt_hash": "e4bfc3449aa6195f55b504f514df0cb16d7153f70722bd34fcc20d76ae85a365"
+      },
+      "hosts": {
+        "britton-desktop": {
+          "legacy_cairn_changes_count": 431,
+          "legacy_cairn_repositories_count": 14,
+          "legacy_cairn_changes_blake3": "b3:730c7b77aace8ce04aff5cfbd8ea575d789b77f153b2db117a95a552be475409",
+          "kiln2_cairn_validate_valid": true,
+          "kiln2_cairn_findings_count": 0,
+          "kiln2_cairn_specs_validated": 4,
+          "kiln2_cairn_changes_count": 0,
+          "kiln2_cairn_receipt_hash": "e4bfc3449aa6195f55b504f514df0cb16d7153f70722bd34fcc20d76ae85a365",
+          "verdict": "diverged",
+          "observation": "Divergence: legacy :8095 aggregates 431 changes across 14 tracked repos whereas kiln2 local cairn validate --root . --strict validates kiln2 repo alone [valid=true, findings=0, specs_validated=4, changes=0]; kiln2-shadow does not yet mirror multi-repo legacy cairn state"
+        },
+        "aspen3": {
+          "legacy_cairn_changes_count": 0,
+          "legacy_cairn_repositories_count": 0,
+          "legacy_cairn_changes_blake3": "b3:5621fc988dfd5b8a143623e58fcd9b408b93b10b6131e9d5c78e28ce1483e93c",
+          "kiln2_cairn_validate_valid": true,
+          "kiln2_cairn_findings_count": 0,
+          "kiln2_cairn_specs_validated": 4,
+          "kiln2_cairn_changes_count": 0,
+          "kiln2_cairn_receipt_hash": "e4bfc3449aa6195f55b504f514df0cb16d7153f70722bd34fcc20d76ae85a365",
+          "verdict": "match",
+          "observation": "Legacy :8095 reports 0 changes across 0 repos; kiln2 local cairn validate --root . --strict passes [valid=true, findings=0, specs_validated=4, changes=0]"
+        }
+      }
+    }
+  },
+  "soak_summary": {
+    "hosts_probed": 2,
+    "min_elapsed_soak_seconds": 683.71,
+    "min_elapsed_soak_hours": 0.1899,
+    "max_elapsed_soak_seconds": 704.88,
+    "max_elapsed_soak_hours": 0.1958,
+    "required_soak_hours": 72,
+    "soak_complete": false,
+    "external_write_count": 0,
+    "read_only_shadow_verified_both_hosts": true,
+    "legacy_kiln_fleet_active_both_hosts": true,
+    "kiln2_shadow_active_both_hosts": true,
+    "kiln2_shadow_zero_restarts_both_hosts": true,
+    "cross_host_kiln2_endpoint_blake3_parity": true,
+    "domains_matched_both_hosts": 3,
+    "matched_domains": [
+      "claims",
+      "merge_train",
+      "cockpit_gui_dtos"
+    ],
+    "diverged_domains": [
+      "host_drains",
+      "cairn_lifecycle"
+    ],
+    "five_domain_all_match": false,
+    "production_cutover_admitted": false
+  },
+  "non_claims": [
+    "Live elapsed soak is currently 0.1899h min / 0.1958h max across britton-desktop and aspen3, far below the 72h Phase 2 soak requirement; soak_complete is false",
+    "kiln2-shadow on both hosts is currently in read-only baseline/observation mode (mode=read_only_shadow, sequence=0, assertion_count=0, external_write_count=0) without live legacy state mirroring wired in yet",
+    "Matched baseline domains [claims, merge_train, cockpit_gui_dtos] reflect empty-queue/zero-claim baseline agreement plus exact 17-type cockpit DTO schema BLAKE3 parity; they do not yet prove non-empty live mutation differential convergence",
+    "Observed real divergences are preserved unmasked: [host_drains, cairn_lifecycle] diverge between live legacy :8095 state and kiln2-shadow/local-cairn views",
+    "Legacy kiln-fleet Raft quorum status is honestly recorded as observed [local has_quorum=false, remote has_quorum=false]",
+    "This receipt does not admit Phase 3 single-writer production cutover or legacy write-token revocation"
+  ],
+  "probe_receipt_digest": "b3:3c1e2887a3e0f60917ac14b2e91fc49d46e4970353e7dd9a2f75b522c3d46d4b"
+}

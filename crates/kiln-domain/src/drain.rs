@@ -8,9 +8,16 @@ use crate::capabilities::{Blake3Hex64, domain_hash_parts};
 use crate::claims::{ClaimId, ClaimRegistry};
 use crate::{dto, err_enum, mk};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FleetDisruptionBudget {
+    pub total_hosts: u16,
+    pub currently_unavailable: u16,
+    pub max_unavailable: u16,
+    pub min_available: u16,
+}
+
 dto! {
-    #[derive(Copy)]
-    pub struct FleetDisruptionBudget { pub total_hosts: u16, pub currently_unavailable: u16, pub max_unavailable: u16, pub min_available: u16 }
     pub struct HostDrainRequest {
         pub host: String, pub destination_host: String, pub reason: String, pub budget: FleetDisruptionBudget,
         pub raft_voters_total: u16, pub raft_voters_healthy_after_drain: u16,

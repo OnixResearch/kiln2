@@ -26,11 +26,16 @@ const COORD_TIME_BASIS: &str = "kiln2.claims.logical-ms.v1";
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct ClaimId(pub String);
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimScope {
+    pub target: String,
+    pub unit: String,
+}
+
 dto! {
     #[derive(Hash, Ord, PartialOrd)]
     pub struct HolderId { pub session_id: String, pub host: String }
-    #[derive(Hash, Ord, PartialOrd)]
-    pub struct ClaimScope { pub target: String, pub unit: String }
     pub struct ClaimRequest {
         pub holder: HolderId, pub scopes: BTreeSet<ClaimScope>, pub purpose: String,
         pub lease_ms: u64, pub now_ms: u64, pub force_whole: bool, pub whole_reason: Option<String>,

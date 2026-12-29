@@ -16,6 +16,7 @@ use molten_retention_core::holds::anchor::{PinInput, parse_pin, pin_value};
 use molten_retention_core::holds::standing::{ClassProfileInput, class_profile_value};
 use molten_retention_core::{digest as rdigest, guard as rguard, vocab};
 use revocation_view_core::{RevocationSnapshot, UnixTime};
+use serde::{Deserialize, Serialize};
 
 use crate::authority::{RevocationGuardError, RevocationPolicyGuard};
 use crate::capabilities::{Blake3Hex64, PinnedTrustRoot, StorePath, domain_hash_parts};
@@ -30,32 +31,64 @@ pub const MAX_BAO_PLAN_CHUNKS: usize = 65_536;
 pub const DEFAULT_ASPEN_LEASE_TTL_SECS: u64 = 86_400;
 pub const MAX_ASPEN_LEASE_TTL_SECS: u64 = 30 * 86_400;
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaoCasObjectSpec {
+    pub bao_root: Blake3Hex64,
+    pub total_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mantle_store_path: Option<StorePath>,
+    pub aspen_lease_ttl_secs: u64,
+    pub require_signed_pull: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaoRangeRequest {
+    pub offset_bytes: u64,
+    pub length_bytes: u64,
+}
+
 dto! {
-    pub struct BaoCasObjectSpec {
-        pub bao_root: Blake3Hex64, pub total_bytes: u64,
-        #[serde(skip_serializing_if = "Option::is_none")] pub mantle_store_path: Option<StorePath>,
-        pub aspen_lease_ttl_secs: u64, pub require_signed_pull: bool,
-    }
-    #[derive(Copy)]
-    pub struct BaoRangeRequest { pub offset_bytes: u64, pub length_bytes: u64 }
     pub struct BaoLeasePin {
         pub pin_ref: String, pub object_ref: String, pub retention_class: String, pub ttl_secs: u64,
         #[serde(skip_serializing_if = "Option::is_none")] pub mantle_store_path: Option<StorePath>,
         pub summary: String, pub non_claims: Vec<String>,
     }
-    pub struct BaoCasPlan {
-        pub schema: String, pub bao_root: Blake3Hex64, pub chunk_bytes: u64, pub total_bytes: u64,
-        pub chunk_count: usize, pub final_chunk_bytes: u64,
-        #[serde(skip_serializing_if = "Option::is_none")] pub mantle_store_path: Option<StorePath>,
-        pub aspen_lease_ttl_secs: u64, pub require_signed_pull: bool,
-        pub lattice_cas_share_argv: Vec<String>, pub lattice_cas_pull_argv: Vec<String>,
-        pub plan_digest: Blake3Hex64, pub non_claims: Vec<String>,
-    }
-    pub struct BaoAttestationEnvelope {
-        pub schema: String, pub bao_root: Blake3Hex64, pub chunk_bytes: u64, pub total_bytes: u64,
-        pub plan_digest: Blake3Hex64, pub mantle_store_path: StorePath, pub aspen_lease_ttl_secs: u64,
-        pub signer_key_id: String, pub signature_hex: String, pub non_claims: Vec<String>,
-    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaoCasPlan {
+    pub schema: String,
+    pub bao_root: Blake3Hex64,
+    pub chunk_bytes: u64,
+    pub total_bytes: u64,
+    pub chunk_count: usize,
+    pub final_chunk_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mantle_store_path: Option<StorePath>,
+    pub aspen_lease_ttl_secs: u64,
+    pub require_signed_pull: bool,
+    pub lattice_cas_share_argv: Vec<String>,
+    pub lattice_cas_pull_argv: Vec<String>,
+    pub plan_digest: Blake3Hex64,
+    pub non_claims: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaoAttestationEnvelope {
+    pub schema: String,
+    pub bao_root: Blake3Hex64,
+    pub chunk_bytes: u64,
+    pub total_bytes: u64,
+    pub plan_digest: Blake3Hex64,
+    pub mantle_store_path: StorePath,
+    pub aspen_lease_ttl_secs: u64,
+    pub signer_key_id: String,
+    pub signature_hex: String,
+    pub non_claims: Vec<String>,
 }
 err_enum! {
     pub enum BaoCasError {

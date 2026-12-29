@@ -471,6 +471,18 @@ def "main sync" [--data-dir: string = ""] {
     error make { msg: $"lattice orchestration validate failed: ($val.stderr | str trim) ($val.stdout | str trim)" }
   }
   print ($val.stdout | str trim)
+
+  let auth_path = ($dir | path join "authority.ncl")
+  if ($auth_path | path exists) {
+    let val_json = (^lattice ...$scope orchestration validate --output json $ORCHESTRATION_DEF | complete)
+    if $val_json.exit_code == 0 {
+      let expected_hash = ($val_json.stdout | from json | get -o workflow_revision.content_hash | default "" | str trim)
+      let auth_raw = (open --raw $auth_path)
+      if ($expected_hash | is-not-empty) and (not ($auth_raw | str contains $"blake3:($expected_hash)")) {
+        error make { msg: $"authority.ncl at ($auth_path) is stale \(does not match ($SELF_BUILD_WORKFLOW) revision blake3:($expected_hash)\); run `nu scripts/lattice_ouroboros.nu grant` to refresh hash-bound authority" }
+      }
+    }
+  }
 }
 
 # Compile a maximal conflict-free wave from `cairn implementation-ready` and enqueue only

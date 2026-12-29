@@ -222,6 +222,10 @@ def "main vein-precommit" [] {
   }
 }
 
+# Minimum cross-language schema groups verified by `vein --check-schema-drift`
+# (11 Kamacite Cockpit DTO records + 6 Lean 4 formally verified domain records).
+const MIN_VEIN_CROSS_LANGUAGE_GROUPS = 17
+
 # Run latest Vein fail-closed semantic, Nickel-contract, and Rust<->Nickel drift regression gates.
 def "main vein-drift" [] {
   require-tool "vein"
@@ -245,8 +249,22 @@ def "main vein-drift" [] {
       print -e $"vein-drift[($chk.name)] [FAIL]: vein exited ($res.exit_code)"
       exit 1
     }
+    if $chk.name == "schema-drift" {
+      let json_res = (^vein . --include-same-repo --check-schema-drift --json | complete)
+      if $json_res.exit_code != 0 {
+        print -e $"vein-drift[schema-drift] [FAIL]: vein --json exited ($json_res.exit_code)"
+        exit 1
+      }
+      let report = ($json_res.stdout | from json | get report)
+      let groups = ($report.cross_language_groups? | default 0)
+      let aligned = ($report.aligned_groups? | default 0)
+      if ($groups < $MIN_VEIN_CROSS_LANGUAGE_GROUPS) or ($aligned < $MIN_VEIN_CROSS_LANGUAGE_GROUPS) {
+        print -e $"vein-drift[schema-drift] [FAIL]: cross-language schema coverage regressed \(groups=($groups), aligned=($aligned), required>=($MIN_VEIN_CROSS_LANGUAGE_GROUPS)\); do not hide Lean/Kamacite structs inside macros"
+        exit 1
+      }
+    }
   }
-  print "vein-drift: PASS (semantic-drift=0, nickel-drift=0, rust-nickel-drift=0, schema-drift=0)"
+  print $"vein-drift: PASS \(semantic-drift=0, nickel-drift=0, rust-nickel-drift=0, schema-drift=0, groups>=($MIN_VEIN_CROSS_LANGUAGE_GROUPS)\)"
 }
 
 # Run the entire full-repo Vein + Octet verification suite (for CI and audits).

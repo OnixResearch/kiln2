@@ -13,8 +13,8 @@ use crate::{
 };
 
 const TEST_RID: &str = "rad:z3gqcJUoA1n9HaHKufZs5FCSGgv5";
-const TEST_PATCH_ID: &str = "1111111111111111111111111111111111111111";
-const TEST_REV_ID: &str = "2222222222222222222222222222222222222222";
+const TEST_PATCH_ID: &str = "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d";
+const TEST_REV_ID: &str = "2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e";
 const TEST_HEAD_OID: &str = "abcdef0123456789abcdef0123456789abcdef01";
 const TEST_DID: &str = "did:key:z6MksFqXN3Yhqk8pTJdUGLwATkRfQvwZXPqR2qMEhbS9wGTT";
 

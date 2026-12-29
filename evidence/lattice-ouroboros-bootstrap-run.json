@@ -1,0 +1,116 @@
+{
+  "schema": "kiln2.lattice-ouroboros-bootstrap-receipt.v1",
+  "recorded_utc": "2026-12-29T06:04:54Z",
+  "execution_engine": "lattice",
+  "deploy_backend": "mantle",
+  "nix_invocations": 0,
+  "stored_workflows": [
+    {
+      "name": "kiln2-cairn-self-build",
+      "revision": "blake3:66da369df59ad0adecac08ba6f3efc392ce2428f03086637d542205c744c9d52",
+      "nodes": 10,
+      "edges": 12
+    },
+    {
+      "name": "kiln2-ouroboros-bootstrap",
+      "revision": "blake3:ec52c37f5d9add8d1d79e098d9975c4dc338748cc38b3a7c91ffe165ef948615",
+      "nodes": 10,
+      "edges": 13
+    },
+    {
+      "name": "kiln2-ouroboros-rollout",
+      "revision": "blake3:bc39c2996a9d0914b1989b0988dfce585201b7e072b392e70f7794d4219ca6bc",
+      "nodes": 9,
+      "edges": 9
+    },
+    {
+      "name": "kiln2-ouroboros-self-heal",
+      "revision": "blake3:5c0d4e0404e61875f4b3a0babbcd3e99547b9cabee5289110e0c848d7977b261",
+      "nodes": 9,
+      "edges": 11
+    },
+    {
+      "name": "kiln2-rsi-campaign",
+      "revision": "blake3:c076698689accadeb1ef3685705a59b74851689967b8a0612c7178922be2bcdd",
+      "nodes": 8,
+      "edges": 9
+    },
+    {
+      "name": "kiln2-mantle-cas-bao",
+      "revision": "blake3:94c1bab40d51e55b9fa226fd8b4240da8bf2fbd4ccdbb25dcc258a2bf9963be9",
+      "nodes": 6,
+      "edges": 7
+    }
+  ],
+  "authority_grant": {
+    "workflow": "kiln2-cairn-self-build",
+    "grant_count": 7,
+    "ttl": "72h",
+    "expires_at_unix_ms": 1798783492162
+  },
+  "orchestration": {
+    "definition_id": "kiln2-aspen-ouroboros",
+    "definition_file": "deploy/ouroboros-orchestration.ncl",
+    "definition_revision": "83bdb4b0fe50a41138222172225bc2b8d66850df767dacd5e030c04092034136",
+    "instance_id": "2a185432530a8a7eb4d9cba61e1256388fd629f199e4342a2ed199dc35a5888e",
+    "round": 1,
+    "run_id": 3,
+    "run_status": "Succeeded",
+    "nodes_completed": 10,
+    "failures": 0,
+    "duration_millis": 1702,
+    "orchestration_status": "waiting_for_approval",
+    "event_head": "528297a36ed48e99316915bcbbc086de4385f8b66a66789a253992970e444211"
+  },
+  "fleet_queue": {
+    "queue_name": "kiln2-aspen-ouroboros",
+    "enqueued_wave6_items": [
+      {
+        "item_id": "cairn-aspen-fastpath-and-service-fsm-actors",
+        "enqueue_seq": 1,
+        "state": "Queued",
+        "touches_tcb": false,
+        "required_capabilities": [
+          "aspen-core",
+          "mantle-no-nix",
+          "autonomous-non-tcb"
+        ],
+        "payload_blake3": "5c5fb149dc83fa57d9a0dd741123c4923f85f8115842d66dc09d6732ebca0a0b"
+      },
+      {
+        "item_id": "cairn-aspen-job-dag-and-vcs-core-compiler",
+        "enqueue_seq": 2,
+        "state": "Queued",
+        "touches_tcb": false,
+        "required_capabilities": [
+          "aspen-core",
+          "mantle-no-nix",
+          "autonomous-non-tcb"
+        ],
+        "payload_blake3": "c1d0207852392828a3e043485957827af199e41e56686916fa56853775d4f953"
+      },
+      {
+        "item_id": "cairn-aspen-no-std-retention-coordination-vault",
+        "enqueue_seq": 3,
+        "state": "Queued",
+        "touches_tcb": true,
+        "required_capabilities": [
+          "aspen-core",
+          "mantle-no-nix",
+          "tcb-human-ban5-required"
+        ],
+        "payload_blake3": "f858ca9125a8aef6a594e4aad59255b23a5516194fb7c6b2545ba2676c2246d9"
+      }
+    ]
+  },
+  "scheduler_timer": {
+    "unit": "kiln2-lattice-ouroboros.timer",
+    "service": "kiln2-lattice-ouroboros.service",
+    "interval": "5min",
+    "state": "active"
+  },
+  "non_claims": [
+    "Round 1 durable Lattice orchestration execution proves preflight DAG execution, hash-bound authority, fleet queue persistence, and systemd scheduler activation only",
+    "This receipt does not prove that queued Wave 6 Aspen Cairn implementations have been authored or landed yet; TCB-touching Cairns remain gated on explicit human approval and Ban-5 negative-deny verification"
+  ]
+}

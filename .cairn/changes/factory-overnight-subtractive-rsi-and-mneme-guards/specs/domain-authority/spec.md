@@ -1,0 +1,37 @@
+## ADDED Requirements
+
+### Requirement: Scheduled overnight subtractive RSI campaigns with Anti-Goodhart Pareto, mutant, holdout, and double-bootstrap Bao gates
+
+r[kiln2.domain_authority.overnight_subtractive_rsi_campaigns] `kiln2` scheduled idle-compute subtractive RSI campaigns (`workflows/rsi-campaign.ncl` + `kiln2 rsi-gate`, verified by `crates/kiln-conformance`) MUST consume `vein` duplicate/schema-drift findings and `cargo-octet` shift-left findings to auto-propose LOC-reducing, compile-time-hardening Cairns gated strictly on: (1) multi-axis paired Pareto dominance across `>= 3` deterministic seeds (`MIN_PAIRED_SEEDS = 3`) with zero regression on any `RsiMetricsVector` axis (`shipped_prod_loc`, `vein_duplicate_groups`, `eval_p95_micros`, `preserves_wire_bytes`) and strict improvement on at least one axis across all seeds, (2) `100%` mutant kill rate (`REQUIRED_MUTANT_KILL_BPS = 10_000`) and `octet_no_weaker_drift = true`, (3) sealed out-of-band holdout oracle verification bound to a non-placeholder `Blake3Hex64::parse_non_placeholder_wire` Bao root, and (4) Stage-1 == Stage-2 double-bootstrap Bao fixed-point equality (`stage1_bao_root == stage2_bao_root`) with zero Goodharting. Every promoted RSI verdict MUST carry mandatory non-empty `non_claims` and uphold `contracts/ouroboros-contracts.ncl` (`OuroborosWorkflow`), `<= 8` workspace crates, `<= 12_000` shipped prod LOC, `--pure-core` on 4/7 crates, `#![forbid(unsafe_code)]`, `deny.toml` (`ignore = []` + `[bans]` `ed25519-dalek:<3.0.0`, `curve25519-dalek:<5.0.0`), `0` CVEs, `0` Octet/Vein findings, `mneme check --strict --json`, and Mantle-only builds with zero Nix, Python, or POSIX shell glue.
+
+#### Scenario: Strictly subtractive RSI candidate passing Pareto dominance, 100% mutant kill, sealed holdout Bao root, and Stage-1 == Stage-2 Bao equality is promoted
+
+r[kiln2.domain_authority.overnight_subtractive_rsi_campaigns.accepted]
+- GIVEN a scheduled idle-compute subtractive RSI Cairn proposed from `vein` duplicate/drift or `cargo-octet` shift-left findings under `workflows/rsi-campaign.ncl` and `contracts/ouroboros-contracts.ncl`, with non-placeholder `Blake3Hex64::parse_non_placeholder_wire` digests (`trusted_verifier_gen != candidate_gen`), `>= 3` paired deterministic trials showing strict Pareto dominance (`shipped_prod_loc` or `vein_duplicate_groups` strictly reduced across every seed with zero regression on any axis), `octet_no_weaker_drift = true`, `mutant_kill_rate_bps = 10_000`, `sealed_holdout_passed = true` against the frozen out-of-band holdout Bao root, `stage1_bao_root == stage2_bao_root`, `0` CVEs / `0` Octet/Vein findings, and `mneme check --strict --json` passing
+- WHEN `kiln2 rsi-gate` and `crates/kiln-conformance` evaluate the campaign candidate
+- THEN promotion MUST succeed (`promoted = true`, `ParetoVerdict::StrictlyDominates`) with deterministic `campaign_candidate_id` and `verdict_digest`, mandatory non-empty `non_claims`, and verified workspace ceilings (`<= 8` crates, `<= 12_000` shipped prod LOC, `--pure-core` on 4/7 crates).
+
+#### Scenario: Goodharting regression, sub-100% mutant kill, weaker Octet drift, holdout failure, or Stage-1 != Stage-2 Bao mismatch fails closed
+
+r[kiln2.domain_authority.overnight_subtractive_rsi_campaigns.rejected]
+- GIVEN an overnight RSI candidate that regresses any `RsiMetricsVector` axis on any seed or runs fewer than `3` paired seeds, OR exhibits `mutant_kill_rate_bps < 10_000`, `octet_no_weaker_drift = false`, `sealed_holdout_passed = false`, `stage1_bao_root != stage2_bao_root`, a placeholder/malformed `Blake3Hex64` digest, empty `non_claims`, or a violation of `contracts/ouroboros-contracts.ncl` or `deny.toml` `[bans]`
+- WHEN `kiln2 rsi-gate` and `crates/kiln-conformance` evaluate the campaign candidate
+- THEN promotion MUST fail closed (`promoted = false`) with explicit rejection reasons and mandatory non-empty `non_claims`, blocking the Goodharted or unverified candidate from landing.
+
+### Requirement: Automated `lattice runs export-incident` to `docs/architecture.mneme` epistemic guards and conformance regression fixtures
+
+r[kiln2.domain_authority.mneme_incident_guard_feedback_loop] `kiln2` (`docs/architecture.mneme` and `crates/kiln-conformance`) MUST automatically ingest failed Lattice workflow runs exported via `lattice runs export-incident` (keyed by non-placeholder `Blake3Hex64::parse_non_placeholder_wire` incident fingerprints) into ratified `docs/architecture.mneme` epistemic guards and synchronized `crates/kiln-conformance` / `lattice sim --all-branches` regression fixtures so every verified failure class is permanently blocked from recurring. Every ingested incident guard MUST preserve `mneme check docs/architecture.mneme --strict --json` (`consistent: true`, `0` diagnostics), emit mandatory non-empty `non_claims`, uphold `<= 8` crates, `<= 12_000` shipped prod LOC, `--pure-core` on 4/7 crates, `0` CVEs (`deny.toml` `ignore = []` + `[bans]` `ed25519-dalek:<3.0.0`, `curve25519-dalek:<5.0.0`), `0` Octet/Vein findings, and enforce `TcbApprovalAttestation::HumanWithBan5NegativeDeny` backed by Ban-5 negative-deny tests for every update touching `crates/kiln-conformance/` (`CONSTITUTIONAL_TCB_PREFIXES`).
+
+#### Scenario: Exported Lattice incident produces consistent Mneme guard and passing conformance / `lattice sim` regression fixture under valid TCB attestation
+
+r[kiln2.domain_authority.mneme_incident_guard_feedback_loop.accepted]
+- GIVEN a failed Lattice workflow run exported via `lattice runs export-incident` with a valid non-placeholder `Blake3Hex64::parse_non_placeholder_wire` incident fingerprint and reproducible failure signature, synthesized into a non-contradictory `docs/architecture.mneme` guard and a paired `crates/kiln-conformance` + `lattice sim --all-branches` negative-DENY regression fixture carrying `TcbApprovalAttestation::HumanWithBan5NegativeDeny` for the `crates/kiln-conformance/` TCB update
+- WHEN `mneme check docs/architecture.mneme --strict --json`, `lattice sim --all-branches`, and `cargo test -p kiln-conformance --locked` execute
+- THEN `mneme check --strict --json` MUST report `consistent: true` with `0` diagnostics, the regression fixture MUST permanently reject the exported failure class with non-empty `non_claims`, and the `crates/kiln-conformance/` TCB update MUST be admitted under `TcbApprovalAttestation::HumanWithBan5NegativeDeny`.
+
+#### Scenario: Contradictory Mneme guard, placeholder fingerprint, missing regression fixture, or unapproved `crates/kiln-conformance/` TCB edit fails closed
+
+r[kiln2.domain_authority.mneme_incident_guard_feedback_loop.rejected]
+- GIVEN an incident export from `lattice runs export-incident` that introduces an inconsistent `docs/architecture.mneme` rule (`consistent: false` or `> 0` diagnostics under `mneme check --strict --json`), carries a synthetic placeholder or malformed `Blake3Hex64` fingerprint, omits a paired `crates/kiln-conformance` / `lattice sim` regression fixture or `non_claims`, OR attempts to update `crates/kiln-conformance/` under `TcbApprovalAttestation::None` or `TcbApprovalAttestation::HumanOnly`
+- WHEN `mneme check docs/architecture.mneme --strict --json` or `crates/kiln-conformance` TCB admission evaluates the update
+- THEN ingestion and admission MUST fail closed (`HumanApprovalRequired`, `Rejected`, or strict Mneme diagnostic failure) without weakening existing guards or landing unapproved `crates/kiln-conformance/` changes.

@@ -1,0 +1,28 @@
+## Why
+
+`OnixResearch/kiln2` enforces strict Day-0 architectural ceilings (`<= 8` workspace crates, `<= 12_000` shipped production LOC, `--pure-core` on 4/7 crates, `0` Octet/Vein findings, `0` CVEs), and already provides the pure `#![no_std]` Anti-Goodhart RSI gate (`kiln-domain::rsi::evaluate_anti_goodhart_rsi_gate`), the `workflows/rsi-campaign.ncl` DAG, `kiln2 rsi-gate`, and the `docs/architecture.mneme` epistemic contract file. Without an automated overnight feedback loop, however, duplicate code clusters flagged by `vein`, shift-left hardening opportunities flagged by `cargo-octet`, and failed Lattice workflow runs remain reactive manual tasks instead of feeding continuous subtractive simplification and permanent regression prevention.
+
+Wave 10 closes both loops across `crates/kiln-conformance` and `docs`:
+1. Scheduled idle-compute subtractive RSI campaigns (`workflows/rsi-campaign.ncl` + `kiln2 rsi-gate`) consume `vein` duplicate/schema-drift findings and `cargo-octet` shift-left findings to auto-propose LOC-reducing, compile-time-hardening Cairns gated strictly on multi-axis paired Pareto dominance (`>= 3` deterministic seeds, zero regression across `shipped_prod_loc`, `vein_duplicate_groups`, `eval_p95_micros`, and `preserves_wire_bytes`), 100% mutant kill (`REQUIRED_MUTANT_KILL_BPS = 10_000`), sealed out-of-band holdout Bao root (`Blake3Hex64::parse_non_placeholder_wire`), and Stage-1 == Stage-2 double-bootstrap Bao fixed-point equality with zero Goodharting.
+2. Failed Lattice runs are automatically exported via `lattice runs export-incident` into `docs/architecture.mneme` epistemic guards and `crates/kiln-conformance` / `lattice sim` regression fixtures so every verified failure class is permanently blocked from recurring, preserving `mneme check docs/architecture.mneme --strict --json` (`consistent: true`, `0` diagnostics) and enforcing `TcbApprovalAttestation::HumanWithBan5NegativeDeny` for all `crates/kiln-conformance/` TCB updates while upholding `<= 8` crates, `<= 12_000` shipped prod LOC, `--pure-core` on 4/7 crates, `#![forbid(unsafe_code)]`, `contracts/ouroboros-contracts.ncl`, `deny.toml` (`ignore = []` + `[bans]` `ed25519-dalek:<3.0.0`, `curve25519-dalek:<5.0.0`), `0` CVEs, `0` Octet/Vein findings, Mantle-only builds, and mandatory non-empty `non_claims`.
+
+## What Changes
+
+- Add conformance verification and harness fixtures in `crates/kiln-conformance` validating scheduled idle-compute subtractive RSI campaigns (`workflows/rsi-campaign.ncl` + `kiln2 rsi-gate`) that ingest `vein` duplicate/drift findings and `cargo-octet` shift-left findings to propose strictly subtractive, compile-time-hardening Cairns.
+- Enforce all six Anti-Goodhart laws end-to-end in `crates/kiln-conformance` (`tests/rsi_anti_goodhart.rs`, `src/workflows.rs`, `src/qualification.rs`): strict multi-axis paired Pareto dominance over `>= 3` deterministic seeds (zero single-scalar gaming and zero regression on any axis), `10_000` bps (100%) mutant kill rate, `octet_no_weaker_drift = true`, sealed out-of-band holdout Bao root verified via `Blake3Hex64::parse_non_placeholder_wire`, Stage-1 == Stage-2 double-bootstrap Bao fixed-point equality, `contracts/ouroboros-contracts.ncl` `OuroborosWorkflow` validation, and mandatory non-empty `non_claims`.
+- Implement the incident-to-guard feedback loop across `docs/architecture.mneme`, `docs/` runbook documentation, and `crates/kiln-conformance`: consume deterministic incident exports from `lattice runs export-incident` (keyed by non-placeholder `Blake3Hex64::parse_non_placeholder_wire` incident fingerprints) to synthesize `docs/architecture.mneme` epistemic guard assertions/rules and corresponding `crates/kiln-conformance` + `lattice sim --all-branches` regression fixtures that permanently block recurrence of verified failure classes.
+- Enforce `mneme check docs/architecture.mneme --strict --json` (`consistent: true`, `0` diagnostics) on every incident guard ingestion and enforce `TcbApprovalAttestation::HumanWithBan5NegativeDeny` backed by production-entrypoint Ban-5 negative-deny proofs whenever `crates/kiln-conformance/` (listed in `CONSTITUTIONAL_TCB_PREFIXES`) is modified.
+
+## Impact
+
+- **Files**: `crates/kiln-conformance/src/workflows.rs`, `crates/kiln-conformance/src/qualification.rs`, `crates/kiln-conformance/src/manifests.rs`, `crates/kiln-conformance/tests/rsi_anti_goodhart.rs`, `crates/kiln-conformance/tests/repo_invariants.rs`, `docs/architecture.mneme`, `docs/cutover-runbook.md` (or dedicated `docs/` RSI/incident-guard operational docs).
+- **Invariants & Testing**:
+  - `cargo test -p kiln-conformance --locked` (including `rsi_anti_goodhart`, `ouroboros_constitution`, `repo_invariants`, and Ban-5 negative-deny proofs)
+  - `cargo clippy -p kiln-conformance --all-targets --locked -- -D warnings`
+  - `lattice lint workflows/rsi-campaign.ncl --strict`, `lattice plan workflows/rsi-campaign.ncl`, `lattice sim workflows/rsi-campaign.ncl --all-branches`
+  - `mneme check docs/architecture.mneme --strict --json` (`consistent: true`, `0` diagnostics)
+  - `cargo-octet guard --pure-core` (4/7 pure-core crates, `0` findings)
+  - `vein . --include-same-repo --check-schema-drift --fail-on-schema-drift` (`0` findings)
+  - `cargo deny check advisories` and `cargo deny check bans` (`0` CVEs, `deny.toml` `ignore = []`, `[bans]` `ed25519-dalek:<3.0.0`, `curve25519-dalek:<5.0.0`)
+  - `rustfmt --edition 2024 --check crates/kiln-conformance/src/*.rs crates/kiln-conformance/tests/*.rs`
+  - `nu scripts/vein_octet_precommit.nu all` and `TcbApprovalAttestation::HumanWithBan5NegativeDeny` verification for `crates/kiln-conformance/`.

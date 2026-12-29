@@ -1,0 +1,11 @@
+{
+  "depends_on": [
+    "factory-overnight-subtractive-rsi-and-mneme-guards",
+    "factory-rising-tide-hil-and-chaoscontrol-stage"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "depends_on": [
+    "aspen-compute-capacity-and-dag-sync",
+    "aspen-job-dag-and-vcs-core-compiler",
+    "aspen-no-std-retention-coordination-vault"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}

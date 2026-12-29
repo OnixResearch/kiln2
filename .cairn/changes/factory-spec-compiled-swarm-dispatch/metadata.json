@@ -1,0 +1,11 @@
+{
+  "depends_on": [
+    "aspen-fastpath-and-service-fsm-actors",
+    "aspen-compute-capacity-and-dag-sync"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}

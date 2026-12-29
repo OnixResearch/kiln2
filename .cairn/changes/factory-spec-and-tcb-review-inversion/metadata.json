@@ -1,0 +1,11 @@
+{
+  "depends_on": [
+    "aspen-live-raft-runtime-and-vault-edge",
+    "aspen-world-prolly-and-playback-spine"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}

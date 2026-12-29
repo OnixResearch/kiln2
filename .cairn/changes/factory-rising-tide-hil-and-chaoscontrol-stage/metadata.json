@@ -1,0 +1,11 @@
+{
+  "depends_on": [
+    "aspen-live-cluster-shadow-convergence",
+    "factory-spec-and-tcb-review-inversion"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "depends_on": [
+    "aspen-live-raft-runtime-and-vault-edge",
+    "aspen-world-prolly-and-playback-spine",
+    "factory-proof-carrying-merge-train",
+    "factory-spec-compiled-swarm-dispatch"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}

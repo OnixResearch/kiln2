@@ -1,0 +1,33 @@
+## Context
+
+`OnixResearch/kiln2` coordinates multi-agent self-builds through Cairn specifications (`.cairn/changes/*`), narrow claim units (`.cairn/claim-units.ncl`), Lattice durable queues (`scripts/lattice_ouroboros.nu`), and Aspen's Multi-Raft claim/workspace runtime (`molten-fastpath-core` from `aspen-fastpath-and-service-fsm-actors` and `aspen-vcs-gateway` / `molten-compute-capacity` from `aspen-compute-capacity-and-dag-sync`). Today, `scripts/lattice_ouroboros.nu` enqueues `cairn implementation-ready` items in a linear loop with static TCB prefix checks, lacking:
+
+1. **Deterministic Maximal Conflict-Free Wave Compilation**: Ready Cairns whose `footprint.json` units overlap (directly or via hierarchical prefix such as `crates` vs `crates/kiln-domain`), touch shared-append files without serialization, or contain unmapped units not covered by `.cairn/claim-units.ncl` are not partitioned into a provably conflict-free maximal wave before hitting `lattice queue`, nor bound into typed `lattice implementation-attempt` / `herdr-kiln` dispatch envelopes.
+2. **Fail-Closed Fast-Path Claim Fencing & CoW Workspace Binding**: Worker launches are not gated on acquiring a verified sub-millisecond Aspen `molten-fastpath-core` narrow claim fence paired with an isolated `molten-vcs-core` / `aspen-vcs-gateway` CoW workspace lease on a live verified physical host (`britton-desktop`, `aspen3`, `spark-*`).
+
+## Decisions
+
+### Decision: Compile maximal conflict-free Cairn waves and capability-tagged `lattice queue` envelopes in pure `kiln-lattice-compiler`
+
+**Choice:** Implement a deterministic wave-frontier compiler inside `crates/kiln-lattice-compiler` (remaining strictly `--pure-core` and `#![forbid(unsafe_code)]`) that accepts parsed `cairn implementation-ready` entries, declared `footprint.json` unit sets, and `.cairn/claim-units.ncl` unit patterns. The compiler sorts candidates deterministically by `(priority, change_id)`, rejects any unmapped unit or synthetic placeholder digest (`Blake3Hex64::parse_non_placeholder_wire`), builds the conflict graph using hierarchical scope overlap (`ClaimScope::overlaps` semantics), selects a maximal pairwise-disjoint wave frontier, tags every admitted work item with either `autonomous-non-tcb` or `tcb-human-ban5-required` (based on `CONSTITUTIONAL_TCB_FILES` / `CONSTITUTIONAL_TCB_PREFIXES`), and emits canonical BLAKE3 dispatch descriptors with mandatory non-empty `non_claims` consumed by `scripts/lattice_ouroboros.nu` to drive `lattice queue`, `lattice implementation-attempt`, and `herdr-kiln`.
+
+**Rationale:** Moving wave selection, overlap detection, and TCB capability tagging out of ad-hoc scripts into `--pure-core` Rust guarantees deterministic, testable, order-independent wave compilation while keeping `scripts/lattice_ouroboros.nu` as a thin pure-Nushell orchestration edge with zero shell glue and zero Nix invocations.
+
+### Decision: Require paired Aspen `molten-fastpath-core` narrow fences and `molten-vcs-core` / `aspen-vcs-gateway` CoW workspaces before spawning any worker
+
+**Choice:** Model a fail-closed `CowWorkspaceFencePlan` in `crates/kiln-lattice-compiler` and enforce it in `scripts/lattice_ouroboros.nu` before dispatching any `lattice implementation-attempt` or `herdr-kiln` worker onto physical hosts (`britton-desktop`, `aspen3`, `spark-*`). Each worker dispatch MUST carry (a) a non-overlapping narrow claim fence receipt from Aspen `molten-fastpath-core` (never whole-repo `.` for parallel wave workers, with monotonic fencing token and valid partition binding), (b) a verified `molten-vcs-core` (`VirtualWorkspaceLease`) / `aspen-vcs-gateway` CoW workspace binding pinned to an exact non-placeholder base commit/tree digest (`Blake3Hex64::parse_non_placeholder_wire`), (c) a live verified physical host assignment (`britton-desktop`, `aspen3`, `spark-*`) backed by `aspen-compute-capacity-and-dag-sync` placement offers, and (d) explicit non-empty `non_claims`. Any overlap, unmapped unit, missing/stale fast-path fence, or CoW workspace lease refusal MUST abort dispatch fail closed before any worker process starts.
+
+**Rationale:** Pairing narrow claim fences with isolated CoW workspaces eliminates concurrent branch and working-tree collisions across the multi-host fleet without introducing ad-hoc worktrees, `git2`, `scp`, or POSIX shell scripts.
+
+### Decision: Preserve `--pure-core`, `#![no_std]` sibling cores, Mantle-only execution, and `deny.toml` supply-chain invariants
+
+**Choice:** Keep all new compiler logic inside existing `crates/kiln-lattice-compiler` (`<= 8` workspace crates, `<= 12_000` shipped prod LOC) with zero filesystem/network/clock/Tokio I/O, zero new crates.io dependencies, `deny.toml` `ignore = []` plus `[bans]` (`ed25519-dalek:<3.0.0`, `curve25519-dalek:<5.0.0`), zero Nix invocations (`nix_invocations_allowed = 0`, Mantle-only), zero Python/POSIX executables, and full `contracts/ouroboros-contracts.ncl` compliance in `scripts/lattice_ouroboros.nu`.
+
+**Rationale:** Ensures the factory dispatch plane stays deterministic under conformance testing and never erodes `kiln2`'s pure-core, zero-CVE, or anti-shell-glue guarantees.
+
+## Risks / Trade-offs
+
+- **Hierarchical unit overlap or `shared_append` collisions**: Two Cairns claiming `crates` and `crates/kiln-lattice-compiler`, or both editing `Cargo.toml` (`shared_append`), could collide if compared only by string equality. Mitigation: evaluate exact hierarchical prefix overlap plus `shared_append` exclusivity inside `kiln-lattice-compiler` and cover both with negative-DENY tests.
+- **Unmapped footprint drift against `.cairn/claim-units.ncl`**: A newly authored Cairn could list a path outside `.cairn/claim-units.ncl`, bypassing narrow claim fences. Mitigation: require `cairn footprints kiln-claims` (`unmapped_paths: []`) and fail closed in the compiler whenever any declared unit is unmapped.
+- **Stale fast-path fence or CoW workspace provisioning failure across physical hosts**: A network blip or partition generation bump on `britton-desktop`, `aspen3`, or `spark-*` could invalidate a narrow fence mid-dispatch. Mitigation: require matching `(group_id, generation, fence_token)` and live `aspen-vcs-gateway` CoW lease confirmation before worker launch, aborting fail closed and reclaiming the `lattice queue` lease on any mismatch.
+- **Shipped production LOC ceiling (`<= 12_000`)**: Adding wave-frontier and CoW-fence planners in `crates/kiln-lattice-compiler` consumes LOC headroom. Mitigation: reuse existing `kiln_domain::{Blake3Hex64, ClaimScope, CONSTITUTIONAL_TCB_FILES, CONSTITUTIONAL_TCB_PREFIXES}` and `kiln_lattice_compiler::dag` types directly without duplicating domain validators.

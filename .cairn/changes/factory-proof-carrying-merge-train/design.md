@@ -1,0 +1,34 @@
+## Context
+
+Speculative batched merge trains in `OnixResearch/kiln2` currently re-run every verification check across every crate in `workflows/ci-verify.ncl` and evaluate only raw `ProofCertReceipt` / `NegativeDenyReceipt` flags in `crates/kiln-domain/src/merge_train.rs`. At the same time, `kiln-domain::bao_cas` (augmented by `aspen-no-std-retention-coordination-vault` with `molten-retention-core`) already verifies 16 KiB Bao chunk geometry (`BAO_CHUNK_BYTES = 16_384`), Ed25519 signatures via `ed25519-dalek >= 3.0.0`, `PinnedTrustRoot`, `RevocationPolicyGuard`, `/mantle/store/` canonical store paths, and bounded Aspen GC lease TTLs (`1..=2_592_000` seconds). Likewise, `workflows/mantle-cas-bao.ncl` and `workflows/ouroboros-bootstrap.ncl` already bind to `contracts/ouroboros-contracts.ncl` (`OuroborosWorkflow`, `NonPlaceholderCommand`, `NonPlaceholderHex64`).
+
+Unifying these building blocks delivers two factory throughput multipliers without relaxing a single security or supply-chain boundary:
+1. **Proof-Carrying Merge Short-Circuiting**: Speculative merge-train batches skip redundant crate/check re-execution only when cryptographically justified by a 16 KiB Bao-verified, Ed25519-signed `Valence` + `lattice pre-commit proof-attest` proof bundle keyed to exact non-placeholder BLAKE3 subtree digests.
+2. **Fleet-Wide Mantle Rust CA Sharing**: Build artifacts compiled on one host are shared across the fleet via `mantle-rust-cache` and Iroh P2P `mantle share` / `mantle pull` targeting `/mantle/store/` with bounded Aspen Bao/CAS lease pinning and zero Nix invocations.
+
+## Decisions
+
+### Decision: Verify 16 KiB Bao-signed `Valence` + `lattice pre-commit proof-attest` bundles purely inside `#![no_std]` `kiln-domain::merge_train`
+
+**Choice:** Extend `crates/kiln-domain/src/merge_train.rs` with pure `#![no_std]` + `alloc` proof-bundle admission structures (`ProofAttestBundle`, `ShortCircuitPlan`, `ShortCircuitDenial`) reusing `kiln_domain::bao_cas` (`BAO_CHUNK_BYTES = 16_384`, Ed25519 verification via `ed25519-dalek >= 3.0.0`), `Blake3Hex64::parse_non_placeholder_wire`, `PinnedTrustRoot`, and `RevocationPolicyGuard`. A crate or check in a speculative merge-train batch may short-circuit ONLY when (a) its exact subtree input digest matches the bundle's verified non-placeholder BLAKE3 digest, (b) the 16 KiB Bao root and `Valence` + `lattice pre-commit proof-attest` Ed25519 signature verify under an unrevoked `PinnedTrustRoot` against the current `RevocationSnapshot`, (c) all mandatory non-bypassable checks (`SECURITY_GATE_FILES` Ban 5 negative-DENY receipts, `STRICT_LEAN_AXIOMS` proof certs, `octet_seams_passed`) remain satisfied, and (d) the verdict carries mandatory non-empty `non_claims`. Any mismatch, synthetic placeholder digest, expired/revoked key, or unknown trust root MUST fail closed (refusing short-circuit and surfacing a typed denial). Because `crates/kiln-domain/src/merge_train.rs` is in `CONSTITUTIONAL_TCB_FILES`, landing any edit MUST carry `TcbApprovalAttestation::HumanWithBan5NegativeDeny` and passing production-entrypoint negative-DENY tests.
+
+**Rationale:** Anchoring proof-bundle verification in `#![no_std]` `kiln-domain` guarantees deterministic, zero-I/O cryptographic admission shared across `kiln-aspen-actors`, `kiln-lattice-compiler`, and `workflows/ci-verify.ncl` with zero new crates or CVE exposure.
+
+### Decision: Bind `workflows/ci-verify.ncl`, `workflows/mantle-cas-bao.ncl`, and `workflows/ouroboros-bootstrap.ncl` to `contracts/ouroboros-contracts.ncl` with Mantle Rust CA sharing
+
+**Choice:** Upgrade `workflows/ci-verify.ncl` from `prelude.Workflow` to `contracts.OuroborosWorkflow` (enforcing `NonPlaceholderCommand` and `NonPlaceholderHex64` at Nickel eval time) and wire proof-bundle verification (`lattice pre-commit proof-attest` + `Valence` Bao envelope check) ahead of crate/check fan-out so verified subtrees short-circuit cleanly while unverified or mismatched subtrees execute full gates fail closed. Across `workflows/mantle-cas-bao.ncl` and `workflows/ouroboros-bootstrap.ncl` (both bound to `contracts/ouroboros-contracts.ncl`), wire `mantle-rust-cache` and Iroh P2P `mantle share` / `mantle pull` targeting canonical `/mantle/store/` paths with bounded Aspen Bao/CAS lease pinning (`1..=2_592_000` seconds, default `86_400`), `nix_invocations_allowed = 0`, zero shell glue, and mandatory non-empty `non_claims`.
+
+**Rationale:** Binding all three CI/CAS/bootstrap DAGs to `contracts/ouroboros-contracts.ncl` rejects synthetic digests, hardcoded host paths, and shell-glue executables at `lattice lint` / `mantle eval` time while turning every host's Mantle Rust CA build into a fleet-wide accelerator over Iroh P2P.
+
+### Decision: Uphold strict workspace crate, LOC, `#![no_std]`, `--pure-core`, and `deny.toml` supply-chain ceilings
+
+**Choice:** Add zero new workspace crates (`<= 8` crates), reuse existing `ed25519-dalek >= 3.0.0`, `blake3`, `artifact-transfer-core`, `revocation-view-core`, and `molten-retention-core` already pinned in `Cargo.toml` (`0` CVEs, `deny.toml` `ignore = []` plus `[bans]` `ed25519-dalek:<3.0.0`, `curve25519-dalek:<5.0.0`), keep `kiln-domain` strictly `#![no_std]` + `alloc` and `--pure-core` (4/7 crates), and stay well under `<= 12_000` shipped prod LOC with `0` Octet/Vein findings.
+
+**Rationale:** Prevents cryptographic dependency drift (`RUSTSEC-2026-0620`) and preserves deterministic verification inside `kiln-conformance` and `chaoscontrol-explore`.
+
+## Risks / Trade-offs
+
+- **False short-circuit on incomplete subtree digest**: If a proof bundle hashes only `src/` while ignoring `Cargo.lock`, workspace `Cargo.toml`, `deny.toml`, or toolchain/compiler flags, a stale proof could mask a broken build. Mitigation: require canonical subtree digests to fold crate sources, dependency lockfile digest, `deny.toml` digest, and Mantle toolchain digest, failing closed whenever any component diverges.
+- **Unrevoked-key window or forged trust root**: Accepting an inline public key or stale revocation snapshot would allow forged short-circuit bundles. Mitigation: bind verification strictly to out-of-band `PinnedTrustRoot` (rejecting weak all-zero/all-0xff keys) and `RevocationPolicyGuard` with fail-closed stale-snapshot rejection.
+- **TCB freeze violation on `crates/kiln-domain/src/merge_train.rs`**: Autonomous workers must not self-modify frozen TCB files. Mitigation: enforce `TcbApprovalAttestation::HumanWithBan5NegativeDeny`, explicit Ban 5 production-entrypoint negative-DENY receipts, and human review before landing.
+- **Unbounded `/mantle/store/` cache growth across fleet hosts**: Sharing Rust CA artifacts over Iroh P2P without lease bounds could exhaust disk. Mitigation: enforce bounded Aspen `molten-retention-core` lease pins (`1..=2_592_000` seconds) and reject `/nix/store/` or unbounded TTLs fail closed.

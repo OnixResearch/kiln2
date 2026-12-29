@@ -1,0 +1,70 @@
+{
+  "schema": "kiln2.phase2-shadow-soak-kickoff.v1",
+  "recorded_utc": "2026-12-29T05:21:10Z",
+  "deploy_backend": "mantle",
+  "nix_invocations": 0,
+  "store_prefix": "/mantle/store",
+  "store_entry": "15e3851f1c4f14edd089f837008ace33-kiln2",
+  "binary_target": "x86_64-unknown-linux-musl",
+  "binary_blake3_hex": "1a8be2b745ba7285fa080e16068cdd477647adfc047c6e5f78eae38785031de3",
+  "mantleprov01_trailer_stamped": true,
+  "nix_store_elf_refs_remaining": 0,
+  "shadow_cluster_id": "shadow-onix-prod",
+  "shadow_namespace": "shadow/onix-prod",
+  "read_only_shadow": true,
+  "write_credentials_attached": false,
+  "schema_blake3": "f021d99e7fff8c90dbca3d987b07e1d21528955afa0a2a6eb0560eab2e48f8f0",
+  "hosts": [
+    {
+      "host": "britton-desktop",
+      "routable_address": "100.110.43.11",
+      "arch": "x86_64",
+      "service_unit": "kiln2-shadow.service (user systemd)",
+      "service_state": "active",
+      "legacy_kiln_fleet_state": "active",
+      "bind": "127.0.0.1:8096"
+    },
+    {
+      "host": "aspen3",
+      "routable_address": "100.108.13.4",
+      "arch": "x86_64",
+      "store_path": "/mantle/store/15e3851f1c4f14edd089f837008ace33-kiln2/bin/kiln2",
+      "service_unit": "/etc/systemd/system/kiln2-shadow.service",
+      "service_state": "active",
+      "legacy_kiln_fleet_state": "active",
+      "bind": "127.0.0.1:8096"
+    }
+  ],
+  "cross_host_endpoint_parity": {
+    "all_exact_match": true,
+    "endpoints": {
+      "/v1/health": "06e65d5efcd3aa67",
+      "/v1/status": "36ec5e26450ce252",
+      "/v1/claims": "22fad2fdc09293f6",
+      "/v1/cockpit/contract": "6eed109b9608916a",
+      "/v1/cockpit/stream": "57aae57e2903ebcd",
+      "/v1/snapshot": "956f2a45f8283358"
+    }
+  },
+  "track_b_rising_tide_gate": {
+    "profile": "fleet-multi-host",
+    "required_provenance": "fresh_physical_host",
+    "distinct_physical_host_count": 2,
+    "distinct_routable_address_count": 2,
+    "promoted": true,
+    "violation_count": 0,
+    "mantle_native": true,
+    "scope_statement_blake3": "b3:d7765810ec7e4c250afc9246fceb3492035c5b80fdfe4655e37e432da9a67747",
+    "projection_digest": "b3:f5655d2ffe52f453d545fdb4992fdfc85f2fbb5e33b85d8ed4aec4cf9534dfcf"
+  },
+  "soak_status": {
+    "elapsed_soak_hours": 0,
+    "required_soak_hours": 72,
+    "soak_complete": false,
+    "production_cutover_admitted": false
+  },
+  "non_claims": [
+    "Phase 2 shadow-soak kickoff on 2 physical hosts (britton-desktop + aspen3) proves live Mantle-native static musl deployment and cross-host endpoint parity at T+0h only",
+    "This receipt does not prove 72-hour soak completion, five-domain live legacy-vs-kiln2 differential convergence, legacy write-token revocation, or Phase 3 single-writer production cutover eligibility"
+  ]
+}

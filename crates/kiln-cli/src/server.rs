@@ -16,7 +16,7 @@ use crate::mcp::has_secret;
 pub const MAX_FLEET_HTTP_BYTES: u64 = 262_144;
 cli_args! {
     LiveEndpoints { #[arg(long, global = true)] aspen_endpoint: Option<String>, #[arg(long, global = true)] lattice_endpoint: Option<String> }
-    FleetServerConfig { #[arg(long, default_value = "127.0.0.1:0")] bind: String, #[arg(long, default_value_t = 1)] generation: u64, #[arg(long, default_value_t = 1)] max_requests: usize }
+    FleetServerConfig { #[arg(long, default_value = "127.0.0.1:0")] bind: String, #[arg(long, default_value_t = 1)] generation: u64, #[arg(long, default_value_t = 1)] max_requests: usize, #[arg(long)] shadow_readonly: bool }
 }
 impl LiveEndpoints {
     pub const fn is_live(&self) -> bool {
@@ -175,10 +175,23 @@ pub fn run_fleet_serve_request(
     snap: &asp::SdlcDataspaceSnapshot,
     st: &mut proj::CockpitProjectionStream,
 ) -> Result<(u16, String), CliError> {
-    let md = proj::StreamResumeMode::FullResync;
-    let pf = validate_aspen_frame_and_project(router, frame, min_gen, snap, st, md)?;
+    let same = st
+        .cursor()
+        .is_some_and(|c| c.sequence == snap.sequence && c.state_digest == snap.state_digest);
+    let mut fresh = proj::CockpitProjectionStream::new();
+    let (stream, md) = if same {
+        (&mut fresh, proj::StreamResumeMode::FullResync)
+    } else if st.cursor().is_some() {
+        (st, proj::StreamResumeMode::Incremental)
+    } else {
+        (st, proj::StreamResumeMode::FullResync)
+    };
+    let pf = validate_aspen_frame_and_project(router, frame, min_gen, snap, stream, md)?;
     let sch = proj::COCKPIT_DTO_SCHEMA_BLAKE3.to_owned();
     let body = match path {
+        "/v1/health" => serde_json::to_string(&serde_json::json!({
+            "status": "ok", "mode": "read_only_shadow", "cluster": snap.cluster_id, "schema_blake3": sch
+        }))?,
         "/v1/snapshot" => serde_json::to_string(
             &mk! { LiveAuthorityResponse { generation: frame.generation, schema_blake3: sch, snapshot: snap.clone(), frame: pf } },
         )?,
@@ -196,7 +209,15 @@ pub fn serve_fleet_http(
     cl: &str,
 ) -> Result<serde_json::Value, CliError> {
     let ioe = |e: std::io::Error| CliError::Transport(e.to_string());
-    let snap = FleetTransportClient::new(eps.clone(), cfg.generation)?.fetch_snapshot(cl)?;
+    let snap = if cfg.shadow_readonly && !eps.is_live() {
+        ok(
+            cl.starts_with("shadow-"),
+            "shadow-readonly requires shadow-* cluster",
+        )?;
+        crate::commands::offline_snap(cl)?
+    } else {
+        FleetTransportClient::new(eps.clone(), cfg.generation)?.fetch_snapshot(cl)?
+    };
     let ln = TcpListener::bind(&cfg.bind).map_err(ioe)?;
     let bound = ln.local_addr().map_err(ioe)?.to_string();
     let actor = asp::SdlcDataspaceActor::new(cl, "kiln2-fleet-serve", 1)?;
@@ -204,7 +225,12 @@ pub fn serve_fleet_http(
     let dg = snap.state_digest;
     let fr = asp::encode_partition_transport_frame(rt, asp::SdlcPartition::Claims, dg.as_bytes())?;
     let mut st = proj::CockpitProjectionStream::new();
-    for conn in ln.incoming().take(cfg.max_requests) {
+    let cap = if cfg.max_requests == 0 {
+        usize::MAX
+    } else {
+        cfg.max_requests
+    };
+    for conn in ln.incoming().take(cap) {
         let (mut sock, mut buf) = (conn.map_err(ioe)?, [0u8; 4_096]);
         let rd = sock.read(&mut buf).map_err(ioe)?;
         let head = std::str::from_utf8(buf.get(..rd).unwrap_or(&[])).unwrap_or("");
@@ -421,6 +447,10 @@ mod tests {
             Err(CliError::Transport(_))
         ));
         let mut s2 = proj::CockpitProjectionStream::new();
+        let (hcode, hbody) =
+            run_fleet_serve_request("/v1/health", actor.partitions(), &frame, 1, &snap, &mut s2)?;
+        assert_eq!(hcode, 200);
+        assert!(hbody.contains("read_only_shadow"));
         let (code, body) = run_fleet_serve_request(
             "/v1/cockpit/stream",
             actor.partitions(),
@@ -432,6 +462,7 @@ mod tests {
         assert_eq!(code, 200);
         let parsed: proj::CockpitStreamFrame = serde_json::from_str(&body)?;
         assert_eq!(parsed.schema_blake3, proj::COCKPIT_DTO_SCHEMA_BLAKE3);
+        assert_eq!(parsed.cursor.sequence, 1);
         assert_eq!(frame.partition, SdlcPartition::Claims);
         Ok(())
     }

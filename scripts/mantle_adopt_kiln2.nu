@@ -111,6 +111,7 @@ def "main adopt" [
     --dest-store: string = ""
     --sbom-out: string = ""
     --target-dir: string = "/tmp/kiln2-mantle-adopt"
+    --rust-target: string = "x86_64-unknown-linux-musl"
     --trusted-pubkey: string = ""
     --keep-target
     --json
@@ -125,19 +126,19 @@ def "main adopt" [
         cd $repo_root
         mkdir $dest_store
 
-        # 1. Build release binary into isolated temporary target directory (zero repo disk pollution).
+        # 1. Build static musl release binary into isolated temporary target directory (zero repo disk pollution, zero PT_INTERP/glibc).
         let build_out = (with-env {
             CARGO_TARGET_DIR: $target_dir
             CARGO_INCREMENTAL: "0"
             TMPDIR: "/tmp"
         } {
-            ^cargo build --release --locked --package $CARGO_PACKAGE --bin $BINARY_NAME | complete
+            ^cargo build --release --locked --target $rust_target --package $CARGO_PACKAGE --bin $BINARY_NAME | complete
         })
         if $build_out.exit_code != 0 {
-            error make { msg: $"cargo build --release failed: ($build_out.stderr | str trim)" }
+            error make { msg: $"cargo build --release --target ($rust_target) failed: ($build_out.stderr | str trim)" }
         }
 
-        let built_bin = ($target_dir | path join "release" $BINARY_NAME)
+        let built_bin = ($target_dir | path join $rust_target "release" $BINARY_NAME)
         if not ($built_bin | path exists) {
             error make { msg: $"expected release binary missing at ($built_bin)" }
         }
@@ -166,6 +167,12 @@ def "main adopt" [
         let sealed_blake3 = ($adopted.sealed_blake3_hex? | default "")
         let final_binary_blake3 = ($adopted.artifacts? | default [] | get -o 0.final_blake3_hex | default "")
         let adopted_bin = (pick-adopted-binary $adopted $store_entry_path)
+
+        # 2b. Live execution smoke check on adopted binary (catches broken PT_INTERP / missing loader fail-closed).
+        let smoke_out = (^$adopted_bin --version | complete)
+        if $smoke_out.exit_code != 0 {
+            error make { msg: $"adopted binary failed live --version smoke check: ($smoke_out.stderr | str trim)" }
+        }
 
         # 3. Offline SLSA-4 binary provenance & ELF64 inspection via `mantle verify`.
         let pubkey = ($trusted_pubkey | str trim)

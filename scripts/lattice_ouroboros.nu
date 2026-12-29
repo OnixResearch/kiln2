@@ -583,6 +583,7 @@ def "main worker-tick" [
   --cow-provider: string = "aspen-vcs-gateway"
   --base-digest: string = ""
   --active-scopes: string = ""
+  --idle-self-build
   --root: string = "."
   --repo: string = "OnixResearch/kiln2"
 ] {
@@ -608,22 +609,71 @@ def "main worker-tick" [
   }
   let reclaimed = ($reclaim_res.stdout | from json)
 
-  let lease_res = (^lattice ...$scope queue lease --queue $QUEUE_NAME --worker-id $worker_id --cap aspen-core --cap mantle-no-nix --cap autonomous-non-tcb --max-concurrent 1 --lease-timeout-ms 120000 --output json | complete)
-  if $lease_res.exit_code != 0 {
-    error make { msg: $"lattice queue lease failed: ($lease_res.stderr | str trim) ($lease_res.stdout | str trim)" }
-  }
-  let lease_trim = ($lease_res.stdout | str trim)
-  let leased_item = if ($lease_trim | is-empty) or ($lease_trim == "null") {
-    null
-  } else {
-    $lease_trim | from json
+  mut retired_archived: list<record> = []
+  mut leased_item = null
+  mut drain_steps = 0
+  while $drain_steps < 32 {
+    $drain_steps = ($drain_steps + 1)
+    let lease_res = (^lattice ...$scope queue lease --queue $QUEUE_NAME --worker-id $worker_id --cap aspen-core --cap mantle-no-nix --cap autonomous-non-tcb --max-concurrent 1 --lease-timeout-ms 120000 --output json | complete)
+    if $lease_res.exit_code != 0 {
+      error make { msg: $"lattice queue lease failed: ($lease_res.stderr | str trim) ($lease_res.stdout | str trim)" }
+    }
+    let lease_trim = ($lease_res.stdout | str trim)
+    let cand = if ($lease_trim | is-empty) or ($lease_trim == "null") {
+      null
+    } else {
+      $lease_trim | from json
+    }
+    if $cand == null {
+      $leased_item = null
+      break
+    }
+    let cand_slug = ($cand.item_id | str replace -r '^cairn-' '')
+    let active_dir = ($root | path join ".cairn" "changes" $cand_slug)
+    let archive_hits = (try { glob ($root | path join ".cairn" "archive" $"*-($cand_slug)") } catch { [] })
+    if (not ($active_dir | path exists)) and (not ($archive_hits | is-empty)) {
+      let arch_path = ($archive_hits | sort | last | path basename)
+      let retire_payload = ({ status: "retired_already_archived", slug: $cand_slug, archive: $arch_path } | to json --raw)
+      let retire_digest = $"blake3:(compute-blake3-hex $retire_payload)"
+      let comp_arch = (^lattice ...$scope queue complete --item-id $cand.item_id --lease-token $cand.lease_token --output-digest $retire_digest --output json | complete)
+      if $comp_arch.exit_code != 0 {
+        error make { msg: $"failed to retire already-archived queue item ($cand.item_id): ($comp_arch.stderr | str trim)" }
+      }
+      $retired_archived = ($retired_archived | append { item_id: $cand.item_id, slug: $cand_slug, archive: $arch_path, output_digest: $retire_digest })
+      continue
+    }
+    $leased_item = $cand
+    break
   }
 
   if $leased_item == null {
+    if $idle_self_build {
+      let run_res = (^lattice ...$scope run $SELF_BUILD_WORKFLOW ...$effect_args --output json --attr $"host=($host)" --attr "mode=ouroboros-dogfood-tick" | complete)
+      if $run_res.exit_code != 0 {
+        error make { msg: $"lattice run ($SELF_BUILD_WORKFLOW) failed during idle dogfood tick: ($run_res.stderr | str trim) ($run_res.stdout | str trim)" }
+      }
+      let run_stdout = ($run_res.stdout | str trim)
+      let run_json = (try { $run_stdout | from json } catch { { raw: $run_stdout } })
+      let run_status = ($run_json.status? | default "completed")
+      {
+        schema: "kiln2.lattice-ouroboros-worker-tick.v1"
+        scheduler_tick: $scheduler_tick
+        reclaimed: $reclaimed
+        retired_archived: $retired_archived
+        leased_item: null
+        fence_plan: null
+        run_status: $run_status
+        dogfood_run: $run_json
+        completed: null
+        non_claims: $DISPATCH_NON_CLAIMS
+      } | to json --indent 2 | print
+      return
+    }
     {
       schema: "kiln2.lattice-ouroboros-worker-tick.v1"
       scheduler_tick: $scheduler_tick
       reclaimed: $reclaimed
+      retired_archived: $retired_archived
       leased_item: null
       fence_plan: null
       run_status: "idle"
@@ -656,6 +706,7 @@ def "main worker-tick" [
     schema: "kiln2.lattice-ouroboros-worker-tick.v1"
     scheduler_tick: $scheduler_tick
     reclaimed: $reclaimed
+    retired_archived: $retired_archived
     leased_item: $leased_item
     fence_plan: $fence_plan
     run_status: $run_status

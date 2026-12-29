@@ -10,6 +10,8 @@
     "verification/*",
     "workflows",
     "scripts",
+    "deploy",
+    "evidence",
     "docs",
     ".cairn/changes/*",
     ".cairn/specs/*",

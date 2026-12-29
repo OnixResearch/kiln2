@@ -1,0 +1,11 @@
+{
+  "depends_on": [
+    "aspen-no-std-retention-coordination-vault",
+    "aspen-fastpath-and-service-fsm-actors"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}

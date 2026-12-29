@@ -1,0 +1,7 @@
+{
+  "units": [
+    "crates/kiln-lattice-compiler",
+    "crates/kiln-forge-github",
+    "crates/kiln-forge-radicle"
+  ]
+}

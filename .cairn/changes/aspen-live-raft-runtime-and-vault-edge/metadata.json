@@ -1,0 +1,11 @@
+{
+  "depends_on": [
+    "aspen-world-prolly-and-playback-spine",
+    "aspen-compute-capacity-and-dag-sync"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}

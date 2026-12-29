@@ -1,0 +1,10 @@
+{
+  "depends_on": [
+    "aspen-job-dag-and-vcs-core-compiler"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}

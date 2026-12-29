@@ -226,6 +226,7 @@ pub fn describe_mcp_surface() -> McpSurfaceDescriptor {
         ("kiln2_cas_plan", dom::BAO_CAS_PLAN_SCHEMA, "16 KiB Bao CAS"), ("kiln2_rsi_gate", dom::RSI_PROMOTION_SCHEMA, "Anti-Goodhart RSI"),
         ("kiln2_cairn_build_gate", dom::CAIRN_ONLY_SELF_BUILD_SCHEMA, "Cairn self-build"),
         ("kiln2_ouroboros_daemon", crate::ouroboros_daemon::OUROBOROS_DAEMON_CYCLE_SCHEMA, "Ouroboros daemon"),
+        ("kiln2_review_inversion_gate", crate::ouroboros_daemon::REVIEW_INVERSION_SCHEMA, "Review inversion"),
         ("kiln2_cutover_gate", SINGLE_WRITER_CUTOVER_SCHEMA, "Single-writer cutover"),
     };
     let t = |(n, b, d): (&str, &str, &str)| mk! { McpToolDescriptor { name: n.into(), read_only: true, backed_by: b.into(), description: d.into() } };
@@ -302,7 +303,7 @@ mod tests {
         assert_eq!(triad.aspen_partitions.len(), 4);
         assert_eq!(triad.lattice_workflows.len(), 9);
         let mcp = describe_mcp_surface();
-        assert_eq!(mcp.tools.len(), 13);
+        assert_eq!(mcp.tools.len(), 14);
         assert!(mcp.tools.iter().all(|t| t.read_only));
         Ok(())
     }

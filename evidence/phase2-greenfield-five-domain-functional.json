@@ -1,0 +1,248 @@
+{
+  "schema": "kiln2.phase2-greenfield-five-domain-functional.v1",
+  "recorded_utc": "2026-12-29T17:10:44Z",
+  "repository": "OnixResearch/kiln2",
+  "probe_mode": "read_only_live_greenfield_baseline",
+  "provenance_class": "fresh_physical_host",
+  "legacy_kiln_soak_dependency": false,
+  "nix_invocations": 0,
+  "posix_shell_invocations": 0,
+  "python_invocations": 0,
+  "local_sqlite_forbidden": true,
+  "local_sqlite_detected": false,
+  "multi_raft_quorum_healthy": false,
+  "aspen_vault_connected_all_hosts": false,
+  "hosts": [
+    {
+      "host_id": "britton-desktop",
+      "transport": "local",
+      "provenance_class": "fresh_physical_host",
+      "routable_address": "100.110.43.11",
+      "nix_invocations": 0,
+      "mantle_store_present": false,
+      "kiln2_binary_path": "~/.local/share/mantle/user-store/25dd4072673a6ccdd475471c754e0065-kiln2/bin/kiln2",
+      "kiln2_binary_blake3": "b3:4e427ae42e0a0184dbb040ef383a77d5a4c229251270ac6739958829c322c3ab",
+      "binary_target": "x86_64-unknown-linux-musl",
+      "static_musl": true,
+      "nix_store_elf_refs_remaining": 0,
+      "local_sqlite_forbidden": true,
+      "local_sqlite_detected": false,
+      "services": {
+        "molten": {
+          "unit": "molten.service",
+          "scope": "system",
+          "load_state": "loaded",
+          "active_state": "activating",
+          "sub_state": "auto-restart",
+          "n_restarts": 72552,
+          "exec_path": "/nix/store/4nd7l7ijravbksl1cwy4qzz3jxzwn46y-molten-bounded-loop",
+          "healthy": false,
+          "reachable": true
+        },
+        "molten_fabric": {
+          "unit": "molten-fabric.service",
+          "scope": "system",
+          "load_state": "not-found",
+          "active_state": "inactive",
+          "sub_state": "dead",
+          "n_restarts": 0,
+          "exec_path": "",
+          "healthy": false,
+          "reachable": true
+        },
+        "aspen_vault": {
+          "unit": "aspen-vault.service",
+          "scope": "system",
+          "load_state": "not-found",
+          "active_state": "inactive",
+          "sub_state": "dead",
+          "n_restarts": 0,
+          "exec_path": "",
+          "healthy": false,
+          "reachable": true
+        },
+        "kiln2": {
+          "unit": "kiln2-shadow.service",
+          "scope": "user",
+          "load_state": "loaded",
+          "active_state": "active",
+          "sub_state": "running",
+          "n_restarts": 0,
+          "exec_path": "~/.local/share/mantle/user-store/15e3851f1c4f14edd089f837008ace33-kiln2/bin/kiln2",
+          "healthy": true,
+          "reachable": true
+        }
+      },
+      "kiln2_http_probe": {
+        "health_ok": true,
+        "health_body_blake3": "b3:06e65d5efcd3aa67982138e9e8940b430755b8534d710304def026a1239e06e2",
+        "mode": "read_only_shadow",
+        "schema_blake3_health": "f021d99e7fff8c90dbca3d987b07e1d21528955afa0a2a6eb0560eab2e48f8f0",
+        "contract_ok": true,
+        "contract_body_blake3": "b3:6eed109b9608916a4b3a37fa92222353b9789c108f13c6b8c80fbbdbfd42711a",
+        "schema_blake3_contract": "f021d99e7fff8c90dbca3d987b07e1d21528955afa0a2a6eb0560eab2e48f8f0",
+        "stream_ok": true,
+        "stream_body_blake3": "b3:57aae57e2903ebcd0f65d66a2cedcc1feea9444dc2dd0edb093e398f046bea68",
+        "stream_sequence": 0,
+        "schema_blake3_stream": "f021d99e7fff8c90dbca3d987b07e1d21528955afa0a2a6eb0560eab2e48f8f0"
+      }
+    },
+    {
+      "host_id": "aspen3",
+      "transport": "ssh",
+      "provenance_class": "fresh_physical_host",
+      "routable_address": "100.108.13.4",
+      "nix_invocations": 0,
+      "mantle_store_present": true,
+      "kiln2_binary_path": "/mantle/store/15e3851f1c4f14edd089f837008ace33-kiln2/bin/kiln2",
+      "kiln2_binary_blake3": "b3:1a8be2b745ba7285fa080e16068cdd477647adfc047c6e5f78eae38785031de3",
+      "binary_target": "x86_64-unknown-linux-musl",
+      "static_musl": true,
+      "nix_store_elf_refs_remaining": 0,
+      "local_sqlite_forbidden": true,
+      "local_sqlite_detected": false,
+      "services": {
+        "molten": {
+          "unit": "molten.service",
+          "scope": "system",
+          "load_state": "not-found",
+          "active_state": "inactive",
+          "sub_state": "dead",
+          "n_restarts": 0,
+          "exec_path": "",
+          "healthy": false,
+          "reachable": true
+        },
+        "molten_fabric": {
+          "unit": "molten-fabric.service",
+          "scope": "system",
+          "load_state": "loaded",
+          "active_state": "inactive",
+          "sub_state": "dead",
+          "n_restarts": 0,
+          "exec_path": "/nix/store/6b4d726srsg3qf769lvs5dls80ll4fa7-nushell-0.116.1/bin/nu",
+          "healthy": false,
+          "reachable": true
+        },
+        "aspen_vault": {
+          "unit": "aspen-vault.service",
+          "scope": "system",
+          "load_state": "loaded",
+          "active_state": "active",
+          "sub_state": "running",
+          "n_restarts": 0,
+          "exec_path": "/nix/store/6b4d726srsg3qf769lvs5dls80ll4fa7-nushell-0.116.1/bin/nu",
+          "healthy": true,
+          "reachable": true
+        },
+        "kiln2": {
+          "unit": "kiln2.service",
+          "scope": "system",
+          "load_state": "not-found",
+          "active_state": "inactive",
+          "sub_state": "dead",
+          "n_restarts": 0,
+          "exec_path": "",
+          "healthy": false,
+          "reachable": true
+        }
+      },
+      "kiln2_http_probe": {
+        "health_ok": false,
+        "health_body_blake3": "",
+        "mode": "",
+        "schema_blake3_health": "",
+        "contract_ok": false,
+        "contract_body_blake3": "",
+        "schema_blake3_contract": "",
+        "stream_ok": false,
+        "stream_body_blake3": "",
+        "stream_sequence": null,
+        "schema_blake3_stream": ""
+      }
+    }
+  ],
+  "five_domains": {
+    "claims": {
+      "domain": "claims",
+      "passed": false,
+      "cross_host_replication_verified": false,
+      "lifecycle_ops_verified": false,
+      "overlap_rejection_verified": false,
+      "local_readonly_cli_ok": true,
+      "local_state_digest": "b3:fd133e3d6eb612f13154a2c18370222675fb90baf3e7b772d41895aad7a04b27",
+      "evidence_digest": "b3:01bc73cda981c1de10612083b60db29be2ff4aee8c5104b02b3130d0cb2fbaca",
+      "blocker": "live cross-host Multi-Raft claims acquire/touch/renew/transfer/release + overlap denial requires active molten.service, molten-fabric.service, aspen-vault.service, and kiln2 on both britton-desktop and aspen3"
+    },
+    "host_drains": {
+      "domain": "host_drains",
+      "passed": false,
+      "cross_host_replication_verified": false,
+      "fsm_transitions_verified": false,
+      "uncertain_halt_verified": false,
+      "local_drain_plan_quorum_safe_ok": true,
+      "local_drain_plan_quorum_break_denied": true,
+      "local_plan_id": "b3:f62573079ea03f401533206ac09aeb989ccc70a864095bdd23ddf85927becfbb",
+      "evidence_digest": "b3:c2624e26c1a4cfc2e8d885899ba1460909cec7ef818b014e03e2e2e083e0266b",
+      "blocker": "live cross-host Multi-Raft drain FSM transitions + Uncertain halt verification requires active molten.service, molten-fabric.service, aspen-vault.service, and kiln2 on both physical hosts"
+    },
+    "merge_train": {
+      "domain": "merge_train",
+      "passed": false,
+      "cross_host_replication_verified": false,
+      "proof_carrying_admission_verified": false,
+      "unverified_candidate_rejected": false,
+      "local_train_compile_ok": true,
+      "local_workflow_identity": "b3:b5abcd0c3852951e64c7ea89b543a6b670abf37fa38e008525468f1f63107de7",
+      "evidence_digest": "b3:197fda886f4be30b8faad471048fa8d0c4b3ae560929f97186ef484c50912664",
+      "blocker": "live cross-host Multi-Raft merge-train admission + unverified-candidate rejection requires active molten.service, molten-fabric.service, aspen-vault.service, and kiln2 on both physical hosts"
+    },
+    "cockpit_gui_dtos": {
+      "domain": "cockpit_gui_dtos",
+      "passed": false,
+      "cross_host_replication_verified": false,
+      "schema_blake3": "f021d99e7fff8c90dbca3d987b07e1d21528955afa0a2a6eb0560eab2e48f8f0",
+      "expected_schema_blake3": "f021d99e7fff8c90dbca3d987b07e1d21528955afa0a2a6eb0560eab2e48f8f0",
+      "schema_blake3_match": true,
+      "type_count": 17,
+      "contract_schema": "kamacite.cockpit-gui-dto-contract.v1",
+      "identity_scheme": "kamacite-preserves-packed-canonical-v2",
+      "local_cli_schema_match": true,
+      "local_shadow_http_schema_match": true,
+      "remote_shadow_http_reachable": false,
+      "stream_monotonicity_verified": false,
+      "stream_sequences": [
+        0
+      ],
+      "evidence_digest": "b3:907aeeeaf2ce6587690b661abb84d3cb61a98bd2875f7e16a3d44187df3f345d",
+      "blocker": "aspen3 kiln2/kiln2-shadow service is inactive so cross-host CockpitStreamCursor/CockpitStreamFrame monotonicity across both physical hosts cannot yet be verified"
+    },
+    "cairn_lifecycle": {
+      "domain": "cairn_lifecycle",
+      "passed": false,
+      "cross_host_replication_verified": false,
+      "dag_ingestion_verified": false,
+      "cairn_validate_passed": true,
+      "cairn_validate_findings": 0,
+      "cairn_specs_validated": 9,
+      "cairn_changes_count": 5,
+      "cairn_receipt_hash": "64cec99ed06ffa3adcb29b70a9d484abd928e6264a7878dd35489a76718ad322",
+      "evidence_digest": "b3:04b2f6723155ae598af94b11715894ea96c3bd3c48ba87e94d82647a856a93a8",
+      "blocker": "local cairn validate passes with 0 findings, but live cross-host Multi-Raft Cairn DAG ingestion across britton-desktop and aspen3 requires active cluster services on both hosts"
+    }
+  },
+  "five_domain_functional_pass": false,
+  "rising_tide_cli_check": {
+    "exit_code": 1,
+    "promoted": false,
+    "observed_active_kiln2_hosts": 1,
+    "violation_count": 1,
+    "projection_digest": "b3:b7f217896106234d377065fa9dd84e59c50dd9ac8cbaa80807ecacc3e958a00c"
+  },
+  "non_claims": [
+    "Honest live baseline probe: britton-desktop and aspen3 do NOT yet run healthy active molten.service, molten-fabric.service, aspen-vault.service, and /mantle/store kiln2 across both hosts.",
+    "Local read-only CLI checks (kiln2 cockpit-contract, claims, drain-plan, train-compile, cairn validate --strict) do not substitute for live cross-host Multi-Raft replication across >= 2 physical hosts.",
+    "This receipt does not claim greenfield qualification or cutover readiness; five_domain_functional_pass is honestly false."
+  ],
+  "receipt_digest": "b3:b83d8a9c3b195d4e441e1c5b6248067e1ed519a03759c1f237a19032d0d0ef8a"
+}

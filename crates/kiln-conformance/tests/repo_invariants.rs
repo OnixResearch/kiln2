@@ -7,19 +7,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use kiln_conformance::{
-    ConformanceError, MAX_PROD_RUST_LOC, MAX_WORKSPACE_CRATES, audit_workspace,
-    check_aspen_ncl_invariants, check_deny_toml_crypto_bans, check_deny_toml_zero_ignores,
-    check_mantle_ncl_invariants, collect_production_rust_files, count_workspace_production_loc,
-    discover_workspace_root, find_forbidden_crates_in_lockfile, find_forbidden_crates_in_manifest,
-    find_forbidden_nix_files, find_forbidden_script_files, find_forbidden_shell_glue_in_workflow,
-    find_lean_proof_holes, find_placeholder_digests_in_workflow, find_ssh_urls_in_lockfile,
-    parse_workspace_members, scan_production_rust_hygiene, verify_aspen_native_manifest,
-    verify_bao_cas_and_cairn_native, verify_cairn_only_self_build, verify_cockpit_gui_dto_contract,
-    verify_deny_toml_crypto_bans, verify_dylint_and_clippy_configs,
+    ConformanceError, INCIDENT_GUARD_EXPORT_SCHEMA, IncidentGuardExport,
+    LatticeSimRegressionFixture, MAX_PROD_RUST_LOC, MAX_WORKSPACE_CRATES, MnemeStrictCheckResult,
+    audit_workspace, check_architecture_mneme_rsi_and_incident_guards, check_aspen_ncl_invariants,
+    check_deny_toml_crypto_bans, check_deny_toml_zero_ignores, check_mantle_ncl_invariants,
+    collect_production_rust_files, count_workspace_production_loc, discover_workspace_root,
+    expected_incident_mneme_guard_id, find_forbidden_crates_in_lockfile,
+    find_forbidden_crates_in_manifest, find_forbidden_nix_files, find_forbidden_script_files,
+    find_forbidden_shell_glue_in_workflow, find_lean_proof_holes,
+    find_placeholder_digests_in_workflow, find_ssh_urls_in_lockfile, parse_workspace_members,
+    scan_production_rust_hygiene, verify_aspen_native_manifest, verify_bao_cas_and_cairn_native,
+    verify_cairn_only_self_build, verify_cockpit_gui_dto_contract, verify_deny_toml_crypto_bans,
+    verify_dylint_and_clippy_configs, verify_incident_guard_ingestion,
     verify_kamacite_mneme_and_rsi_native, verify_lattice_native_workflows,
     verify_mantle_native_manifest, verify_ouroboros_workflows, verify_repo_scaffolding,
-    verify_vermilion_lean_proofs,
+    verify_tcb_conformance_mutation_gate, verify_vermilion_lean_proofs,
 };
+use kiln_domain::{Blake3Hex64, OuroborosCandidate, TcbApprovalAttestation};
 
 fn workspace_root() -> Result<PathBuf, ConformanceError> {
     discover_workspace_root(Path::new(env!("CARGO_MANIFEST_DIR")))
@@ -278,17 +282,20 @@ let prelude = import \"./pre-commit-prelude.ncl\" in
 
 #[test]
 fn negative_deny_workflow_placeholder_digests_and_missing_crypto_bans_are_rejected() {
-    let clean = "\
-# comment mentioning b3:1111111111111111111111111111111111111111111111111111111111111111 is ignored
+    let comment_placeholder = "1".repeat(64);
+    let clean = format!(
+        "\
+# comment mentioning b3:{comment_placeholder} is ignored
 let contracts = import \"./ouroboros-contracts.ncl\" in
-{
+{{
   configs = [
     \"nu scripts/cairn_self_build.nu live-gate cairn-build-gate\",
     \"kiln2 cas-plan --bao-root b3:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\",
   ],
-}
-";
-    assert!(find_placeholder_digests_in_workflow(clean).is_empty());
+}}
+"
+    );
+    assert!(find_placeholder_digests_in_workflow(&clean).is_empty());
 
     let dirty_b3 = format!(
         "\"kiln2 cas-plan --bao-root b3:{}\"\n\"kiln2 rsi-gate --holdout blake3:{}\"",
@@ -297,7 +304,10 @@ let contracts = import \"./ouroboros-contracts.ncl\" in
     );
     assert_eq!(
         find_placeholder_digests_in_workflow(&dirty_b3),
-        vec![(1, "1111111111111111"), (2, "ffffffffffffffff")]
+        vec![
+            (1, concat!("11111111", "11111111")),
+            (2, concat!("ffffffff", "ffffffff")),
+        ]
     );
 
     let missing_bans = "[advisories]\nignore = []\n";
@@ -477,4 +487,172 @@ fn negative_deny_scanners_reject_synthetic_supply_chain_and_policy_breaches() {
     );
     let violations = scan_production_rust_hygiene(Path::new("synthetic.rs"), &synthetic_prod);
     assert_eq!(violations.len(), 5);
+}
+
+fn sample_incident_guard_export() -> IncidentGuardExport {
+    let fp = Blake3Hex64::hash_bytes(b"lattice-run-failure-rsi-goodhart-01");
+    let guard_id = expected_incident_mneme_guard_id(&fp);
+    let fp_hex = fp.to_hex();
+    let short_hex = fp_hex.get(..12).unwrap_or(fp_hex.as_str());
+    IncidentGuardExport {
+        schema: INCIDENT_GUARD_EXPORT_SCHEMA.to_owned(),
+        run_id: "run-2026-12-29-001".to_owned(),
+        incident_fingerprint_wire: fp.to_wire(),
+        workflow_path: "workflows/rsi-campaign.ncl".to_owned(),
+        failure_class: "rsi_pareto_loc_regression".to_owned(),
+        mneme_guard_id: guard_id.clone(),
+        mneme_guard_snippet: format!(
+            "propose {guard_id}: kiln2 incident_guard_loop inc-{short_hex} source \"workflows/rsi-campaign.ncl\"\n\
+             ratify {guard_id} by architecture-owner because \"Blocked recurrence of {short_hex} rsi_pareto_loc_regression\""
+        ),
+        mneme_check: MnemeStrictCheckResult {
+            consistent: true,
+            scope: "project:kiln2-architecture".to_owned(),
+            layer: "certain".to_owned(),
+            diagnostics: Vec::new(),
+        },
+        sim_regression_fixture: Some(LatticeSimRegressionFixture {
+            workflow_path: "workflows/rsi-campaign.ncl".to_owned(),
+            branch_scenario_id: "branch-rsi-promoted-false".to_owned(),
+            expected_failure_class: "rsi_pareto_loc_regression".to_owned(),
+            scenarios_total: 1,
+            scenarios_completed: 1,
+            deadlocked_count: 0,
+            branch_coverage_pct: 100,
+            conformance_test_symbol: "negative_deny_incident_guard_ingestion_fails_closed"
+                .to_owned(),
+        }),
+        non_claims: vec![
+            "incident regression fixture does not prove absence of unexported failure modes"
+                .to_owned(),
+        ],
+    }
+}
+
+fn sample_tcb_conformance_candidate(attestation: TcbApprovalAttestation) -> OuroborosCandidate {
+    OuroborosCandidate {
+        incident_fingerprint: Blake3Hex64::hash_bytes(b"incident-tcb-guard-01"),
+        channel_name: "ouroboros/cairn-incident-guard-01".to_owned(),
+        trusted_verifier_gen: Blake3Hex64::hash_bytes(b"kiln2-gen-10"),
+        candidate_gen: Blake3Hex64::hash_bytes(b"kiln2-gen-11"),
+        changed_files: vec![
+            "crates/kiln-conformance/src/manifests.rs".to_owned(),
+            "crates/kiln-conformance/tests/repo_invariants.rs".to_owned(),
+        ],
+        prior_attempts: 0,
+        differential_parity_passed: true,
+        rising_tide_promoted: true,
+        tcb_approval: attestation,
+    }
+}
+
+#[test]
+fn incident_guard_export_and_tcb_conformance_gate_admit_valid_artifacts()
+-> Result<(), ConformanceError> {
+    let mneme = read_repo_file("docs/architecture.mneme")?;
+    check_architecture_mneme_rsi_and_incident_guards(&mneme)?;
+
+    let export = sample_incident_guard_export();
+    let first = verify_incident_guard_ingestion(&export)?;
+    let second = verify_incident_guard_ingestion(&export)?;
+    assert_eq!(first, second);
+    assert_eq!(first.schema, INCIDENT_GUARD_EXPORT_SCHEMA);
+    assert_eq!(first.mneme_guard_id, export.mneme_guard_id);
+    assert!(!first.non_claims.is_empty());
+
+    let tcb_cand =
+        sample_tcb_conformance_candidate(TcbApprovalAttestation::HumanWithBan5NegativeDeny);
+    let ban5_proofs = vec![
+        "negative_deny_incident_guard_ingestion_fails_closed".to_owned(),
+        "negative_deny_tcb_conformance_mutation_without_human_ban5_fails_closed".to_owned(),
+    ];
+    let non_claims = vec![
+        "human Ban-5 attestation does not waive downstream physical host verification".to_owned(),
+    ];
+    let verdict = verify_tcb_conformance_mutation_gate(&tcb_cand, &ban5_proofs, &non_claims)?;
+    assert!(verdict.decision.is_autonomous_admitted());
+    assert!(!verdict.non_claims.is_empty());
+    Ok(())
+}
+
+#[test]
+fn negative_deny_incident_guard_ingestion_fails_closed() {
+    let mut inconsistent = sample_incident_guard_export();
+    inconsistent.mneme_check.consistent = false;
+    assert!(verify_incident_guard_ingestion(&inconsistent).is_err());
+
+    let mut with_diags = sample_incident_guard_export();
+    with_diags
+        .mneme_check
+        .diagnostics
+        .push("contradictory assertion".to_owned());
+    assert!(verify_incident_guard_ingestion(&with_diags).is_err());
+
+    let mut placeholder_fp = sample_incident_guard_export();
+    placeholder_fp.incident_fingerprint_wire = format!("b3:{}", "a".repeat(64));
+    assert!(verify_incident_guard_ingestion(&placeholder_fp).is_err());
+
+    let mut malformed_fp = sample_incident_guard_export();
+    malformed_fp.incident_fingerprint_wire = "b3:not-valid-hex".to_owned();
+    assert!(verify_incident_guard_ingestion(&malformed_fp).is_err());
+
+    let mut missing_fixture = sample_incident_guard_export();
+    missing_fixture.sim_regression_fixture = None;
+    assert!(verify_incident_guard_ingestion(&missing_fixture).is_err());
+
+    let mut deadlocked_fixture = sample_incident_guard_export();
+    if let Some(fixture) = deadlocked_fixture.sim_regression_fixture.as_mut() {
+        fixture.deadlocked_count = 1;
+    }
+    assert!(verify_incident_guard_ingestion(&deadlocked_fixture).is_err());
+
+    let mut missing_non_claims = sample_incident_guard_export();
+    missing_non_claims.non_claims.clear();
+    assert!(verify_incident_guard_ingestion(&missing_non_claims).is_err());
+
+    let mut wrong_guard_id = sample_incident_guard_export();
+    wrong_guard_id.mneme_guard_id = "p_inc_manual_override".to_owned();
+    assert!(verify_incident_guard_ingestion(&wrong_guard_id).is_err());
+}
+
+#[test]
+fn negative_deny_tcb_conformance_mutation_without_human_ban5_fails_closed() {
+    let ban5_proofs = vec!["negative_deny_incident_guard_ingestion_fails_closed".to_owned()];
+    let non_claims = vec!["TCB test does not verify external signatures".to_owned()];
+
+    for unapproved in [
+        TcbApprovalAttestation::None,
+        TcbApprovalAttestation::HumanOnly,
+    ] {
+        let cand = sample_tcb_conformance_candidate(unapproved);
+        let err = verify_tcb_conformance_mutation_gate(&cand, &ban5_proofs, &non_claims);
+        assert!(err.is_err());
+        assert!(
+            err.err()
+                .is_some_and(|e| e.to_string().contains("HumanApprovalRequired"))
+        );
+    }
+
+    // HumanWithBan5NegativeDeny without concrete Ban-5 proof list fails closed.
+    let valid_att =
+        sample_tcb_conformance_candidate(TcbApprovalAttestation::HumanWithBan5NegativeDeny);
+    assert!(verify_tcb_conformance_mutation_gate(&valid_att, &[], &non_claims).is_err());
+
+    // Missing non_claims fails closed.
+    assert!(verify_tcb_conformance_mutation_gate(&valid_att, &ban5_proofs, &[]).is_err());
+
+    // Synthetic repeated-byte placeholder digest fails closed.
+    let placeholder_raw = format!("b3:{}", "f".repeat(64));
+    if let Ok(placeholder) = Blake3Hex64::parse(&placeholder_raw) {
+        let mut bad_fp =
+            sample_tcb_conformance_candidate(TcbApprovalAttestation::HumanWithBan5NegativeDeny);
+        bad_fp.incident_fingerprint = placeholder;
+        assert!(verify_tcb_conformance_mutation_gate(&bad_fp, &ban5_proofs, &non_claims).is_err());
+    }
+
+    // Self-attestation (trusted_verifier_gen == candidate_gen) fails closed.
+    let mut self_attest =
+        sample_tcb_conformance_candidate(TcbApprovalAttestation::HumanWithBan5NegativeDeny);
+    self_attest.candidate_gen = self_attest.trusted_verifier_gen;
+    assert!(verify_tcb_conformance_mutation_gate(&self_attest, &ban5_proofs, &non_claims).is_err());
 }

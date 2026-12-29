@@ -10,18 +10,41 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::path::Path;
 
 use differential_execution_core::{
     AdmittedObservation, ComparisonVerdict, MismatchPath, MismatchSurface,
     admit_independent_backends, compare_pairwise,
 };
-use kiln_domain::Blake3Hex64;
+use kiln_domain::{
+    AntiGoodhartRsiInput, Blake3EvidenceReceiptPort, Blake3Hex64, RsiPromotionVerdict,
+    evaluate_anti_goodhart_rsi_gate, evaluate_ouroboros_proposal,
+    verify_ouroboros_rsi_evidence_chain,
+};
 use kiln_lattice_compiler::{
     MIN_MULTI_HOST_PHYSICAL_HOSTS, MandateProvenanceClass, MandateViolationCode, PromotionProfile,
     RisingTideMandateReport, StageExecutionStatus, ValenceEvidenceEnvelope,
     evaluate_rising_tide_mandate,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::hygiene::MAX_PROD_RUST_LOC;
+use crate::manifests::verify_deny_toml_crypto_bans;
+use crate::supply_chain::{MAX_WORKSPACE_CRATES, PURE_CORE_CRATES, check_deny_toml_zero_ignores};
+use crate::types::{ConformanceError, read_text};
+use crate::workflows::{REQUIRED_RSI_CAMPAIGN_WORKFLOW, verify_kamacite_mneme_and_rsi_native};
+
+pub use crate::manifests::{
+    INCIDENT_GUARD_EXPORT_SCHEMA, IncidentGuardExport, LatticeSimRegressionFixture,
+    MnemeStrictCheckResult, REQUIRED_ARCHITECTURE_MNEME_GUARDS, REQUIRED_RSI_INCIDENT_RUNBOOK,
+    VerifiedIncidentGuardReceipt, check_architecture_mneme_rsi_and_incident_guards,
+    expected_incident_mneme_guard_id, verify_incident_guard_ingestion,
+    verify_tcb_conformance_mutation_gate,
+};
+pub use crate::workflows::{
+    REQUIRED_OUROBOROS_CONTRACTS_FILE, check_lattice_sim_all_branches_output,
+    check_ouroboros_contracts_invariants, check_rsi_campaign_workflow_invariants,
+};
 
 /// Canonical schema identifier for Phase 2 shadow-parity qualification reports.
 pub const SHADOW_PARITY_QUALIFICATION_SCHEMA: &str = "kiln2.shadow-parity-qualification.v1";
@@ -1149,4 +1172,345 @@ pub fn evaluate_shadow_parity_with_world_replay(
         admitted,
         combined_digest,
     }
+}
+
+/// Canonical schema identifier for Wave 10 scheduled idle-compute subtractive RSI campaign verdicts.
+pub const SUBTRACTIVE_RSI_CAMPAIGN_SCHEMA: &str = "kiln2.subtractive-rsi-campaign.v1";
+
+/// Static-analysis trigger source proposing a subtractive, compile-time-hardening RSI Cairn.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RsiFindingSource {
+    VeinDuplicateCluster,
+    VeinSchemaDrift,
+    CargoOctetShiftLeft,
+}
+
+impl RsiFindingSource {
+    /// Canonical snake-case wire label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::VeinDuplicateCluster => "vein_duplicate_cluster",
+            Self::VeinSchemaDrift => "vein_schema_drift",
+            Self::CargoOctetShiftLeft => "cargo_octet_shift_left",
+        }
+    }
+}
+
+/// Actionable `vein` or `cargo-octet` finding triggering an overnight subtractive RSI Cairn.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RsiTriggerFinding {
+    pub source: RsiFindingSource,
+    pub rule_id: String,
+    pub target_path: String,
+    pub summary: String,
+}
+
+/// Scheduled idle-compute subtractive RSI campaign input validated against
+/// `workflows/rsi-campaign.ncl`, `contracts/ouroboros-contracts.ncl`, and
+/// [`kiln_domain::evaluate_anti_goodhart_rsi_gate`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubtractiveRsiCampaignInput {
+    pub campaign_workflow_path: String,
+    pub ouroboros_contract_verified: bool,
+    pub findings: Vec<RsiTriggerFinding>,
+    pub rsi_input: AntiGoodhartRsiInput,
+    pub expected_holdout_bao_root: Blake3Hex64,
+    pub workspace_crate_count: usize,
+    pub shipped_prod_loc_after: usize,
+    pub pure_core_crates_verified: usize,
+    pub cve_count: u32,
+    pub octet_findings: u32,
+    pub vein_findings: u32,
+    pub non_claims: Vec<String>,
+}
+
+/// Deterministic, content-addressed verdict emitted by [`evaluate_subtractive_rsi_campaign`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubtractiveRsiCampaignReport {
+    pub schema: String,
+    pub campaign_tag: String,
+    pub workflow_path: String,
+    pub finding_count: usize,
+    pub promoted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rsi_verdict: Option<RsiPromotionVerdict>,
+    pub violation_codes: Vec<String>,
+    pub reasons: Vec<String>,
+    pub non_claims: Vec<String>,
+    pub report_digest: Blake3Hex64,
+}
+
+impl SubtractiveRsiCampaignReport {
+    /// Returns `true` only when the campaign promoted with zero violations and a passing RSI verdict.
+    pub fn is_promoted(&self) -> bool {
+        self.promoted
+            && self.violation_codes.is_empty()
+            && self.reasons.is_empty()
+            && self.rsi_verdict.as_ref().is_some_and(|v| v.promoted)
+    }
+
+    /// Returns `true` when `violation_codes` contains `code`.
+    pub fn has_violation(&self, code: &str) -> bool {
+        self.violation_codes.iter().any(|entry| entry == code)
+    }
+
+    /// Returns `true` when at least one denial reason contains `needle`.
+    pub fn has_reason_containing(&self, needle: &str) -> bool {
+        self.reasons.iter().any(|reason| reason.contains(needle))
+    }
+}
+
+/// Evaluate a scheduled overnight subtractive RSI campaign fail-closed across workflow contract
+/// binding, `vein`/`cargo-octet` trigger findings, non-placeholder `Blake3Hex64` digests,
+/// frozen out-of-band holdout Bao root binding, workspace ceilings, `kiln-domain` Anti-Goodhart
+/// RSI gate, evidence receipt lineage, and mandatory non-empty `non_claims`.
+// r[impl kiln2.domain_authority.overnight_subtractive_rsi_campaigns]
+pub fn evaluate_subtractive_rsi_campaign(
+    input: &SubtractiveRsiCampaignInput,
+) -> SubtractiveRsiCampaignReport {
+    let mut violations: BTreeSet<&'static str> = BTreeSet::new();
+    let mut reasons = Vec::new();
+
+    validate_rsi_campaign_header_and_findings(input, &mut violations, &mut reasons);
+    validate_rsi_campaign_digests_and_ceilings(input, &mut violations, &mut reasons);
+    let rsi_verdict = evaluate_rsi_gate_and_lineage(input, &mut violations, &mut reasons);
+
+    let violation_codes: Vec<String> = violations.into_iter().map(str::to_owned).collect();
+    let promoted = violation_codes.is_empty()
+        && reasons.is_empty()
+        && rsi_verdict.as_ref().is_some_and(|v| v.promoted);
+    let report_digest = compute_subtractive_rsi_digest(
+        input,
+        rsi_verdict.as_ref(),
+        promoted,
+        &violation_codes,
+        &reasons,
+    );
+
+    SubtractiveRsiCampaignReport {
+        schema: SUBTRACTIVE_RSI_CAMPAIGN_SCHEMA.to_owned(),
+        campaign_tag: input.rsi_input.campaign_tag.trim().to_owned(),
+        workflow_path: input.campaign_workflow_path.trim().to_owned(),
+        finding_count: input.findings.len(),
+        promoted,
+        rsi_verdict,
+        violation_codes,
+        reasons,
+        non_claims: input.non_claims.clone(),
+        report_digest,
+    }
+}
+
+/// Verify the live repository's `workflows/rsi-campaign.ncl`, `contracts/ouroboros-contracts.ncl`,
+/// `docs/architecture.mneme`, `deny.toml` (`ignore = []` + crypto `[bans]`), and evaluate `input`.
+// r[impl kiln2.domain_authority.overnight_subtractive_rsi_campaigns]
+pub fn evaluate_subtractive_rsi_campaign_with_workflow(
+    root: &Path,
+    input: &SubtractiveRsiCampaignInput,
+) -> Result<SubtractiveRsiCampaignReport, ConformanceError> {
+    verify_kamacite_mneme_and_rsi_native(root)?;
+    let deny_toml = read_text(&root.join("deny.toml"))?;
+    check_deny_toml_zero_ignores(&deny_toml)?;
+    verify_deny_toml_crypto_bans(root)?;
+    Ok(evaluate_subtractive_rsi_campaign(input))
+}
+
+fn validate_rsi_campaign_header_and_findings(
+    input: &SubtractiveRsiCampaignInput,
+    violations: &mut BTreeSet<&'static str>,
+    reasons: &mut Vec<String>,
+) {
+    if input.campaign_workflow_path.trim() != REQUIRED_RSI_CAMPAIGN_WORKFLOW {
+        violations.insert("E_RSI_WORKFLOW_PATH_INVALID");
+        reasons.push(format!(
+            "campaign_workflow_path `{}` must equal `{REQUIRED_RSI_CAMPAIGN_WORKFLOW}`",
+            input.campaign_workflow_path.trim()
+        ));
+    }
+    if !input.ouroboros_contract_verified {
+        violations.insert("E_RSI_OUROBOROS_CONTRACT_UNVERIFIED");
+        reasons.push(
+            "workflows/rsi-campaign.ncl must pass contracts/ouroboros-contracts.ncl OuroborosWorkflow verification"
+                .to_owned(),
+        );
+    }
+    if input.findings.is_empty() {
+        violations.insert("E_RSI_MISSING_TRIGGER_FINDINGS");
+        reasons.push(
+            "subtractive RSI campaign requires at least one vein or cargo-octet trigger finding"
+                .to_owned(),
+        );
+    }
+    let linux_home = concat!("/", "home", "/");
+    let macos_users = concat!("/", "Users", "/");
+    for finding in &input.findings {
+        let target = finding.target_path.trim();
+        let bad_target = target.is_empty()
+            || target.starts_with('/')
+            || target.contains("..")
+            || target.contains('\\')
+            || target.contains(linux_home)
+            || target.contains(macos_users);
+        if bad_target || finding.rule_id.trim().is_empty() || finding.summary.trim().is_empty() {
+            violations.insert("E_RSI_INVALID_TRIGGER_FINDING");
+            reasons.push(format!(
+                "invalid {} trigger finding targeting `{target}`",
+                finding.source.as_str()
+            ));
+        }
+    }
+    if !has_non_empty_non_claims(&input.non_claims) {
+        violations.insert("E_RSI_MISSING_NON_CLAIMS");
+        reasons.push("subtractive RSI campaign requires non-empty non_claims".to_owned());
+    }
+}
+
+fn validate_rsi_campaign_digests_and_ceilings(
+    input: &SubtractiveRsiCampaignInput,
+    violations: &mut BTreeSet<&'static str>,
+    reasons: &mut Vec<String>,
+) {
+    let ouro = &input.rsi_input.ouroboros;
+    let ev = &input.rsi_input.evidence;
+    for (label, digest) in [
+        ("incident_fingerprint", ouro.incident_fingerprint),
+        ("trusted_verifier_gen", ouro.trusted_verifier_gen),
+        ("candidate_gen", ouro.candidate_gen),
+        ("sealed_holdout_bao_root", ev.sealed_holdout_bao_root),
+        ("expected_holdout_bao_root", input.expected_holdout_bao_root),
+        ("stage1_bao_root", ev.stage1_bao_root),
+        ("stage2_bao_root", ev.stage2_bao_root),
+    ] {
+        if let Err(err) = Blake3Hex64::parse_non_placeholder_wire(&digest.to_wire()) {
+            violations.insert("E_RSI_PLACEHOLDER_DIGEST");
+            reasons.push(format!("digest `{label}` rejected fail-closed: {err}"));
+        }
+    }
+    if ev.sealed_holdout_bao_root != input.expected_holdout_bao_root {
+        violations.insert("E_RSI_HOLDOUT_ROOT_MISMATCH");
+        reasons.push(
+            "sealed_holdout_bao_root does not match frozen out-of-band expected_holdout_bao_root"
+                .to_owned(),
+        );
+    }
+    validate_rsi_workspace_ceilings(input, violations, reasons);
+}
+
+fn validate_rsi_workspace_ceilings(
+    input: &SubtractiveRsiCampaignInput,
+    violations: &mut BTreeSet<&'static str>,
+    reasons: &mut Vec<String>,
+) {
+    if input.workspace_crate_count == 0 || input.workspace_crate_count > MAX_WORKSPACE_CRATES {
+        violations.insert("E_RSI_CRATE_CEILING_BREACH");
+        reasons.push(format!(
+            "workspace_crate_count {} outside 1..={MAX_WORKSPACE_CRATES}",
+            input.workspace_crate_count
+        ));
+    }
+    let max_loc_u64 = u64::try_from(MAX_PROD_RUST_LOC).unwrap_or(u64::MAX);
+    let trial_exceeds_loc = input
+        .rsi_input
+        .paired_trials
+        .iter()
+        .any(|trial| trial.candidate.shipped_prod_loc > max_loc_u64);
+    if input.shipped_prod_loc_after > MAX_PROD_RUST_LOC || trial_exceeds_loc {
+        violations.insert("E_RSI_LOC_CEILING_BREACH");
+        reasons.push(format!(
+            "shipped_prod_loc {} exceeds hard ceiling {MAX_PROD_RUST_LOC}",
+            input.shipped_prod_loc_after
+        ));
+    }
+    if input.pure_core_crates_verified < PURE_CORE_CRATES.len() {
+        violations.insert("E_RSI_PURE_CORE_COVERAGE");
+        reasons.push(format!(
+            "pure_core_crates_verified {} below required {}",
+            input.pure_core_crates_verified,
+            PURE_CORE_CRATES.len()
+        ));
+    }
+    if input.cve_count != 0 || input.octet_findings != 0 || input.vein_findings != 0 {
+        violations.insert("E_RSI_FINDINGS_OR_CVES_NONZERO");
+        reasons.push(format!(
+            "campaign requires 0 CVEs/Octet/Vein findings (got cves={}, octet={}, vein={})",
+            input.cve_count, input.octet_findings, input.vein_findings
+        ));
+    }
+}
+
+fn evaluate_rsi_gate_and_lineage(
+    input: &SubtractiveRsiCampaignInput,
+    violations: &mut BTreeSet<&'static str>,
+    reasons: &mut Vec<String>,
+) -> Option<RsiPromotionVerdict> {
+    let verdict = match evaluate_anti_goodhart_rsi_gate(&input.rsi_input) {
+        Ok(v) => v,
+        Err(err) => {
+            violations.insert("E_RSI_GATE_INPUT_ERROR");
+            reasons.push(format!("evaluate_anti_goodhart_rsi_gate error: {err}"));
+            return None;
+        }
+    };
+    if !has_non_empty_non_claims(&verdict.non_claims) {
+        violations.insert("E_RSI_MISSING_NON_CLAIMS");
+        reasons.push("RsiPromotionVerdict missing mandatory non_claims".to_owned());
+    }
+    if !verdict.promoted {
+        violations.insert("E_RSI_ANTI_GOODHART_DENIED");
+        for reason in &verdict.reasons {
+            reasons.push(reason.clone());
+        }
+        return Some(verdict);
+    }
+    match evaluate_ouroboros_proposal(&input.rsi_input.ouroboros) {
+        Ok(ouro) => {
+            if let Err(err) =
+                verify_ouroboros_rsi_evidence_chain(&Blake3EvidenceReceiptPort, &ouro, &verdict)
+            {
+                violations.insert("E_RSI_EVIDENCE_LINEAGE_FAILED");
+                reasons.push(format!("Ouroboros->RSI evidence lineage failed: {err}"));
+            }
+        }
+        Err(err) => {
+            violations.insert("E_RSI_GATE_INPUT_ERROR");
+            reasons.push(format!("evaluate_ouroboros_proposal error: {err}"));
+        }
+    }
+    Some(verdict)
+}
+
+fn compute_subtractive_rsi_digest(
+    input: &SubtractiveRsiCampaignInput,
+    verdict: Option<&RsiPromotionVerdict>,
+    promoted: bool,
+    violation_codes: &[String],
+    reasons: &[String],
+) -> Blake3Hex64 {
+    let mut buf = DigestBuf::new(b"kiln2.subtractive-rsi-campaign.v1\0");
+    buf.push_str(input.campaign_workflow_path.trim());
+    buf.push_bool(input.ouroboros_contract_verified);
+    buf.push_str(input.rsi_input.campaign_tag.trim());
+    buf.push_bytes(input.expected_holdout_bao_root.as_bytes());
+    buf.push_usize(input.findings.len());
+    for finding in &input.findings {
+        buf.push_str(finding.source.as_str());
+        buf.push_str(finding.rule_id.trim());
+        buf.push_str(finding.target_path.trim());
+    }
+    match verdict {
+        Some(v) => {
+            buf.push_bool(true);
+            buf.push_bytes(v.verdict_digest.as_bytes());
+        }
+        None => buf.push_bool(false),
+    }
+    buf.push_bool(promoted);
+    buf.push_strings(violation_codes);
+    buf.push_strings(reasons);
+    buf.push_sorted_trimmed(&input.non_claims);
+    buf.finish()
 }

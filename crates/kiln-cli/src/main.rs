@@ -32,6 +32,7 @@ subcmd! {
         Status, Claims, DrainPlan(cmd::DrainPlanArgs), TrainCompile(cmd::TrainCompileArgs), CockpitContract,
         RisingTideCheck(cmd::RisingTideCheckArgs), OuroborosCheck(cmd::OuroborosCheckArgs), CasPlan(cmd::CasPlanArgs),
         RsiGate(cmd::RsiGateArgs), CairnBuildGate(cmd::CairnBuildGateArgs), OuroborosDaemon(ouroboros_daemon::OuroborosDaemonArgs),
+        ReviewInversionGate(ouroboros_daemon::ReviewInversionGateArgs),
         CutoverGate(cmd::CutoverGateArgs), TriadStatus, McpDescribe, McpServe { #[arg(long)] dev_domain: bool }, FleetServe(server::FleetServerConfig), VaultVerify(vault::VaultVerifyArgs),
     }
 }
@@ -56,6 +57,7 @@ fn dispatch(cli: Cli) -> Result<DispatchOutput, cmd::CliError> {
         Command::RsiGate(a) => { let v = cmd::run_rsi_gate(a)?; out(&v, v.promoted) },
         Command::CairnBuildGate(a) => { let v = cmd::run_cairn_build_gate(a)?; out(&v, v.admitted) },
         Command::OuroborosDaemon(a) => { let r = ouroboros_daemon::run_ouroboros_daemon_cycle(a)?; out(&r, r.admitted()) },
+        Command::ReviewInversionGate(a) => { let r = ouroboros_daemon::run_review_inversion_gate(a)?; out(&r, r.admitted()) },
         Command::CutoverGate(a) => { let v = cmd::run_cutover_gate(a); out(&v, v.admitted) },
         Command::McpDescribe => out(&cmd::describe_mcp_surface(), true),
         Command::McpServe { dev_domain } => { if l.is_live() { server::FleetTransportClient::new(l, 1)?.fetch_snapshot(&c)?; } let d = map_match! { dev_domain => { true => DevEphemeral, false => Production } }; let mut st = mcp::McpServerState::new(&c, d, 1)?; let n = mcp::run_mcp_stdio_loop(io::stdin().lock(), &mut io::stdout().lock(), &mut st)?; out(&serde_json::json!({ "handled": n }), true) },
@@ -239,7 +241,7 @@ mod tests {
         let mcp_out = dispatch(Cli::try_parse_from(["kiln2", "mcp-describe"])?)?;
         assert_eq!(mcp_out.exit_code, ExitCode::SUCCESS);
         let mcp: cmd::McpSurfaceDescriptor = serde_json::from_str(&mcp_out.stdout)?;
-        assert_eq!(mcp.tools.len(), 13);
+        assert_eq!(mcp.tools.len(), 14);
         assert!(mcp.tools.iter().all(|t| t.read_only));
         Ok(())
     }
@@ -471,6 +473,128 @@ mod tests {
 
         let bad_epoch = dispatch(Cli::try_parse_from(base("onix-deploy", "10", true))?)?;
         assert_eq!(bad_epoch.exit_code, ExitCode::FAILURE);
+        Ok(())
+    }
+
+    fn review_inversion_base_argv(
+        change_id: &str,
+        footprint: &str,
+        changed: &str,
+        digests: (&str, &str, &str, &str),
+    ) -> Vec<String> {
+        let (trusted, cand, rcpt, wf) = digests;
+        [
+            "kiln2",
+            "review-inversion-gate",
+            "--change-id",
+            change_id,
+            "--channel",
+            &format!("ouroboros/cairn-{change_id}"),
+            "--trusted-gen",
+            trusted,
+            "--candidate-gen",
+            cand,
+            "--cairn-receipt",
+            rcpt,
+            "--workflow-content-hash",
+            wf,
+            "--footprint",
+            footprint,
+            "--changed",
+            changed,
+            "--merge-safety-passed",
+            "--contracts-verified",
+            "--bao-attestation-verified",
+            "--differential-parity-passed",
+            "--rising-tide-promoted",
+            "--nickel-contracts-passed",
+            "--octet-pure-core-passed",
+            "--vein-drift-passed",
+            "--deny-bans-passed",
+            "--mneme-strict-passed",
+            "--non-claim",
+            "does not replace multi-host Rising-Tide runs",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+    }
+
+    #[test]
+    fn cli_review_inversion_gate_routes_non_tcb_and_hash_bound_tcb_deterministically() -> TestResult
+    {
+        let trusted = Blake3Hex64::hash_bytes(b"ri-trusted-gen").to_wire();
+        let cand_dig = Blake3Hex64::hash_bytes(b"ri-candidate-gen");
+        let rcpt_dig = Blake3Hex64::hash_bytes(b"ri-cairn-receipt");
+        let wf_dig = Blake3Hex64::hash_bytes(b"ri-workflow-hash");
+        let diff_dig = Blake3Hex64::hash_bytes(b"ri-tcb-diff");
+        let target = ouroboros_daemon::compute_tcb_approval_target_digest(
+            cand_dig,
+            rcpt_dig,
+            diff_dig,
+            wf_dig,
+            &["deny.toml".to_owned()],
+        );
+        let (cand, rcpt, wf, diff, tgt) = (
+            cand_dig.to_wire(),
+            rcpt_dig.to_wire(),
+            wf_dig.to_wire(),
+            diff_dig.to_wire(),
+            target.to_wire(),
+        );
+        let digs = (trusted.as_str(), cand.as_str(), rcpt.as_str(), wf.as_str());
+
+        let non_tcb_argv = review_inversion_base_argv(
+            "fix-views",
+            "crates/kiln-projections/",
+            "crates/kiln-projections/src/views.rs",
+            digs,
+        );
+        let non_tcb = dispatch(Cli::try_parse_from(non_tcb_argv)?)?;
+        assert_eq!(non_tcb.exit_code, ExitCode::SUCCESS);
+        let parsed_non_tcb: ouroboros_daemon::ReviewInversionReceipt =
+            serde_json::from_str(&non_tcb.stdout)?;
+        assert!(parsed_non_tcb.admitted());
+        assert_eq!(
+            parsed_non_tcb.route,
+            ouroboros_daemon::ReviewInversionRoute::AutonomousNonTcbLand
+        );
+        assert!(!parsed_non_tcb.land_argv.is_empty());
+
+        let tcb_argv = |att: &str| {
+            let mut argv = review_inversion_base_argv("fix-tcb", "deny.toml", "deny.toml", digs);
+            argv.extend(
+                [
+                    "--tcb-approval",
+                    att,
+                    "--approval-id",
+                    "appr-1",
+                    "--approver",
+                    "brittonr",
+                    "--allowed-approver",
+                    "brittonr",
+                    "--tcb-diff-digest",
+                    &diff,
+                    "--approval-target-digest",
+                    &tgt,
+                ]
+                .into_iter()
+                .map(str::to_owned),
+            );
+            argv
+        };
+        let tcb_human_only = dispatch(Cli::try_parse_from(tcb_argv("human-only"))?)?;
+        assert_eq!(tcb_human_only.exit_code, ExitCode::FAILURE);
+        let parsed_ho: ouroboros_daemon::ReviewInversionReceipt =
+            serde_json::from_str(&tcb_human_only.stdout)?;
+        assert!(parsed_ho.land_argv.is_empty());
+
+        let tcb_ok = dispatch(Cli::try_parse_from(tcb_argv("human-with-ban5"))?)?;
+        assert_eq!(tcb_ok.exit_code, ExitCode::SUCCESS);
+        let parsed_tcb: ouroboros_daemon::ReviewInversionReceipt =
+            serde_json::from_str(&tcb_ok.stdout)?;
+        assert!(parsed_tcb.admitted());
+        assert!(parsed_tcb.tcb_approval_binding.is_some());
         Ok(())
     }
 }

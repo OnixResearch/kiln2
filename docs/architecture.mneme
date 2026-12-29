@@ -11,12 +11,17 @@ declare functional legacy_archival_gate
 declare functional raft_runtime_edge
 declare functional fabric_transport_edge
 declare functional vault_secret_authority
+declare functional subtractive_rsi_campaign
+declare functional incident_guard_loop
+declare functional conformance_tcb_freeze
 declare inertial unsafe_policy
 declare inertial cve_ignore_policy
 declare inertial rsi_policy
 declare inertial cutover_rollout_policy
 declare inertial runtime_storage_policy
 declare inertial revocation_authority_policy
+declare inertial incident_guard_policy
+declare inertial conformance_tcb_policy
 
 propose c_domain: kiln-domain crate_layer pure-no-std-core source "Cargo.toml"
 ratify c_domain by architecture-owner because "Pure no_std SDLC domain authority: capabilities, claims, drain, merge-train, Bao/CAS, Ouroboros constitution, and Anti-Goodhart RSI"
@@ -81,6 +86,15 @@ ratify p_molten_fabric_edge by architecture-owner because "Peer replication and 
 propose p_aspen_vault_edge: aspen-vault vault_secret_authority loopback-molten-vault-ed25519-receipts source "crates/kiln-cli/src/vault.rs"
 ratify p_aspen_vault_edge by architecture-owner because "Loopback aspen-vault.service (127.0.0.1:8443, molten-vault-core) governs GitHub webhook HMAC verification, bounded Ed25519 signing leases, and signed VaultRevocationReceipt verification in kiln2 cutover-gate with secret-screen-core zero-echo enforcement"
 
+propose p_subtractive_rsi_campaign: kiln2 subtractive_rsi_campaign paired-pareto-100pct-mutant-holdout-double-bao source "workflows/rsi-campaign.ncl"
+ratify p_subtractive_rsi_campaign by architecture-owner because "Scheduled idle-compute subtractive RSI campaigns consume vein duplicate/schema-drift findings and cargo-octet shift-left findings under workflows/rsi-campaign.ncl and contracts/ouroboros-contracts.ncl, enforcing >= 3 deterministic paired seeds with zero multi-axis Pareto regression across shipped_prod_loc, vein_duplicate_groups, eval_p95_micros, and preserves_wire_bytes, 10000 bps mutant kill, octet_no_weaker_drift, verified non-placeholder sealed out-of-band holdout Bao root, Stage-1 == Stage-2 Bao fixed-point equality, and mandatory non-empty non_claims"
+
+propose p_incident_guard_loop: kiln2 incident_guard_loop export-incident-blake3-mneme-and-lattice-sim-fixture source "docs/rsi-and-incident-guards.md"
+ratify p_incident_guard_loop by architecture-owner because "Failed Lattice workflow runs exported via lattice runs export-incident (lattice.run-incident.v1) map deterministically by non-placeholder Blake3Hex64 incident fingerprint into ratified docs/architecture.mneme epistemic guards and paired kiln-conformance + lattice sim --all-branches negative-DENY regression fixtures preserving consistent true and zero diagnostics"
+
+propose p_conformance_tcb_freeze: kiln-conformance conformance_tcb_freeze human-with-ban5-negative-deny source "crates/kiln-conformance/src/manifests.rs"
+ratify p_conformance_tcb_freeze by architecture-owner because "crates/kiln-conformance/ is frozen in CONSTITUTIONAL_TCB_PREFIXES and rejects autonomous RSI or incident-guard mutations unless attested with TcbApprovalAttestation::HumanWithBan5NegativeDeny backed by production-entrypoint Ban-5 negative-deny proofs"
+
 event e_invariants at 2026-12-28T00:00:00Z accepted {
   sets repo unsafe_policy forbidden;
   sets repo cve_ignore_policy zero;
@@ -96,8 +110,16 @@ event e_wave8_runtime_and_vault at 2026-12-29T16:00:00Z accepted {
   sets repo revocation_authority_policy aspen-vault-ed25519-receipt-required;
 }
 
+event e_wave10_rsi_and_incident_guards at 2026-12-29T17:00:00Z accepted {
+  sets repo incident_guard_policy deterministic-blake3-fingerprint-mneme-and-sim-fixture;
+  sets repo conformance_tcb_policy human-with-ban5-negative-deny-required;
+}
+
 rule pure_core_crate(C) :- assertion(C, crate_layer, "pure-no-std-core", A).
 rule all_native_pillars(P) :- assertion(P, native_pillar, Role, A).
 rule single_writer_authority(S, Mode) :- assertion(S, single_writer_cutover, Mode, A).
 rule live_raft_runtime_edge(S, Mode) :- assertion(S, raft_runtime_edge, Mode, A).
 rule live_vault_authority(S, Mode) :- assertion(S, vault_secret_authority, Mode, A).
+rule subtractive_rsi_guard(S, Mode) :- assertion(S, subtractive_rsi_campaign, Mode, A).
+rule incident_feedback_guard(S, Mode) :- assertion(S, incident_guard_loop, Mode, A).
+rule tcb_conformance_guard(S, Mode) :- assertion(S, conformance_tcb_freeze, Mode, A).

@@ -5,6 +5,7 @@
 
 use std::error::Error;
 use std::fmt;
+use std::path::Path;
 
 use differential_execution_core::{
     AdmittedObservation, Attribution, CanonicalValue, CaseDraft, ComparisonVerdict, ExecutionCase,
@@ -14,10 +15,16 @@ use differential_execution_core::{
     admit_observation, classify_with_oracle, compare_pairwise,
 };
 use kiln_conformance::{
-    check_architecture_mneme_invariants, check_kamacite_mneme_rsi_mantle_invariants,
+    MAX_PROD_RUST_LOC, MAX_WORKSPACE_CRATES, PURE_CORE_CRATES, REQUIRED_RSI_CAMPAIGN_WORKFLOW,
+    RsiFindingSource, RsiTriggerFinding, SUBTRACTIVE_RSI_CAMPAIGN_SCHEMA,
+    SubtractiveRsiCampaignInput, check_architecture_mneme_invariants,
+    check_kamacite_mneme_rsi_mantle_invariants, check_lattice_sim_all_branches_output,
+    check_ouroboros_contracts_invariants, check_rsi_campaign_workflow_invariants,
+    discover_workspace_root, evaluate_subtractive_rsi_campaign,
+    evaluate_subtractive_rsi_campaign_with_workflow,
 };
 use kiln_domain::{
-    AntiGoodhartRsiInput, Blake3Hex64, CONSTITUTIONAL_TCB_FILES, MIN_PAIRED_SEEDS,
+    AntiGoodhartRsiInput, Blake3Hex64, CONSTITUTIONAL_TCB_FILES, CapabilityError, MIN_PAIRED_SEEDS,
     OuroborosCandidate, PairedTrialSample, ParetoVerdict, REQUIRED_MUTANT_KILL_BPS,
     RSI_PROMOTION_SCHEMA, RsiError, RsiMetricsVector, RsiPromotionVerdict, RsiVerificationEvidence,
     TcbApprovalAttestation, evaluate_anti_goodhart_rsi_gate, evaluate_pareto_dominance,
@@ -630,4 +637,231 @@ declare inertial rsi_policy
             "expected tampered Kamacite/Mneme/RSI mantle.ncl to fail closed:\n{tampered}"
         );
     }
+}
+
+fn clean_subtractive_campaign_input() -> SubtractiveRsiCampaignInput {
+    let rsi_input = clean_rsi_input();
+    let expected_holdout_bao_root = rsi_input.evidence.sealed_holdout_bao_root;
+    SubtractiveRsiCampaignInput {
+        campaign_workflow_path: REQUIRED_RSI_CAMPAIGN_WORKFLOW.to_owned(),
+        ouroboros_contract_verified: true,
+        findings: vec![
+            RsiTriggerFinding {
+                source: RsiFindingSource::VeinDuplicateCluster,
+                rule_id: "vein/duplicate-cluster".to_owned(),
+                target_path: "crates/kiln-projections/src/views.rs".to_owned(),
+                summary: "Deduplicate projection cursor helper reducing shipped LOC by 100"
+                    .to_owned(),
+            },
+            RsiTriggerFinding {
+                source: RsiFindingSource::CargoOctetShiftLeft,
+                rule_id: "octet.pure_core.parse_dont_validate".to_owned(),
+                target_path: "crates/kiln-projections/src/views.rs".to_owned(),
+                summary: "Replace raw string check with validated domain newtype".to_owned(),
+            },
+        ],
+        rsi_input,
+        expected_holdout_bao_root,
+        workspace_crate_count: MAX_WORKSPACE_CRATES,
+        shipped_prod_loc_after: 11_400,
+        pure_core_crates_verified: PURE_CORE_CRATES.len(),
+        cve_count: 0,
+        octet_findings: 0,
+        vein_findings: 0,
+        non_claims: vec![
+            "subtractive Pareto promotion does not replace fresh multi-host physical qualification"
+                .to_owned(),
+        ],
+    }
+}
+
+fn synthetic_placeholder_digest(hex_digit: &str) -> Result<Blake3Hex64, Box<dyn Error>> {
+    let raw = format!("b3:{}", hex_digit.repeat(64));
+    assert_eq!(
+        Blake3Hex64::parse_non_placeholder_wire(&raw),
+        Err(CapabilityError::PlaceholderDigestForbidden)
+    );
+    Blake3Hex64::parse(&raw).map_err(err_box)
+}
+
+#[test]
+fn overnight_subtractive_rsi_campaign_promotes_vein_and_octet_cairn_against_live_workflow()
+-> TestResult {
+    let root = discover_workspace_root(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    let input = clean_subtractive_campaign_input();
+    let report = evaluate_subtractive_rsi_campaign_with_workflow(&root, &input)?;
+    let repeat = evaluate_subtractive_rsi_campaign(&input);
+
+    assert_eq!(report, repeat);
+    assert_eq!(report.schema, SUBTRACTIVE_RSI_CAMPAIGN_SCHEMA);
+    assert!(report.is_promoted());
+    assert_eq!(report.finding_count, 2);
+    assert!(!report.non_claims.is_empty());
+    let Some(verdict) = &report.rsi_verdict else {
+        return Err("expected Some(RsiPromotionVerdict) on promoted campaign".into());
+    };
+    assert!(verdict.promoted);
+    assert!(matches!(
+        verdict.pareto,
+        ParetoVerdict::StrictlyDominates { .. }
+    ));
+
+    let live_sim = "Workflow 'kiln2-rsi-campaign' simulation: scenarios=1, completed=1, deadlocked=0, branches=1/1 (100%)";
+    assert!(check_lattice_sim_all_branches_output("kiln2-rsi-campaign", live_sim).is_ok());
+    Ok(())
+}
+
+#[test]
+fn negative_deny_subtractive_rsi_campaign_rejects_goodharting_and_loc_regression() {
+    // 1. Single-scalar Goodharting: shrink p95 latency while regressing shipped_prod_loc (+1).
+    let mut loc_reg = clean_subtractive_campaign_input();
+    if let Some(trial) = loc_reg.rsi_input.paired_trials.first_mut() {
+        trial.candidate.shipped_prod_loc = trial.baseline.shipped_prod_loc + 1;
+        trial.candidate.eval_p95_micros = trial.baseline.eval_p95_micros - 100;
+    }
+    let loc_report = evaluate_subtractive_rsi_campaign(&loc_reg);
+    assert!(!loc_report.is_promoted());
+    assert!(loc_report.has_violation("E_RSI_ANTI_GOODHART_DENIED"));
+    assert!(loc_report.has_reason_containing("shipped_prod_loc"));
+
+    // 2. Fewer than 3 deterministic seeds fails closed.
+    let mut under_seeded = clean_subtractive_campaign_input();
+    under_seeded.rsi_input.paired_trials.truncate(2);
+    let seed_report = evaluate_subtractive_rsi_campaign(&under_seeded);
+    assert!(!seed_report.is_promoted());
+    assert!(seed_report.has_reason_containing("below required minimum"));
+
+    // 3. Exceeding workspace LOC ceiling, crate ceiling, or pure-core coverage fails closed.
+    let mut loc_cap = clean_subtractive_campaign_input();
+    loc_cap.shipped_prod_loc_after = MAX_PROD_RUST_LOC + 1;
+    assert!(evaluate_subtractive_rsi_campaign(&loc_cap).has_violation("E_RSI_LOC_CEILING_BREACH"));
+
+    let mut crate_cap = clean_subtractive_campaign_input();
+    crate_cap.workspace_crate_count = MAX_WORKSPACE_CRATES + 1;
+    assert!(
+        evaluate_subtractive_rsi_campaign(&crate_cap).has_violation("E_RSI_CRATE_CEILING_BREACH")
+    );
+
+    let mut pure_core = clean_subtractive_campaign_input();
+    pure_core.pure_core_crates_verified = PURE_CORE_CRATES.len().saturating_sub(1);
+    assert!(
+        evaluate_subtractive_rsi_campaign(&pure_core).has_violation("E_RSI_PURE_CORE_COVERAGE")
+    );
+
+    // 4. Omitting vein / cargo-octet trigger findings fails closed.
+    let mut no_findings = clean_subtractive_campaign_input();
+    no_findings.findings.clear();
+    assert!(
+        evaluate_subtractive_rsi_campaign(&no_findings)
+            .has_violation("E_RSI_MISSING_TRIGGER_FINDINGS")
+    );
+}
+
+#[test]
+fn negative_deny_subtractive_rsi_campaign_rejects_mutant_holdout_bootstrap_and_placeholders()
+-> TestResult {
+    // 1. Sub-100% mutant kill fails closed.
+    let mut mutant_miss = clean_subtractive_campaign_input();
+    mutant_miss.rsi_input.evidence.mutant_kill_rate_bps = 9_999;
+    let m_rep = evaluate_subtractive_rsi_campaign(&mutant_miss);
+    assert!(!m_rep.is_promoted());
+    assert!(m_rep.has_reason_containing("9999 bps"));
+
+    // 2. Weaker Octet drift and failed/mismatched sealed holdout Bao root fail closed.
+    let mut weak_octet = clean_subtractive_campaign_input();
+    weak_octet.rsi_input.evidence.octet_no_weaker_drift = false;
+    assert!(!evaluate_subtractive_rsi_campaign(&weak_octet).is_promoted());
+
+    let mut holdout_mismatch = clean_subtractive_campaign_input();
+    holdout_mismatch.expected_holdout_bao_root = Blake3Hex64::hash_bytes(b"different-holdout");
+    assert!(
+        evaluate_subtractive_rsi_campaign(&holdout_mismatch)
+            .has_violation("E_RSI_HOLDOUT_ROOT_MISMATCH")
+    );
+
+    // 3. Stage-1 != Stage-2 double-bootstrap Bao divergence fails closed.
+    let mut bao_div = clean_subtractive_campaign_input();
+    bao_div.rsi_input.evidence.stage2_bao_root = Blake3Hex64::hash_bytes(b"stage2-diverged");
+    let bao_rep = evaluate_subtractive_rsi_campaign(&bao_div);
+    assert!(!bao_rep.is_promoted());
+    assert!(bao_rep.has_reason_containing("stage1 != stage2"));
+
+    // 4. Synthetic repeated-byte placeholder digest fails closed in every digest slot.
+    let placeholder = synthetic_placeholder_digest("a")?;
+    let mut ph_holdout = clean_subtractive_campaign_input();
+    ph_holdout.rsi_input.evidence.sealed_holdout_bao_root = placeholder;
+    ph_holdout.expected_holdout_bao_root = placeholder;
+    assert!(
+        evaluate_subtractive_rsi_campaign(&ph_holdout).has_violation("E_RSI_PLACEHOLDER_DIGEST")
+    );
+
+    let mut ph_fp = clean_subtractive_campaign_input();
+    ph_fp.rsi_input.ouroboros.incident_fingerprint = synthetic_placeholder_digest("0")?;
+    assert!(evaluate_subtractive_rsi_campaign(&ph_fp).has_violation("E_RSI_PLACEHOLDER_DIGEST"));
+
+    // 5. Missing non_claims, unverified OuroborosWorkflow contract, or non-zero CVEs fail closed.
+    let mut no_nc = clean_subtractive_campaign_input();
+    no_nc.non_claims = vec!["   ".to_owned()];
+    assert!(evaluate_subtractive_rsi_campaign(&no_nc).has_violation("E_RSI_MISSING_NON_CLAIMS"));
+
+    let mut unverified_contract = clean_subtractive_campaign_input();
+    unverified_contract.ouroboros_contract_verified = false;
+    assert!(
+        evaluate_subtractive_rsi_campaign(&unverified_contract)
+            .has_violation("E_RSI_OUROBOROS_CONTRACT_UNVERIFIED")
+    );
+
+    let mut cve_hit = clean_subtractive_campaign_input();
+    cve_hit.cve_count = 1;
+    assert!(
+        evaluate_subtractive_rsi_campaign(&cve_hit).has_violation("E_RSI_FINDINGS_OR_CVES_NONZERO")
+    );
+    Ok(())
+}
+
+#[test]
+fn negative_deny_tampered_rsi_campaign_workflow_and_sim_output_fail_closed() {
+    let valid_wf = "\
+let prelude = import \"./pre-commit-prelude.ncl\" in
+let contracts = import \"../contracts/ouroboros-contracts.ncl\" in
+{
+  nodes = [
+    prelude.root_shell_node 1 \"mneme-architecture-check\" 0 180,
+    prelude.shell_node 5 \"rsi-anti-goodhart-gate\" 780 180,
+    prelude.route_node 6 \"route-rsi-promoted\" 1040 180 \"promoted\",
+  ],
+  configs = [
+    prelude.shell_cfg 1 60 \"mneme check docs/architecture.mneme --strict --json\",
+    prelude.shell_cfg 3 60 \"cairn validate --root .\",
+    prelude.shell_cfg 5 60 \"nu scripts/cairn_self_build.nu live-gate rsi-gate\",
+    prelude.cond_cfg 6 \"promoted\" \"json_eq:/promoted=true\",
+    prelude.shell_cfg 7 60 \"kiln2 triad-status\",
+  ],
+} | contracts.OuroborosWorkflow
+";
+    assert!(check_rsi_campaign_workflow_invariants(valid_wf).is_ok());
+    assert!(
+        check_rsi_campaign_workflow_invariants(
+            &valid_wf.replace("| contracts.OuroborosWorkflow", "")
+        )
+        .is_err()
+    );
+    let host_leak = format!("{valid_wf}\n# {}\n", concat!("/", "home", "/operator/leak"));
+    assert!(check_rsi_campaign_workflow_invariants(&host_leak).is_err());
+
+    assert!(check_ouroboros_contracts_invariants("OuroborosWorkflow = {}").is_err());
+    assert!(
+        check_lattice_sim_all_branches_output(
+            "kiln2-rsi-campaign",
+            "Workflow 'kiln2-rsi-campaign' simulation: scenarios=1, completed=1, deadlocked=1, branches=1/1 (100%)",
+        )
+        .is_err()
+    );
+    assert!(
+        check_lattice_sim_all_branches_output(
+            "kiln2-rsi-campaign",
+            "Workflow 'kiln2-rsi-campaign' simulation: scenarios=2, completed=1, deadlocked=0, branches=1/2 (50%)",
+        )
+        .is_err()
+    );
 }

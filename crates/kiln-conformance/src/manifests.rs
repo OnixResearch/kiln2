@@ -1,6 +1,13 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use kiln_domain::{
+    Blake3Hex64, OuroborosCandidate, OuroborosDecision, OuroborosVerdict,
+    evaluate_ouroboros_proposal, is_constitutional_tcb_path,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::qualification::{DigestBuf, has_non_empty_non_claims};
 use crate::types::{
     ConformanceError, contains_standalone_ident, is_ident_char, read_text, strip_toml_comment,
 };
@@ -79,6 +86,19 @@ pub const REQUIRED_ARCHITECTURE_MNEME: &str = "docs/architecture.mneme";
 
 /// Required scope declaration in `docs/architecture.mneme`.
 pub const REQUIRED_ARCHITECTURE_MNEME_SCOPE: &str = "scope project:kiln2-architecture";
+
+/// Required operational runbook for overnight subtractive RSI and Mneme incident guards.
+pub const REQUIRED_RSI_INCIDENT_RUNBOOK: &str = "docs/rsi-and-incident-guards.md";
+
+/// Canonical schema emitted by `lattice runs export-incident --json`.
+pub const INCIDENT_GUARD_EXPORT_SCHEMA: &str = "lattice.run-incident.v1";
+
+/// Required Wave 10 epistemic guard declarations ratified in `docs/architecture.mneme`.
+pub const REQUIRED_ARCHITECTURE_MNEME_GUARDS: [&str; 3] = [
+    "subtractive_rsi_campaign",
+    "incident_guard_loop",
+    "conformance_tcb_freeze",
+];
 
 /// Required Kamacite, Mneme, and Anti-Goodhart RSI assignments in `mantle.ncl`.
 pub const REQUIRED_KAMACITE_MNEME_RSI_MANTLE_ASSIGNMENTS: [(&str, &str); 7] = [
@@ -623,4 +643,353 @@ pub fn verify_repo_scaffolding(root: &Path) -> Result<(), ConformanceError> {
     }
 
     Ok(())
+}
+
+/// Structured output from `mneme check docs/architecture.mneme --strict --json`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MnemeStrictCheckResult {
+    pub consistent: bool,
+    pub scope: String,
+    pub layer: String,
+    pub diagnostics: Vec<String>,
+}
+
+/// Deterministic `lattice sim --all-branches` regression fixture paired with an exported incident.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LatticeSimRegressionFixture {
+    pub workflow_path: String,
+    pub branch_scenario_id: String,
+    pub expected_failure_class: String,
+    pub scenarios_total: u32,
+    pub scenarios_completed: u32,
+    pub deadlocked_count: u32,
+    pub branch_coverage_pct: u8,
+    pub conformance_test_symbol: String,
+}
+
+/// Exported failed Lattice workflow run (`lattice runs export-incident --json`) mapped to a
+/// ratified `docs/architecture.mneme` epistemic guard and `lattice sim --all-branches` fixture.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IncidentGuardExport {
+    pub schema: String,
+    pub run_id: String,
+    pub incident_fingerprint_wire: String,
+    pub workflow_path: String,
+    pub failure_class: String,
+    pub mneme_guard_id: String,
+    pub mneme_guard_snippet: String,
+    pub mneme_check: MnemeStrictCheckResult,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sim_regression_fixture: Option<LatticeSimRegressionFixture>,
+    pub non_claims: Vec<String>,
+}
+
+/// Verified, content-addressed receipt emitted by [`verify_incident_guard_ingestion`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifiedIncidentGuardReceipt {
+    pub schema: String,
+    pub run_id: String,
+    pub incident_fingerprint: Blake3Hex64,
+    pub mneme_guard_id: String,
+    pub workflow_path: String,
+    pub failure_class: String,
+    pub non_claims: Vec<String>,
+    pub receipt_digest: Blake3Hex64,
+}
+
+/// Verify `docs/architecture.mneme` contains ratified Wave 10 subtractive RSI, incident-guard
+/// feedback loop, and `kiln-conformance` TCB freeze declarations, inertial policies, and rules.
+pub fn check_architecture_mneme_rsi_and_incident_guards(
+    content: &str,
+) -> Result<(), ConformanceError> {
+    check_architecture_mneme_invariants(content)?;
+    for guard in REQUIRED_ARCHITECTURE_MNEME_GUARDS {
+        let decl = format!("declare functional {guard}");
+        if !content.contains(&decl) {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "{REQUIRED_ARCHITECTURE_MNEME} missing required `{decl}`"
+            )));
+        }
+    }
+    for required in [
+        "declare inertial incident_guard_policy",
+        "declare inertial conformance_tcb_policy",
+        "ratify p_subtractive_rsi_campaign by architecture-owner",
+        "ratify p_incident_guard_loop by architecture-owner",
+        "ratify p_conformance_tcb_freeze by architecture-owner",
+        "rule subtractive_rsi_guard(",
+        "rule incident_feedback_guard(",
+        "rule tcb_conformance_guard(",
+    ] {
+        if !content.contains(required) {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "{REQUIRED_ARCHITECTURE_MNEME} missing required ratified guard clause `{required}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Deterministically derive the Mneme assertion identifier (`p_inc_<first12hex>`) for an
+/// exported incident fingerprint.
+pub fn expected_incident_mneme_guard_id(fingerprint: &Blake3Hex64) -> String {
+    let hex = fingerprint.to_hex();
+    let prefix = hex.get(..12).unwrap_or(hex.as_str());
+    format!("p_inc_{prefix}")
+}
+
+fn contains_forbidden_host_prefix(text: &str) -> bool {
+    let linux_home = concat!("/", "home", "/");
+    let macos_users = concat!("/", "Users", "/");
+    text.contains(linux_home) || text.contains(macos_users)
+}
+
+fn is_safe_workflow_rel_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    trimmed.starts_with("workflows/")
+        && Path::new(trimmed)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("ncl"))
+        && !trimmed.contains("..")
+        && !trimmed.contains('\\')
+        && !contains_forbidden_host_prefix(trimmed)
+}
+
+fn validate_incident_mneme_check(
+    check: &MnemeStrictCheckResult,
+    guard_id: &str,
+    snippet: &str,
+    fingerprint: &Blake3Hex64,
+) -> Result<(), ConformanceError> {
+    if !check.consistent || !check.diagnostics.is_empty() {
+        return Err(ConformanceError::InvariantViolation(format!(
+            "mneme check --strict --json rejected incident guard `{guard_id}` (consistent={}, diagnostics={})",
+            check.consistent,
+            check.diagnostics.len()
+        )));
+    }
+    if check.scope.trim() != "project:kiln2-architecture" {
+        return Err(ConformanceError::InvariantViolation(format!(
+            "mneme check scope `{}` does not match `project:kiln2-architecture`",
+            check.scope.trim()
+        )));
+    }
+    if !matches!(check.layer.trim(), "shadow" | "certain") {
+        return Err(ConformanceError::InvariantViolation(format!(
+            "mneme check layer `{}` must be `shadow` or `certain`",
+            check.layer.trim()
+        )));
+    }
+    let hex = fingerprint.to_hex();
+    let short_hex = hex.get(..12).unwrap_or(hex.as_str());
+    if snippet.trim().is_empty()
+        || !snippet.contains(guard_id)
+        || !snippet.contains("propose ")
+        || !snippet.contains("ratify ")
+        || !snippet.contains(short_hex)
+        || contains_forbidden_host_prefix(snippet)
+    {
+        return Err(ConformanceError::InvariantViolation(format!(
+            "incident Mneme guard snippet for `{guard_id}` must declare ratified assertion bound to fingerprint `{short_hex}` without host paths"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_incident_sim_fixture(
+    fixture: &LatticeSimRegressionFixture,
+    expected_workflow: &str,
+    expected_failure_class: &str,
+) -> Result<(), ConformanceError> {
+    if fixture.workflow_path.trim() != expected_workflow {
+        return Err(ConformanceError::InvariantViolation(format!(
+            "lattice sim fixture workflow `{}` does not match incident workflow `{expected_workflow}`",
+            fixture.workflow_path.trim()
+        )));
+    }
+    if fixture.expected_failure_class.trim() != expected_failure_class {
+        return Err(ConformanceError::InvariantViolation(format!(
+            "lattice sim fixture failure class `{}` does not match `{expected_failure_class}`",
+            fixture.expected_failure_class.trim()
+        )));
+    }
+    if fixture.branch_scenario_id.trim().is_empty()
+        || fixture.conformance_test_symbol.trim().is_empty()
+    {
+        return Err(ConformanceError::InvariantViolation(
+            "lattice sim regression fixture must specify branch_scenario_id and conformance_test_symbol"
+                .to_owned(),
+        ));
+    }
+    if fixture.scenarios_total == 0
+        || fixture.scenarios_completed != fixture.scenarios_total
+        || fixture.deadlocked_count != 0
+        || fixture.branch_coverage_pct != 100
+    {
+        return Err(ConformanceError::InvariantViolation(format!(
+            "lattice sim --all-branches fixture failed coverage/liveness (scenarios={}/{}, deadlocked={}, coverage={}%)",
+            fixture.scenarios_completed,
+            fixture.scenarios_total,
+            fixture.deadlocked_count,
+            fixture.branch_coverage_pct
+        )));
+    }
+    Ok(())
+}
+
+/// Verify fail-closed ingestion of an exported Lattice incident (`lattice runs export-incident`)
+/// into `docs/architecture.mneme` and a synchronized `lattice sim --all-branches` /
+/// `kiln-conformance` regression fixture.
+// r[impl kiln2.domain_authority.mneme_incident_guard_feedback_loop]
+pub fn verify_incident_guard_ingestion(
+    export: &IncidentGuardExport,
+) -> Result<VerifiedIncidentGuardReceipt, ConformanceError> {
+    if export.schema.trim() != INCIDENT_GUARD_EXPORT_SCHEMA {
+        return Err(ConformanceError::InvariantViolation(format!(
+            "unsupported incident export schema `{}`; expected `{INCIDENT_GUARD_EXPORT_SCHEMA}`",
+            export.schema.trim()
+        )));
+    }
+    let run_id = export.run_id.trim();
+    let workflow_path = export.workflow_path.trim();
+    let failure_class = export.failure_class.trim();
+    if run_id.is_empty() || contains_forbidden_host_prefix(run_id) || failure_class.is_empty() {
+        return Err(ConformanceError::InvariantViolation(
+            "incident export requires non-empty run_id and failure_class without host paths"
+                .to_owned(),
+        ));
+    }
+    if !is_safe_workflow_rel_path(workflow_path) {
+        return Err(ConformanceError::InvariantViolation(format!(
+            "incident export workflow_path `{workflow_path}` must be a relative workflows/*.ncl path"
+        )));
+    }
+    let incident_fingerprint = Blake3Hex64::parse_non_placeholder_wire(
+        export.incident_fingerprint_wire.trim(),
+    )
+    .map_err(|err| {
+        ConformanceError::InvariantViolation(format!(
+            "incident fingerprint rejected fail-closed: {err}"
+        ))
+    })?;
+    let expected_guard_id = expected_incident_mneme_guard_id(&incident_fingerprint);
+    if export.mneme_guard_id.trim() != expected_guard_id {
+        return Err(ConformanceError::InvariantViolation(format!(
+            "incident Mneme guard ID `{}` does not match deterministic fingerprint ID `{expected_guard_id}`",
+            export.mneme_guard_id.trim()
+        )));
+    }
+    validate_incident_mneme_check(
+        &export.mneme_check,
+        &expected_guard_id,
+        &export.mneme_guard_snippet,
+        &incident_fingerprint,
+    )?;
+    let fixture = export.sim_regression_fixture.as_ref().ok_or_else(|| {
+        ConformanceError::InvariantViolation(
+            "incident export missing required lattice sim --all-branches regression fixture"
+                .to_owned(),
+        )
+    })?;
+    validate_incident_sim_fixture(fixture, workflow_path, failure_class)?;
+    if !has_non_empty_non_claims(&export.non_claims) {
+        return Err(ConformanceError::InvariantViolation(
+            "incident guard ingestion requires at least one non-empty non-claim".to_owned(),
+        ));
+    }
+    let receipt_digest =
+        compute_incident_guard_digest(export, &incident_fingerprint, &expected_guard_id, fixture);
+    Ok(VerifiedIncidentGuardReceipt {
+        schema: INCIDENT_GUARD_EXPORT_SCHEMA.to_owned(),
+        run_id: run_id.to_owned(),
+        incident_fingerprint,
+        mneme_guard_id: expected_guard_id,
+        workflow_path: workflow_path.to_owned(),
+        failure_class: failure_class.to_owned(),
+        non_claims: export.non_claims.clone(),
+        receipt_digest,
+    })
+}
+
+fn compute_incident_guard_digest(
+    export: &IncidentGuardExport,
+    fingerprint: &Blake3Hex64,
+    guard_id: &str,
+    fixture: &LatticeSimRegressionFixture,
+) -> Blake3Hex64 {
+    let mut buf = DigestBuf::new(b"kiln2.incident-guard-ingestion.v1\0");
+    buf.push_str(export.run_id.trim());
+    buf.push_bytes(fingerprint.as_bytes());
+    buf.push_str(guard_id);
+    buf.push_str(export.workflow_path.trim());
+    buf.push_str(export.failure_class.trim());
+    buf.push_str(fixture.branch_scenario_id.trim());
+    buf.push_str(fixture.conformance_test_symbol.trim());
+    buf.push_u64(u64::from(fixture.scenarios_total));
+    buf.push_sorted_trimmed(&export.non_claims);
+    buf.finish()
+}
+
+/// Gate any mutation touching `crates/kiln-conformance/` (or another path in
+/// `CONSTITUTIONAL_TCB_PREFIXES` / `CONSTITUTIONAL_TCB_FILES`) fail-closed through production
+/// [`kiln_domain::evaluate_ouroboros_proposal`], requiring
+/// `TcbApprovalAttestation::HumanWithBan5NegativeDeny`, non-empty Ban-5 negative-deny proof names,
+/// non-placeholder `Blake3Hex64` digests, and mandatory non-empty `non_claims`.
+// r[impl kiln2.domain_authority.mneme_incident_guard_feedback_loop]
+pub fn verify_tcb_conformance_mutation_gate(
+    candidate: &OuroborosCandidate,
+    ban5_negative_deny_tests: &[String],
+    non_claims: &[String],
+) -> Result<OuroborosVerdict, ConformanceError> {
+    for (label, digest) in [
+        ("incident_fingerprint", candidate.incident_fingerprint),
+        ("trusted_verifier_gen", candidate.trusted_verifier_gen),
+        ("candidate_gen", candidate.candidate_gen),
+    ] {
+        Blake3Hex64::parse_non_placeholder_wire(&digest.to_wire()).map_err(|err| {
+            ConformanceError::InvariantViolation(format!(
+                "TCB conformance mutation `{label}` failed non-placeholder check: {err}"
+            ))
+        })?;
+    }
+    if !has_non_empty_non_claims(non_claims) {
+        return Err(ConformanceError::InvariantViolation(
+            "TCB conformance mutation requires at least one non-empty non-claim".to_owned(),
+        ));
+    }
+    let verdict = evaluate_ouroboros_proposal(candidate).map_err(|err| {
+        ConformanceError::InvariantViolation(format!("Ouroboros TCB gate error: {err}"))
+    })?;
+    let touches_tcb = candidate
+        .changed_files
+        .iter()
+        .any(|path| is_constitutional_tcb_path(path));
+    if touches_tcb && !has_non_empty_non_claims(ban5_negative_deny_tests) {
+        return Err(ConformanceError::InvariantViolation(
+            "HumanApprovalRequired: TCB update requires non-empty Ban-5 negative-deny proof test names"
+                .to_owned(),
+        ));
+    }
+    match &verdict.decision {
+        OuroborosDecision::AutonomousMergeAdmitted => Ok(verdict),
+        OuroborosDecision::HumanApprovalRequired { tcb_paths } => {
+            Err(ConformanceError::InvariantViolation(format!(
+                "HumanApprovalRequired: TCB paths require TcbApprovalAttestation::HumanWithBan5NegativeDeny: {}",
+                tcb_paths.join(", ")
+            )))
+        }
+        OuroborosDecision::CircuitOpenEscalation {
+            prior_attempts,
+            max_attempts,
+        } => Err(ConformanceError::InvariantViolation(format!(
+            "CircuitOpenEscalation: prior_attempts {prior_attempts} >= max_attempts {max_attempts}"
+        ))),
+        OuroborosDecision::Rejected { reasons } => Err(ConformanceError::InvariantViolation(
+            format!("Rejected: {}", reasons.join("; ")),
+        )),
+    }
 }

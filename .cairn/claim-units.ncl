@@ -5,6 +5,7 @@
   schema_version = 1,
   units = [
     "crates/*",
+    "checks",
     "checks/*",
     "contracts/*",
     "verification/*",

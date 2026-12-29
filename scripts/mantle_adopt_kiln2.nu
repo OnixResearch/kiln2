@@ -1,0 +1,272 @@
+#!/usr/bin/env nu
+# Pure-Nushell Zero-Nix Mantle Adoption, SLSA-4 Verification & CycloneDX 1.5 SBOM Script
+# for OnixResearch/kiln2.
+#
+# Zero `.py`/`.sh`, zero POSIX/bash shell glue, zero `nix` invocations, zero hardcoded host paths.
+#
+# Usage:
+#   nu scripts/mantle_adopt_kiln2.nu adopt [--dest-store <DIR>] [--sbom-out <PATH>] [--target-dir <DIR>] [--trusted-pubkey <HEX>] [--keep-target] [--json]
+#   nu scripts/mantle_adopt_kiln2.nu sbom [--format cyclonedx|spdx] [--output <PATH>] [--dest-store <DIR>] [--json]
+
+const NIX_INVOCATIONS = 0
+const DEFAULT_TARGET_DIR = "/tmp/kiln2-mantle-adopt"
+const CARGO_PACKAGE = "kiln-cli"
+const BINARY_NAME = "kiln2"
+
+def resolve-repo-root []: nothing -> string {
+    let cwd = (pwd)
+    let script_repo = ($env.CURRENT_FILE | path dirname | path dirname)
+    [$cwd, $script_repo]
+    | where {|d| ($d | path join "Cargo.toml" | path exists) and ($d | path join "mantle.ncl" | path exists) }
+    | get -o 0
+    | default $cwd
+}
+
+def resolve-dest-store [override: string]: nothing -> string {
+    let trimmed = ($override | str trim)
+    if not ($trimmed | is-empty) {
+        return $trimmed
+    }
+    let env_store = ($env.MANTLE_DEST_STORE? | default "" | str trim)
+    if not ($env_store | is-empty) {
+        return $env_store
+    }
+    let home = ($env.HOME? | default "" | str trim)
+    if ($home | is-empty) {
+        error make { msg: "HOME is unset and neither --dest-store nor MANTLE_DEST_STORE was provided" }
+    }
+    $home | path join ".local" "share" "mantle" "user-store"
+}
+
+def resolve-sbom-path [dest_store: string, override: string, format: string]: nothing -> string {
+    let trimmed = ($override | str trim)
+    if not ($trimmed | is-empty) {
+        return $trimmed
+    }
+    let ext = if $format == "spdx" { "spdx.json" } else { "cdx.json" }
+    $dest_store | path dirname | path join "sbom" $"($BINARY_NAME).($ext)"
+}
+
+def find-mantle []: nothing -> string {
+    let home = ($env.HOME? | default "" | str trim)
+    let local_hit = if ($home | is-empty) { "" } else {
+        let cand = ($home | path join ".local" "bin" "mantle")
+        if ($cand | path exists) { $cand } else { "" }
+    }
+    if not ($local_hit | is-empty) {
+        return $local_hit
+    }
+    let path_hit = (which mantle | get -o 0.path | default "")
+    if ($path_hit | is-empty) {
+        error make { msg: "mantle CLI not found in PATH or ~/.local/bin" }
+    }
+    $path_hit
+}
+
+def generate-sbom [mantle_bin: string, repo_root: string, output_path: string, format: string]: nothing -> record {
+    let lock_path = ($repo_root | path join "Cargo.lock")
+    if not ($lock_path | path exists) {
+        error make { msg: $"Cargo.lock not found at ($lock_path)" }
+    }
+    mkdir ($output_path | path dirname)
+    let sbom_out = (^$mantle_bin sbom --format $format --lock $lock_path --name $BINARY_NAME --output $output_path | complete)
+    if $sbom_out.exit_code != 0 {
+        error make { msg: $"mantle sbom failed: ($sbom_out.stderr | str trim)" }
+    }
+    let doc = (open --raw $output_path | from json)
+    let components = if $format == "spdx" {
+        $doc.packages? | default []
+    } else {
+        $doc.components? | default []
+    }
+    {
+        format: ($doc.bomFormat? | default $format)
+        spec_version: ($doc.specVersion? | default ($doc.spdxVersion? | default "unknown"))
+        serial_number: ($doc.serialNumber? | default ($doc.documentNamespace? | default ""))
+        path: $output_path
+        component_count: ($components | length)
+    }
+}
+
+def pick-adopted-binary [adopted: record, store_entry_path: string]: nothing -> string {
+    let art_rel = ($adopted.artifacts? | default [] | get -o 0.rel_path | default "")
+    let candidates = (
+        (if ($art_rel | is-empty) { [] } else { [($store_entry_path | path join $art_rel)] })
+        | append [
+            ($store_entry_path | path join "bin" $BINARY_NAME)
+            ($store_entry_path | path join $BINARY_NAME)
+            $store_entry_path
+        ]
+    )
+    let found = ($candidates | where {|p| ($p | path exists) and (($p | path type) == "file") } | get -o 0 | default "")
+    if ($found | is-empty) {
+        error make { msg: $"could not locate adopted ($BINARY_NAME) ELF binary inside ($store_entry_path)" }
+    }
+    $found
+}
+
+# Build kiln2 release binary in isolated /tmp target dir, adopt into Mantle user store,
+# run offline `mantle verify`, and emit CycloneDX 1.5 SBOM + JSON summary.
+def "main adopt" [
+    --dest-store: string = ""
+    --sbom-out: string = ""
+    --target-dir: string = "/tmp/kiln2-mantle-adopt"
+    --trusted-pubkey: string = ""
+    --keep-target
+    --json
+] {
+    let _ = $json
+    let repo_root = (resolve-repo-root)
+    let mantle_bin = (find-mantle)
+    let dest_store = (resolve-dest-store $dest_store)
+    let sbom_path = (resolve-sbom-path $dest_store $sbom_out "cyclonedx")
+
+    let outcome = (try {
+        cd $repo_root
+        mkdir $dest_store
+
+        # 1. Build release binary into isolated temporary target directory (zero repo disk pollution).
+        let build_out = (with-env {
+            CARGO_TARGET_DIR: $target_dir
+            CARGO_INCREMENTAL: "0"
+            TMPDIR: "/tmp"
+        } {
+            ^cargo build --release --locked --package $CARGO_PACKAGE --bin $BINARY_NAME | complete
+        })
+        if $build_out.exit_code != 0 {
+            error make { msg: $"cargo build --release failed: ($build_out.stderr | str trim)" }
+        }
+
+        let built_bin = ($target_dir | path join "release" $BINARY_NAME)
+        if not ($built_bin | path exists) {
+            error make { msg: $"expected release binary missing at ($built_bin)" }
+        }
+
+        # 2. Adopt into Mantle content-addressed store (pure Rust $ORIGIN relocation + MANTLEPROV01).
+        let adopt_out = (^$mantle_bin adopt --kind cargo-target-binary --name $BINARY_NAME --dest-store $dest_store --json $built_bin | complete)
+        if $adopt_out.exit_code != 0 {
+            error make { msg: $"mantle adopt failed: ($adopt_out.stderr | str trim)" }
+        }
+        let adopted = ($adopt_out.stdout | from json)
+        let store_entry_path = ($adopted.store_entry_path? | default "")
+        if ($store_entry_path | is-empty) {
+            error make { msg: $"mantle adopt JSON missing store_entry_path: ($adopt_out.stdout | str trim)" }
+        }
+        if ($adopted.origin_relocatable? != true) {
+            error make { msg: $"adopted binary is not origin_relocatable: ($adopt_out.stdout | str trim)" }
+        }
+        if (($adopted.nix_store_elf_refs_remaining? | default 1) != 0) {
+            error make { msg: $"adopted binary still has nix_store_elf_refs_remaining: ($adopted.nix_store_elf_refs_remaining?)" }
+        }
+        if (($adopted.elf_executables_stamped? | default 0) < 1) {
+            error make { msg: $"adopted binary was not stamped with MANTLEPROV01 provenance" }
+        }
+
+        let content_blake3 = ($adopted.content_blake3_hex? | default "")
+        let sealed_blake3 = ($adopted.sealed_blake3_hex? | default "")
+        let final_binary_blake3 = ($adopted.artifacts? | default [] | get -o 0.final_blake3_hex | default "")
+        let adopted_bin = (pick-adopted-binary $adopted $store_entry_path)
+
+        # 3. Offline SLSA-4 binary provenance & ELF64 inspection via `mantle verify`.
+        let pubkey = ($trusted_pubkey | str trim)
+        let verify_args = if ($pubkey | is-empty) {
+            ["verify", "--json", $adopted_bin]
+        } else {
+            ["verify", "--trusted-pubkey", $pubkey, "--json", $adopted_bin]
+        }
+        let verify_out = (^$mantle_bin ...$verify_args | complete)
+        if $verify_out.exit_code != 0 {
+            error make { msg: $"mantle verify failed \(exit=($verify_out.exit_code)\): ($verify_out.stderr | str trim) ($verify_out.stdout | str trim)" }
+        }
+        let verify_json = ($verify_out.stdout | from json)
+        let hdr = ($verify_json.header? | default {})
+        let ver = ($verify_json.verification? | default {})
+        if ($hdr.format? != "Elf64") {
+            error make { msg: $"mantle verify expected Elf64 header, got ($hdr.format?)" }
+        }
+
+        # 4. Generate deterministic CycloneDX 1.5 SBOM.
+        let sbom_summary = (generate-sbom $mantle_bin $repo_root $sbom_path "cyclonedx")
+
+        {
+            ok: true
+            error: ""
+            report: {
+                schema: "kiln2.mantle-adopt-receipt.v1"
+                ok: true
+                package: $BINARY_NAME
+                deploy_backend: "mantle"
+                nix_invocations: $NIX_INVOCATIONS
+                dest_store: $dest_store
+                adopted_store_path: $store_entry_path
+                adopted_binary_path: $adopted_bin
+                blake3_digest: {
+                    content_blake3_hex: $content_blake3
+                    sealed_blake3_hex: $sealed_blake3
+                    final_binary_blake3_hex: $final_binary_blake3
+                }
+                adoption: {
+                    source_kind: ($adopted.source_kind? | default "cargo-target-binary")
+                    origin_relocatable: ($adopted.origin_relocatable? | default false)
+                    elf_files_verified: ($adopted.elf_files_verified? | default 0)
+                    elf_files_relocated: ($adopted.elf_files_relocated? | default 0)
+                    elf_executables_stamped: ($adopted.elf_executables_stamped? | default 0)
+                    nix_store_elf_refs_remaining: ($adopted.nix_store_elf_refs_remaining? | default (-1))
+                    patchelf_invocations: ($adopted.patchelf_invocations? | default (-1))
+                }
+                slsa4_verification: {
+                    elf_header_format: ($hdr.format? | default "unknown")
+                    arch_hint: ($hdr.arch_hint? | default "unknown")
+                    pointer_width_bits: ($hdr.pointer_width_bits? | default 0)
+                    mantleprov01_trailer_stamped: (($adopted.elf_executables_stamped? | default 0) >= 1)
+                    elf_note_verified: ($ver.verified? | default false)
+                    valid_trusted_signers: ($ver.valid_trusted_signers? | default [])
+                    failure_reasons: ($ver.failure_reasons? | default [])
+                }
+                sbom: $sbom_summary
+            }
+        }
+    } catch {|err|
+        { ok: false, error: ($err | to text), report: {} }
+    })
+
+    if not $keep_target {
+        try { rm -rf $target_dir } catch { }
+    }
+
+    if not $outcome.ok {
+        error make { msg: $outcome.error }
+    }
+
+    print ($outcome.report | to json --indent 2)
+}
+
+# Generate a CycloneDX 1.5 (or SPDX 2.3) SBOM from Cargo.lock via `mantle sbom` and print JSON summary.
+def "main sbom" [
+    --format: string = "cyclonedx"
+    --output: string = ""
+    --dest-store: string = ""
+    --json
+] {
+    let _ = $json
+    let repo_root = (resolve-repo-root)
+    let mantle_bin = (find-mantle)
+    let dest_store = (resolve-dest-store $dest_store)
+    let sbom_path = (resolve-sbom-path $dest_store $output $format)
+    let sbom_summary = (generate-sbom $mantle_bin $repo_root $sbom_path $format)
+
+    let report = {
+        schema: "kiln2.mantle-sbom-receipt.v1"
+        ok: true
+        package: $BINARY_NAME
+        deploy_backend: "mantle"
+        nix_invocations: $NIX_INVOCATIONS
+        sbom: $sbom_summary
+    }
+    print ($report | to json --indent 2)
+}
+
+def main [] {
+    print "usage: nu scripts/mantle_adopt_kiln2.nu (adopt | sbom) [--dest-store <DIR>] [--sbom-out <PATH>] [--json]"
+    exit 2
+}

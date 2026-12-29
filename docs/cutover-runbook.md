@@ -4,7 +4,8 @@ This runbook governs the fail-closed transition from legacy `OnixResearch/kiln` 
 
 - **Governing specs:** `r[kiln2.rising_tide.single_writer_cutover_gate]` and `r[kiln2.rising_tide.onix_deploy_rollout_and_rollback_drill]`
 - **Ratified Mneme contract:** `docs/architecture.mneme` (`scope project:kiln2-architecture`, `single-writer-epoch-fence`, `onix-deploy-single-trunk-rollout`, `seven-day-soak-and-16kib-bao-archive`)
-- **Command hygiene:** All operator commands below use Nushell (`nu`), `kiln2`, `onix-deploy`, `mneme`, and `lattice` only. Zero POSIX shell wrappers, zero ad-hoc `switch-to-configuration`, zero hardcoded host paths, and zero secrets.
+- **Mantle-native OnixOS deployment:** `deploy/kiln2-shadow.ncl` binds portable OnixOS module `onix/kiln2-shadow` (`deploy_backend = "mantle"`, `store_prefix = "/mantle/store"`, `nix_invocations_allowed = 0`).
+- **Command hygiene:** All operator commands below use Nushell (`nu`), `mantle`, `onix`, `kiln2`, `mneme`, and `lattice` only. Zero `nix` invocations, zero POSIX shell wrappers, zero ad-hoc `switch-to-configuration`, zero hardcoded host paths, and zero secrets.
 
 ---
 
@@ -49,6 +50,16 @@ Do not start Phase 3 until every precondition below is satisfied and archived as
 
 5. **Day-0 Architectural Ceilings Intact:**
    - `<= 8` workspace crates, `<= 12_000` shipped production Rust LOC, `0` CVEs / `0` `deny.toml` ignores, zero `unsafe` / `.split_at(` / bug-class `#[allow]`, and zero forbidden shell glue.
+
+6. **Mantle-Native Zero-Nix Packaging & Portable Shadow Service Module:**
+   - Validate the Mantle-native shadow deployment manifest (`deploy/kiln2-shadow.ncl`, referencing portable OnixOS module `onix/kiln2-shadow`, `deploy_backend = "mantle"`, `nix_invocations_allowed = 0`, `store_prefix = "/mantle/store"`, `shadow_namespace = "shadow/onix-prod"`, `read_only_shadow = true`, `write_credentials_attached = false`, `required_soak_hours = 72`, `required_physical_hosts = 2`, `rollback_generation_retention = true`):
+     ```nu
+     mantle eval deploy/kiln2-shadow.ncl
+     ```
+   - Build, adopt into Mantle store, verify offline SLSA-4 binary provenance (`mantle verify`), and emit the deterministic CycloneDX 1.5 SBOM (`mantle sbom`) with zero `nix` invocations:
+     ```nu
+     nu scripts/mantle_adopt_kiln2.nu adopt
+     ```
 
 ---
 
@@ -114,19 +125,26 @@ Execute Phase 3 only after Sections 1 and 2 succeed with verifiable receipts:
 
 ---
 
-## 4. Single-Trunk `onix-deploy` Host Rollout
+## 4. Single-Trunk Mantle-Native OnixOS Host Rollout (`onix deploy` / `onix activate`)
 
-Every NixOS fleet host cutover MUST deploy strictly through single-trunk `onix-deploy` from `onix-core` `main`:
+Every OnixOS fleet host cutover MUST deploy strictly through single-trunk Mantle-native `onix deploy` (Mantle backend by default, zero `nix` invocations) from `onix-core` `main`, consuming the portable `onix/kiln2-shadow` service module (`deploy/kiln2-shadow.ncl`) and Mantle-adopted `/mantle/store` binary produced by `nu scripts/mantle_adopt_kiln2.nu adopt`:
 
 ```nu
-onix-deploy <host>
+onix deploy <host>
 ```
 
-**Mandatory rollout invariants (enforced by `kiln2 cutover-gate`):**
-- `deploy_tool = "onix-deploy"` (ad-hoc `switch-to-configuration` from feature branches is strictly forbidden and fails closed).
+For emergency or failed-activation recovery, roll back atomically to the retained previous Merkle generation via `onix activate`:
+
+```nu
+onix activate --rollback
+```
+
+**Mandatory rollout invariants (enforced by `kiln2 cutover-gate` and `deploy/kiln2-shadow.ncl`):**
+- `deploy_backend = "mantle"` with `nix_invocations_allowed = 0` and `store_prefix = "/mantle/store"` (portable `onix/kiln2-shadow` emits only `output.providers.service_management.system_services."kiln2-shadow"` with zero legacy platform leaves).
+- `deploy_tool = "onix-deploy"` (cutover-gate single-trunk admission token; ad-hoc `switch-to-configuration` from feature branches is strictly forbidden and fails closed).
 - `deploy_branch = "main"` in `onix-core`.
 - `<host> system` claim duration `<= 30m` (`1..=30` minutes) with an unconditional release trap on exit.
-- Local build defaults (`--option builders ''`), automated post-activation host smoke checks, and automatic rollback to `$PREV_GEN` on failure (`prev_gen_rollback_enabled = true`).
+- Hermetic Mantle local build and `/mantle/store` materialization, automated post-activation host smoke checks, and automatic Merkle generation rollback via `onix activate` (`rollback_generation_retention = true`, `prev_gen_rollback_enabled = true`, `--prev-gen-rollback-enabled`).
 - Roll out hosts one at a time, confirming healthy Aspen Multi-Raft quorum and zero smoke-check regressions before advancing to the next host.
 
 ---
@@ -159,7 +177,7 @@ onix-deploy <host>
 
 ## 6. Phase 4: 7-Day Clean Soak, Legacy `kiln` Decommission & 16 KiB Bao Archive Bundle Export
 
-Do not decommission legacy `kiln` systemd services or archive `OnixResearch/kiln` until Phase 3 has completed a clean production soak:
+Do not decommission legacy `kiln` services or archive `OnixResearch/kiln` until Phase 3 has completed a clean production soak:
 
 1. **Verify 7-Day Clean Soak Criteria:**
    - `soak_days >= 7` consecutive production days under `kiln2` single-writer authority.
@@ -216,6 +234,6 @@ Do not decommission legacy `kiln` systemd services or archive `OnixResearch/kiln
      ```
    - Any invocation with `soak_days < 7`, `rollback_triggers > 0`, or a missing/invalid `archive_bao_root` fails closed with non-zero exit code.
 
-4. **Decommission Legacy `kiln` Systemd Services & Archive Repository:**
-   - Remove legacy `kiln` systemd units from `onix-core` `main` and roll out each host exclusively via `onix-deploy <host>` (`<= 30m` `<host> system` claim, host smoke checks, `$PREV_GEN` rollback enabled).
+4. **Decommission Legacy `kiln` Services & Archive Repository:**
+   - Remove legacy `kiln` service declarations from `onix-core` `main` and roll out each OnixOS host exclusively via Mantle-native `onix deploy <host>` (zero `nix` invocations, `<= 30m` `<host> system` claim, post-activation host smoke checks, `onix activate` Merkle generation rollback / `--prev-gen-rollback-enabled`).
    - Mark `OnixResearch/kiln` read-only archived and retain the signed 16 KiB Bao archive receipt bundle and `kiln2 cutover-gate --archival-requested` JSON verdict digest.

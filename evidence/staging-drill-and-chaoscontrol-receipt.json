@@ -1,0 +1,330 @@
+{
+  "schema": "kiln2.staging-drill-and-chaoscontrol-receipt.v1",
+  "recorded_at_utc": "2026-12-29T04:30:07Z",
+  "repository": "OnixResearch/kiln2",
+  "host_environment": {
+    "fresh_physical_hosts": 1,
+    "staging_mode": "single_host_local_staging_rehearsal",
+    "nix_invocations": 0,
+    "posix_shell_invocations": 0,
+    "kiln2_binary_source": "ephemeral_cargo_build_kiln_cli"
+  },
+  "chaoscontrol_deterministic_vm": {
+    "executed_live_on_kvm": true,
+    "kvm_device_present": true,
+    "kernel_discovery_source": "sibling_store_vmlinux_glob",
+    "initrd_discovery_source": "live_cargo_build_and_pack_initrd",
+    "guest_crate": "chaoscontrol-raft-guest",
+    "guest_bin_blake3": "b3:d7f2bdc4aedf4b92a9fd0fc0ec42cf07b6423275fbb41fce677e644984cc08ca",
+    "pack_schema": "chaoscontrol.initrd-pack.v1",
+    "candidate_identity": {
+      "schema": "chaoscontrol.candidate_identity.v1",
+      "artifacts": [
+        {
+          "kind": "kernel",
+          "artifact_role": "chaoscontrol-vmlinux",
+          "digest": "b3:0541ff0ebd3529045c63bd108cacb6af9b06b721caae5228331a31c2281d07ca",
+          "size_bytes": 410793888
+        },
+        {
+          "kind": "initrd",
+          "artifact_role": "chaoscontrol-raft-guest-initrd",
+          "digest": "b3:8a9e5c67e7d133d0ab7a6ea594fa24d725d303fae3f9118128da81aaf37685df",
+          "size_bytes": 4418768
+        }
+      ],
+      "non_claims": [
+        "Content identity does not prove the artifact builds, boots, or fixes anything.",
+        "A fresh run with new identities is required before any candidate claim."
+      ]
+    },
+    "candidate_identity_digest": "b3:b623f639c2c2d0267bdd04bb050d37604d83abb4be3d3f84797a1a933424e257",
+    "campaign_parameters": {
+      "vms": 2,
+      "rounds": 4,
+      "branches_per_round": 2,
+      "ticks_per_branch": 100,
+      "seed": 42
+    },
+    "exit_code": 0,
+    "elapsed_ms": 58463,
+    "chaoscontrol_vm_passed": true,
+    "run_summary_digest": "b3:8fd2baeba647f64526be64addea9a8a42c997b81e8963dc66870b5013043bc6e",
+    "run_summary": {
+      "schema": "chaoscontrol.run-summary.v1",
+      "outcome": "clean",
+      "exit_code": 0,
+      "seed": 42,
+      "num_vms": 2,
+      "rounds_completed": 4,
+      "total_branches": 8,
+      "total_edges": 2025,
+      "bugs_found": 0,
+      "distinct_failing_assertions": 0,
+      "liveness_gaps_count": 0,
+      "assertion_catalog_status": "accepted",
+      "collision_safe_assertion_evidence": true,
+      "assertions_total": 45,
+      "assertions_passed": 41,
+      "assertions_failed": 4,
+      "assertions_unexercised": 0,
+      "min_assertion_exercise": 0,
+      "assertion_floor_failures": 0,
+      "frontier_policy": "campaign",
+      "random_faults": true,
+      "exploration_mode": "fault-schedule",
+      "kernel_blake3": "b3:0541ff0ebd3529045c63bd108cacb6af9b06b721caae5228331a31c2281d07ca",
+      "initrd_blake3": "b3:8a9e5c67e7d133d0ab7a6ea594fa24d725d303fae3f9118128da81aaf37685df",
+      "non_claims": [
+        "Bounded exploration does not prove the absence of bugs outside the explored schedules and fault budgets.",
+        "This campaign run summary is not a standalone snapshot-backed replay proof.",
+        "Exploration success does not prove production readiness or release eligibility."
+      ]
+    }
+  },
+  "staging_rollback_drill": {
+    "ordered_steps_verified": true,
+    "executed_steps": [
+      "revoke_kiln2_write_credentials",
+      "switch_kiln2_read_only_shadow",
+      "reconcile_journal",
+      "restore_legacy_kiln_single_writer"
+    ],
+    "steps": {
+      "step_1_revoke_kiln2_write_credentials": {
+        "step_order": 1,
+        "step_token": "revoke_kiln2_write_credentials",
+        "checked_env_vars": [
+          "KILN2_WRITE_TOKEN",
+          "KILN2_ASPEN_WRITE_TOKEN",
+          "KILN2_FORGE_WRITE_TOKEN",
+          "KILN2_GITHUB_WRITE_TOKEN",
+          "KILN2_RADICLE_WRITE_TOKEN"
+        ],
+        "present_write_token_count": 0,
+        "aspen_receipt_grants_authority_false": true,
+        "aspen_local_sqlite_forbidden_true": true,
+        "passed": true,
+        "observation_blake3": "30c451a4d8053caf84adc6963b5eb87c2becb7e9d34679398ed78ac08043ad41"
+      },
+      "step_2_switch_kiln2_read_only_shadow": {
+        "step_order": 2,
+        "step_token": "switch_kiln2_read_only_shadow",
+        "cluster": "onix-staging-shadow",
+        "mode": "read_only_offline_shadow",
+        "passed": true,
+        "projections": {
+          "status": {
+            "exit_code": 0,
+            "cluster_id": "onix-staging-shadow",
+            "active_claim_count": 0,
+            "stdout_blake3": "748f231c124c2a2c5be6bda769e4e0341bda314469cb97cc08dae1ff2124bab0"
+          },
+          "triad_status": {
+            "exit_code": 0,
+            "schema": "kiln2.triad-native-status.v1",
+            "store_prefix": "/mantle/store",
+            "bao_chunk_bytes": 16384,
+            "rising_tide_mandate_enforced": true,
+            "dataspace_state_digest": "b3:fd133e3d6eb612f13154a2c18370222675fb90baf3e7b772d41895aad7a04b27",
+            "stdout_blake3": "d471cb6c7789c5fb2f41c99eb68385046bdef6f29ededd4f2a0584c442cd4b6a"
+          },
+          "cockpit_contract": {
+            "exit_code": 0,
+            "contract_schema": "kamacite.cockpit-gui-dto-contract.v1",
+            "identity_scheme": "kamacite-preserves-packed-canonical-v2",
+            "schema_blake3": "f021d99e7fff8c90dbca3d987b07e1d21528955afa0a2a6eb0560eab2e48f8f0",
+            "envelope_digest": "b3:a60d5e3d076f57978b8f26bce91c6c64be7d86b992ec9b6deae9ee08f9e5c731",
+            "stdout_blake3": "26e69675510ecc283a9e12907f6c9798882868fa124895bd92904c912787a65a"
+          }
+        },
+        "shadow_projection_bundle_blake3": "5d0af4ef2f4553bf4edffe7426b0d412aec1d8dbc75cfc64ce221be9f5f2b9d6"
+      },
+      "step_3_reconcile_journal": {
+        "step_order": 3,
+        "step_token": "reconcile_journal",
+        "passed": true,
+        "cairn": {
+          "exit_code": 0,
+          "valid": true,
+          "specs_validated": 4,
+          "changes": 0,
+          "receipt_hash": "e4bfc3449aa6195f55b504f514df0cb16d7153f70722bd34fcc20d76ae85a365",
+          "stdout_blake3": "5b7cfcf1b5571436ddbd6ece28b3f042bd3b6927d939f69fd3d970f40bad2f93"
+        },
+        "mneme_shadow": {
+          "exit_code": 0,
+          "scope": "project:kiln2-architecture",
+          "layer": "shadow",
+          "consistent": true,
+          "statements": 51,
+          "assertions": 31,
+          "rules": 3,
+          "diagnostics_count": 0,
+          "stdout_blake3": "971b1199380eb323666d32bca556c9c6ae7661ff4891782df3db5aeacc0b265a"
+        },
+        "mneme_certain": {
+          "exit_code": 0,
+          "scope": "project:kiln2-architecture",
+          "layer": "certain",
+          "consistent": true,
+          "statements": 51,
+          "assertions": 31,
+          "rules": 3,
+          "diagnostics_count": 0,
+          "stdout_blake3": "d31819e01a18e73f189e4eca7749f079c17f675970f4115beb5f1d526b1e8331"
+        },
+        "mantle": {
+          "exit_code": 0,
+          "project_valid": true,
+          "nix_invocations": 0,
+          "store_prefix": "/mantle/store"
+        }
+      },
+      "step_4_restore_legacy_kiln_single_writer": {
+        "step_order": 4,
+        "step_token": "restore_legacy_kiln_single_writer",
+        "passed": true,
+        "production_mutated": false,
+        "legacy_binary": "kiln-fleet",
+        "legacy_binary_available": true,
+        "read_only_probe": {
+          "command": "kiln-fleet render-verification-profile --repository OnixResearch/kiln2",
+          "exit_code": 0,
+          "schema": "kiln.verification-profile.v1",
+          "repository": "onixresearch/kiln2",
+          "environment_identity": "6e46dd10defc9b56c29a6ec56b508c21f54c08192194e4df25bf36f0c9c3c279",
+          "stdout_blake3": "59309e158b67c12950406c34293f0ebcafec3fa979c173324e4a002728331a7b"
+        },
+        "legacy_writer_revoked": false,
+        "legacy_forge_tokens_revoked": false
+      }
+    }
+  },
+  "cutover_gate_checks": {
+    "gate_check_a_honest_production_readiness": {
+      "description": "Honest single-host production readiness evaluation (fresh_physical_hosts=1, legacy writers unrevoked, 72h production shadow soak not yet admitted)",
+      "expected_fail_closed": true,
+      "fail_closed_verified": true,
+      "inputs": {
+        "fresh_physical_hosts": 1,
+        "chaoscontrol_vm_passed": true,
+        "shadow_parity_admitted": false,
+        "legacy_writer_revoked": false,
+        "legacy_forge_tokens_revoked": false,
+        "legacy_epoch": 1,
+        "kiln2_epoch": 2,
+        "rollback_drill_steps": [
+          "revoke_kiln2_write_credentials",
+          "switch_kiln2_read_only_shadow",
+          "reconcile_journal",
+          "restore_legacy_kiln_single_writer"
+        ],
+        "deploy_tool": "onix-deploy",
+        "deploy_branch": "main",
+        "system_claim_minutes": 25,
+        "prev_gen_rollback_enabled": true
+      },
+      "exit_code": 1,
+      "admitted": false,
+      "violation_codes": [
+        "shadow_parity_not_admitted",
+        "fresh_physical_hosts_below_minimum",
+        "legacy_writer_not_revoked",
+        "legacy_forge_tokens_not_revoked"
+      ],
+      "verdict_digest": "b3:fc4ef9192a459a72001d65652a1cbfdf1b6156f80a0633f662067e833e9c7487",
+      "verdict": {
+        "schema": "kiln2.single-writer-cutover.v1",
+        "phase": "single_writer_activation",
+        "admitted": false,
+        "legacy_epoch": 1,
+        "kiln2_epoch": 2,
+        "shadow_parity_digest": "b3:5d0af4ef2f4553bf4edffe7426b0d412aec1d8dbc75cfc64ce221be9f5f2b9d6",
+        "violation_codes": [
+          "shadow_parity_not_admitted",
+          "fresh_physical_hosts_below_minimum",
+          "legacy_writer_not_revoked",
+          "legacy_forge_tokens_not_revoked"
+        ],
+        "non_claims": [
+          "local single-host staging drill (fresh_physical_hosts=1) cannot admit production cutover",
+          "legacy kiln write authority and forge write tokens remain unrevoked during staging drill"
+        ],
+        "verdict_digest": "b3:fc4ef9192a459a72001d65652a1cbfdf1b6156f80a0633f662067e833e9c7487"
+      }
+    },
+    "gate_check_b_staging_rehearsal_verification": {
+      "description": "Staging rollback drill schema, deploy invariants, Track B VM pass, deterministic verdict_digest, and negative-DENY step-ordering verification (rehearsal_only, fresh_physical_hosts=1)",
+      "rehearsal_only": true,
+      "staging_schema_checks_passed": true,
+      "deterministic_verdict_digest_verified": true,
+      "verified_zero_staging_violation_codes": [
+        "shadow_parity_digest_invalid",
+        "chaoscontrol_vm_not_passed",
+        "kiln2_epoch_not_strictly_greater",
+        "rollback_drill_sequence_invalid",
+        "deploy_tool_not_onix_deploy",
+        "deploy_branch_not_main",
+        "system_claim_minutes_out_of_range",
+        "prev_gen_rollback_disabled",
+        "non_claims_missing_or_blank"
+      ],
+      "exit_code": 1,
+      "admitted_for_production": false,
+      "remaining_production_precondition_violations": [
+        "shadow_parity_not_admitted",
+        "fresh_physical_hosts_below_minimum",
+        "legacy_writer_not_revoked",
+        "legacy_forge_tokens_not_revoked"
+      ],
+      "verdict_digest": "b3:d7926c3075ca26bc72697a235f70aec60c5b127cff16a0eea248df03f3aa38ef",
+      "repeat_verdict_digest": "b3:d7926c3075ca26bc72697a235f70aec60c5b127cff16a0eea248df03f3aa38ef",
+      "verdict": {
+        "schema": "kiln2.single-writer-cutover.v1",
+        "phase": "single_writer_activation",
+        "admitted": false,
+        "legacy_epoch": 1,
+        "kiln2_epoch": 2,
+        "shadow_parity_digest": "b3:5d0af4ef2f4553bf4edffe7426b0d412aec1d8dbc75cfc64ce221be9f5f2b9d6",
+        "violation_codes": [
+          "shadow_parity_not_admitted",
+          "fresh_physical_hosts_below_minimum",
+          "legacy_writer_not_revoked",
+          "legacy_forge_tokens_not_revoked"
+        ],
+        "non_claims": [
+          "rehearsal_only: single-host staging rollback drill schema and deterministic verdict_digest check does not substitute for 2+ fresh physical hosts or legacy writer revocation",
+          "rehearsal_only: production single-writer activation remains denied until multi-host physical qualification and Phase 2 differential shadow parity are admitted"
+        ],
+        "verdict_digest": "b3:d7926c3075ca26bc72697a235f70aec60c5b127cff16a0eea248df03f3aa38ef"
+      },
+      "negative_deny_reordered_rollback_steps": {
+        "tested_steps": [
+          "revoke_kiln2_write_credentials",
+          "switch_kiln2_read_only_shadow",
+          "restore_legacy_kiln_single_writer",
+          "reconcile_journal"
+        ],
+        "exit_code": 1,
+        "admitted": false,
+        "rollback_drill_sequence_invalid_triggered": true,
+        "violation_codes": [
+          "shadow_parity_not_admitted",
+          "fresh_physical_hosts_below_minimum",
+          "legacy_writer_not_revoked",
+          "legacy_forge_tokens_not_revoked",
+          "rollback_drill_sequence_invalid"
+        ],
+        "verdict_digest": "b3:9df7c8822cb822397acf79803c475b187450c1d8f4b016609266d51f43a95be7"
+      }
+    }
+  },
+  "non_claims": [
+    "rehearsal_only: single-host local staging drill (fresh_physical_hosts=1) does not satisfy the 2+ distinct fresh physical host Rising-Tide requirement",
+    "bounded 4-round KVM chaoscontrol-explore campaign does not prove absence of bugs outside the explored schedules, ticks, and fault budgets",
+    "local offline shadow projection digests do not substitute for a 72-hour multi-host Phase 2 five-domain differential shadow parity soak",
+    "legacy kiln write authority and forge write tokens were not revoked and production state was not mutated"
+  ],
+  "receipt_digest": "b3:1ef02432577d088e4688d9a616a7e455142ba8e05fe1f683c51e72c815e028c4"
+}

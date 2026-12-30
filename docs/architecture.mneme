@@ -14,6 +14,12 @@ declare functional vault_secret_authority
 declare functional subtractive_rsi_campaign
 declare functional incident_guard_loop
 declare functional conformance_tcb_freeze
+declare functional iroh_raft_alpn
+declare functional prolly_cas_gc_policy
+declare functional zero_ssh_control_plane
+declare functional uds_peercred_audit
+declare functional aspen_compute_reserve
+declare functional aspen_world_promotion
 declare inertial unsafe_policy
 declare inertial cve_ignore_policy
 declare inertial rsi_policy
@@ -22,6 +28,9 @@ declare inertial runtime_storage_policy
 declare inertial revocation_authority_policy
 declare inertial incident_guard_policy
 declare inertial conformance_tcb_policy
+declare inertial control_plane_transport_policy
+declare inertial prolly_retention_gc_policy
+declare inertial world_witness_promotion_policy
 
 propose c_domain: kiln-domain crate_layer pure-no-std-core source "Cargo.toml"
 ratify c_domain by architecture-owner because "Pure no_std SDLC domain authority: capabilities, claims, drain, merge-train, Bao/CAS, Ouroboros constitution, and Anti-Goodhart RSI"
@@ -95,6 +104,24 @@ ratify p_incident_guard_loop by architecture-owner because "Failed Lattice workf
 propose p_conformance_tcb_freeze: kiln-conformance conformance_tcb_freeze human-with-ban5-negative-deny source "crates/kiln-conformance/src/manifests.rs"
 ratify p_conformance_tcb_freeze by architecture-owner because "crates/kiln-conformance/ is frozen in CONSTITUTIONAL_TCB_PREFIXES and rejects autonomous RSI or incident-guard mutations unless attested with TcbApprovalAttestation::HumanWithBan5NegativeDeny backed by production-entrypoint Ban-5 negative-deny proofs"
 
+propose p_wave20_iroh_raft: kiln-cli iroh_raft_alpn iroh-1-5-quic-alpn-onix-kiln2-raft-1 source ".cairn/changes/2026-12-30-iroh-aspen-native-wave20/specs/triad-native/spec.md"
+ratify p_wave20_iroh_raft by architecture-owner because "Wave 20 Phase 1 replicates Aspen Multi-Raft frames over native Iroh 1.5.0 mutual-authenticated QUIC on ALPN /onix/kiln2-raft/1 with explicit Ed25519 EndpointId allowlisting, BLAKE3 integrity verification, and fail-closed rejection on untrusted peers or raw TCP fallback"
+
+propose p_wave20_prolly_gc: kiln2 prolly_cas_gc_policy root-reachability-bounded-retention-gc source ".cairn/changes/2026-12-30-iroh-aspen-native-wave20/specs/triad-native/spec.md"
+ratify p_wave20_prolly_gc by architecture-owner because "Wave 20 Phase 2 runs pure-Nushell Prolly/CAS root-reachability mark-and-sweep GC (scripts/kiln2_prolly_gc.nu) preserving live world roots, active Bao lease pins, and a bounded retention window while failing closed on incomplete root enumeration"
+
+propose p_wave20_zero_ssh_ctrl: kiln-cli zero_ssh_control_plane iroh-1-5-quic-alpn-onix-kiln2-ctrl-1-iroh-rpc source ".cairn/changes/2026-12-30-iroh-aspen-native-wave20/specs/triad-native/spec.md"
+ratify p_wave20_zero_ssh_ctrl by architecture-owner because "Wave 20 Phase 3 replaces SSH control-plane hops with mutual-authenticated Iroh 1.5.0 QUIC ALPN /onix/kiln2-ctrl/1 and kiln2 iroh-rpc enforcing EndpointId allowlisting, bounded framing, secret-screened JSON responses, and non-empty non_claims"
+
+propose p_wave20_uds_peercred: kiln-cli uds_peercred_audit kernel-so-peercred-uid-gid-pid-uds-proxy source ".cairn/changes/2026-12-30-iroh-aspen-native-wave20/specs/triad-native/spec.md"
+ratify p_wave20_uds_peercred by architecture-owner because "Wave 20 Phase 4 enforces kernel unix_peercred (SO_PEERCRED) UID/GID/PID verification with structured admit/deny audit logging on local UDS control-plane sockets paired with pure-Nushell scripts/kiln2_uds_proxy.nu"
+
+propose p_wave20_compute_exec: kiln2 aspen_compute_reserve live-molten-compute-reserve-bounded-exec source ".cairn/changes/2026-12-30-iroh-aspen-native-wave20/specs/triad-native/spec.md"
+ratify p_wave20_compute_exec by architecture-owner because "Wave 20 Phase 5 wraps workload execution in live Aspen molten compute reserve capacity leases (scripts/kiln2_compute_exec.nu) with explicit CPU/memory/TTL bounds, deterministic release on exit or failure, and fail-closed admission on exhausted capacity"
+
+propose p_wave20_world_promote: kiln2 aspen_world_promotion immutable-blake3-world-witness-promote-rollback source ".cairn/changes/2026-12-30-iroh-aspen-native-wave20/specs/triad-native/spec.md"
+ratify p_wave20_world_promote by architecture-owner because "Wave 20 Phase 6 promotes and rolls back Aspen world states exclusively via verified non-placeholder BLAKE3 world-witness roots and monotonic generation fencing (scripts/kiln2_world_promote.nu) emitting receipts with non-empty non_claims"
+
 event e_invariants at 2026-12-28T00:00:00Z accepted {
   sets repo unsafe_policy forbidden;
   sets repo cve_ignore_policy zero;
@@ -115,6 +142,12 @@ event e_wave10_rsi_and_incident_guards at 2026-12-29T17:00:00Z accepted {
   sets repo conformance_tcb_policy human-with-ban5-negative-deny-required;
 }
 
+event e_wave20_iroh_aspen_native at 2026-12-30T16:15:00Z accepted {
+  sets repo control_plane_transport_policy zero-ssh-iroh-1-5-alpn-and-unix-peercred-uds;
+  sets repo prolly_retention_gc_policy root-reachability-mark-sweep-bounded-retention;
+  sets repo world_witness_promotion_policy immutable-blake3-witness-monotonic-generation;
+}
+
 rule pure_core_crate(C) :- assertion(C, crate_layer, "pure-no-std-core", A).
 rule all_native_pillars(P) :- assertion(P, native_pillar, Role, A).
 rule single_writer_authority(S, Mode) :- assertion(S, single_writer_cutover, Mode, A).
@@ -123,3 +156,9 @@ rule live_vault_authority(S, Mode) :- assertion(S, vault_secret_authority, Mode,
 rule subtractive_rsi_guard(S, Mode) :- assertion(S, subtractive_rsi_campaign, Mode, A).
 rule incident_feedback_guard(S, Mode) :- assertion(S, incident_guard_loop, Mode, A).
 rule tcb_conformance_guard(S, Mode) :- assertion(S, conformance_tcb_freeze, Mode, A).
+rule wave20_iroh_raft_edge(S, Mode) :- assertion(S, iroh_raft_alpn, Mode, A).
+rule wave20_zero_ssh_ctrl_edge(S, Mode) :- assertion(S, zero_ssh_control_plane, Mode, A).
+rule wave20_uds_peercred_edge(S, Mode) :- assertion(S, uds_peercred_audit, Mode, A).
+rule wave20_prolly_gc_guard(S, Mode) :- assertion(S, prolly_cas_gc_policy, Mode, A).
+rule wave20_compute_reserve_guard(S, Mode) :- assertion(S, aspen_compute_reserve, Mode, A).
+rule wave20_world_promote_guard(S, Mode) :- assertion(S, aspen_world_promotion, Mode, A).

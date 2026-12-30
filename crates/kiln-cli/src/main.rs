@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Thin operator CLI (`kiln2`) over `kiln-projections`, `kiln-aspen-actors`, and `kiln-lattice-compiler`.
 mod commands;
+mod iroh_transport;
 mod mcp;
 mod ouroboros_daemon;
 mod server;
@@ -33,7 +34,7 @@ subcmd! {
         RisingTideCheck(cmd::RisingTideCheckArgs), OuroborosCheck(cmd::OuroborosCheckArgs), CasPlan(cmd::CasPlanArgs),
         RsiGate(cmd::RsiGateArgs), CairnBuildGate(cmd::CairnBuildGateArgs), OuroborosDaemon(ouroboros_daemon::OuroborosDaemonArgs),
         ReviewInversionGate(ouroboros_daemon::ReviewInversionGateArgs),
-        CutoverGate(cmd::CutoverGateArgs), EpistemicCockpit(cmd::EpistemicCockpitArgs), CockpitSteer(cmd::CockpitSteerArgs), TriadStatus, McpDescribe, McpServe { #[arg(long)] dev_domain: bool, #[arg(long)] shadow_readonly: bool }, FleetServe(server::FleetServerConfig), VaultVerify(vault::VaultVerifyArgs),
+        CutoverGate(cmd::CutoverGateArgs), EpistemicCockpit(cmd::EpistemicCockpitArgs), CockpitSteer(cmd::CockpitSteerArgs), TriadStatus, McpDescribe, McpServe { #[arg(long)] dev_domain: bool, #[arg(long)] shadow_readonly: bool }, FleetServe(server::FleetServerConfig), VaultVerify(vault::VaultVerifyArgs), IrohRpc(iroh_transport::IrohRpcArgs),
     }
 }
 cmd::plain_struct! { DispatchOutput { stdout: String, exit_code: ExitCode } }
@@ -60,6 +61,7 @@ cmd::def_fns! {
             Command::McpDescribe => out(&cmd::describe_mcp_surface(), true),
             Command::McpServe { dev_domain, shadow_readonly } => { if l.is_live() { server::FleetTransportClient::new(l, 1)?.fetch_snapshot(&c)?; } let dom = if dev_domain { DevEphemeral } else { Production }; let mut st = if shadow_readonly { mcp::McpServerState::new_with_mode(&c, dom, 1, mcp::McpWriteMode::ShadowReadOnly)? } else { mcp::McpServerState::new(&c, dom, 1)? }; st.live_endpoint = std::env::var("KILN2_ENDPOINT").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()); let handled = mcp::run_mcp_stdio_loop(io::stdin().lock(), &mut io::stdout().lock(), &mut st)?; if st.live_endpoint.is_some() { Ok(cmd::mk! { DispatchOutput { stdout: String::new(), exit_code: ExitCode::SUCCESS } }) } else { out(&serde_json::json!({ "handled": handled }), true) } },
             Command::FleetServe(cfg) => out(&server::serve_fleet_http(&cfg, &l, &c)?, true), Command::VaultVerify(a) => out(&vault::run_vault_verify(&a)?, true),
+            Command::IrohRpc(a) => { let (v, ok) = iroh_transport::run_iroh_rpc_cli(&a)?; out(&v, ok) },
         } }
     }
 }

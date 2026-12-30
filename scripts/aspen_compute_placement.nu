@@ -8,7 +8,7 @@
 # and emits bounded cgroup v2 reservation plans for host drain and Cairn self-build workflows.
 #
 # Usage:
-#   nu scripts/aspen_compute_placement.nu live-offers [--profile <NAME>] [--source-host <HOST>] [--remote-hosts <CSV>] [--offer-path <PATH>] [--ttl-secs <INT>] [--consumer <ID>] [--json]
+#   nu scripts/aspen_compute_placement.nu live-offers [--profile <NAME>] [--source-host <HOST>] [--remote-hosts <CSV>] [--offer-path <PATH>] [--ttl-secs <INT>] [--consumer <ID>] [--endpoint <URL>] [--iroh-peers-file <PATH>] [--peers-file <PATH>] [--iroh-secret-key-file <PATH>] [--fallback-ssh] [--json]
 #   nu scripts/aspen_compute_placement.nu select-destination [--profile <NAME>] [--source-host <HOST>] [--offers-file <PATH>] [--remote-hosts <CSV>] [--now-secs <INT>] [--ttl-secs <INT>] [--static-host <HOST>] [--json]
 #   nu scripts/aspen_compute_placement.nu plan-reservation [--profile <NAME>] [--source-host <HOST>] [--offers-file <PATH>] [--remote-hosts <CSV>] [--now-secs <INT>] [--ttl-secs <INT>] [--consumer <ID>] [--static-host <HOST>] [--execute] [--json]
 #   nu scripts/aspen_compute_placement.nu verify-contract [--json]
@@ -19,6 +19,10 @@ const EXPECTED_STORE_PREFIX = "/mantle/store"
 const EXPECTED_OFFER_SCHEMA = "molten.compute.offer.v1"
 const EXPECTED_AGENT_SERVICE = "aspen-compute-agent.service"
 const DEFAULT_LIVE_OFFER_PATH = "/run/molten/compute-offer.v1.json"
+const DEFAULT_KILN2_ENDPOINT = "http://127.0.0.1:8096"
+const DEFAULT_IROH_PEERS_FILE = "/etc/kiln2/iroh-raft-peers.json"
+const DEFAULT_IROH_SECRET_KEY_FILE = "/etc/kiln2/iroh-raft.key"
+const DEFAULT_CAS_PEERS_FILE = "/etc/kiln2/cas-quic-peers.json"
 const STATIC_MOLTEN_BIN = "/mantle/store/1f5cfb2fdfe7bb228ff4a4377ba57261-molten/bin/molten"
 const MIN_RESERVATION_TTL_SECS = 1
 const MAX_RESERVATION_TTL_SECS = 86400
@@ -462,6 +466,170 @@ def read-live-host-offer-remote [host: string, offer_path: string]: nothing -> r
     }
 }
 
+def find-kiln2-bin []: nothing -> string {
+    let from_path = (which "kiln2" | get -o 0.path | default "")
+    if ($from_path | is-not-empty) {
+        return $from_path
+    }
+    for candidate in ["/run/current-system/sw/bin/kiln2", "/usr/local/bin/kiln2"] {
+        if ($candidate | path exists) {
+            return $candidate
+        }
+    }
+    let svc = (^systemctl show -p ExecStart --value kiln2.service | complete)
+    if $svc.exit_code == 0 {
+        let parsed = ($svc.stdout | parse -r 'path=(?P<p>[^ ;]+)' | get -o 0.p | default "")
+        if ($parsed | is-not-empty) and ($parsed | path exists) {
+            return $parsed
+        }
+    }
+    ""
+}
+
+def http-get-iroh-json [url: string]: nothing -> record {
+    let out = (^curl -fsS --max-time 5 $url | complete)
+    if $out.exit_code != 0 {
+        return { ok: false, data: {}, error: ($out.stderr | str trim) }
+    }
+    try {
+        { ok: true, data: ($out.stdout | str trim | from json), error: "" }
+    } catch {|e|
+        { ok: false, data: {}, error: ($e.msg? | default "invalid JSON") }
+    }
+}
+
+def resolve-iroh-peer-spec [
+    host: string
+    iroh_peers_file: string
+    cas_peers_file: string
+    endpoint: string
+]: nothing -> string {
+    let target = ($host | str trim)
+    if ($iroh_peers_file | is-not-empty) and ($iroh_peers_file | path exists) {
+        let cfg = (try { open --raw $iroh_peers_file | from json } catch { {} })
+        let p = ($cfg.peers? | default {} | get -o $target | default {})
+        let ep = ($p.iroh_endpoint_id? | default ($p.endpoint_id? | default "") | str trim)
+        let addr = ($p.iroh_raft_addr? | default ($p.addr? | default "") | str trim)
+        if ($ep | is-not-empty) and ($addr | is-not-empty) {
+            return $"($ep)@($addr)"
+        }
+    }
+    if ($cas_peers_file | is-not-empty) and ($cas_peers_file | path exists) {
+        let cfg = (try { open --raw $cas_peers_file | from json } catch { {} })
+        let p = ($cfg.peers? | default {} | get -o $target | default {})
+        let ep = ($p.iroh_endpoint_id? | default ($p.endpoint_id? | default "") | str trim)
+        let addr = ($p.iroh_raft_addr? | default ($p.iroh_ctrl_addr? | default "") | str trim)
+        if ($ep | is-not-empty) and ($addr | is-not-empty) {
+            return $"($ep)@($addr)"
+        }
+    }
+    if ($endpoint | is-not-empty) {
+        let st = (http-get-iroh-json $"($endpoint)/v1/iroh/status")
+        if $st.ok and ($st.data.enabled? | default false) {
+            let peers = ($st.data.peers? | default [])
+            if ($peers | length) == 1 {
+                let p0 = ($peers | get 0)
+                let ep = ($p0.endpoint_id? | default "" | str trim)
+                let addr = ($p0.addr? | default "" | str trim)
+                if ($ep | is-not-empty) and ($addr | is-not-empty) {
+                    return $"($ep)@($addr)"
+                }
+            }
+        }
+    }
+    ""
+}
+
+def build-host-entry-from-iroh-offer [
+    host_label: string
+    iroh_rec: record
+    offer_path: string
+]: nothing -> record {
+    let daemon_doc = ($iroh_rec.offer? | default {})
+    if ($daemon_doc.schema? | default "") != $EXPECTED_OFFER_SCHEMA {
+        error make { msg: $"Iroh compute-offer for ($host_label) has unexpected schema: ($daemon_doc.schema? | default '')" }
+    }
+    let b3_raw = ($iroh_rec.blake3? | default "" | str trim)
+    let daemon_digest = if (is-valid-blake3-ref $b3_raw) {
+        $b3_raw
+    } else {
+        blake3-text ($daemon_doc | to json -r)
+    }
+    let daemon_obs_ms = ($daemon_doc.observed_at_ms? | default 0 | into int)
+    let daemon_obs_secs = ($daemon_obs_ms // 1000)
+    let base = (normalize-offer $daemon_doc false)
+    let resolved_host = ($daemon_doc.host_id? | default $host_label | str trim)
+    let host_id = if ($resolved_host | is-not-empty) { $resolved_host } else { $host_label }
+    let observed_at = if $daemon_obs_secs > 0 { $daemon_obs_secs } else { $base.observed_at }
+    let expires_at = if ($observed_at + 30) > $base.expires_at { ($observed_at + 30) } else { $base.expires_at }
+    let inv_ref = if (is-valid-blake3-ref $base.inventory_ref) { $base.inventory_ref } else { $daemon_digest }
+
+    let offer = ($base | merge {
+        host_id: $host_id
+        observed_at: $observed_at
+        expires_at: $expires_at
+        inventory_ref: $inv_ref
+        agent_service_active: true
+    })
+    let accels = (summarize-accelerators ($daemon_doc.accelerators? | default []))
+    {
+        source: $"iroh-quic:($host_id)"
+        offer_path: ($iroh_rec.path? | default $offer_path)
+        offer_file_digest: $daemon_digest
+        revision: ($daemon_doc.revision? | default 0 | into int)
+        topology_generation: ($daemon_doc.topology_generation? | default 0 | into int)
+        observed_at_ms: $daemon_obs_ms
+        cpu_model: ($daemon_doc.inventory?.cpu?.model_name? | default "")
+        physical_cores: ($daemon_doc.inventory?.cpu?.physical_cores? | default 0 | into int)
+        logical_cores: ($daemon_doc.inventory?.cpu?.logical_cores? | default $offer.free_cpu_cores | into int)
+        topology: ($daemon_doc.topology? | default "")
+        backend: ($daemon_doc.backend? | default "iroh-1.5-quic")
+        accelerators: $accels
+        peer_links: ($daemon_doc.peer_links? | default [])
+        offer: $offer
+    }
+}
+
+def resolve-iroh-secret-key-file [explicit: string]: nothing -> string {
+    let trimmed = ($explicit | str trim)
+    if ($trimmed | is-not-empty) {
+        return $trimmed
+    }
+    if ($DEFAULT_IROH_SECRET_KEY_FILE | path exists) {
+        let key_len = (try { open --raw $DEFAULT_IROH_SECRET_KEY_FILE | bytes length } catch { 0 })
+        if $key_len == 32 {
+            return $DEFAULT_IROH_SECRET_KEY_FILE
+        }
+    }
+    ""
+}
+
+def read-live-host-offer-iroh-rpc [
+    host_label: string
+    peer_spec: string
+    offer_path: string
+    secret_key_file: string
+]: nothing -> record {
+    let kiln2_bin = (find-kiln2-bin)
+    if ($kiln2_bin | is-empty) {
+        error make { msg: "kiln2 binary not found for iroh-rpc compute-offer" }
+    }
+    let resolved_key = (resolve-iroh-secret-key-file $secret_key_file)
+    mut args = ["iroh-rpc", "--peer", $peer_spec, "--action", "compute-offer"]
+    if ($resolved_key | is-not-empty) {
+        $args = ($args | append ["--secret-key-file", $resolved_key])
+    }
+    let out = (^$kiln2_bin ...$args | complete)
+    if $out.exit_code != 0 {
+        error make { msg: $"kiln2 iroh-rpc compute-offer failed for ($host_label): ($out.stderr | str trim) ($out.stdout | str trim)" }
+    }
+    let parsed = ($out.stdout | str trim | from json)
+    if not ($parsed.ok? | default false) {
+        error make { msg: $"kiln2 iroh-rpc compute-offer returned ok=false for ($host_label): ($parsed.error? | default 'unknown')" }
+    }
+    build-host-entry-from-iroh-offer $host_label $parsed $offer_path
+}
+
 def probe-live-offers [
     --remote-hosts: string = ""
     --offer-path: string = $DEFAULT_LIVE_OFFER_PATH
@@ -724,7 +892,8 @@ def check-cli-help [bin: string, args: list<string>]: nothing -> record {
 }
 
 # Probe LIVE `/run/molten/compute-offer.v1.json` across local host (`britton-desktop`) and remote cluster hosts (`aspen3`)
-# and compute deterministic fail-closed placement verdicts over the live hardware offers.
+# via Iroh 1.5 QUIC (`GET /v1/iroh/offers` or `kiln2 iroh-rpc --action compute-offer`) FIRST (zero SSH!),
+# falling back to read-only SSH only when `--fallback-ssh` is requested or Iroh peer config is absent/unconfigured.
 def "main live-offers" [
     --profile: string = "cairn_self_build"
     --source-host: string = ""
@@ -732,6 +901,11 @@ def "main live-offers" [
     --offer-path: string = $DEFAULT_LIVE_OFFER_PATH
     --ttl-secs: int = 0
     --consumer: string = "kiln2-live-placement"
+    --endpoint: string = $DEFAULT_KILN2_ENDPOINT
+    --iroh-peers-file: string = $DEFAULT_IROH_PEERS_FILE
+    --peers-file: string = $DEFAULT_CAS_PEERS_FILE
+    --iroh-secret-key-file: string = ""
+    --fallback-ssh
     --json
 ] {
     let _ = $json
@@ -741,16 +915,79 @@ def "main live-offers" [
     let max_age = ($manifest.offer_freshness?.max_offer_age_secs? | default 60)
 
     mut host_entries = [(read-live-host-offer-local $offer_path)]
+    mut ssh_invocations = 0
+
     let remotes = ($remote_hosts | split row "," | each {|h| $h | str trim } | where {|h| $h | is-not-empty })
+
+    # 1. Try local `GET /v1/iroh/offers` first (zero SSH!).
+    let iroh_offers_resp = if ($remotes | is-not-empty) {
+        http-get-iroh-json $"($endpoint)/v1/iroh/offers"
+    } else {
+        { ok: false, data: {}, error: "" }
+    }
+    let iroh_peers_list = if $iroh_offers_resp.ok {
+        $iroh_offers_resp.data.peers? | default []
+    } else {
+        []
+    }
+
     for host in $remotes {
+        # Match peer from GET /v1/iroh/offers by host_id (or sole configured peer).
+        let matched_http = (
+            $iroh_peers_list
+            | where {|p|
+                let ok_p = ($p.ok? | default false)
+                let hid = ($p.offer?.host_id? | default "" | str trim)
+                $ok_p and (($hid == $host) or (($iroh_peers_list | length) == 1 and ($remotes | length) == 1))
+            }
+            | get -o 0
+        )
+        if $matched_http != null {
+            $host_entries = ($host_entries | append (build-host-entry-from-iroh-offer $host $matched_http $offer_path))
+            continue
+        }
+
+        # 2. Try direct `kiln2 iroh-rpc --action compute-offer` if an Iroh peer spec is configured.
+        let peer_spec = (resolve-iroh-peer-spec $host $iroh_peers_file $peers_file $endpoint)
+        if ($peer_spec | is-not-empty) {
+            let rpc_res = (try {
+                { ok: true, entry: (read-live-host-offer-iroh-rpc $host $peer_spec $offer_path $iroh_secret_key_file), err: "" }
+            } catch {|e|
+                { ok: false, entry: {}, err: ($e.msg? | default "iroh-rpc compute-offer failed") }
+            })
+            if $rpc_res.ok {
+                $host_entries = ($host_entries | append $rpc_res.entry)
+                continue
+            }
+            if not $fallback_ssh {
+                error make { msg: $"Iroh QUIC compute-offer failed for ($host) and --fallback-ssh not set: ($rpc_res.err)" }
+            }
+        }
+
+        # 3. Legacy SSH fallback (only when --fallback-ssh is set or Iroh peer config is absent/unconfigured).
+        $ssh_invocations = ($ssh_invocations + 1)
         $host_entries = ($host_entries | append (read-live-host-offer-remote $host $offer_path))
     }
 
     let offers = ($host_entries | each {|e| $e.offer })
-    let non_claims = [
-        "live-offers reads /run/molten/compute-offer.v1.json and live hardware probes at observation time; it does not acquire cgroup v2 reservations or guarantee future host uptime"
-        "remote host offers are fetched via read-only SSH cat of /run/molten/compute-offer.v1.json without mutating remote host state"
-    ]
+    let remote_transport = if ($remotes | is-empty) {
+        "local-only"
+    } else if $ssh_invocations == 0 {
+        "iroh-quic"
+    } else {
+        "ssh-fallback"
+    }
+    let non_claims = if $ssh_invocations == 0 {
+        [
+            "live-offers reads /run/molten/compute-offer.v1.json and live hardware probes at observation time; it does not acquire cgroup v2 reservations or guarantee future host uptime"
+            "remote host offers are fetched over mutual-Ed25519 Iroh QUIC (/onix/kiln2-ctrl/1 or GET /v1/iroh/offers) with zero SSH invocations and without mutating remote host state"
+        ]
+    } else {
+        [
+            "live-offers reads /run/molten/compute-offer.v1.json and live hardware probes at observation time; it does not acquire cgroup v2 reservations or guarantee future host uptime"
+            "remote host offers fell back to read-only SSH cat of /run/molten/compute-offer.v1.json because Iroh peer config was absent or --fallback-ssh was requested; zero remote state was mutated"
+        ]
+    }
 
     let requested_verdict = (evaluate-placement $manifest $profile $offers $now $source_host $ttl_secs "" $consumer $non_claims)
     let build_verdict = (evaluate-placement $manifest "cairn_self_build" $offers $now "" 1800 "" "kiln2-self-build" $non_claims)
@@ -801,6 +1038,8 @@ def "main live-offers" [
     let core_payload = {
         schema: "kiln2.aspen-compute-live-offers.v1"
         observed_at_secs: $now
+        transport: $remote_transport
+        ssh_invocations: $ssh_invocations
         agent_service: $EXPECTED_AGENT_SERVICE
         offer_path: $offer_path
         store_prefix: $EXPECTED_STORE_PREFIX

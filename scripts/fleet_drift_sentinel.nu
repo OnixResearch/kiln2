@@ -16,8 +16,8 @@
 # and mandatory non-empty `non_claims`.
 #
 # Usage:
-#   nu scripts/fleet_drift_sentinel.nu scan [--aspen3-ssh root@100.108.13.4] [--max-offer-age-secs 60] [--fail-on-drift] [--json]
-#   nu scripts/fleet_drift_sentinel.nu plan-remediation [--aspen3-ssh root@100.108.13.4] [--max-offer-age-secs 60] [--json]
+#   nu scripts/fleet_drift_sentinel.nu scan [--endpoint http://127.0.0.1:8096] [--iroh-peer <EP>@<ADDR>] [--iroh-peers-file /etc/kiln2/iroh-raft-peers.json] [--peers-file /etc/kiln2/cas-quic-peers.json] [--aspen3-ssh root@100.108.13.4] [--fallback-ssh] [--max-offer-age-secs 60] [--fail-on-drift] [--json]
+#   nu scripts/fleet_drift_sentinel.nu plan-remediation [--endpoint http://127.0.0.1:8096] [--iroh-peer <EP>@<ADDR>] [--iroh-peers-file /etc/kiln2/iroh-raft-peers.json] [--peers-file /etc/kiln2/cas-quic-peers.json] [--aspen3-ssh root@100.108.13.4] [--fallback-ssh] [--max-offer-age-secs 60] [--json]
 
 const CORE_SERVICES = [
     "molten"
@@ -30,6 +30,10 @@ const DEFAULT_LOCAL_HOST = "britton-desktop"
 const DEFAULT_REMOTE_HOST = "aspen3"
 const DEFAULT_REMOTE_SSH = "root@100.108.13.4"
 const DEFAULT_KILN2_LOOPBACK = "http://127.0.0.1:8096"
+const DEFAULT_IROH_PEERS_FILE = "/etc/kiln2/iroh-raft-peers.json"
+const DEFAULT_IROH_SECRET_KEY_FILE = "/etc/kiln2/iroh-raft.key"
+const DEFAULT_CAS_PEERS_FILE = "/etc/kiln2/cas-quic-peers.json"
+const IROH_CTRL_ALPN = "/onix/kiln2-ctrl/1"
 const DEFAULT_OFFER_PATH = "/run/molten/compute-offer.v1.json"
 const EXPECTED_OFFER_SCHEMA = "molten.compute.offer.v1"
 const EXPECTED_ENROLLED_PROJECTS = 88
@@ -560,18 +564,310 @@ def probe-compute-offer-freshness [
     }
 }
 
-def run-live-scan [aspen3_ssh: string, max_offer_age_secs: int]: nothing -> record {
+def find-kiln2-bin []: nothing -> string {
+    let from_path = (which "kiln2" | get -o 0.path | default "")
+    if ($from_path | is-not-empty) {
+        return $from_path
+    }
+    for candidate in ["/run/current-system/sw/bin/kiln2", "/usr/local/bin/kiln2"] {
+        if ($candidate | path exists) {
+            return $candidate
+        }
+    }
+    let svc = (^systemctl show -p ExecStart --value kiln2.service | complete)
+    if $svc.exit_code == 0 {
+        let parsed = ($svc.stdout | parse -r 'path=(?P<p>[^ ;]+)' | get -o 0.p | default "")
+        if ($parsed | is-not-empty) and ($parsed | path exists) {
+            return $parsed
+        }
+    }
+    ""
+}
+
+def resolve-iroh-peer-spec [
+    host: string
+    explicit_peer: string
+    iroh_peers_file: string
+    cas_peers_file: string
+    endpoint: string
+]: nothing -> string {
+    if ($explicit_peer | str trim | is-not-empty) {
+        return ($explicit_peer | str trim)
+    }
+    let target = ($host | str trim)
+    if ($iroh_peers_file | is-not-empty) and ($iroh_peers_file | path exists) {
+        let cfg = (try { open --raw $iroh_peers_file | from json } catch { {} })
+        let p = ($cfg.peers? | default {} | get -o $target | default {})
+        let ep = ($p.iroh_endpoint_id? | default ($p.endpoint_id? | default "") | str trim)
+        let addr = ($p.iroh_raft_addr? | default ($p.addr? | default "") | str trim)
+        if ($ep | is-not-empty) and ($addr | is-not-empty) {
+            return $"($ep)@($addr)"
+        }
+    }
+    if ($cas_peers_file | is-not-empty) and ($cas_peers_file | path exists) {
+        let cfg = (try { open --raw $cas_peers_file | from json } catch { {} })
+        let p = ($cfg.peers? | default {} | get -o $target | default {})
+        let ep = ($p.iroh_endpoint_id? | default ($p.endpoint_id? | default "") | str trim)
+        let addr = ($p.iroh_raft_addr? | default ($p.iroh_ctrl_addr? | default "") | str trim)
+        if ($ep | is-not-empty) and ($addr | is-not-empty) {
+            return $"($ep)@($addr)"
+        }
+    }
+    if ($endpoint | is-not-empty) {
+        let st = (http-get-local-json $"($endpoint)/v1/iroh/status")
+        if $st.ok and ($st.parsed.enabled? | default false) {
+            let peers = ($st.parsed.peers? | default [])
+            if ($peers | is-not-empty) {
+                let p0 = ($peers | get 0)
+                let ep = ($p0.endpoint_id? | default "" | str trim)
+                let addr = ($p0.addr? | default "" | str trim)
+                if ($ep | is-not-empty) and ($addr | is-not-empty) {
+                    return $"($ep)@($addr)"
+                }
+            }
+        }
+    }
+    ""
+}
+
+def resolve-iroh-secret-key-file [explicit: string]: nothing -> string {
+    let trimmed = ($explicit | str trim)
+    if ($trimmed | is-not-empty) {
+        return $trimmed
+    }
+    if ($DEFAULT_IROH_SECRET_KEY_FILE | path exists) {
+        let key_len = (try { open --raw $DEFAULT_IROH_SECRET_KEY_FILE | bytes length } catch { 0 })
+        if $key_len == 32 {
+            return $DEFAULT_IROH_SECRET_KEY_FILE
+        }
+    }
+    ""
+}
+
+def fetch-remote-drift-snapshot-iroh [peer_spec: string, secret_key_file: string]: nothing -> record {
+    let kiln2_bin = (find-kiln2-bin)
+    if ($kiln2_bin | is-empty) {
+        return { ok: false, data: {}, error: "kiln2 binary not found for iroh-rpc drift-snapshot" }
+    }
+    let resolved_key = (resolve-iroh-secret-key-file $secret_key_file)
+    mut args = ["iroh-rpc", "--peer", $peer_spec, "--action", "drift-snapshot", "--timeout-ms", "8000"]
+    if ($resolved_key | is-not-empty) {
+        $args = ($args | append ["--secret-key-file", $resolved_key])
+    }
+    let out = (^$kiln2_bin ...$args | complete)
+    if $out.exit_code != 0 {
+        return { ok: false, data: {}, error: $"kiln2 iroh-rpc drift-snapshot failed \(exit=($out.exit_code)\): ($out.stderr | str trim) ($out.stdout | str trim)" }
+    }
+    try {
+        let parsed = ($out.stdout | str trim | from json)
+        if not ($parsed.ok? | default false) {
+            { ok: false, data: $parsed, error: ($parsed.error? | default "iroh-rpc drift-snapshot returned ok=false") }
+        } else {
+            { ok: true, data: $parsed, error: "" }
+        }
+    } catch {|e|
+        { ok: false, data: {}, error: $"invalid JSON from kiln2 iroh-rpc drift-snapshot: ($e.msg? | default 'parse error')" }
+    }
+}
+
+def audit-remote-services-from-iroh [host: string, snap_services: list<any>]: nothing -> record {
+    mut audited = []
+    mut all_drifts = []
+    for svc in $CORE_SERVICES {
+        let expected_id = $"($svc).service"
+        let matched = ($snap_services | where {|s| ($s.id? | default "") == $expected_id })
+        let kv = if ($matched | is-not-empty) {
+            let m = ($matched | get 0)
+            {
+                Id: ($m.id? | default $expected_id)
+                ActiveState: ($m.active_state? | default "missing")
+                SubState: ($m.sub_state? | default "missing")
+                NRestarts: (($m.n_restarts? | default (-1)) | into string)
+                FragmentPath: ($m.fragment_path? | default "")
+                DropInPaths: ($m.dropin_paths? | default "")
+                ExecStart: ($m.exec_start? | default "")
+            }
+        } else {
+            {
+                Id: $expected_id
+                ActiveState: "missing"
+                SubState: "missing"
+                NRestarts: "-1"
+                FragmentPath: ""
+                DropInPaths: ""
+                ExecStart: ""
+            }
+        }
+        let rec = (audit-service-record $host $svc $kv)
+        $audited = ($audited | append $rec)
+        $all_drifts = ($all_drifts | append $rec.drifts)
+    }
+    {
+        host: $host
+        reachable: true
+        services: $audited
+        drifts: $all_drifts
+    }
+}
+
+def probe-remote-kiln2-from-iroh [host: string, snap: record]: nothing -> record {
+    let h = ($snap.health? | default {})
+    let p = ($snap.projects? | default {})
+    let h_status = ($h.status? | default "")
+    let h_ok = ($h_status == "ok")
+    let p_digest = ($p.projects_digest? | default "")
+    let p_ok = ($p_digest | is-not-empty)
+    {
+        host: $host
+        health_ok: $h_ok
+        health_error: (if $h_ok { "" } else { "iroh drift-snapshot health status != ok" })
+        status: $h_status
+        cluster: ($h.cluster? | default "")
+        mode: ($h.mode? | default "")
+        commit_index: ($h.commit_index? | default 0 | into int)
+        sequence: ($h.sequence? | default 0 | into int)
+        state_digest: ($h.state_digest? | default "")
+        enrolled_project_count: ($h.enrolled_project_count? | default (-1) | into int)
+        replicated_peers_ok: ($h.replicated_peers_ok? | default 0 | into int)
+        replication_peer_count: ($h.replication_peer_count? | default 0 | into int)
+        projects_ok: $p_ok
+        projects_error: (if $p_ok { "" } else { "iroh drift-snapshot missing projects_digest" })
+        projects_count: ($p.count? | default (-1) | into int)
+        projects_digest: $p_digest
+    }
+}
+
+def probe-remote-offer-from-iroh [
+    host: string
+    snap_offer: record
+    max_age_secs: int
+    now_secs: int
+]: nothing -> record {
+    let ok_flag = ($snap_offer.ok? | default false)
+    let doc = ($snap_offer.offer? | default null)
+    if (not $ok_flag) or ($doc == null) {
+        let err_msg = ($snap_offer.error? | default "iroh compute_offer missing")
+        let drift = {
+            code: "COMPUTE_OFFER_UNREADABLE"
+            severity: "high"
+            category: "compute_offer_freshness"
+            host: $host
+            service: "aspen-compute-agent.service"
+            observed: $"unreadable ($DEFAULT_OFFER_PATH) via Iroh: ($err_msg)"
+            expected: $"fresh ($EXPECTED_OFFER_SCHEMA) JSON at ($DEFAULT_OFFER_PATH)"
+        }
+        return {
+            host: $host
+            readable: false
+            schema: ""
+            revision: 0
+            observed_at_ms: 0
+            observed_age_secs: -1
+            fresh: false
+            accelerator_count: 0
+            offer_digest: ""
+            drifts: [$drift]
+        }
+    }
+    let schema = ($doc.schema? | default "")
+    let obs_ms = ($doc.observed_at_ms? | default 0 | into int)
+    let obs_secs = ($obs_ms // 1000)
+    let age_secs = if $obs_secs > 0 {
+        ($now_secs - $obs_secs)
+    } else if ($snap_offer.age_secs? != null) {
+        ($snap_offer.age_secs | into int)
+    } else {
+        -1
+    }
+    let fresh = (($age_secs >= (-5)) and ($age_secs <= $max_age_secs))
+    let b3_raw = ($snap_offer.blake3? | default "" | str trim)
+    let offer_digest = if ($b3_raw | str starts-with "b3:") {
+        $b3_raw
+    } else {
+        blake3-text ($doc | to json -r)
+    }
+
+    mut drifts = []
+    if $schema != $EXPECTED_OFFER_SCHEMA {
+        $drifts = ($drifts | append {
+            code: "COMPUTE_OFFER_SCHEMA_DRIFT"
+            severity: "high"
+            category: "compute_offer_freshness"
+            host: $host
+            service: "aspen-compute-agent.service"
+            observed: $"schema='($schema)'"
+            expected: $"schema='($EXPECTED_OFFER_SCHEMA)'"
+        })
+    }
+    if not $fresh {
+        $drifts = ($drifts | append {
+            code: "COMPUTE_OFFER_STALE"
+            severity: "high"
+            category: "compute_offer_freshness"
+            host: $host
+            service: "aspen-compute-agent.service"
+            observed: $"observed_age_secs=($age_secs) \(observed_at_ms=($obs_ms)\)"
+            expected: $"observed_age_secs <= ($max_age_secs)"
+        })
+    }
+
+    {
+        host: $host
+        readable: true
+        schema: $schema
+        revision: ($doc.revision? | default 0 | into int)
+        observed_at_ms: $obs_ms
+        observed_age_secs: $age_secs
+        fresh: $fresh
+        accelerator_count: (($doc.accelerators? | default []) | length)
+        offer_digest: $offer_digest
+        drifts: $drifts
+    }
+}
+
+def run-live-scan [
+    aspen3_ssh: string
+    max_offer_age_secs: int
+    endpoint: string = $DEFAULT_KILN2_LOOPBACK
+    iroh_peer: string = ""
+    iroh_peers_file: string = $DEFAULT_IROH_PEERS_FILE
+    peers_file: string = $DEFAULT_CAS_PEERS_FILE
+    iroh_secret_key_file: string = ""
+    fallback_ssh: bool = false
+]: nothing -> record {
     let now_secs = (date now | format date "%s" | into int)
 
     let local_svcs = (audit-host-services $DEFAULT_LOCAL_HOST "")
-    let remote_svcs = (audit-host-services $DEFAULT_REMOTE_HOST $aspen3_ssh)
-
     let local_k = (probe-kiln2-host $DEFAULT_LOCAL_HOST "")
-    let remote_k = (probe-kiln2-host $DEFAULT_REMOTE_HOST $aspen3_ssh)
-    let parity = (audit-kiln2-parity $local_k $remote_k)
-
     let local_offer = (probe-compute-offer-freshness $DEFAULT_LOCAL_HOST "" $max_offer_age_secs $now_secs)
-    let remote_offer = (probe-compute-offer-freshness $DEFAULT_REMOTE_HOST $aspen3_ssh $max_offer_age_secs $now_secs)
+
+    let resolved_peer = (resolve-iroh-peer-spec $DEFAULT_REMOTE_HOST $iroh_peer $iroh_peers_file $peers_file $endpoint)
+    mut used_iroh = false
+    mut ssh_invocations = 0
+    mut remote_svcs = {}
+    mut remote_k = {}
+    mut remote_offer = {}
+
+    if ($resolved_peer | is-not-empty) {
+        let snap_res = (fetch-remote-drift-snapshot-iroh $resolved_peer $iroh_secret_key_file)
+        if $snap_res.ok {
+            $used_iroh = true
+            $remote_svcs = (audit-remote-services-from-iroh $DEFAULT_REMOTE_HOST ($snap_res.data.services? | default []))
+            $remote_k = (probe-remote-kiln2-from-iroh $DEFAULT_REMOTE_HOST $snap_res.data)
+            $remote_offer = (probe-remote-offer-from-iroh $DEFAULT_REMOTE_HOST ($snap_res.data.compute_offer? | default {}) $max_offer_age_secs $now_secs)
+        } else if not $fallback_ssh {
+            error make { msg: $"Iroh QUIC drift-snapshot failed for ($DEFAULT_REMOTE_HOST) and --fallback-ssh not set: ($snap_res.error)" }
+        }
+    }
+
+    if not $used_iroh {
+        $ssh_invocations = 4
+        $remote_svcs = (audit-host-services $DEFAULT_REMOTE_HOST $aspen3_ssh)
+        $remote_k = (probe-kiln2-host $DEFAULT_REMOTE_HOST $aspen3_ssh)
+        $remote_offer = (probe-compute-offer-freshness $DEFAULT_REMOTE_HOST $aspen3_ssh $max_offer_age_secs $now_secs)
+    }
+
+    let parity = (audit-kiln2-parity $local_k $remote_k)
 
     let all_drifts = (
         $local_svcs.drifts
@@ -595,6 +891,9 @@ def run-live-scan [aspen3_ssh: string, max_offer_age_secs: int]: nothing -> reco
     {
         schema: "kiln2.fleet-drift-scan.v1"
         observed_at_secs: $now_secs
+        transport: (if $used_iroh { "iroh-quic" } else { "ssh-fallback" })
+        alpn: (if $used_iroh { $IROH_CTRL_ALPN } else { "" })
+        ssh_invocations: $ssh_invocations
         nix_invocations: $NIX_INVOCATIONS
         mutation_executed: false
         drift_detected: ($all_drifts | is-not-empty)
@@ -696,18 +995,24 @@ def build-remediation-proposal-item [drift: record, aspen3_ssh: string]: nothing
     }
 }
 
-# Read-only live drift scan across britton-desktop and aspen3.
+# Read-only live drift scan across britton-desktop and aspen3 (Iroh QUIC drift-snapshot first, zero SSH when enabled).
 def "main scan" [
-    --aspen3-ssh: string = $DEFAULT_REMOTE_SSH            # Read-only SSH target for aspen3
+    --endpoint: string = $DEFAULT_KILN2_LOOPBACK          # Local kiln2 HTTP endpoint for /v1/iroh/status discovery
+    --iroh-peer: string = ""                              # Explicit Iroh peer (<ENDPOINT_ID>@<IP:PORT>) for aspen3
+    --iroh-peers-file: string = $DEFAULT_IROH_PEERS_FILE  # Iroh Raft/Ctrl peers JSON config
+    --peers-file: string = $DEFAULT_CAS_PEERS_FILE        # CAS QUIC peers JSON config
+    --iroh-secret-key-file: string = ""                   # Optional 32-byte Ed25519 secret key file for kiln2 iroh-rpc
+    --aspen3-ssh: string = $DEFAULT_REMOTE_SSH            # Legacy read-only SSH target for aspen3
+    --fallback-ssh                                        # Allow falling back to SSH if Iroh RPC fails
     --max-offer-age-secs: int = $DEFAULT_MAX_OFFER_AGE_SECS # Max allowed compute-offer age in seconds
     --fail-on-drift                                       # Exit 1 when any drift item is detected
     --json                                                # Emit structured JSON output
 ] {
-    let report = (run-live-scan $aspen3_ssh $max_offer_age_secs)
+    let report = (run-live-scan $aspen3_ssh $max_offer_age_secs $endpoint $iroh_peer $iroh_peers_file $peers_file $iroh_secret_key_file $fallback_ssh)
     if $json {
         print ($report | to json --indent 2)
     } else {
-        print $"Fleet Drift Scan: drift_detected=($report.drift_detected) drift_count=($report.drift_count) digest=($report.scan_digest)"
+        print $"Fleet Drift Scan: drift_detected=($report.drift_detected) drift_count=($report.drift_count) transport=($report.transport) ssh_invocations=($report.ssh_invocations) digest=($report.scan_digest)"
         print $"  kiln2 parity: ok=($report.kiln2_parity.parity_ok) state_match=($report.kiln2_parity.state_digests_match) projects_match=($report.kiln2_parity.projects_digests_match)"
         print $"  compute offers: all_fresh=($report.compute_offers.all_fresh)"
         if ($report.drifts | is-not-empty) {
@@ -721,11 +1026,17 @@ def "main scan" [
 
 # Emit a deterministic Cairn/Lattice remediation proposal JSON for all detected drift items (read-only).
 def "main plan-remediation" [
-    --aspen3-ssh: string = $DEFAULT_REMOTE_SSH            # Read-only SSH target for aspen3
+    --endpoint: string = $DEFAULT_KILN2_LOOPBACK          # Local kiln2 HTTP endpoint for /v1/iroh/status discovery
+    --iroh-peer: string = ""                              # Explicit Iroh peer (<ENDPOINT_ID>@<IP:PORT>) for aspen3
+    --iroh-peers-file: string = $DEFAULT_IROH_PEERS_FILE  # Iroh Raft/Ctrl peers JSON config
+    --peers-file: string = $DEFAULT_CAS_PEERS_FILE        # CAS QUIC peers JSON config
+    --iroh-secret-key-file: string = ""                   # Optional 32-byte Ed25519 secret key file for kiln2 iroh-rpc
+    --aspen3-ssh: string = $DEFAULT_REMOTE_SSH            # Legacy read-only SSH target for aspen3
+    --fallback-ssh                                        # Allow falling back to SSH if Iroh RPC fails
     --max-offer-age-secs: int = $DEFAULT_MAX_OFFER_AGE_SECS # Max allowed compute-offer age in seconds
     --json                                                # Emit structured JSON output
 ] {
-    let scan = (run-live-scan $aspen3_ssh $max_offer_age_secs)
+    let scan = (run-live-scan $aspen3_ssh $max_offer_age_secs $endpoint $iroh_peer $iroh_peers_file $peers_file $iroh_secret_key_file $fallback_ssh)
     let proposals = ($scan.drifts | each {|d| build-remediation-proposal-item $d $aspen3_ssh })
 
     let canonical_plan = ({
@@ -749,6 +1060,8 @@ def "main plan-remediation" [
     let plan = {
         schema: "kiln2.fleet-drift-remediation-plan.v1"
         observed_at_secs: $scan.observed_at_secs
+        transport: $scan.transport
+        ssh_invocations: $scan.ssh_invocations
         nix_invocations: $NIX_INVOCATIONS
         mutation_executed: false
         scan_digest: $scan.scan_digest

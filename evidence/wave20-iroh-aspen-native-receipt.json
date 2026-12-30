@@ -1,0 +1,252 @@
+{
+  "schema": "kiln2.wave20-iroh-aspen-native-receipt.v1",
+  "recorded_at_utc": "2026-12-30T16:36:30Z",
+  "repository": "OnixResearch/kiln2",
+  "cluster": "onix-prod",
+  "wave": "wave20-iroh-aspen-native",
+  "overall_status": "pass",
+  "nix_invocations": 0,
+  "posix_shell_scripts_added": 0,
+  "python_scripts_added": 0,
+  "live_binary": {
+    "store_path": "/mantle/store/a0a6cbb41a94b701a7de2b7cb4c49591-kiln2/bin/kiln2",
+    "blake3": "b3:a0a6cbb41a94b701a7de2b7cb4c49591e67381d3a2be525ec1f93247199850f2",
+    "bytes": 12622872,
+    "elf_pure": true,
+    "needed_count": 0,
+    "interp_count": 0,
+    "nix_refs": 0
+  },
+  "phase1_iroh_quic_raft": {
+    "status": "pass",
+    "transport": "iroh-1.5-quic",
+    "alpns": [
+      "/onix/kiln2-raft/1",
+      "/onix/kiln2-ctrl/1"
+    ],
+    "britton_desktop": {
+      "role": "leader",
+      "endpoint_id": "a03bf4cc024f3c89f4a5b70dfeaca779c75e4536e54614292b97dd0f2c45eeb9",
+      "bound_addrs": [
+        "100.110.43.11:9456"
+      ],
+      "commit_index": 62,
+      "current_term": 2,
+      "current_fence": 15,
+      "enrolled_project_count": 88,
+      "replicated_peers_ok": 1,
+      "redb_durable": true,
+      "state_digest": "b3:a07e9ab3f08a0565dba9c206a9f92c3c60ed60d657bbd1c7c220be6642aea50b",
+      "state_root": "c20d08f29dee2ea374bb261c0d8221fe184cf3fe01d6040b54b8cfcdca717841"
+    },
+    "aspen3": {
+      "role": "follower",
+      "endpoint_id": "20193240b0f3f753edb7414c24b6419b74dcdfe89c8ecb47962e29bae32ff7bc",
+      "addr": "100.108.13.4:9456",
+      "commit_index": 62,
+      "current_term": 2,
+      "current_fence": 15,
+      "enrolled_project_count": 88,
+      "redb_durable": true,
+      "state_digest": "b3:a07e9ab3f08a0565dba9c206a9f92c3c60ed60d657bbd1c7c220be6642aea50b",
+      "state_root": "c20d08f29dee2ea374bb261c0d8221fe184cf3fe01d6040b54b8cfcdca717841"
+    },
+    "state_digest_parity": true,
+    "state_root_parity": true
+  },
+  "phase2_prolly_cas_gc": {
+    "status": "pass",
+    "script": "scripts/kiln2_prolly_gc.nu",
+    "live_audit": {
+      "schema": "kiln2.prolly-cas-gc.v1",
+      "roots_api_ok": true,
+      "trace_api_ok": true,
+      "cas_root_count": 5,
+      "trace_turn_count": 50,
+      "pinned_binary_count": 11,
+      "total_blobs": 57,
+      "total_bytes": 45134353,
+      "reachable_count": 23,
+      "orphan_count": 34,
+      "retained_by_grace_count": 34,
+      "reclaimable_count": 0,
+      "receipt_digest": "b3:408b4f51f88a25e63f0711381f566a88f25209f100c472952bbc18f2d545ea53"
+    },
+    "isolated_verify_gc": {
+      "schema": "kiln2.prolly-cas-gc-verify.v1",
+      "passed": true,
+      "root_survives": true,
+      "transitive_child_survives": true,
+      "trace_turn_survives": true,
+      "fresh_orphan_retained": true,
+      "expired_orphan_reclaimed": true,
+      "blake3_integrity_verified": true,
+      "temp_dir_cleaned": true,
+      "receipt_digest": "b3:a2eaf3a0fc95431eef9f17c54db1cec8bdfc9bd87e915feca13e8085efad6543"
+    }
+  },
+  "phase3_zero_ssh_iroh_control_plane": {
+    "status": "pass",
+    "alpn": "/onix/kiln2-ctrl/1",
+    "http_iroh_offers": {
+      "schema": "kiln2.iroh-offers.v1",
+      "transport": "iroh-1.5-quic",
+      "ssh_invocations": 0,
+      "local_blake3": "b3:c9cc19d0ad898f897060f303069a6ee0944b7b4f9e2c871e0225727ccff73710",
+      "aspen3_blake3": "b3:675d42ca17873cc74ae7d66bb17236c11747fdc8afe995f73596f5d6ffbaddfb"
+    },
+    "zero_flag_scripts": {
+      "aspen_compute_placement_live_offers": {
+        "transport": "iroh-quic",
+        "ssh_invocations": 0,
+        "all_hosts_fresh": true,
+        "host_count": 2
+      },
+      "fleet_drift_sentinel_scan": {
+        "transport": "iroh-quic",
+        "ssh_invocations": 0,
+        "drift_detected": false,
+        "drift_count": 0,
+        "scan_digest": "b3:55d5d4a6a5672bf75e6246639cf2642283116f4ef4f265a12f9b6f0056313d4f"
+      },
+      "iroh_gossip_bridge_probe_live": {
+        "transport": "iroh-quic",
+        "alpn": "/onix/kiln2-ctrl/1",
+        "ssh_invocations": 0,
+        "all_four_roots_match": true,
+        "announcement_root": "b3:4399a4084543ec49ffd3933fda11b9879b23dd78f7aed19c2029a529741f137d"
+      },
+      "mantle_quic_delta_status": {
+        "ok": true,
+        "transport": "iroh-quic",
+        "alpn": "/onix/kiln2-ctrl/1",
+        "ssh_invocations": 0
+      }
+    },
+    "adversarial_negative_deny": {
+      "iroh_rpc_missing_secret_key_rejected": {
+        "exit_code": 1,
+        "error": "quic read len: connection lost"
+      },
+      "iroh_rpc_rogue_secret_key_rejected": {
+        "exit_code": 1,
+        "error": "quic read len: connection lost"
+      },
+      "iroh_rpc_forbidden_pull_cas_dest_rejected": {
+        "exit_code": 1,
+        "dest_path": "/etc/passwd",
+        "ok": false,
+        "error": "dest_path must be under /mantle/store/ or /var/lib/kiln2/cas/"
+      }
+    }
+  },
+  "phase4_uds_peercred_audit": {
+    "status": "pass",
+    "script": "scripts/kiln2_uds_proxy.nu",
+    "schema": "kiln2.uds-peercred-audit.v1",
+    "hardening_status": "partial_vault_uds_kiln2_loopback_tcp",
+    "vault_peercred_ok": true,
+    "vault_socket_mode": "rw-rw----",
+    "vault_health_http_status": 200,
+    "vault_admin_route_http_status": 403,
+    "vault_admin_route_error_code": "vault_unix_route_forbidden",
+    "vault_allowlist_digest": "b3:edf6f0f54cc2e8c40eddaf2bb4908242c5ca14bfa220ce2411ee995d6f096e23",
+    "receipt_digest": "b3:a9cfaac667b4aff96268ef19013bbb17061dbe4a23faef3d8c2e121e26964711"
+  },
+  "phase5_live_aspen_compute_reserve": {
+    "status": "pass",
+    "script": "scripts/kiln2_compute_exec.nu",
+    "probe_receipt_digest": "b3:9447cbe9ae180b1c452a345ca4d931fd4291b26c14de64c522f252e9a9883da8",
+    "live_exec": {
+      "schema": "kiln2.aspen-compute-exec.v1",
+      "view": "view:host-cpu-ram",
+      "ram_mib": 64,
+      "ttl_secs": 15,
+      "reservation_acquired": true,
+      "lease_id": "alloc-op-kiln2-w20-audit-1798648543",
+      "cgroup_memory_max_bytes": 67108864,
+      "exit_code": 0,
+      "elapsed_ms": 7,
+      "stdout_digest": "b3:a5c5650a592f648ac2eafb502860f2e680a6e985313c869de1c7e03386f632ec",
+      "released": true,
+      "release_mechanism": "ttl_expiry_and_ephemeral_state_cleanup",
+      "receipt_digest": "b3:1b206cdadf919514ed02f325b8b84e8eec00dc2c207a7237ccc3d3841b354a01"
+    }
+  },
+  "phase6_world_witness_promotion": {
+    "status": "pass",
+    "script": "scripts/kiln2_world_promote.nu",
+    "world_name": "kiln2-prod",
+    "world_ref": "blake3:db4531062ceab46a3f57cd3b265fae4865b0ebf9fff2023edb44017f6853587f",
+    "head_branch": "world/main",
+    "head_checkpoint_id": "ckpt-genesis-001",
+    "generation": 2,
+    "status_receipt_digest": "b3:c666515edc4f3a7a06e5498ccda4a93d88300ee7fb7a21182050cbf524fd1c09",
+    "valid_plan_digest": "b3:cff5c1cf5471e6f4d078404fe9509be1d9b93a5523e36e107eca441caa2e358f",
+    "valid_plan_verify_digest": "b3:78c752552ee5fc6517ecad67efd985717101b20ddd029c818a394f8a18524baf",
+    "tampered_plan_negative_deny": {
+      "verified": false,
+      "exit_code": 1,
+      "violation_count": 3,
+      "receipt_digest": "b3:2976e91355fb7b6222ca7aadcd14fc49ca54125ad642c50babd42aa586591d53"
+    }
+  },
+  "regression_and_governance_gates": {
+    "shadow_convergence_probe_live_strict": {
+      "status": "pass",
+      "admitted": true,
+      "hosts": 2,
+      "violations": 0,
+      "digest": "b3:9e29479806d541acd414cbc997478f4e3559e61e0c00e80c36db1fb6106fa4ad"
+    },
+    "aspen_dag_sync_verify": {
+      "status": "pass",
+      "verdict": "PASS",
+      "exact_bit_for_bit_parity": true,
+      "chunk_count": 771,
+      "matched_chunks": 771,
+      "mismatched_chunks": 0,
+      "bao_root_blake3": "a0a6cbb41a94b701a7de2b7cb4c49591e67381d3a2be525ec1f93247199850f2",
+      "chunk_manifest_blake3": "dfb768633ae45fa8022ec7e13d0cd8034f2b960341ea1e0ba9baab2914374d9d",
+      "scp_invocations": 0,
+      "tar_invocations": 0,
+      "nix_invocations": 0
+    },
+    "cockpit_web_verify": {
+      "status": "pass",
+      "ok": true,
+      "web_dir_bundle_digest": "b3:85191b418738537ecf9b21d025539110f9c4dee559c292d05189705cf0ca5b3b",
+      "path_traversal_rejected": true,
+      "epistemic_frame_digest": "b3:f9f06b4028d3cd180e3488ba5b130248ea0baeea25d3875045c77470731461ec"
+    },
+    "cairn_validate_strict": {
+      "valid": true,
+      "changes": 1,
+      "specs_validated": 5,
+      "issues": 0,
+      "findings": 0
+    },
+    "mneme_check_strict": {
+      "consistent": true,
+      "file": "docs/architecture.mneme",
+      "statements": 108,
+      "assertions": 69,
+      "inertial_fluents": 11,
+      "rules": 14,
+      "diagnostics": 0
+    },
+    "hygiene": {
+      "workspace_crates": 8,
+      "home_or_users_paths": 0,
+      "py_or_sh_files": 0,
+      "placeholder_digests": 0
+    }
+  },
+  "non_claims": [
+    "Point-in-time live probes across britton-desktop and aspen3 prove Wave 20 runtime parity and negative-deny rejection at observation time only and do not guarantee future uptime across sustained network partitions or host reboots.",
+    "Phase 4 audit confirms kernel AF_UNIX SO_PEERCRED enforcement on /run/aspen-vault/vault.sock while honestly recording that kiln2 fleet-serve still binds loopback TCP 127.0.0.1:8096 (hardening_status: partial_vault_uds_kiln2_loopback_tcp) until a dedicated UDS-only local listener cutover is scheduled.",
+    "Phase 5 live molten compute reserve proves fail-closed reservation acquisition and TTL-bounded cleanup on britton-desktop without materializing root-owned cgroup v2 paths or reserving remote aspen3 pools.",
+    "Phase 6 world-promotion planning and verification validate static musl ELF purity, BLAKE3 integrity, and tamper detection without mutating live systemd units or issuing cryptographic molten world-head operator signatures.",
+    "Cockpit web verification checks HTTP asset integrity, WASM magic, path-traversal denial, and SSE framing without running headless browser WebGL2 canvas rendering."
+  ]
+}

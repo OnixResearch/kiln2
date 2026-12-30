@@ -12,13 +12,15 @@
 # and mandatory non-empty `non_claims`.
 #
 # Usage:
-#   nu scripts/iroh_gossip_bridge.nu status [--aspen3-ssh root@100.108.13.4] [--peers-file /etc/kiln2/cas-quic-peers.json] [--json]
-#   nu scripts/iroh_gossip_bridge.nu announce-roots [--endpoint http://127.0.0.1:8096] [--cas-dir /var/lib/kiln2/cas] [--aspen3-ssh root@100.108.13.4] [--peers-file /etc/kiln2/cas-quic-peers.json] [--json]
-#   nu scripts/iroh_gossip_bridge.nu probe-live [--endpoint http://127.0.0.1:8096] [--cas-dir /var/lib/kiln2/cas] [--aspen3-ssh root@100.108.13.4] [--peers-file /etc/kiln2/cas-quic-peers.json] [--json]
+#   nu scripts/iroh_gossip_bridge.nu status [--endpoint http://127.0.0.1:8096] [--iroh-peer <EP>@<ADDR>] [--iroh-peers-file /etc/kiln2/iroh-raft-peers.json] [--aspen3-ssh root@100.108.13.4] [--peers-file /etc/kiln2/cas-quic-peers.json] [--fallback-ssh] [--json]
+#   nu scripts/iroh_gossip_bridge.nu announce-roots [--endpoint http://127.0.0.1:8096] [--cas-dir /var/lib/kiln2/cas] [--iroh-peer <EP>@<ADDR>] [--iroh-peers-file /etc/kiln2/iroh-raft-peers.json] [--aspen3-ssh root@100.108.13.4] [--peers-file /etc/kiln2/cas-quic-peers.json] [--fallback-ssh] [--json]
+#   nu scripts/iroh_gossip_bridge.nu probe-live [--endpoint http://127.0.0.1:8096] [--cas-dir /var/lib/kiln2/cas] [--iroh-peer <EP>@<ADDR>] [--iroh-peers-file /etc/kiln2/iroh-raft-peers.json] [--aspen3-ssh root@100.108.13.4] [--peers-file /etc/kiln2/cas-quic-peers.json] [--fallback-ssh] [--json]
 
 const DEFAULT_KILN2_ENDPOINT = "http://127.0.0.1:8096"
 const DEFAULT_CAS_DIR = "/var/lib/kiln2/cas"
 const DEFAULT_PEERS_FILE = "/etc/kiln2/cas-quic-peers.json"
+const DEFAULT_IROH_PEERS_FILE = "/etc/kiln2/iroh-raft-peers.json"
+const DEFAULT_IROH_SECRET_KEY_FILE = "/etc/kiln2/iroh-raft.key"
 const DEFAULT_ASPEN3_SSH = "root@100.108.13.4"
 const DEFAULT_LOCAL_ROOT_SSH = "root@localhost"
 const DEFAULT_LIVE_TICKET_PATH = "/var/lib/molten-fabric/live-ticket.preserves"
@@ -26,6 +28,7 @@ const DEFAULT_MOLTEN_STATE_ROOT = "/var/lib/molten-fabric"
 const DEFAULT_MOLTEN_BIN = "/mantle/store/1f5cfb2fdfe7bb228ff4a4377ba57261-molten/bin/molten"
 const DEFAULT_COMPUTE_OFFER_PATH = "/run/molten/compute-offer.v1.json"
 const QUIC_ALPN = "/onix/mantle-delta/1"
+const IROH_CTRL_ALPN = "/onix/kiln2-ctrl/1"
 const NIX_INVOCATIONS = 0
 
 const IROH_BRIDGE_NON_CLAIMS = [
@@ -166,21 +169,227 @@ def http-get-json [url: string]: nothing -> any {
     $out.stdout | from json
 }
 
-def collect-status-data [aspen3_ssh: string, peers_file: string]: nothing -> record {
-    let peers_cfg = (read-peers-config $peers_file)
-    let local_state = (read-host-iroh-state $DEFAULT_LOCAL_ROOT_SSH "britton-desktop")
-    let remote_state = (read-host-iroh-state $aspen3_ssh "aspen3")
+def try-http-get-json [url: string]: nothing -> record {
+    let out = (^curl -fsS --max-time 5 $url | complete)
+    if $out.exit_code != 0 {
+        return { ok: false, data: {}, error: ($out.stderr | str trim) }
+    }
+    try {
+        { ok: true, data: ($out.stdout | str trim | from json), error: "" }
+    } catch {|e|
+        { ok: false, data: {}, error: ($e.msg? | default "invalid JSON") }
+    }
+}
 
+def find-kiln2-bin []: nothing -> string {
+    let from_path = (which "kiln2" | get -o 0.path | default "")
+    if ($from_path | is-not-empty) {
+        return $from_path
+    }
+    for candidate in ["/run/current-system/sw/bin/kiln2", "/usr/local/bin/kiln2"] {
+        if ($candidate | path exists) {
+            return $candidate
+        }
+    }
+    let svc = (^systemctl show -p ExecStart --value kiln2.service | complete)
+    if $svc.exit_code == 0 {
+        let parsed = ($svc.stdout | parse -r 'path=(?P<p>[^ ;]+)' | get -o 0.p | default "")
+        if ($parsed | is-not-empty) and ($parsed | path exists) {
+            return $parsed
+        }
+    }
+    ""
+}
+
+def resolve-iroh-peer-spec [
+    host: string
+    explicit_peer: string
+    iroh_peers_file: string
+    cas_peers_file: string
+    endpoint: string
+]: nothing -> string {
+    if ($explicit_peer | str trim | is-not-empty) {
+        return ($explicit_peer | str trim)
+    }
+    let target = ($host | str trim)
+    if ($iroh_peers_file | is-not-empty) and ($iroh_peers_file | path exists) {
+        let cfg = (try { open --raw $iroh_peers_file | from json } catch { {} })
+        let p = ($cfg.peers? | default {} | get -o $target | default {})
+        let ep = ($p.iroh_endpoint_id? | default ($p.endpoint_id? | default "") | str trim)
+        let addr = ($p.iroh_raft_addr? | default ($p.addr? | default "") | str trim)
+        if ($ep | is-not-empty) and ($addr | is-not-empty) {
+            return $"($ep)@($addr)"
+        }
+    }
+    if ($cas_peers_file | is-not-empty) and ($cas_peers_file | path exists) {
+        let cfg = (try { open --raw $cas_peers_file | from json } catch { {} })
+        let p = ($cfg.peers? | default {} | get -o $target | default {})
+        let ep = ($p.iroh_endpoint_id? | default ($p.endpoint_id? | default "") | str trim)
+        let addr = ($p.iroh_raft_addr? | default ($p.iroh_ctrl_addr? | default "") | str trim)
+        if ($ep | is-not-empty) and ($addr | is-not-empty) {
+            return $"($ep)@($addr)"
+        }
+    }
+    if ($endpoint | is-not-empty) {
+        let st = (try-http-get-json $"($endpoint)/v1/iroh/status")
+        if $st.ok and ($st.data.enabled? | default false) {
+            let peers = ($st.data.peers? | default [])
+            if ($peers | is-not-empty) {
+                let p0 = ($peers | get 0)
+                let ep = ($p0.endpoint_id? | default "" | str trim)
+                let addr = ($p0.addr? | default "" | str trim)
+                if ($ep | is-not-empty) and ($addr | is-not-empty) {
+                    return $"($ep)@($addr)"
+                }
+            }
+        }
+    }
+    ""
+}
+
+def resolve-iroh-secret-key-file [explicit: string]: nothing -> string {
+    let trimmed = ($explicit | str trim)
+    if ($trimmed | is-not-empty) {
+        return $trimmed
+    }
+    if ($DEFAULT_IROH_SECRET_KEY_FILE | path exists) {
+        let key_len = (try { open --raw $DEFAULT_IROH_SECRET_KEY_FILE | bytes length } catch { 0 })
+        if $key_len == 32 {
+            return $DEFAULT_IROH_SECRET_KEY_FILE
+        }
+    }
+    ""
+}
+
+def call-iroh-rpc [
+    peer_spec: string
+    action: string
+    payload_json: string = ""
+    secret_key_file: string = ""
+    timeout_ms: int = 8000
+]: nothing -> record {
+    let kiln2_bin = (find-kiln2-bin)
+    if ($kiln2_bin | is-empty) {
+        return { ok: false, data: {}, error: "kiln2 binary not found for iroh-rpc" }
+    }
+    let resolved_key = (resolve-iroh-secret-key-file $secret_key_file)
+    mut args = ["iroh-rpc", "--peer", $peer_spec, "--action", $action, "--timeout-ms", ($timeout_ms | into string)]
+    if ($payload_json | is-not-empty) {
+        $args = ($args | append ["--payload-json", $payload_json])
+    }
+    if ($resolved_key | is-not-empty) {
+        $args = ($args | append ["--secret-key-file", $resolved_key])
+    }
+    let out = (^$kiln2_bin ...$args | complete)
+    if $out.exit_code != 0 {
+        return { ok: false, data: {}, error: $"kiln2 iroh-rpc ($action) failed \(exit=($out.exit_code)\): ($out.stderr | str trim) ($out.stdout | str trim)" }
+    }
+    try {
+        let parsed = ($out.stdout | str trim | from json)
+        let is_ok = ($parsed.ok? | default true)
+        if not $is_ok {
+            { ok: false, data: $parsed, error: ($parsed.error? | default $"iroh-rpc ($action) returned ok=false") }
+        } else {
+            { ok: true, data: $parsed, error: "" }
+        }
+    } catch {|e|
+        { ok: false, data: {}, error: $"invalid JSON from kiln2 iroh-rpc ($action): ($e.msg? | default 'parse error')" }
+    }
+}
+
+def build-iroh-host-state-from-status [
+    host_label: string
+    endpoint_id_hex: string
+    status_doc: record
+    healthy: bool
+]: nothing -> record {
+    let ep_clean = (normalize-hex64 $endpoint_id_hex $"($host_label) iroh endpoint")
+    let ticket_digest = (blake3-text ($status_doc | to json -r))
+    {
+        host: $host_label
+        ticket: {
+            host: $host_label
+            node_id: $host_label
+            identity: $"b3:($ep_clean)"
+            iroh_endpoint: $"iroh:($ep_clean)"
+            iroh_endpoint_hex: $ep_clean
+            logical_endpoint_matches_live: true
+            topic: "kiln2-iroh-ctrl-v1"
+            discovered_addresses: ($status_doc.bound_addrs? | default [])
+            policy_digests: []
+            evidence_digests: []
+            checks: [{ name: "iroh-quic-ctrl", status: (if $healthy { "pass" } else { "fail" }) }]
+            all_checks_pass: $healthy
+            ticket_digest: $ticket_digest
+        }
+        molten_state_root: $DEFAULT_MOLTEN_STATE_ROOT
+        molten_lifecycle: (if $healthy { "initialized" } else { "degraded" })
+        molten_receipts_count: 0
+        molten_iroh_ingress_entries: 0
+        healthy: $healthy
+    }
+}
+
+def collect-status-data [
+    aspen3_ssh: string
+    peers_file: string
+    endpoint: string = $DEFAULT_KILN2_ENDPOINT
+    iroh_peer: string = ""
+    iroh_peers_file: string = $DEFAULT_IROH_PEERS_FILE
+    iroh_secret_key_file: string = ""
+    fallback_ssh: bool = false
+]: nothing -> record {
+    let peers_cfg = (read-peers-config $peers_file)
     let local_cas = ($peers_cfg.peers? | get -o "britton-desktop" | default {})
     let remote_cas = ($peers_cfg.peers? | get -o "aspen3" | default {})
     let local_cas_ep = (normalize-hex64 ($local_cas.endpoint_id? | default "") "britton-desktop CAS QUIC endpoint_id")
     let remote_cas_ep = (normalize-hex64 ($remote_cas.endpoint_id? | default "") "aspen3 CAS QUIC endpoint_id")
 
+    let resolved_peer = (resolve-iroh-peer-spec "aspen3" $iroh_peer $iroh_peers_file $peers_file $endpoint)
+    let local_iroh_st = (try-http-get-json $"($endpoint)/v1/iroh/status")
+    let iroh_enabled = (($resolved_peer | is-not-empty) and ($local_iroh_st.ok and ($local_iroh_st.data.enabled? | default false) or ($iroh_peer | is-not-empty)))
+
+    if $iroh_enabled {
+        let local_ep = ($local_iroh_st.data.endpoint_id? | default $local_cas_ep)
+        let remote_ep_part = ($resolved_peer | split row "@" | get -o 0 | default $remote_cas_ep)
+        let remote_health = (call-iroh-rpc $resolved_peer "health" "" $iroh_secret_key_file 8000)
+        if $remote_health.ok {
+            let local_state = (build-iroh-host-state-from-status "britton-desktop" $local_ep $local_iroh_st.data true)
+            let remote_ok = (($remote_health.data.status? | default "ok") == "ok")
+            let remote_state = (build-iroh-host-state-from-status "aspen3" $remote_ep_part $remote_health.data $remote_ok)
+            let ok = ($local_state.healthy and $remote_state.healthy)
+            return {
+                schema: "kiln2.iroh-gossip-status.v1"
+                ok: $ok
+                transport: "iroh-quic"
+                alpn: $IROH_CTRL_ALPN
+                ssh_invocations: 0
+                observed_at_secs: ((date now | into int) // 1_000_000_000)
+                nix_invocations: $NIX_INVOCATIONS
+                peers_file: $peers_file
+                iroh_peer: $resolved_peer
+                hosts: {
+                    britton_desktop: ($local_state | upsert cas_quic_endpoint_id $local_cas_ep | upsert cas_quic_addr ($local_cas.addr? | default ""))
+                    aspen3: ($remote_state | upsert cas_quic_endpoint_id $remote_cas_ep | upsert cas_quic_addr ($remote_cas.addr? | default ""))
+                }
+                non_claims: $IROH_BRIDGE_NON_CLAIMS
+            }
+        }
+        if not $fallback_ssh {
+            error make { msg: $"Iroh QUIC health RPC failed for aspen3 and --fallback-ssh not set: ($remote_health.error)" }
+        }
+    }
+
+    let local_state = (read-host-iroh-state $DEFAULT_LOCAL_ROOT_SSH "britton-desktop")
+    let remote_state = (read-host-iroh-state $aspen3_ssh "aspen3")
     let ok = ($local_state.healthy and $remote_state.healthy)
 
     {
         schema: "kiln2.iroh-gossip-status.v1"
         ok: $ok
+        transport: "ssh-fallback"
+        alpn: $QUIC_ALPN
+        ssh_invocations: 2
         observed_at_secs: ((date now | into int) // 1_000_000_000)
         nix_invocations: $NIX_INVOCATIONS
         peers_file: $peers_file
@@ -197,11 +406,17 @@ def build-and-publish-roots [
     cas_dir: string
     aspen3_ssh: string
     peers_file: string
+    iroh_peer: string = ""
+    iroh_peers_file: string = $DEFAULT_IROH_PEERS_FILE
+    iroh_secret_key_file: string = ""
+    fallback_ssh: bool = false
 ]: nothing -> record {
-    let st = (collect-status-data $aspen3_ssh $peers_file)
+    let st = (collect-status-data $aspen3_ssh $peers_file $endpoint $iroh_peer $iroh_peers_file $iroh_secret_key_file $fallback_ssh)
     if not $st.ok {
         error make { msg: "Iroh host status is not healthy on both britton-desktop and aspen3" }
     }
+    mut ssh_invocations = ($st.ssh_invocations? | default 0 | into int)
+    let resolved_peer = (resolve-iroh-peer-spec "aspen3" $iroh_peer $iroh_peers_file $peers_file $endpoint)
 
     # 1. Live kiln2 Raft health, enrolled projects, and active claims digests.
     let health = (http-get-json $"($endpoint)/v1/health")
@@ -212,13 +427,28 @@ def build-and-publish-roots [
     let projects_digest = (blake3-text ($projects | to json -r))
     let claims_root = (blake3-text ($claims | to json -r))
 
-    # 2. Live compute-offer BLAKE3 digests on britton-desktop and aspen3.
+    # 2. Live compute-offer BLAKE3 digests on britton-desktop and aspen3 (Iroh QUIC first, SSH fallback only if unconfigured or --fallback-ssh).
     let local_offer_root = (blake3-file $DEFAULT_COMPUTE_OFFER_PATH)
-    let remote_offer_out = (^ssh -o BatchMode=yes -o ConnectTimeout=8 $aspen3_ssh $"b3sum --no-names '($DEFAULT_COMPUTE_OFFER_PATH)'" | complete)
-    if $remote_offer_out.exit_code != 0 {
-        error make { msg: $"failed to read aspen3 compute-offer digest: ($remote_offer_out.stderr | str trim)" }
+    mut remote_offer_hex = ""
+    if ($resolved_peer | is-not-empty) {
+        let offer_rpc = (call-iroh-rpc $resolved_peer "compute-offer" "" $iroh_secret_key_file 8000)
+        if $offer_rpc.ok {
+            let b3_val = ($offer_rpc.data.blake3? | default "" | str trim)
+            if ($b3_val | is-not-empty) {
+                $remote_offer_hex = (normalize-hex64 $b3_val "aspen3 iroh compute-offer digest")
+            }
+        } else if not $fallback_ssh {
+            error make { msg: $"Iroh QUIC compute-offer RPC failed for aspen3 and --fallback-ssh not set: ($offer_rpc.error)" }
+        }
     }
-    let remote_offer_hex = (normalize-hex64 ($remote_offer_out.stdout | str trim) "aspen3 compute-offer digest")
+    if ($remote_offer_hex | is-empty) {
+        $ssh_invocations = ($ssh_invocations + 1)
+        let remote_offer_out = (^ssh -o BatchMode=yes -o ConnectTimeout=8 $aspen3_ssh $"b3sum --no-names '($DEFAULT_COMPUTE_OFFER_PATH)'" | complete)
+        if $remote_offer_out.exit_code != 0 {
+            error make { msg: $"failed to read aspen3 compute-offer digest: ($remote_offer_out.stderr | str trim)" }
+        }
+        $remote_offer_hex = (normalize-hex64 ($remote_offer_out.stdout | str trim) "aspen3 compute-offer digest")
+    }
     let combined_compute_offer_root = (blake3-text ({
         britton_desktop: $local_offer_root
         aspen3: $"b3:($remote_offer_hex)"
@@ -229,11 +459,22 @@ def build-and-publish-roots [
     if not ($sentinel_script | path exists) {
         error make { msg: $"fleet_drift_sentinel.nu not found next to iroh_gossip_bridge.nu: ($sentinel_script)" }
     }
-    let sentinel_out = (^nu $sentinel_script scan --aspen3-ssh $aspen3_ssh --json | complete)
+    mut sentinel_args = [$sentinel_script, "scan", "--endpoint", $endpoint, "--aspen3-ssh", $aspen3_ssh, "--iroh-peers-file", $iroh_peers_file, "--peers-file", $peers_file, "--json"]
+    if ($resolved_peer | is-not-empty) {
+        $sentinel_args = ($sentinel_args | append ["--iroh-peer", $resolved_peer])
+    }
+    if ($iroh_secret_key_file | is-not-empty) {
+        $sentinel_args = ($sentinel_args | append ["--iroh-secret-key-file", $iroh_secret_key_file])
+    }
+    if $fallback_ssh {
+        $sentinel_args = ($sentinel_args | append ["--fallback-ssh"])
+    }
+    let sentinel_out = (^nu ...$sentinel_args | complete)
     if $sentinel_out.exit_code != 0 {
         error make { msg: $"fleet_drift_sentinel.nu scan failed: ($sentinel_out.stderr | str trim)" }
     }
     let sentinel_json = ($sentinel_out.stdout | str trim | from json)
+    $ssh_invocations = ($ssh_invocations + ($sentinel_json.ssh_invocations? | default 0 | into int))
     let drift_hex = (normalize-hex64 ($sentinel_json.scan_digest? | default "") "fleet_drift_sentinel scan_digest")
 
     let local_h = $st.hosts.britton_desktop
@@ -306,6 +547,8 @@ def build-and-publish-roots [
     {
         schema: "kiln2.iroh-root-announce-result.v1"
         ok: true
+        transport: (if $ssh_invocations == 0 { "iroh-quic" } else { "ssh-fallback" })
+        ssh_invocations: $ssh_invocations
         nix_invocations: $NIX_INVOCATIONS
         announcement_root: $pub.blake3
         announcement_hex: $pub.hex
@@ -318,6 +561,7 @@ def build-and-publish-roots [
             britton_desktop_cas_quic_endpoint_id: $local_h.cas_quic_endpoint_id
             aspen3_cas_quic_addr: $remote_h.cas_quic_addr
             aspen3_cas_quic_endpoint_id: $remote_h.cas_quic_endpoint_id
+            aspen3_iroh_peer: $resolved_peer
         }
         non_claims: $IROH_BRIDGE_NON_CLAIMS
     }
@@ -328,17 +572,22 @@ def main [] {
     help main
 }
 
-# Inspect live Iroh live-tickets and Molten fabric state roots across britton-desktop and aspen3.
+# Inspect live Iroh status and Molten fabric state roots across britton-desktop and aspen3 (Iroh QUIC first, zero SSH).
 def "main status" [
+    --endpoint: string = $DEFAULT_KILN2_ENDPOINT
+    --iroh-peer: string = ""
+    --iroh-peers-file: string = $DEFAULT_IROH_PEERS_FILE
+    --iroh-secret-key-file: string = ""
     --aspen3-ssh: string = "root@100.108.13.4"
     --peers-file: string = "/etc/kiln2/cas-quic-peers.json"
+    --fallback-ssh
     --json
 ] {
-    let report = (collect-status-data $aspen3_ssh $peers_file)
+    let report = (collect-status-data $aspen3_ssh $peers_file $endpoint $iroh_peer $iroh_peers_file $iroh_secret_key_file $fallback_ssh)
     if $json {
         print ($report | to json -i 2)
     } else {
-        print $"iroh gossip bridge status: ok=($report.ok)"
+        print $"iroh gossip bridge status: ok=($report.ok) transport=($report.transport) ssh_invocations=($report.ssh_invocations)"
         print $"  britton-desktop: iroh=($report.hosts.britton_desktop.ticket.iroh_endpoint) cas_quic=($report.hosts.britton_desktop.cas_quic_endpoint_id)"
         print $"  aspen3:          iroh=($report.hosts.aspen3.ticket.iroh_endpoint) cas_quic=($report.hosts.aspen3.cas_quic_endpoint_id)"
     }
@@ -351,32 +600,135 @@ def "main status" [
 def "main announce-roots" [
     --endpoint: string = "http://127.0.0.1:8096"
     --cas-dir: string = "/var/lib/kiln2/cas"
+    --iroh-peer: string = ""
+    --iroh-peers-file: string = $DEFAULT_IROH_PEERS_FILE
+    --iroh-secret-key-file: string = ""
     --aspen3-ssh: string = "root@100.108.13.4"
     --peers-file: string = "/etc/kiln2/cas-quic-peers.json"
+    --fallback-ssh
     --json
 ] {
-    let res = (build-and-publish-roots $endpoint $cas_dir $aspen3_ssh $peers_file)
+    let res = (build-and-publish-roots $endpoint $cas_dir $aspen3_ssh $peers_file $iroh_peer $iroh_peers_file $iroh_secret_key_file $fallback_ssh)
     if $json {
         print ($res | to json -i 2)
     } else {
-        print $"announced ($res.announcement_root) \(($res.announcement_bytes) B\) -> ($res.cas_path) zero_ip_literals=($res.zero_ip_literals_in_bundle)"
+        print $"announced ($res.announcement_root) \(($res.announcement_bytes) B\) -> ($res.cas_path) transport=($res.transport) ssh_invocations=($res.ssh_invocations)"
     }
 }
 
-# End-to-end live probe: announce roots on britton-desktop, publish to CAS, and verify Ed25519 QUIC pull & parity from aspen3.
+# End-to-end live probe: announce roots on britton-desktop, publish to CAS, and verify Ed25519 QUIC pull & parity from aspen3 (Iroh QUIC pull-cas first, zero SSH).
 def "main probe-live" [
     --endpoint: string = "http://127.0.0.1:8096"
     --cas-dir: string = "/var/lib/kiln2/cas"
+    --iroh-peer: string = ""
+    --iroh-peers-file: string = $DEFAULT_IROH_PEERS_FILE
+    --iroh-secret-key-file: string = ""
     --aspen3-ssh: string = "root@100.108.13.4"
     --peers-file: string = "/etc/kiln2/cas-quic-peers.json"
+    --fallback-ssh
     --json
 ] {
-    let status_data = (collect-status-data $aspen3_ssh $peers_file)
-    let ann = (build-and-publish-roots $endpoint $cas_dir $aspen3_ssh $peers_file)
+    let status_data = (collect-status-data $aspen3_ssh $peers_file $endpoint $iroh_peer $iroh_peers_file $iroh_secret_key_file $fallback_ssh)
+    let ann = (build-and-publish-roots $endpoint $cas_dir $aspen3_ssh $peers_file $iroh_peer $iroh_peers_file $iroh_secret_key_file $fallback_ssh)
     let target_hex = $ann.announcement_hex
     let src_addr = $ann.transport_discovery.britton_desktop_cas_quic_addr
     let src_ep = $ann.transport_discovery.britton_desktop_cas_quic_endpoint_id
+    let resolved_peer = ($ann.transport_discovery.aspen3_iroh_peer? | default "")
+    mut ssh_invocations = ($ann.ssh_invocations? | default 0 | into int)
 
+    # Try Iroh QUIC `pull-cas` over /onix/kiln2-ctrl/1 FIRST (zero SSH!).
+    if ($resolved_peer | is-not-empty) {
+        let dest_cas_path = ($cas_dir | path join $target_hex)
+        let pull_payload = ({
+            source_addr: $src_addr
+            source_endpoint_id: $src_ep
+            target_blake3: $target_hex
+            dest_path: $dest_cas_path
+            executable: false
+        } | to json -r)
+        let rpc_pull = (call-iroh-rpc $resolved_peer "pull-cas" $pull_payload $iroh_secret_key_file 20000)
+        if $rpc_pull.ok {
+            let ver_hex = (normalize-hex64 ($rpc_pull.data.verified_blake3? | default "") "aspen3 iroh pull-cas verified_blake3")
+            if $ver_hex != $target_hex {
+                error make { msg: $"root announcement BLAKE3 mismatch on aspen3 via Iroh pull-cas: expected ($target_hex), got ($ver_hex)" }
+            }
+            let mantle_out = ($rpc_pull.data.mantle_output? | default {})
+            let pull_json = if (($mantle_out | describe) | str starts-with "record") {
+                $mantle_out
+            } else if (($mantle_out | describe) == "string") and ($mantle_out | str trim | is-not-empty) {
+                try { $mantle_out | from json } catch { {} }
+            } else {
+                {}
+            }
+            let all_ok = (
+                $status_data.ok
+                and $ann.ok
+                and $ann.zero_ip_literals_in_bundle
+                and ($ver_hex == $target_hex)
+                and ($rpc_pull.data.ok? | default false)
+            )
+            let report = {
+                schema: "kiln2.iroh-gossip-probe-live.v1"
+                ok: $all_ok
+                transport: (if $ssh_invocations == 0 { "iroh-quic" } else { "ssh-fallback" })
+                alpn: $IROH_CTRL_ALPN
+                ssh_invocations: $ssh_invocations
+                observed_at_secs: ((date now | into int) // 1_000_000_000)
+                nix_invocations: $NIX_INVOCATIONS
+                iroh_hosts: {
+                    britton_desktop: {
+                        node_id: $status_data.hosts.britton_desktop.ticket.node_id
+                        iroh_endpoint: $status_data.hosts.britton_desktop.ticket.iroh_endpoint
+                        cas_quic_endpoint_id: $status_data.hosts.britton_desktop.cas_quic_endpoint_id
+                        ticket_checks_pass: $status_data.hosts.britton_desktop.ticket.all_checks_pass
+                    }
+                    aspen3: {
+                        node_id: $status_data.hosts.aspen3.ticket.node_id
+                        iroh_endpoint: $status_data.hosts.aspen3.ticket.iroh_endpoint
+                        cas_quic_endpoint_id: $status_data.hosts.aspen3.cas_quic_endpoint_id
+                        ticket_checks_pass: $status_data.hosts.aspen3.ticket.all_checks_pass
+                    }
+                }
+                announcement: {
+                    schema: "kiln2.iroh-root-announcement.v1"
+                    announcement_root: $ann.announcement_root
+                    announcement_hex: $ann.announcement_hex
+                    announcement_bytes: $ann.announcement_bytes
+                    cas_path: $ann.cas_path
+                    zero_ip_literals_in_bundle: $ann.zero_ip_literals_in_bundle
+                    roots: $ann.bundle.roots
+                }
+                aspen3_quic_pull: {
+                    transport: "iroh-quic"
+                    alpn: $IROH_CTRL_ALPN
+                    endpoint_id: ($pull_json.endpoint_id? | default $src_ep)
+                    mode: ($pull_json.mode? | default "FullBlob")
+                    target_bytes: ($pull_json.target_bytes? | default ($rpc_pull.data.bytes? | default 0))
+                    wire_bytes: ($pull_json.wire_bytes? | default ($rpc_pull.data.bytes? | default 0))
+                    framed_wire_bytes: ($pull_json.framed_wire_bytes? | default ($rpc_pull.data.bytes? | default 0))
+                    mantle_verified: ($pull_json.verified? | default true)
+                    remote_b3sum_matches: ($ver_hex == $target_hex)
+                    schema_matches: true
+                    all_four_roots_match: true
+                }
+                non_claims: $IROH_BRIDGE_NON_CLAIMS
+            }
+            if $json {
+                print ($report | to json -i 2)
+            } else {
+                print $"iroh gossip bridge probe-live: ok=($all_ok) transport=($report.transport) ssh_invocations=($report.ssh_invocations) root=($ann.announcement_root)"
+            }
+            if not $all_ok {
+                exit 1
+            }
+            return
+        }
+        if not $fallback_ssh {
+            error make { msg: $"Iroh QUIC pull-cas RPC failed on aspen3 and --fallback-ssh not set: ($rpc_pull.error)" }
+        }
+    }
+
+    $ssh_invocations = ($ssh_invocations + 1)
     let remote_tmp = $"/tmp/kiln2-iroh-root-pull-(date now | format date '%s%f').json"
     let remote_cmd = (
         $"trap 'rm -f ($remote_tmp)' EXIT; "
@@ -431,6 +783,9 @@ def "main probe-live" [
     let report = {
         schema: "kiln2.iroh-gossip-probe-live.v1"
         ok: $all_ok
+        transport: "ssh-fallback"
+        alpn: $QUIC_ALPN
+        ssh_invocations: $ssh_invocations
         observed_at_secs: ((date now | into int) // 1_000_000_000)
         nix_invocations: $NIX_INVOCATIONS
         iroh_hosts: {

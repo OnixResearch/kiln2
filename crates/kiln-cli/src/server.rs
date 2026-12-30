@@ -7,11 +7,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::path::Path;
+use std::path::{Component, Path};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bounded_http_core as http;
-use clap::Args;
+use clap::{Args, ValueEnum};
 use kiln_aspen_actors as asp;
 use kiln_domain::{
     Blake3Hex64, ClaimError, ClaimId, ClaimLease, ClaimRequest, ClaimScope, DirectLanIrohUri,
@@ -34,10 +34,13 @@ use crate::mcp::{McpTrustDomain, has_secret, verify_scoped_cap_token};
 type Res<T> = Result<T, CliError>;
 aliases! { Snap = asp::SdlcDataspaceSnapshot, Env = RedbRaftSnapshotEnvelope, Rtr = asp::SdlcPartitionRouter, PFrame = asp::PartitionTransportFrame, Stream = proj::CockpitProjectionStream, SFrame = proj::CockpitStreamFrame, Cfg = FleetServerConfig, Eps = LiveEndpoints, HttpReq = Result<ParsedReq, (u16, String)> }
 consts! {
-    pub MAX_FLEET_HTTP_BYTES: u64 = 262_144, pub MOLTEN_RAFT_RUNTIME_SCHEMA: &str = "molten-raft-runtime.edge.v1",
+    pub MAX_FLEET_HTTP_BYTES: u64 = 262_144, MAX_STATIC_ASSET_BYTES: u64 = 33_554_432,
+    pub MOLTEN_RAFT_RUNTIME_SCHEMA: &str = "molten-raft-runtime.edge.v1",
     pub MOLTEN_FABRIC_TRANSPORT_SCHEMA: &str = "molten-fabric-transport.iroh-quic.v1",
     pub OPERATOR_STEERING_SCHEMA: &str = "kiln2.operator-steering-receipt.v1",
     pub PRESERVES_ASSERTION_EVENT_SCHEMA: &str = "kiln2.preserves-assertion-event.v1",
+    pub FLIGHT_RECORDER_CAPSULE_SCHEMA: &str = "kiln2.flight-recorder-capsule.v1",
+    pub FLIGHT_RECORDER_REPLAY_SCHEMA: &str = "kiln2.flight-recorder-replay.v1",
     pub SCOPE_LATTICE_APPROVALS: &str = "steering:lattice_approvals_decide",
     pub SCOPE_LATTICE_ORCH: &str = "steering:lattice_orchestration_approve",
     pub SCOPE_MANTLE_ROLLBACK: &str = "steering:mantle_generation_rollback",
@@ -45,6 +48,7 @@ consts! {
     REDB_HARD_STATE_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("kiln2_hard_state"),
     REDB_RAFT_LOG_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("kiln2_raft_log"),
     REDB_PROJECTS_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("kiln2_projects"),
+    REDB_TRACE_LOG_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("kiln2_trace_log"),
 }
 copy_enum! {
     pub RaftStorageBackend { Redb, Sqlite, InMemoryEphemeral }
@@ -52,15 +56,23 @@ copy_enum! {
     pub PeerTransportProtocol { IrohQuicMutualAuth, RawTcp, Unauthenticated }
     pub ApprovalDecision { Approve, Reject }
 }
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeRole {
+    #[default]
+    Leader,
+    Follower,
+    Witness,
+}
 cli_args! {
     LiveEndpoints { #[arg(long, global = true)] aspen_endpoint: Option<String>, #[arg(long, global = true)] lattice_endpoint: Option<String>, #[arg(long, global = true)] fabric_peer: Option<String>, #[arg(long, global = true)] authority_response_path: Option<String> }
-    FleetServerConfig { #[arg(long, default_value = "127.0.0.1:0")] bind: String, #[arg(long, default_value_t = 1)] generation: u64, #[arg(long, default_value_t = 1)] max_requests: usize, #[arg(long)] shadow_readonly: bool, #[arg(long)] redb_snapshot_path: Option<String>, #[arg(long)] redb_db_path: Option<String>, #[arg(long)] peer_trust_root: Option<String>, #[arg(long)] local_node_id: Option<String>, #[arg(long)] leadership_transfer_path: Option<String>, #[arg(long = "replication-peer")] replication_peers: Vec<String>, #[arg(long)] replication_bind: Option<String>, #[arg(long)] github_webhook_secret_path: Option<String> }
+    FleetServerConfig { #[arg(long, default_value = "127.0.0.1:0")] bind: String, #[arg(long, default_value_t = 1)] generation: u64, #[arg(long, default_value_t = 1)] max_requests: usize, #[arg(long)] shadow_readonly: bool, #[arg(long)] redb_snapshot_path: Option<String>, #[arg(long)] redb_db_path: Option<String>, #[arg(long)] peer_trust_root: Option<String>, #[arg(long)] local_node_id: Option<String>, #[arg(long)] leadership_transfer_path: Option<String>, #[arg(long = "replication-peer")] replication_peers: Vec<String>, #[arg(long)] replication_bind: Option<String>, #[arg(long)] github_webhook_secret_path: Option<String>, #[arg(long, value_enum, default_value_t = NodeRole::Leader)] role: NodeRole, #[arg(long)] cockpit_web_dir: Option<String> }
 }
 impl LiveEndpoints {
     cgetters! { pub fn is_live(&self) -> bool { self.aspen_endpoint.is_some() || self.lattice_endpoint.is_some() || self.fabric_peer.is_some() } }
 }
 dto! {
-    pub RedbHardState { pub term: u64, #[serde(skip_serializing_if = "Option::is_none")] pub voted_for: Option<String>, pub commit_index: u64, pub applied_index: u64, pub prevote_enabled: bool, pub transfer_leadership_supported: bool, pub storage_backend: RaftStorageBackend, pub quorum: QuorumStatus }
+    pub RedbHardState { pub term: u64, #[serde(default, skip_serializing_if = "Option::is_none")] pub voted_for: Option<String>, pub commit_index: u64, pub applied_index: u64, pub prevote_enabled: bool, pub transfer_leadership_supported: bool, pub storage_backend: RaftStorageBackend, pub quorum: QuorumStatus, #[serde(default = "default_term_one")] pub current_term: u64, #[serde(default, skip_serializing_if = "Option::is_none")] pub leader_id: Option<String>, #[serde(default)] pub leader_lease_until_ms: u64 }
     pub EnrolledProject { pub repo: String, pub vcs: String, pub default_branch: String, #[serde(default)] pub claim_units: Vec<String>, #[serde(default)] pub cairn_enabled: bool, #[serde(default)] pub vein_octet_enabled: bool, #[serde(default)] pub mneme_enabled: bool, #[serde(default)] pub mantle_native: bool, #[serde(default, skip_serializing_if = "Option::is_none")] pub tier: Option<String> }
     pub VerifiedForgeEvent { pub delivery_id: String, pub event: String, pub repo: String, #[serde(default, skip_serializing_if = "Option::is_none")] pub action: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] pub pr_number: Option<u64>, #[serde(default, skip_serializing_if = "Option::is_none")] pub head_sha: Option<String>, pub payload_blake3: Blake3Hex64 }
     pub RedbRaftSnapshotEnvelope { pub schema: String, pub cluster_id: String, pub generation: u64, pub leader_node_id: String, pub hard_state: RedbHardState, pub log_digest: Blake3Hex64, pub snapshot_blake3: Blake3Hex64, pub snapshot: Snap, pub non_claims: Vec<String>, #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub projects: BTreeMap<String, EnrolledProject>, #[serde(default, skip_serializing_if = "Vec::is_empty")] pub forge_events: Vec<VerifiedForgeEvent>, #[serde(default)] pub ext_sequence: u64 }
@@ -76,6 +88,10 @@ dto! {
     pub ClaimReleaseRequest { pub claim_id: String, pub fence: u64, #[serde(default)] pub holder: Option<HolderInput> }
     pub ClaimResizeRequest { pub claim_id: String, pub scopes: Vec<ClaimScope>, #[serde(default)] pub fence: Option<u64>, #[serde(default)] pub force_whole: bool, #[serde(default)] pub whole_reason: Option<String> }
     pub ClaimMutationResponse { pub lease: ClaimLease, pub state_digest: Blake3Hex64, pub sequence: u64, pub current_fence: u64, #[serde(default)] pub redb_durable: bool, #[serde(default)] pub replicated_peers_ok: usize, #[serde(default)] pub replication_peer_count: usize }
+    pub RaftVoteRequest { pub term: u64, pub candidate_id: String, pub last_log_index: u64 }
+    pub RaftAppendRequest { pub term: u64, pub leader_id: String, #[serde(default)] pub prev_log_index: u64, #[serde(default)] pub entries: Vec<RedbRaftSnapshotEnvelope> }
+    pub TraceTurnRecord { pub turn_index: u64, pub commit_index: u64, pub term: u64, pub kind: String, pub pre_state_digest: Blake3Hex64, pub post_state_digest: Blake3Hex64, pub timestamp_ms: u64, pub payload_json: serde_json::Value }
+    pub FlightRecorderCapsule { pub schema: String, pub cluster: String, #[serde(default, skip_serializing_if = "Option::is_none")] pub actor_id: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] pub base_envelope: Option<Env>, pub turn_count: u64, pub final_state_digest: Blake3Hex64, #[serde(default)] pub capsule_digest: String, pub turns: Vec<TraceTurnRecord> }
 }
 plain_struct! {
     pub MoltenRaftRuntimeEdge { cluster_id: String, min_generation: u64, last_term: u64, last_commit_index: u64, leader_node_id: Option<String>, fabric_peers: Vec<DirectLanIrohUri> }
@@ -91,20 +107,33 @@ def_fns! {
     #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)] #[serde(untagged)] pub enum HolderInput { Structured(HolderId), Label(String) }
     #[derive(Clone, Debug, Deserialize)] #[serde(deny_unknown_fields)] struct EnrollBatch { #[serde(default)] schema_version: Option<String>, projects: Vec<EnrolledProject> }
     #[derive(Clone, Debug, Deserialize)] #[serde(untagged)] enum EnrollRequest { Batch(EnrollBatch), Single(EnrolledProject) }
+    impl NodeRole { pub const fn as_str(self) -> &'static str { map_match! { self => { Self::Leader => "leader", Self::Follower => "follower", Self::Witness => "witness" } } } }
+    const fn default_term_one() -> u64 { 1 }
+    fn sync_hard_state(env: &mut Env) {
+        let t = env.hard_state.term.max(env.hard_state.current_term).max(1);
+        (env.hard_state.term, env.hard_state.current_term) = (t, t);
+        if env.hard_state.leader_id.is_none() && !env.leader_node_id.trim().is_empty() { env.hard_state.leader_id = Some(env.leader_node_id.clone()); }
+    }
+    #[derive(Clone, Debug, Deserialize)] struct RaftVoteResp { term: u64, vote_granted: bool }
+    #[derive(Clone, Debug, Deserialize)] struct RaftAppendErrResp { #[serde(default)] term: u64 }
     #[derive(Clone, Debug, Deserialize)] struct RaftLogPage { entries: Vec<Env> }
     struct ParsedReq { method: String, path: String, query: String, headers: BTreeMap<String, String>, body: Vec<u8> }
     impl ParsedReq { fn hdr(&self, name: &str) -> Option<&str> { self.headers.get(name).map(String::as_str) } }
-    struct ServeState { env: Env, actor: asp::SdlcDataspaceActor, stream: Stream, last_now_ms: u64, db: Option<Database>, replicated_peers_ok: usize, seen_deliveries: BTreeSet<String> }
+    struct ServeState { env: Env, actor: asp::SdlcDataspaceActor, stream: Stream, last_now_ms: u64, db: Option<Database>, replicated_peers_ok: usize, seen_deliveries: BTreeSet<String>, role: NodeRole, leader_hint: Option<String>, trace_turns: Vec<TraceTurnRecord> }
     fn te(m: &str) -> CliError { CliError::Transport(m.into()) }
     fn td<E: std::fmt::Debug>(e: E) -> CliError { CliError::Transport(format!("bounded-http: {e:?}")) }
     fn opt<'a>(v: Option<&'a str>, m: &str) -> Res<&'a str> { v.ok_or_else(|| te(m)) }
     fn check_nc(nc: &[String]) -> Res<()> { guard_all! { te; (!nc.is_empty() && nc.iter().all(|s| !s.trim().is_empty() && !has_secret(s)), "non_claims missing or secret-bearing") }; Ok(()) }
     pub fn compute_redb_snapshot_blake3(snap: &Snap) -> Res<Blake3Hex64> { Ok(Blake3Hex64::hash_bytes(&serde_json::to_vec(snap)?)) }
     fn projects_digest(projects: &BTreeMap<String, EnrolledProject>) -> Res<Blake3Hex64> { Ok(Blake3Hex64::hash_bytes(&serde_json::to_vec(projects)?)) }
+    fn effective_digest_for(actor: &asp::SdlcDataspaceActor, projects: &BTreeMap<String, EnrolledProject>, forge_events: &[VerifiedForgeEvent]) -> Res<Blake3Hex64> {
+        let base = actor.snapshot().state_digest;
+        if projects.is_empty() && forge_events.is_empty() { Ok(base) } else { Ok(Blake3Hex64::hash_bytes(&serde_json::to_vec(&(&base, projects, forge_events))?)) }
+    }
     fn effective_snap(actor: &asp::SdlcDataspaceActor, env: &Env) -> Res<Snap> {
         let mut s = actor.snapshot();
         s.sequence = s.sequence.saturating_add(env.ext_sequence);
-        if !env.projects.is_empty() || !env.forge_events.is_empty() { s.state_digest = Blake3Hex64::hash_bytes(&serde_json::to_vec(&(&s.state_digest, &env.projects, &env.forge_events))?); }
+        s.state_digest = effective_digest_for(actor, &env.projects, &env.forge_events)?;
         Ok(s)
     }
     fn http_tok(h: &str) -> Option<&str> { h.lines().next()?.split_whitespace().nth(1) }
@@ -229,7 +258,8 @@ def_fns! {
         let mut edge = MoltenRaftRuntimeEdge::new(cl, cfg.generation)?;
         if let Some(peer_uri) = eps.fabric_peer.as_deref() {
             let (pt, ln) = (opt(cfg.peer_trust_root.as_deref(), "--peer-trust-root required")?, opt(cfg.local_node_id.as_deref(), "--local-node-id required")?);
-            edge.admit_fabric_peer(&mk! { MoltenFabricPeerConfig { protocol: PeerTransportProtocol::IrohQuicMutualAuth, peer_uri: peer_uri.into(), peer_trust_root_hex: pt.into(), local_node_id_hex: ln.into() } })?;
+            let first_pt = pt.split(',').next().unwrap_or(pt).trim();
+            edge.admit_fabric_peer(&mk! { MoltenFabricPeerConfig { protocol: PeerTransportProtocol::IrohQuicMutualAuth, peer_uri: peer_uri.into(), peer_trust_root_hex: first_pt.into(), local_node_id_hex: ln.into() } })?;
         }
         guard_all! { te; (cfg.shadow_readonly || !edge.fabric_peers().is_empty(), "live fleet-serve requires mutual-auth --fabric-peer Iroh QUIC URI") };
         let db = cfg.redb_db_path.as_deref().map(redb_open_or_create).transpose()?;
@@ -238,11 +268,12 @@ def_fns! {
             let path = opt(cfg.redb_snapshot_path.as_deref(), "durable Redb snapshot required; offline_snap forbidden")?;
             (serde_json::from_str(&fs::read_to_string(path).map_err(|e| te(&format!("Redb read failed: {e}")))?)?, false)
         };
+        sync_hard_state(&mut env);
         let mut rcpt = edge.replay_verified_redb_snapshot(&env)?;
         if let Some(tp) = cfg.leadership_transfer_path.as_deref() {
             let tx: TransferLeadershipReceipt = serde_json::from_str(&fs::read_to_string(tp).map_err(|e| te(&e.to_string()))?)?;
             edge.apply_leadership_transfer(&tx)?;
-            if let Some(ld) = edge.leader_node_id() { rcpt.leader_node_id = ld.into(); env.leader_node_id = ld.into(); }
+            if let Some(ld) = edge.leader_node_id() { rcpt.leader_node_id = ld.into(); env.leader_node_id = ld.into(); env.hard_state.leader_id = Some(ld.into()); }
         }
         if !from_db && let Some(d) = db.as_ref() { redb_commit_envelope(d, &env, &serde_json::to_vec(&env)?)?; }
         Ok((env, rcpt, db))
@@ -252,6 +283,37 @@ def_fns! {
     fn scope_covers(outer: &ClaimScope, inner: &ClaimScope) -> bool { outer.target == inner.target && (outer.is_whole_target() || outer.unit == inner.unit || inner.unit.strip_prefix(outer.unit.as_str()).is_some_and(|r| r.starts_with('/'))) }
     fn status_reason(code: u16) -> &'static str { map_match! { code => { 200 => "OK", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 409 => "Conflict", 413 => "Payload Too Large", 500 => "Internal Server Error", 503 => "Service Unavailable", _ => "Error" } } }
     fn ct_eq(a: &str, b: &str) -> bool { let (ab, bb) = (a.as_bytes(), b.as_bytes()); ab.len() == bb.len() && ab.iter().zip(bb).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0 }
+    fn peer_id_matches(expected_csv: &str, got: &str) -> bool { expected_csv.split(',').map(str::trim).filter(|s| !s.is_empty()).any(|p| ct_eq(got, p)) }
+    fn require_peer_auth(cfg: &Cfg, req: &ParsedReq, unset_code: u16, bad_code: u16) -> Result<(), (u16, String)> {
+        let Some(expected) = cfg.peer_trust_root.as_deref().filter(|s| !s.trim().is_empty()) else { return Err(http_err(unset_code, "peer_trust_root unconfigured")); };
+        if !req.hdr("x-kiln2-peer-id").is_some_and(|got| peer_id_matches(expected, got)) { return Err(http_err(bad_code, "missing or invalid X-Kiln2-Peer-Id")); }
+        Ok(())
+    }
+    fn not_leader_err(st: &ServeState) -> (u16, String) {
+        let lid = st.env.hard_state.leader_id.as_deref().or_else(|| (!st.env.leader_node_id.trim().is_empty()).then_some(st.env.leader_node_id.as_str()));
+        (503, serde_json::json!({ "error": "not_leader", "role": st.role.as_str(), "current_term": st.env.hard_state.current_term, "leader_id": lid, "leader_hint": st.leader_hint.as_deref().or(lid) }).to_string())
+    }
+    fn redb_read_traces(db: Option<&Database>) -> Res<Vec<TraceTurnRecord>> {
+        let Some(d) = db else { return Ok(Vec::new()); };
+        let rtx = d.begin_read().map_err(|e| te(&format!("redb read tx: {e}")))?;
+        let t = match rtx.open_table(REDB_TRACE_LOG_TABLE) { Ok(t) => t, Err(TableError::TableDoesNotExist(_)) => return Ok(Vec::new()), Err(e) => return Err(te(&format!("redb trace_log: {e}"))) };
+        let mut out = Vec::new();
+        for item in t.iter().map_err(|e| te(&format!("redb trace iter: {e}")))? { let (_, v) = item.map_err(|e| te(&format!("redb trace entry: {e}")))?; out.push(serde_json::from_slice::<TraceTurnRecord>(v.value())?); }
+        out.sort_by_key(|r| r.turn_index); Ok(out)
+    }
+    fn redb_append_trace(db: Option<&Database>, rec: &TraceTurnRecord) -> Res<()> {
+        let Some(d) = db else { return Ok(()); };
+        let bytes = serde_json::to_vec(rec)?;
+        let wtx = d.begin_write().map_err(|e| te(&format!("redb write tx: {e}")))?;
+        { wtx.open_table(REDB_TRACE_LOG_TABLE).map_err(|e| te(&format!("redb trace_log: {e}")))?.insert(rec.turn_index, bytes.as_slice()).map_err(|e| te(&format!("redb trace put: {e}")))?; }
+        wtx.commit().map_err(|e| te(&format!("redb trace commit: {e}")))
+    }
+    fn record_trace_turn(st: &mut ServeState, kind: &str, pre_state_digest: Blake3Hex64, post_state_digest: Blake3Hex64, timestamp_ms: u64, payload_json: serde_json::Value) -> Result<(), (u16, String)> {
+        let turn_index = u64::try_from(st.trace_turns.len()).unwrap_or(u64::MAX).saturating_add(1);
+        let rec = mk! { TraceTurnRecord { turn_index, commit_index: st.env.hard_state.commit_index, term: st.env.hard_state.current_term, kind: kind.into(), pre_state_digest, post_state_digest, timestamp_ms, payload_json } };
+        redb_append_trace(st.db.as_ref(), &rec).map_err(|e| http_err(500, &e.to_string()))?;
+        st.trace_turns.push(rec); Ok(())
+    }
     fn redb_open_or_create(path: &str) -> Res<Database> { if let Some(p) = Path::new(path).parent().filter(|p| !p.as_os_str().is_empty()) { fs::create_dir_all(p).map_err(|e| te(&format!("redb mkdir failed: {e}")))?; } Database::create(path).map_err(|e| te(&format!("redb open failed: {e}"))) }
     fn redb_read_current(db: &Database) -> Res<Option<Vec<u8>>> { let rtx = db.begin_read().map_err(|e| te(&format!("redb read tx: {e}")))?; match rtx.open_table(REDB_HARD_STATE_TABLE) { Ok(t) => Ok(t.get("current").map_err(|e| te(&format!("redb get: {e}")))?.map(|g| g.value().to_vec())), Err(TableError::TableDoesNotExist(_)) => Ok(None), Err(e) => Err(te(&format!("redb table: {e}"))) } }
     fn redb_commit_envelope(db: &Database, env: &Env, bytes: &[u8]) -> Res<()> {
@@ -384,16 +446,28 @@ def_fns! {
         env.snapshot_blake3 = sb3; env.snapshot = snap; persist_durable(db, snap_path, env)
     }
     fn commit_and_replicate(cfg: &Cfg, st: &mut ServeState) -> Result<Snap, (u16, String)> {
+        let prev_commit = st.env.hard_state.commit_index;
+        sync_hard_state(&mut st.env);
         let snap = effective_snap(&st.actor, &st.env).map_err(|e| http_err(500, &e.to_string()))?;
         persist_redb_envelope(st.db.as_ref(), cfg.redb_snapshot_path.as_deref(), &mut st.env, snap.clone()).map_err(|e| http_err(500, &e.to_string()))?;
-        st.replicated_peers_ok = push_envelope_to_peers(&cfg.replication_peers, cfg.local_node_id.as_deref(), &st.env);
+        let (ok_n, higher_term) = push_envelope_to_peers(&cfg.replication_peers, cfg.local_node_id.as_deref(), prev_commit, &st.env);
+        st.replicated_peers_ok = ok_n;
+        if higher_term > st.env.hard_state.current_term {
+            (st.env.hard_state.current_term, st.env.hard_state.term, st.env.hard_state.voted_for, st.env.hard_state.leader_lease_until_ms) = (higher_term, higher_term, None, 0);
+            if st.role == NodeRole::Leader { st.role = NodeRole::Follower; }
+            let _ = persist_durable(st.db.as_ref(), cfg.redb_snapshot_path.as_deref(), &st.env);
+        }
         Ok(snap)
     }
-    pub(crate) fn apply_claim_acquire(actor: &mut asp::SdlcDataspaceActor, last_now_ms: &mut u64, req: ClaimAcquireRequest) -> Result<ClaimMutationResponse, (u16, String)> {
+    fn apply_claim_acquire_at(actor: &mut asp::SdlcDataspaceActor, now_ms: u64, req: ClaimAcquireRequest) -> Result<ClaimMutationResponse, (u16, String)> {
         let (holder, scopes, purpose, whole_reason) = (parse_holder(req.holder)?, check_scopes(req.scopes)?, check_clean(&req.purpose, "invalid claim purpose")?, req.whole_reason.map(|r| check_clean(&r, "invalid whole_reason")).transpose()?);
-        let rcpt = actor.apply(asp::SdlcCommand::AcquireClaim(mk! { ClaimRequest { holder, scopes: scopes.clone(), purpose, lease_ms: req.lease_secs.saturating_mul(1_000), now_ms: wall_now_ms(last_now_ms, req.now_secs), force_whole: req.force_whole, whole_reason } })).map_err(|e| map_actor_err(actor, Some(&scopes), e))?;
+        let rcpt = actor.apply(asp::SdlcCommand::AcquireClaim(mk! { ClaimRequest { holder, scopes: scopes.clone(), purpose, lease_ms: req.lease_secs.saturating_mul(1_000), now_ms, force_whole: req.force_whole, whole_reason } })).map_err(|e| map_actor_err(actor, Some(&scopes), e))?;
         let asp::SdlcTransitionOutcome::ClaimAcquired(lease) = rcpt.outcome else { return Err(http_err(400, "unexpected claim acquire outcome")); };
         Ok(claim_resp(actor, lease))
+    }
+    pub(crate) fn apply_claim_acquire(actor: &mut asp::SdlcDataspaceActor, last_now_ms: &mut u64, req: ClaimAcquireRequest) -> Result<ClaimMutationResponse, (u16, String)> {
+        let now_ms = wall_now_ms(last_now_ms, req.now_secs);
+        apply_claim_acquire_at(actor, now_ms, req)
     }
     pub(crate) fn apply_claim_touch(actor: &mut asp::SdlcDataspaceActor, req: ClaimTouchRequest) -> Result<ClaimMutationResponse, (u16, String)> {
         let cid = ClaimId(check_clean(&req.claim_id, "invalid claim_id")?);
@@ -405,12 +479,16 @@ def_fns! {
         let asp::SdlcTransitionOutcome::ClaimTouched(lease) = rcpt.outcome else { return Err(http_err(400, "unexpected claim touch outcome")); };
         Ok(claim_resp(actor, lease))
     }
-    pub(crate) fn apply_claim_renew(actor: &mut asp::SdlcDataspaceActor, last_now_ms: &mut u64, req: &ClaimRenewRequest) -> Result<ClaimMutationResponse, (u16, String)> {
+    fn apply_claim_renew_at(actor: &mut asp::SdlcDataspaceActor, now_ms: u64, req: &ClaimRenewRequest) -> Result<ClaimMutationResponse, (u16, String)> {
         let cid = ClaimId(check_clean(&req.claim_id, "invalid claim_id")?);
         let cur = find_claim(actor, &cid).ok_or_else(|| http_err(404, &format!("claim not found: {}", cid.0)))?;
-        let rcpt = actor.apply(asp::SdlcCommand::RenewClaim { claim_id: cid, expected_fence: req.fence.unwrap_or(cur.fence), extend_ms: req.extra_secs.saturating_mul(1_000), now_ms: wall_now_ms(last_now_ms, req.now_secs) }).map_err(|e| map_actor_err(actor, None, e))?;
+        let rcpt = actor.apply(asp::SdlcCommand::RenewClaim { claim_id: cid, expected_fence: req.fence.unwrap_or(cur.fence), extend_ms: req.extra_secs.saturating_mul(1_000), now_ms }).map_err(|e| map_actor_err(actor, None, e))?;
         let asp::SdlcTransitionOutcome::ClaimRenewed(lease) = rcpt.outcome else { return Err(http_err(400, "unexpected claim renew outcome")); };
         Ok(claim_resp(actor, lease))
+    }
+    pub(crate) fn apply_claim_renew(actor: &mut asp::SdlcDataspaceActor, last_now_ms: &mut u64, req: &ClaimRenewRequest) -> Result<ClaimMutationResponse, (u16, String)> {
+        let now_ms = wall_now_ms(last_now_ms, req.now_secs);
+        apply_claim_renew_at(actor, now_ms, req)
     }
     pub(crate) fn apply_claim_release(actor: &mut asp::SdlcDataspaceActor, req: ClaimReleaseRequest) -> Result<ClaimMutationResponse, (u16, String)> {
         let cid = ClaimId(check_clean(&req.claim_id, "invalid claim_id")?);
@@ -437,14 +515,17 @@ def_fns! {
         *actor = hydrate_actor_from_snapshot(&next_snap).map_err(|e| http_err(400, &e.to_string()))?;
         Ok(claim_resp(actor, find_claim(actor, &cid).ok_or_else(|| http_err(404, &format!("claim not found: {}", cid.0)))?))
     }
-    fn run_claim_write_resp(path: &str, shadow_readonly: bool, actor: &mut asp::SdlcDataspaceActor, last_now_ms: &mut u64, raw_body: &[u8]) -> Result<ClaimMutationResponse, (u16, String)> {
+    fn run_claim_write_resp(path: &str, shadow_readonly: bool, actor: &mut asp::SdlcDataspaceActor, last_now_ms: &mut u64, raw_body: &[u8]) -> Result<(ClaimMutationResponse, &'static str, u64), (u16, String)> {
         if shadow_readonly { return Err(http_err(403, "shadow_readonly forbids claim mutations")); }
         if u64::try_from(raw_body.len()).unwrap_or(u64::MAX) > MAX_FLEET_HTTP_BYTES { return Err(http_err(413, "claim request exceeds MAX_FLEET_HTTP_BYTES")); }
         let pe = |e: serde_json::Error| http_err(400, &format!("invalid claim request: {e}"));
         map_match! { path => {
-            "/v1/claims/acquire" => apply_claim_acquire(actor, last_now_ms, serde_json::from_slice(raw_body).map_err(pe)?), "/v1/claims/touch" => apply_claim_touch(actor, serde_json::from_slice(raw_body).map_err(pe)?),
-            "/v1/claims/renew" => apply_claim_renew(actor, last_now_ms, &serde_json::from_slice(raw_body).map_err(pe)?), "/v1/claims/release" => apply_claim_release(actor, serde_json::from_slice(raw_body).map_err(pe)?),
-            "/v1/claims/widen" => apply_claim_resize(actor, serde_json::from_slice(raw_body).map_err(pe)?, true), "/v1/claims/narrow" => apply_claim_resize(actor, serde_json::from_slice(raw_body).map_err(pe)?, false),
+            "/v1/claims/acquire" => { let r: ClaimAcquireRequest = serde_json::from_slice(raw_body).map_err(pe)?; let ts = wall_now_ms(last_now_ms, r.now_secs); Ok((apply_claim_acquire_at(actor, ts, r)?, "claim_acquire", ts)) },
+            "/v1/claims/touch" => { let ts = wall_now_ms(last_now_ms, None); Ok((apply_claim_touch(actor, serde_json::from_slice(raw_body).map_err(pe)?)?, "claim_touch", ts)) },
+            "/v1/claims/renew" => { let r: ClaimRenewRequest = serde_json::from_slice(raw_body).map_err(pe)?; let ts = wall_now_ms(last_now_ms, r.now_secs); Ok((apply_claim_renew_at(actor, ts, &r)?, "claim_renew", ts)) },
+            "/v1/claims/release" => { let ts = wall_now_ms(last_now_ms, None); Ok((apply_claim_release(actor, serde_json::from_slice(raw_body).map_err(pe)?)?, "claim_release", ts)) },
+            "/v1/claims/widen" => { let ts = wall_now_ms(last_now_ms, None); Ok((apply_claim_resize(actor, serde_json::from_slice(raw_body).map_err(pe)?, true)?, "claim_widen", ts)) },
+            "/v1/claims/narrow" => { let ts = wall_now_ms(last_now_ms, None); Ok((apply_claim_resize(actor, serde_json::from_slice(raw_body).map_err(pe)?, false)?, "claim_narrow", ts)) },
             _ => Err(http_err(404, "unknown claim mutation route")),
         } }
     }
@@ -460,13 +541,24 @@ def_fns! {
         let text = String::from_utf8(resp).ok()?; let (head, rbody) = text.split_once("\r\n\r\n")?;
         Some((http_tok(head)?.parse::<u16>().ok()?, rbody.to_owned()))
     }
-    fn push_envelope_to_peers(peers: &[String], local_node_id: Option<&str>, env: &Env) -> usize {
-        if peers.is_empty() { return 0; }
-        let Ok(body) = serde_json::to_vec(env) else { return 0; };
+    fn push_envelope_to_peers(peers: &[String], local_node_id: Option<&str>, prev_commit: u64, env: &Env) -> (usize, u64) {
+        if peers.is_empty() { return (0, 0); }
         let pid = local_node_id.unwrap_or("");
-        peers.iter().filter(|raw| peer_http(raw, "POST", "/v1/raft/replicate", pid, Some(&body), MAX_FLEET_HTTP_BYTES).is_some_and(|(c, _)| c == 200)).count()
+        let append_req = mk! { RaftAppendRequest { term: env.hard_state.current_term.max(env.hard_state.term), leader_id: env.hard_state.leader_id.clone().unwrap_or_else(|| env.leader_node_id.clone()), prev_log_index: prev_commit, entries: vec![env.clone()] } };
+        let Ok(append_body) = serde_json::to_vec(&append_req) else { return (0, 0); };
+        let (mut ok, mut higher_term) = (0usize, 0u64);
+        for raw in peers {
+            match peer_http(raw, "POST", "/v1/raft/append", pid, Some(&append_body), MAX_FLEET_HTTP_BYTES) {
+                Some((200, _)) => ok = ok.saturating_add(1),
+                Some((409, body)) => { if let Ok(r) = serde_json::from_str::<RaftAppendErrResp>(&body) { higher_term = higher_term.max(r.term); } }
+                Some((404 | 405, _)) => { if let Ok(legacy) = serde_json::to_vec(env) && peer_http(raw, "POST", "/v1/raft/replicate", pid, Some(&legacy), MAX_FLEET_HTTP_BYTES).is_some_and(|(c, _)| c == 200) { ok = ok.saturating_add(1); } }
+                _ => {}
+            }
+        }
+        (ok, higher_term)
     }
-    fn apply_incoming_envelope(cfg: &Cfg, cl: &str, st: &mut ServeState, incoming: Env, strict: bool) -> Result<Snap, (u16, String)> {
+    fn apply_incoming_envelope(cfg: &Cfg, cl: &str, st: &mut ServeState, mut incoming: Env, strict: bool) -> Result<Snap, (u16, String)> {
+        sync_hard_state(&mut incoming);
         let mut edge = MoltenRaftRuntimeEdge::new(cl, st.env.generation.max(cfg.generation)).map_err(|e| http_err(400, &e.to_string()))?;
         (edge.last_term, edge.last_commit_index) = (st.env.hard_state.term, st.env.hard_state.commit_index);
         edge.replay_verified_redb_snapshot(&incoming).map_err(|e| http_err(400, &e.to_string()))?;
@@ -483,17 +575,87 @@ def_fns! {
     }
     fn handle_raft_replicate(cfg: &Cfg, cl: &str, req: &ParsedReq, st: &mut ServeState) -> (u16, String) {
         if req.method != "POST" { return http_err(405, "POST required for replication"); }
-        let Some(expected) = cfg.peer_trust_root.as_deref().filter(|s| !s.trim().is_empty()) else { return http_err(403, "replication peer_trust_root unset"); };
-        if !req.hdr("x-kiln2-peer-id").is_some_and(|got| ct_eq(got, expected)) { return http_err(403, "unauthenticated replication peer"); }
+        if let Err(e) = require_peer_auth(cfg, req, 403, 403) { return e; }
         if u64::try_from(req.body.len()).unwrap_or(u64::MAX) > MAX_FLEET_HTTP_BYTES { return http_err(413, "replication payload exceeds MAX_FLEET_HTTP_BYTES"); }
         let incoming: Env = match serde_json::from_slice(&req.body) { Ok(v) => v, Err(e) => return http_err(400, &format!("invalid replication envelope: {e}")) };
         match apply_incoming_envelope(cfg, cl, st, incoming, false) { Ok(snap) => (200, serde_json::json!({ "replicated": true, "sequence": snap.sequence, "commit_index": st.env.hard_state.commit_index, "state_digest": snap.state_digest, "redb_durable": st.db.is_some() }).to_string()), Err(e) => e }
     }
+    fn handle_raft_vote(cfg: &Cfg, req: &ParsedReq, st: &mut ServeState) -> (u16, String) {
+        if req.method != "POST" { return http_err(405, "POST required for raft vote"); }
+        if let Err(e) = require_peer_auth(cfg, req, 503, 401) { return e; }
+        let vr: RaftVoteRequest = match serde_json::from_slice(&req.body) { Ok(v) => v, Err(e) => return http_err(400, &format!("invalid raft vote request: {e}")) };
+        let cid = match check_clean(&vr.candidate_id, "invalid candidate_id") { Ok(v) => v, Err(e) => return e };
+        let cur_term = st.env.hard_state.current_term.max(st.env.hard_state.term);
+        if vr.term < cur_term { return (200, serde_json::json!({ "ok": true, "term": cur_term, "vote_granted": false, "reason": "stale_term", "role": st.role.as_str() }).to_string()); }
+        let mut changed = false;
+        if vr.term > cur_term {
+            (st.env.hard_state.current_term, st.env.hard_state.term, st.env.hard_state.voted_for, st.env.hard_state.leader_lease_until_ms) = (vr.term, vr.term, None, 0);
+            if st.role == NodeRole::Leader { st.role = NodeRole::Follower; }
+            changed = true;
+        }
+        let vote_granted = st.env.hard_state.voted_for.as_deref().is_none_or(|v| v == cid) && vr.last_log_index >= st.env.hard_state.commit_index;
+        if vote_granted { st.env.hard_state.voted_for = Some(cid); changed = true; }
+        if changed && let Err(e) = persist_durable(st.db.as_ref(), cfg.redb_snapshot_path.as_deref(), &st.env) { return http_err(500, &e.to_string()); }
+        (200, serde_json::json!({ "ok": true, "term": st.env.hard_state.current_term, "vote_granted": vote_granted, "voted_for": st.env.hard_state.voted_for, "role": st.role.as_str() }).to_string())
+    }
+    fn handle_raft_elect(cfg: &Cfg, req: &ParsedReq, st: &mut ServeState) -> (u16, String) {
+        if req.method != "POST" { return http_err(405, "POST required for raft elect"); }
+        if cfg.shadow_readonly { return http_err(403, "shadow_readonly forbids leader election"); }
+        let cid = cfg.local_node_id.as_deref().filter(|s| !s.trim().is_empty()).or_else(|| (!st.env.leader_node_id.trim().is_empty()).then_some(st.env.leader_node_id.as_str())).unwrap_or("kiln2-local").to_owned();
+        let new_term = st.env.hard_state.current_term.max(st.env.hard_state.term).saturating_add(1);
+        (st.env.hard_state.current_term, st.env.hard_state.term, st.env.hard_state.voted_for, st.env.hard_state.leader_lease_until_ms) = (new_term, new_term, Some(cid.clone()), 0);
+        if let Err(e) = persist_durable(st.db.as_ref(), cfg.redb_snapshot_path.as_deref(), &st.env) { return http_err(500, &e.to_string()); }
+        let (quorum_needed, mut votes_granted) = (cfg.replication_peers.len().saturating_add(1) / 2 + 1, 1usize);
+        let vote_body = match serde_json::to_vec(&mk! { RaftVoteRequest { term: new_term, candidate_id: cid.clone(), last_log_index: st.env.hard_state.commit_index } }) { Ok(b) => b, Err(e) => return http_err(500, &e.to_string()) };
+        for peer in &cfg.replication_peers {
+            let Some((200, body)) = peer_http(peer, "POST", "/v1/raft/vote", &cid, Some(&vote_body), MAX_FLEET_HTTP_BYTES) else { continue; };
+            let Ok(vr) = serde_json::from_str::<RaftVoteResp>(&body) else { continue; };
+            if vr.term > st.env.hard_state.current_term {
+                (st.env.hard_state.current_term, st.env.hard_state.term, st.env.hard_state.voted_for) = (vr.term, vr.term, None);
+                if st.role == NodeRole::Leader { st.role = NodeRole::Follower; }
+                let _ = persist_durable(st.db.as_ref(), cfg.redb_snapshot_path.as_deref(), &st.env);
+                break;
+            }
+            if vr.vote_granted { votes_granted = votes_granted.saturating_add(1); }
+        }
+        let elected = st.env.hard_state.current_term == new_term && votes_granted >= quorum_needed;
+        if elected {
+            st.role = NodeRole::Leader; st.env.leader_node_id.clone_from(&cid); st.env.hard_state.leader_id = Some(cid.clone());
+            st.env.hard_state.leader_lease_until_ms = wall_now_ms(&mut st.last_now_ms, None).saturating_add(30_000);
+            if let Err(e) = persist_durable(st.db.as_ref(), cfg.redb_snapshot_path.as_deref(), &st.env) { return http_err(500, &e.to_string()); }
+            if let Ok(hb) = serde_json::to_vec(&mk! { RaftAppendRequest { term: new_term, leader_id: cid.clone(), prev_log_index: st.env.hard_state.commit_index, entries: Vec::new() } }) {
+                for peer in &cfg.replication_peers { let _ = peer_http(peer, "POST", "/v1/raft/append", &cid, Some(&hb), MAX_FLEET_HTTP_BYTES); }
+            }
+        }
+        (200, serde_json::json!({ "ok": true, "elected": elected, "term": st.env.hard_state.current_term, "votes_granted": votes_granted, "quorum_needed": quorum_needed, "role": st.role.as_str(), "leader_id": st.env.hard_state.leader_id }).to_string())
+    }
+    fn handle_raft_append(cfg: &Cfg, cl: &str, req: &ParsedReq, st: &mut ServeState) -> (u16, String) {
+        if req.method != "POST" { return http_err(405, "POST required for raft append"); }
+        if let Err(e) = require_peer_auth(cfg, req, 503, 401) { return e; }
+        let mut ar: RaftAppendRequest = match serde_json::from_slice(&req.body) { Ok(v) => v, Err(e) => return http_err(400, &format!("invalid raft append request: {e}")) };
+        let cur_term = st.env.hard_state.current_term.max(st.env.hard_state.term);
+        if ar.term < cur_term { return (409, serde_json::json!({ "ok": false, "term": cur_term, "reason": "stale_term" }).to_string()); }
+        let leader_id = match check_clean(&ar.leader_id, "invalid leader_id") { Ok(v) => v, Err(e) => return e };
+        ar.entries.sort_by_key(|e| e.hard_state.commit_index);
+        let mut applied = 0usize;
+        for entry in ar.entries {
+            if entry.hard_state.commit_index > st.env.hard_state.commit_index {
+                if let Err(e) = apply_incoming_envelope(cfg, cl, st, entry, false) { return e; }
+                applied = applied.saturating_add(1);
+            }
+        }
+        if ar.term > cur_term { st.env.hard_state.voted_for = None; }
+        (st.env.hard_state.current_term, st.env.hard_state.term) = (ar.term, ar.term);
+        (st.env.hard_state.leader_id, st.env.leader_node_id) = (Some(leader_id.clone()), leader_id.clone());
+        if st.role == NodeRole::Leader && cfg.local_node_id.as_deref() != Some(leader_id.as_str()) { st.role = NodeRole::Follower; }
+        if let Err(e) = persist_durable(st.db.as_ref(), cfg.redb_snapshot_path.as_deref(), &st.env) { return http_err(500, &e.to_string()); }
+        let snap = match effective_snap(&st.actor, &st.env) { Ok(s) => s, Err(e) => return http_err(500, &e.to_string()) };
+        (200, serde_json::json!({ "ok": true, "term": st.env.hard_state.current_term, "applied": applied, "commit_index": st.env.hard_state.commit_index, "sequence": snap.sequence, "state_digest": snap.state_digest }).to_string())
+    }
     fn parse_since(q: &str) -> Result<u64, (u16, String)> { for p in q.split('&').filter(|p| !p.is_empty()) { if let Some(("since", v)) = p.split_once('=') { return v.parse::<u64>().map_err(|_| http_err(400, "invalid since query parameter")); } } Ok(0) }
     fn handle_raft_log(cfg: &Cfg, req: &ParsedReq, st: &ServeState) -> (u16, String) {
         if req.method != "GET" { return http_err(405, "GET required for raft log"); }
-        let Some(expected) = cfg.peer_trust_root.as_deref().filter(|s| !s.trim().is_empty()) else { return http_err(503, "peer_trust_root unconfigured"); };
-        if !req.hdr("x-kiln2-peer-id").is_some_and(|got| ct_eq(got, expected)) { return http_err(401, "missing or invalid X-Kiln2-Peer-Id"); }
+        if let Err(e) = require_peer_auth(cfg, req, 503, 401) { return e; }
         let since = match parse_since(&req.query) { Ok(v) => v, Err(e) => return e };
         let entries = match redb_read_log_since(st.db.as_ref(), &st.env, since) { Ok(v) => v, Err(e) => return http_err(500, &e.to_string()) };
         let snap = match effective_snap(&st.actor, &st.env) { Ok(s) => s, Err(e) => return http_err(500, &e.to_string()) };
@@ -516,9 +678,89 @@ def_fns! {
         let snap = match effective_snap(&st.actor, &st.env) { Ok(s) => s, Err(e) => return http_err(500, &e.to_string()) };
         (200, serde_json::json!({ "ok": true, "caught_up": ok_peers > 0, "entries_applied": entries_applied, "peers_queried": peers_queried, "commit_index": st.env.hard_state.commit_index, "sequence": snap.sequence, "state_digest": snap.state_digest }).to_string())
     }
+    fn handle_trace_export(req: &ParsedReq, st: &ServeState) -> (u16, String) {
+        if req.method != "GET" { return http_err(405, "GET required for trace export"); }
+        let snap = match effective_snap(&st.actor, &st.env) { Ok(s) => s, Err(e) => return http_err(500, &e.to_string()) };
+        let turn_count = u64::try_from(st.trace_turns.len()).unwrap_or(u64::MAX);
+        let actor_id = Some(snap.actor_id.clone());
+        let base_envelope = st.trace_turns.first().and_then(|first| {
+            let empty_matches = asp::SdlcDataspaceActor::new(&snap.cluster_id, &snap.actor_id, 1).ok().is_some_and(|e| e.snapshot().state_digest == first.pre_state_digest);
+            if empty_matches { None } else { redb_read_log_since(st.db.as_ref(), &st.env, 0).ok().and_then(|entries| entries.into_iter().filter(|e| e.hard_state.commit_index < first.commit_index).last()) }
+        });
+        let capsule_digest = match serde_json::to_vec(&(FLIGHT_RECORDER_CAPSULE_SCHEMA, &snap.cluster_id, &actor_id, &base_envelope, turn_count, &snap.state_digest, &st.trace_turns)) { Ok(b) => Blake3Hex64::hash_bytes(&b).to_wire(), Err(e) => return http_err(500, &e.to_string()) };
+        let cap = mk! { FlightRecorderCapsule { schema: FLIGHT_RECORDER_CAPSULE_SCHEMA.into(), cluster: snap.cluster_id, actor_id, base_envelope, turn_count, final_state_digest: snap.state_digest, capsule_digest, turns: st.trace_turns.clone() } };
+        serde_json::to_string(&cap).map_or_else(|e| http_err(500, &e.to_string()), |b| (200, b))
+    }
+    fn replay_one_turn(actor: &mut asp::SdlcDataspaceActor, projects: &mut BTreeMap<String, EnrolledProject>, forge_events: &mut Vec<VerifiedForgeEvent>, turn: &TraceTurnRecord) -> Result<(), ()> {
+        let p = turn.payload_json.clone();
+        match turn.kind.as_str() {
+            "claim_acquire" => apply_claim_acquire_at(actor, turn.timestamp_ms, serde_json::from_value(p).map_err(|_| ())?).map(|_| ()).map_err(|_| ()),
+            "claim_touch" => apply_claim_touch(actor, serde_json::from_value(p).map_err(|_| ())?).map(|_| ()).map_err(|_| ()),
+            "claim_renew" => apply_claim_renew_at(actor, turn.timestamp_ms, &serde_json::from_value(p).map_err(|_| ())?).map(|_| ()).map_err(|_| ()),
+            "claim_release" => apply_claim_release(actor, serde_json::from_value(p).map_err(|_| ())?).map(|_| ()).map_err(|_| ()),
+            "claim_widen" => apply_claim_resize(actor, serde_json::from_value(p).map_err(|_| ())?, true).map(|_| ()).map_err(|_| ()),
+            "claim_narrow" => apply_claim_resize(actor, serde_json::from_value(p).map_err(|_| ())?, false).map(|_| ()).map_err(|_| ()),
+            "project_enroll" => {
+                let list: Vec<EnrolledProject> = serde_json::from_value(p).map_err(|_| ())?;
+                for raw in list { let v = validate_project(raw).map_err(|_| ())?; projects.insert(v.repo.clone(), v); }
+                Ok(())
+            }
+            "github_webhook" => {
+                let ev: VerifiedForgeEvent = serde_json::from_value(p).map_err(|_| ())?;
+                if forge_events.len() >= 256 { forge_events.remove(0); }
+                forge_events.push(ev); Ok(())
+            }
+            _ => Err(()),
+        }
+    }
+    fn handle_trace_replay(req: &ParsedReq) -> (u16, String) {
+        if req.method != "POST" { return http_err(405, "POST required for trace replay"); }
+        let cap: FlightRecorderCapsule = match serde_json::from_slice(&req.body) { Ok(v) => v, Err(e) => return http_err(400, &format!("invalid flight-recorder capsule: {e}")) };
+        if cap.schema != FLIGHT_RECORDER_CAPSULE_SCHEMA { return http_err(400, "invalid flight-recorder capsule schema"); }
+        let aid = cap.actor_id.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("kiln2-fleet-serve");
+        let (mut actor, mut projects, mut forge_events) = match cap.base_envelope.as_ref() {
+            Some(base) => match hydrate_actor_from_envelope(base) { Ok(a) => (a, base.projects.clone(), base.forge_events.clone()), Err(e) => return http_err(400, &e.to_string()) },
+            None => match asp::SdlcDataspaceActor::new(&cap.cluster, aid, 1) { Ok(a) => (a, BTreeMap::new(), Vec::new()), Err(e) => return http_err(400, &e.to_string()) },
+        };
+        let (mut replayed, mut first_div): (u64, Option<u64>) = (0, None);
+        for turn in &cap.turns {
+            let pre_ok = effective_digest_for(&actor, &projects, &forge_events).is_ok_and(|d| d == turn.pre_state_digest);
+            let step_ok = pre_ok && replay_one_turn(&mut actor, &mut projects, &mut forge_events, turn).is_ok();
+            let post_ok = step_ok && effective_digest_for(&actor, &projects, &forge_events).is_ok_and(|d| d == turn.post_state_digest);
+            if !post_ok { first_div = Some(turn.turn_index); break; }
+            replayed = replayed.saturating_add(1);
+        }
+        let final_digest = match effective_digest_for(&actor, &projects, &forge_events) { Ok(d) => d, Err(e) => return http_err(500, &e.to_string()) };
+        let ok = first_div.is_none() && final_digest == cap.final_state_digest && replayed == u64::try_from(cap.turns.len()).unwrap_or(u64::MAX);
+        (200, serde_json::json!({ "schema": FLIGHT_RECORDER_REPLAY_SCHEMA, "ok": ok, "deterministic": ok, "replayed_turns": replayed, "first_divergence_turn": first_div, "final_state_digest": final_digest, "expected_final_state_digest": cap.final_state_digest }).to_string())
+    }
+    fn static_content_type(path: &Path) -> Option<&'static str> {
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("html") => Some("text/html; charset=utf-8"), Some("js") => Some("application/javascript; charset=utf-8"),
+            Some("wasm") => Some("application/wasm"), Some("css") => Some("text/css; charset=utf-8"),
+            Some("svg") => Some("image/svg+xml"), Some("json") => Some("application/json"),
+            _ => None,
+        }
+    }
+    fn handle_static_asset(web_dir: &str, req: &ParsedReq) -> (u16, &'static str, Vec<u8>) {
+        let j = |(c, b): (u16, String)| (c, "application/json", b.into_bytes());
+        if req.method != "GET" { return j(http_err(405, "GET required for static cockpit asset")); }
+        let raw = req.path.as_str();
+        if raw.contains('\0') || raw.contains('\\') || raw.contains("..") || raw.contains('%') { return j(http_err(404, "asset not found")); }
+        let rel = if raw == "/" || raw.is_empty() { "index.html" } else { raw.trim_start_matches('/') };
+        let rel_path = Path::new(rel);
+        if rel.is_empty() || !rel_path.components().all(|c| matches!(c, Component::Normal(_))) { return j(http_err(404, "asset not found")); }
+        let Some(ctype) = static_content_type(rel_path) else { return j(http_err(404, "unsupported static asset type")); };
+        let (Ok(root), Ok(target)) = (fs::canonicalize(web_dir), fs::canonicalize(Path::new(web_dir).join(rel_path))) else { return j(http_err(404, "asset not found")); };
+        if !target.starts_with(&root) || !target.is_file() { return j(http_err(404, "asset not found")); }
+        let Ok(meta) = fs::metadata(&target) else { return j(http_err(404, "asset not found")); };
+        if meta.len() > MAX_STATIC_ASSET_BYTES { return j(http_err(413, "static asset exceeds size bound")); }
+        match fs::read(&target) { Ok(bytes) => (200, ctype, bytes), Err(_) => j(http_err(404, "asset not found")) }
+    }
     fn handle_github_webhook(cfg: &Cfg, req: &ParsedReq, st: &mut ServeState) -> (u16, String) {
         if req.method != "POST" { return http_err(405, "POST required for github webhook"); }
         if cfg.shadow_readonly { return http_err(403, "shadow_readonly forbids github webhook ingress"); }
+        if st.role != NodeRole::Leader { return not_leader_err(st); }
         let Some(sp) = cfg.github_webhook_secret_path.as_deref().filter(|s| !s.trim().is_empty()) else { return http_err(503, "github webhook secret unconfigured"); };
         let Ok(raw_sec) = fs::read_to_string(sp) else { return http_err(503, "github webhook secret unreadable"); };
         let secret = raw_sec.trim_end_matches(['\r', '\n']);
@@ -533,11 +775,17 @@ def_fns! {
         let repo = match payload.pointer("/repository/full_name").and_then(serde_json::Value::as_str).ok_or_else(|| http_err(400, "missing repository.full_name")).and_then(validate_repo_slug) { Ok(v) => v, Err(e) => return e };
         let (action, pr_number) = (payload.get("action").and_then(serde_json::Value::as_str).and_then(|s| check_clean(s, "action").ok()), payload.pointer("/pull_request/number").or_else(|| payload.get("number")).and_then(serde_json::Value::as_u64));
         let head_sha = payload.pointer("/pull_request/head/sha").or_else(|| payload.pointer("/check_run/head_sha")).or_else(|| payload.pointer("/check_suite/head_sha")).or_else(|| payload.get("after")).and_then(serde_json::Value::as_str).and_then(|s| check_clean(s, "head_sha").ok());
+        let pre_digest = match effective_snap(&st.actor, &st.env) { Ok(s) => s.state_digest, Err(e) => return http_err(500, &e.to_string()) };
+        let ev = mk! { VerifiedForgeEvent { delivery_id: delivery_id.clone(), event: event.clone(), repo: repo.clone(), action, pr_number, head_sha, payload_blake3: Blake3Hex64::hash_bytes(&req.body) } };
+        let ev_val = match serde_json::to_value(&ev) { Ok(v) => v, Err(e) => return http_err(500, &e.to_string()) };
         st.seen_deliveries.insert(delivery_id.clone());
         if st.env.forge_events.len() >= 256 { st.env.forge_events.remove(0); }
-        st.env.forge_events.push(mk! { VerifiedForgeEvent { delivery_id: delivery_id.clone(), event: event.clone(), repo: repo.clone(), action, pr_number, head_sha, payload_blake3: Blake3Hex64::hash_bytes(&req.body) } });
+        st.env.forge_events.push(ev);
         st.env.ext_sequence = st.env.ext_sequence.saturating_add(1);
-        match commit_and_replicate(cfg, st) { Ok(snap) => (200, serde_json::json!({ "ok": true, "status": "admitted", "event": event, "repo": repo, "delivery_id": delivery_id, "sequence": snap.sequence, "commit_index": st.env.hard_state.commit_index, "state_digest": snap.state_digest, "replicated_peers_ok": st.replicated_peers_ok }).to_string()), Err(e) => e }
+        let ts = wall_now_ms(&mut st.last_now_ms, None);
+        let snap = match commit_and_replicate(cfg, st) { Ok(s) => s, Err(e) => return e };
+        if let Err(e) = record_trace_turn(st, "github_webhook", pre_digest, snap.state_digest, ts, ev_val) { return e; }
+        (200, serde_json::json!({ "ok": true, "status": "admitted", "event": event, "repo": repo, "delivery_id": delivery_id, "sequence": snap.sequence, "commit_index": st.env.hard_state.commit_index, "state_digest": snap.state_digest, "replicated_peers_ok": st.replicated_peers_ok }).to_string())
     }
     fn validate_project(mut p: EnrolledProject) -> Result<EnrolledProject, (u16, String)> {
         p.repo = validate_repo_slug(&p.repo)?; p.vcs = check_clean(&p.vcs, "invalid vcs")?;
@@ -556,6 +804,7 @@ def_fns! {
     fn handle_projects_enroll(cfg: &Cfg, req: &ParsedReq, st: &mut ServeState) -> (u16, String) {
         if cfg.shadow_readonly { return http_err(403, "shadow_readonly forbids project enrollment"); }
         if req.method != "POST" { return http_err(405, "POST required for project enrollment"); }
+        if st.role != NodeRole::Leader { return not_leader_err(st); }
         let raw_list = match serde_json::from_slice::<EnrollRequest>(&req.body) {
             Ok(EnrollRequest::Batch(b)) => { if let Some(sv) = b.schema_version.as_deref() && sv != "kiln2.projects.v1" { return http_err(400, "unsupported projects schema_version"); } b.projects }
             Ok(EnrollRequest::Single(p)) => vec![p],
@@ -563,10 +812,14 @@ def_fns! {
         };
         if raw_list.is_empty() { return http_err(400, "projects must not be empty"); }
         let validated: Vec<EnrolledProject> = match raw_list.into_iter().map(validate_project).collect() { Ok(v) => v, Err(e) => return e };
+        let pre_digest = match effective_snap(&st.actor, &st.env) { Ok(s) => s.state_digest, Err(e) => return http_err(500, &e.to_string()) };
+        let payload_val = match serde_json::to_value(&validated) { Ok(v) => v, Err(e) => return http_err(500, &e.to_string()) };
         let enrolled_count = validated.len();
         for p in validated { st.env.projects.insert(p.repo.clone(), p); }
         st.env.ext_sequence = st.env.ext_sequence.saturating_add(1);
+        let ts = wall_now_ms(&mut st.last_now_ms, None);
         let snap = match commit_and_replicate(cfg, st) { Ok(s) => s, Err(e) => return e };
+        if let Err(e) = record_trace_turn(st, "project_enroll", pre_digest, snap.state_digest, ts, payload_val) { return e; }
         let pd = match projects_digest(&st.env.projects) { Ok(d) => d, Err(e) => return http_err(500, &e.to_string()) };
         (200, serde_json::json!({ "ok": true, "enrolled_count": enrolled_count, "total_projects": st.env.projects.len(), "projects_digest": pd, "sequence": snap.sequence, "commit_index": st.env.hard_state.commit_index, "state_digest": snap.state_digest, "replicated_peers_ok": st.replicated_peers_ok }).to_string())
     }
@@ -605,27 +858,36 @@ def_fns! {
         while buf.len().saturating_sub(hdr_end) < content_len { let n = sock.read(&mut chunk).map_err(|e| http_err(400, &e.to_string()))?; if n == 0 { break; } buf.extend_from_slice(chunk.get(..n).unwrap_or(&[])); }
         Ok(mk! { ParsedReq { method, path, query, headers, body: buf.get(hdr_end..hdr_end.saturating_add(content_len).min(buf.len())).unwrap_or(&[]).to_vec() } })
     }
-    fn dispatch_fleet_http(cfg: &Cfg, cl: &str, st: &mut ServeState, req: HttpReq) -> (u16, &'static str, String) {
-        let jr = |(c, b): (u16, String)| (c, "application/json", b);
+    fn dispatch_fleet_http(cfg: &Cfg, cl: &str, st: &mut ServeState, req: HttpReq) -> (u16, &'static str, Vec<u8>) {
+        let jr = |(c, b): (u16, String)| (c, "application/json", b.into_bytes());
         let req = match req { Ok(v) => v, Err(e) => return jr(e) };
         match req.path.as_str() {
             "/v1/raft/replicate" => return jr(handle_raft_replicate(cfg, cl, &req, st)), "/v1/raft/log" => return jr(handle_raft_log(cfg, &req, st)),
-            "/v1/raft/catchup" => return jr(handle_raft_catchup(cfg, cl, &req, st)), "/v1/forge/github/webhook" => return jr(handle_github_webhook(cfg, &req, st)),
+            "/v1/raft/catchup" => return jr(handle_raft_catchup(cfg, cl, &req, st)), "/v1/raft/vote" => return jr(handle_raft_vote(cfg, &req, st)),
+            "/v1/raft/elect" => return jr(handle_raft_elect(cfg, &req, st)), "/v1/raft/append" => return jr(handle_raft_append(cfg, cl, &req, st)),
+            "/v1/trace/export" => return jr(handle_trace_export(&req, st)), "/v1/trace/replay" => return jr(handle_trace_replay(&req)),
+            "/v1/forge/github/webhook" => return jr(handle_github_webhook(cfg, &req, st)),
             "/v1/projects" => return jr(handle_projects_list(&req, st)), "/v1/projects/enroll" => return jr(handle_projects_enroll(cfg, &req, st)),
-            "/v1/cockpit/events" => return if req.method == "GET" { build_cockpit_sse(st).map_or_else(jr, |b| (200, "text/event-stream", b)) } else { jr(http_err(405, "GET required for cockpit events")) },
+            "/v1/cockpit/events" => return if req.method == "GET" { build_cockpit_sse(st).map_or_else(jr, |b| (200, "text/event-stream", b.into_bytes())) } else { jr(http_err(405, "GET required for cockpit events")) },
             "/v1/cockpit/steer" => return jr(run_fleet_steering_request(cfg.shadow_readonly, cl, McpTrustDomain::Production, cfg.generation, &req.body).unwrap_or_else(|e| http_err(403, &e.to_string()))),
             p if is_claim_write_route(p) => {
                 if cfg.shadow_readonly { return jr(http_err(403, "shadow_readonly forbids claim mutations")); }
                 if req.method != "POST" { return jr(http_err(405, "POST required for claim mutations")); }
-                let mut resp = match run_claim_write_resp(p, cfg.shadow_readonly, &mut st.actor, &mut st.last_now_ms, &req.body) { Ok(v) => v, Err(e) => return jr(e) };
+                if st.role != NodeRole::Leader { return jr(not_leader_err(st)); }
+                let pre_digest = match effective_snap(&st.actor, &st.env) { Ok(s) => s.state_digest, Err(e) => return jr(http_err(500, &e.to_string())) };
+                let payload_val: serde_json::Value = match serde_json::from_slice(&req.body) { Ok(v) => v, Err(e) => return jr(http_err(400, &format!("invalid claim request: {e}"))) };
+                let (mut resp, kind, ts) = match run_claim_write_resp(p, cfg.shadow_readonly, &mut st.actor, &mut st.last_now_ms, &req.body) { Ok(v) => v, Err(e) => return jr(e) };
                 let snap = match commit_and_replicate(cfg, st) { Ok(s) => s, Err(e) => return jr(e) };
+                if let Err(e) = record_trace_turn(st, kind, pre_digest, snap.state_digest, ts, payload_val) { return jr(e); }
                 (resp.sequence, resp.state_digest, resp.redb_durable, resp.replicated_peers_ok, resp.replication_peer_count) = (snap.sequence, snap.state_digest, st.db.is_some(), st.replicated_peers_ok, cfg.replication_peers.len());
-                return serde_json::to_string(&resp).map_or_else(|e| jr(http_err(500, &e.to_string())), |b| (200, "application/json", b));
+                return serde_json::to_string(&resp).map_or_else(|e| jr(http_err(500, &e.to_string())), |b| (200, "application/json", b.into_bytes()));
             }
             "/v1/health" => {
                 let snap = match effective_snap(&st.actor, &st.env) { Ok(s) => s, Err(e) => return jr(http_err(500, &e.to_string())) };
-                return (200, "application/json", serde_json::json!({ "status": "ok", "mode": if cfg.shadow_readonly { "read_only_shadow" } else { "live_read_write" }, "runtime": MOLTEN_RAFT_RUNTIME_SCHEMA, "transport": MOLTEN_FABRIC_TRANSPORT_SCHEMA, "cluster": snap.cluster_id, "schema_blake3": proj::COCKPIT_DTO_SCHEMA_BLAKE3, "sequence": snap.sequence, "current_fence": snap.current_fence, "commit_index": st.env.hard_state.commit_index, "active_claim_count": snap.active_claims.len(), "enrolled_project_count": st.env.projects.len(), "state_digest": snap.state_digest, "redb_durable": st.db.is_some(), "redb_log_entries": redb_log_entries(st.db.as_ref()), "replicated_peers_ok": st.replicated_peers_ok, "replication_peer_count": cfg.replication_peers.len(), "non_claims": [RUNTIME_NC] }).to_string());
+                let lid = st.env.hard_state.leader_id.as_deref().unwrap_or(st.env.leader_node_id.as_str());
+                return (200, "application/json", serde_json::json!({ "status": "ok", "mode": if cfg.shadow_readonly { "read_only_shadow" } else { "live_read_write" }, "role": st.role.as_str(), "current_term": st.env.hard_state.current_term, "leader_id": lid, "trace_turn_count": st.trace_turns.len(), "runtime": MOLTEN_RAFT_RUNTIME_SCHEMA, "transport": MOLTEN_FABRIC_TRANSPORT_SCHEMA, "cluster": snap.cluster_id, "schema_blake3": proj::COCKPIT_DTO_SCHEMA_BLAKE3, "sequence": snap.sequence, "current_fence": snap.current_fence, "commit_index": st.env.hard_state.commit_index, "active_claim_count": snap.active_claims.len(), "enrolled_project_count": st.env.projects.len(), "state_digest": snap.state_digest, "redb_durable": st.db.is_some(), "redb_log_entries": redb_log_entries(st.db.as_ref()), "replicated_peers_ok": st.replicated_peers_ok, "replication_peer_count": cfg.replication_peers.len(), "non_claims": [RUNTIME_NC] }).to_string().into_bytes());
             }
+            p if !p.starts_with("/v1/") => { if let Some(web_dir) = cfg.cockpit_web_dir.as_deref().filter(|s| !s.trim().is_empty()) { return handle_static_asset(web_dir, &req); } }
             _ => {}
         }
         let snap = match effective_snap(&st.actor, &st.env) { Ok(s) => s, Err(e) => return jr(http_err(500, &e.to_string())) };
@@ -643,7 +905,8 @@ def_fns! {
         let ioe = |e: std::io::Error| CliError::Transport(e.to_string());
         let (env, rcpt, db) = load_verified_redb_envelope(cfg, eps, cl)?;
         let (actor, last_now_ms, seen_deliveries) = (hydrate_actor_from_envelope(&env)?, env.snapshot.active_claims.iter().map(|c| c.created_at_ms).max().unwrap_or(0), env.forge_events.iter().map(|e| e.delivery_id.clone()).collect());
-        let mut state = mk! { ServeState { env, actor, stream: Stream::new(), last_now_ms, db, replicated_peers_ok: 0, seen_deliveries } };
+        let (trace_turns, leader_hint) = (redb_read_traces(db.as_ref())?, cfg.replication_peers.first().cloned());
+        let mut state = mk! { ServeState { env, actor, stream: Stream::new(), last_now_ms, db, replicated_peers_ok: 0, seen_deliveries, role: cfg.role, leader_hint, trace_turns } };
         if !cfg.replication_peers.is_empty() && cfg.peer_trust_root.as_deref().is_some_and(|s| !s.trim().is_empty()) { let _ = run_raft_catchup(cfg, cl, &mut state); }
         let ln = TcpListener::bind(&cfg.bind).map_err(ioe)?; let bound = ln.local_addr().map_err(ioe)?.to_string();
         let rep_ln = match cfg.replication_bind.as_deref().filter(|s| !s.trim().is_empty() && *s != cfg.bind.as_str()) {
@@ -657,10 +920,11 @@ def_fns! {
             let log_probe = from_rep && req.as_ref().is_ok_and(|r| r.method == "GET" && r.path == "/v1/raft/log");
             let (code, ctype, body) = dispatch_fleet_http(cfg, cl, &mut state, req);
             let cache = if ctype == "text/event-stream" { "Cache-Control: no-cache\r\n" } else { "" };
-            sock.write_all(format!("HTTP/1.1 {code} {}\r\nContent-Type: {ctype}\r\n{cache}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", status_reason(code), body.len()).as_bytes()).map_err(ioe)?;
-            if !(log_probe && code == 200 && body.contains("\"entries\":[]")) { served = served.saturating_add(1); }
+            sock.write_all(format!("HTTP/1.1 {code} {}\r\nContent-Type: {ctype}\r\n{cache}Content-Length: {}\r\nConnection: close\r\n\r\n", status_reason(code), body.len()).as_bytes()).map_err(ioe)?;
+            sock.write_all(&body).map_err(ioe)?;
+            if !(log_probe && code == 200 && std::str::from_utf8(&body).is_ok_and(|s| s.contains("\"entries\":[]"))) { served = served.saturating_add(1); }
         }
-        Ok(serde_json::json!({ "bound": bound, "cluster": cl, "served": cfg.max_requests, "redb_durable": state.db.is_some(), "replicated_peers_ok": state.replicated_peers_ok, "runtime_receipt": rcpt, "non_claims": rcpt.non_claims }))
+        Ok(serde_json::json!({ "bound": bound, "cluster": cl, "served": cfg.max_requests, "role": state.role.as_str(), "current_term": state.env.hard_state.current_term, "redb_durable": state.db.is_some(), "replicated_peers_ok": state.replicated_peers_ok, "runtime_receipt": rcpt, "non_claims": rcpt.non_claims }))
     }
 }
 
@@ -728,6 +992,9 @@ mod tests {
                 transfer_leadership_supported: true,
                 storage_backend: RaftStorageBackend::Redb,
                 quorum: QuorumStatus::Healthy,
+                current_term: term,
+                leader_id: Some(leader.to_owned()),
+                leader_lease_until_ms: 0,
             },
             log_digest: Blake3Hex64::hash_bytes(b"redb-raft-log-v1"),
             snapshot_blake3,

@@ -1,5 +1,4 @@
 //! Deterministic SDLC execution DAG admission, scheduling, and resumable lifecycle planning.
-
 use std::collections::BTreeMap;
 
 use crate::compiler::{
@@ -8,7 +7,7 @@ use crate::compiler::{
     compile_host_drain_workflow, compile_merge_train_workflow,
 };
 use crate::promotion::is_forbidden_shell_glue_executable;
-use crate::{bail_if, dto, err_enum, h_put, mk};
+use crate::{bail_if, def_fns, dto, err_enum, h_put, mk};
 pub use execution_graph_core::{
     admission::{
         Diagnostic as GraphDiagnostic, DiagnosticCode as GraphDiagnosticCode, admit_graph,
@@ -53,16 +52,8 @@ const AMBIENT_JOB_TOKENS: &[&str] = &[
     "environment",
     "source-text",
 ];
-
-pub trait JobNodeValue {
-    type Value;
-}
-impl<V> JobNodeValue for JobNode<V> {
-    type Value = V;
-}
 pub type MoltenPackedValue = <JobNode as JobNodeValue>::Value;
 pub type AdmittedSdlcDag = SdlcExecutionDag;
-
 err_enum! {
     pub enum DagError {
         #[error("DAG subject_id must not be empty")] EmptySubjectId,
@@ -80,335 +71,145 @@ err_enum! {
         #[error("submission envelope digest mismatch: expected `{expected}`, got `{actual}`")] EnvelopeDigestMismatch { expected: Blake3Hex64, actual: Blake3Hex64 },
     }
 }
-impl DagError {
-    pub fn has_diagnostic_code(&self, code: GraphDiagnosticCode) -> bool {
-        matches!(self, Self::AdmissionFailed { diagnostics } if diagnostics.iter().any(|d| d.code == code))
-    }
-}
-
-// r[impl kiln2.triad_native.aspen_job_dag_compiler_delegation]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SdlcDependencyOracle;
-impl DependencyOracle for SdlcDependencyOracle {
-    fn topological_order(&self, edges: &[(u64, u64)], node_count: u64) -> Option<Vec<u64>> {
-        let nodes = (0..node_count)
-            .map(|i| ExecutionGraphNode::new(format!("{i:08}")))
-            .collect();
-        let es = edges
-            .iter()
-            .map(|&(u, v)| ExecutionGraphEdge::new(format!("{u:08}"), format!("{v:08}")))
-            .collect();
-        admit_graph(&ExecutionGraphTopology::new(nodes, es))
-            .ok()?
-            .topological_order
-            .iter()
-            .map(|s| s.parse::<u64>().ok())
-            .collect()
-    }
-    fn is_topological_order(&self, edges: &[(u64, u64)], node_count: u64, order: &[u64]) -> bool {
-        let pos: BTreeMap<u64, usize> = order.iter().enumerate().map(|(i, &id)| (id, i)).collect();
-        usize::try_from(node_count) == Ok(order.len())
-            && pos.len() == order.len()
-            && order.iter().all(|&id| id < node_count)
-            && edges
-                .iter()
-                .all(|(u, v)| matches!((pos.get(u), pos.get(v)), (Some(a), Some(b)) if a < b))
-    }
-    fn deps_satisfied(&self, deps: &[u64], completed: &[u64]) -> bool {
-        deps.iter().all(|d| completed.contains(d))
-    }
-    fn unsatisfied_count(&self, deps: &[u64], completed: &[u64]) -> u64 {
-        u64::try_from(deps.iter().filter(|d| !completed.contains(d)).count()).unwrap_or(u64::MAX)
-    }
-}
-
-// r[impl kiln2.triad_native.aspen_job_dag_compiler_delegation]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SdlcAmbientTokenOrder;
-impl AmbientTokenOrder for SdlcAmbientTokenOrder {
-    fn first_ambient_token(
-        &self,
-        value: &MoltenPackedValue,
-    ) -> molten_job_dag_core::denial::Result<Option<String>> {
-        let rendered = format!("{value:?}");
-        Ok(AMBIENT_JOB_TOKENS
-            .iter()
-            .find(|tok| rendered.contains(**tok))
-            .map(|tok| (*tok).to_owned())
-            .or_else(|| Some("ambient-token".to_owned())))
-    }
-}
-
 dto! {
     // r[impl kiln2.triad_native.live_aspen_lattice_dispatch]
     // r[impl kiln2.triad_native.aspen_job_dag_compiler_delegation]
-    pub struct CairnDagSubmissionEnvelope {
-        pub schema: String, pub partition: String, pub group_binding_ref: String, pub generation: u64,
-        pub change_id: String, pub dag_summary: SdlcExecutionDagSummary, pub non_claims: Vec<String>,
-        pub envelope_digest: Blake3Hex64,
-    }
-    pub struct SdlcExecutionDagSummary {
-        pub schema: String, pub workflow_kind: WorkflowKind, pub subject_id: String, pub node_count: usize,
-        pub edge_count: usize, pub topological_order: Vec<String>, pub parallel_groups: Vec<ExecutionGroup>,
-        pub critical_path: Vec<String>, pub bottlenecks: Vec<Bottleneck>, pub dag_digest: Blake3Hex64,
-    }
+    pub struct CairnDagSubmissionEnvelope { pub schema: String, pub partition: String, pub group_binding_ref: String, pub generation: u64, pub change_id: String, pub dag_summary: SdlcExecutionDagSummary, pub non_claims: Vec<String>, pub envelope_digest: Blake3Hex64 }
+    pub struct SdlcExecutionDagSummary { pub schema: String, pub workflow_kind: WorkflowKind, pub subject_id: String, pub node_count: usize, pub edge_count: usize, pub topological_order: Vec<String>, pub parallel_groups: Vec<ExecutionGroup>, pub critical_path: Vec<String>, pub bottlenecks: Vec<Bottleneck>, pub dag_digest: Blake3Hex64 }
 }
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SdlcExecutionDag {
-    pub plan: ExecutionGraphPlan,
-    pub summary: SdlcExecutionDagSummary,
-}
-impl SdlcExecutionDag {
-    pub fn ready_nodes(&self, states: &BTreeMap<String, StepState>) -> Vec<String> {
-        ready_nodes(&self.plan, states)
-    }
-    pub fn resume_decision(
-        &self,
-        states: &BTreeMap<String, StepState>,
-        node_id: &str,
-    ) -> ResumeDecision {
-        resume_decision(&self.plan, states, node_id)
-    }
-    pub fn would_create_cycle(&self, source: &str, target: &str) -> bool {
-        would_create_cycle(self.plan.graph(), source, target)
-    }
-    pub fn dependencies(&self, node_id: &str) -> Vec<String> {
-        self.plan.dependencies(node_id)
-    }
-    pub fn dependents(&self, node_id: &str) -> Vec<String> {
-        self.plan.dependents(node_id)
-    }
-    pub fn advance_step(
-        &self,
-        states: &mut BTreeMap<String, StepState>,
-        node_id: &str,
-        action: StepAction,
-    ) -> Result<StepState, DagError> {
-        if !self.summary.topological_order.iter().any(|c| c == node_id) {
-            return Err(mk! { DagError::UnknownNode { node_id: node_id.to_owned() } });
+def_fns! {
+    pub trait JobNodeValue { type Value; }
+    impl<V> JobNodeValue for JobNode<V> { type Value = V; }
+    impl DagError { pub fn has_diagnostic_code(&self, code: GraphDiagnosticCode) -> bool { matches!(self, Self::AdmissionFailed { diagnostics } if diagnostics.iter().any(|d| d.code == code)) } }
+    // r[impl kiln2.triad_native.aspen_job_dag_compiler_delegation]
+    #[derive(Clone, Copy, Debug, Default)] pub struct SdlcDependencyOracle;
+    impl DependencyOracle for SdlcDependencyOracle {
+        fn topological_order(&self, edges: &[(u64, u64)], node_count: u64) -> Option<Vec<u64>> {
+            let nodes = (0..node_count).map(|i| ExecutionGraphNode::new(format!("{i:08}"))).collect();
+            let es = edges.iter().map(|&(u, v)| ExecutionGraphEdge::new(format!("{u:08}"), format!("{v:08}"))).collect();
+            admit_graph(&ExecutionGraphTopology::new(nodes, es)).ok()?.topological_order.iter().map(|s| s.parse::<u64>().ok()).collect()
         }
-        let cur = states.get(node_id).copied().unwrap_or(StepState::Pending);
-        let next = transition_step_state(cur, action).map_err(
-            |error| mk! { DagError::StepTransition { node_id: node_id.to_owned(), error } },
-        )?;
-        states.insert(node_id.to_owned(), next);
-        Ok(next)
+        fn is_topological_order(&self, edges: &[(u64, u64)], node_count: u64, order: &[u64]) -> bool {
+            let pos: BTreeMap<u64, usize> = order.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+            usize::try_from(node_count) == Ok(order.len()) && pos.len() == order.len() && order.iter().all(|&id| id < node_count) && edges.iter().all(|(u, v)| matches!((pos.get(u), pos.get(v)), (Some(a), Some(b)) if a < b))
+        }
+        fn deps_satisfied(&self, deps: &[u64], completed: &[u64]) -> bool { deps.iter().all(|d| completed.contains(d)) }
+        fn unsatisfied_count(&self, deps: &[u64], completed: &[u64]) -> u64 { u64::try_from(deps.iter().filter(|d| !completed.contains(d)).count()).unwrap_or(u64::MAX) }
     }
-}
-
-pub fn admit_molten_node(
-    id: &str,
-    kind: &str,
-    config: MoltenPackedValue,
-    order: &impl AmbientTokenOrder,
-) -> Result<MoltenPackedValue, DagError> {
-    scan_stage_tokens(id, &[id, kind])?;
-    let input = mk! { NodeValueInput { id, kind, stage_artifact_ref: None, input_ports: &[], output_ports: &[], config, effect_manifest_refs: &[], policy_refs: &[], evidence_refs: &[] } };
-    Ok(job_node_value(input, order)?)
-}
-
-pub fn schedule_molten_topology<V>(
-    nodes: &[JobNode<V>],
-    edges: &[JobEdge],
-) -> Result<MoltenExecutionPlan, DagError> {
-    Ok(execution_plan(nodes, edges, &SdlcDependencyOracle)?)
-}
-
-fn scan_stage_tokens(stage_id: &str, tokens: &[&str]) -> Result<(), DagError> {
-    validate_node_id(stage_id)?;
-    for &raw in tokens {
-        bail_if! { is_forbidden_shell_glue_executable(raw), JobDagError::rejected(format!("shell-glue `{raw}` on `{stage_id}`")).into() };
-        let lower = raw.trim().to_ascii_lowercase();
-        bail_if! { AMBIENT_JOB_TOKENS.contains(&lower.as_str()), JobDagError::rejected(format!("ambient token `{lower}` on `{stage_id}`")).into() };
-    }
-    Ok(())
-}
-
-fn require_non_empty_non_claims(non_claims: &[String], subject: &str) -> Result<(), DagError> {
-    bail_if! { non_claims.is_empty() || non_claims.iter().any(|c| c.trim().is_empty()), JobDagError::rejected(format!("{subject} requires non-empty non_claims")).into() };
-    Ok(())
-}
-
-fn schedule_via_molten(
-    topology: &ExecutionGraphTopology,
-    order: &impl AmbientTokenOrder,
-) -> Result<(JobDag, MoltenExecutionPlan), DagError> {
-    let mut node_ids: Vec<&str> = topology.nodes.iter().map(|n| n.id.as_str()).collect();
-    let mut edge_pairs: Vec<(&str, &str)> = topology
-        .edges
-        .iter()
-        .map(|e| (e.source.as_str(), e.target.as_str()))
-        .collect();
-    node_ids.sort_unstable();
-    edge_pairs.sort_unstable();
-    let nodes = node_ids
-        .iter()
-        .map(|id| admit_molten_node(id, "map", builtin_stage_operation_value("identity")?, order))
-        .collect::<Result<Vec<_>, _>>()?;
-    let edges = edge_pairs.iter().map(|&(from_node, to_node)| job_edge_value(mk! { EdgeValueInput { from_node, from_port: "out", to_node, to_port: "in", schema_ref: None, partitioning: "single", materialization: "typed-ref" } })).collect::<Result<Vec<_>, _>>()?;
-    let raw = job_dag_value(
-        mk! { DagValueInput { nodes, edges, output_roots: &[], schema_refs: &[], effect_manifest_refs: &[], policy_refs: &[], evidence_refs: &[] } },
-    )?;
-    let dag = parse_job_dag_value(&raw, &SdlcDependencyOracle, &LegacyOnly, order)?;
-    let plan = execution_plan(&dag.nodes, &dag.edges, &SdlcDependencyOracle)?;
-    let mut done = Vec::with_capacity(plan.order_ids.len());
-    for id in &plan.order_ids {
-        bail_if! { !dependencies_ready(&plan, id, &done, &SdlcDependencyOracle), JobDagError::rejected(format!("stage `{id}` deps not ready")).into() };
-        if let Some(&idx) = plan.node_index.get(id) {
-            done.push(idx);
+    // r[impl kiln2.triad_native.aspen_job_dag_compiler_delegation]
+    #[derive(Clone, Copy, Debug, Default)] pub struct SdlcAmbientTokenOrder;
+    impl AmbientTokenOrder for SdlcAmbientTokenOrder {
+        fn first_ambient_token(&self, value: &MoltenPackedValue) -> molten_job_dag_core::denial::Result<Option<String>> {
+            let rendered = format!("{value:?}");
+            Ok(AMBIENT_JOB_TOKENS.iter().find(|tok| rendered.contains(**tok)).map(|tok| (*tok).to_owned()).or_else(|| Some("ambient-token".to_owned())))
         }
     }
-    Ok((dag, plan))
-}
-
-// r[impl kiln2.triad_native.aspen_job_dag_compiler_delegation]
-pub fn admit_sdlc_dag(
-    workflow_kind: WorkflowKind,
-    subject_id: &str,
-    topology: &ExecutionGraphTopology,
-) -> Result<SdlcExecutionDag, DagError> {
-    let subj = subject_id.trim();
-    bail_if! { subj.is_empty(), DagError::EmptySubjectId };
-    bail_if! { topology.nodes.is_empty(), DagError::EmptyGraph };
-    let plan = admit_graph(topology)
-        .map_err(|diagnostics| mk! { DagError::AdmissionFailed { diagnostics } })?;
-    let (molten_dag, molten_plan) = schedule_via_molten(topology, &SdlcAmbientTokenOrder)?;
-    let mut h = blake3::Hasher::new();
-    h_put! { h, b"kiln2.sdlc-execution-dag.v1\0", SDLC_EXECUTION_DAG_SCHEMA.as_bytes(), b"\0", workflow_kind.as_str().as_bytes(), b"\0", subj.as_bytes(), b"\0", molten_dag.job_ref.as_bytes() };
-    let dag_digest = crate::b3_done(&h);
-    let summary = mk! { SdlcExecutionDagSummary { schema: SDLC_EXECUTION_DAG_SCHEMA.to_owned(), workflow_kind, subject_id: subj.to_owned(), node_count: molten_dag.nodes.len(), edge_count: molten_dag.edges.len(), topological_order: molten_plan.order_ids, parallel_groups: plan.parallel_groups(), critical_path: plan.critical_path(), bottlenecks: plan.bottlenecks(), dag_digest } };
-    Ok(SdlcExecutionDag { plan, summary })
-}
-
-pub fn compile_workflow_execution_dag(
-    compiled: &CompiledWorkflow,
-) -> Result<SdlcExecutionDag, DagError> {
-    admit_compiled(compiled.kind, compiled.request_identity.as_str(), compiled)
-}
-pub fn compile_drain_execution_dag(
-    plan: &HostDrainPlan,
-    options: &HostDrainCompileOptions,
-) -> Result<SdlcExecutionDag, DagError> {
-    admit_compiled(
-        WorkflowKind::HostDrain,
-        &plan.plan_id.to_hex(),
-        &compile_host_drain_workflow(plan, options)?,
-    )
-}
-pub fn compile_merge_batch_dag(spec: &MergeTrainBatchSpec) -> Result<SdlcExecutionDag, DagError> {
-    admit_compiled(
-        WorkflowKind::MergeTrain,
-        spec.batch_id.trim(),
-        &compile_merge_train_workflow(spec)?,
-    )
-}
-pub fn compile_cairn_execution_dag(
-    spec: &CairnVerificationSpec,
-) -> Result<SdlcExecutionDag, DagError> {
-    admit_compiled(
-        WorkflowKind::CairnVerification,
-        spec.change_id.trim(),
-        &compile_cairn_verification_workflow(spec)?,
-    )
-}
-
-fn validate_cairn_summary(s: &SdlcExecutionDagSummary) -> Result<&str, DagError> {
-    bail_if! { s.workflow_kind != WorkflowKind::CairnVerification, mk! { DagError::InvalidWorkflowKind { expected: WorkflowKind::CairnVerification, actual: s.workflow_kind } } };
-    let cid = s.subject_id.trim();
-    bail_if! { cid.is_empty(), DagError::EmptySubjectId };
-    bail_if! { s.node_count == 0 || s.topological_order.is_empty(), DagError::EmptyGraph };
-    Ok(cid)
-}
-
-// r[impl kiln2.triad_native.live_aspen_lattice_dispatch]
-// r[impl kiln2.triad_native.aspen_job_dag_compiler_delegation]
-pub fn build_cairn_submission_envelope(
-    dag: &AdmittedSdlcDag,
-    group_binding_ref: &str,
-    generation: u64,
-) -> Result<CairnDagSubmissionEnvelope, DagError> {
-    let cid = validate_cairn_summary(&dag.summary)?;
-    let bref = validate_aspen_group_binding_ref(group_binding_ref)?;
-    bail_if! { generation == 0, DagError::InvalidPartitionGeneration(0) };
-    let non_claims = crate::rising_tide_mandate::required_non_claims();
-    require_non_empty_non_claims(&non_claims, "submission envelope")?;
-    let mut env = mk! { CairnDagSubmissionEnvelope { schema: CAIRN_DAG_SUBMISSION_ENVELOPE_SCHEMA.to_owned(), partition: CAIRN_CHANGES_PARTITION_NAME.to_owned(), group_binding_ref: bref.to_owned(), generation, change_id: cid.to_owned(), dag_summary: dag.summary.clone(), non_claims, envelope_digest: Blake3Hex64::hash_bytes(&[]) } };
-    env.envelope_digest = compute_submission_envelope_digest(&env);
-    Ok(env)
-}
-
-// r[impl kiln2.triad_native.live_aspen_lattice_dispatch]
-// r[impl kiln2.triad_native.aspen_job_dag_compiler_delegation]
-pub fn validate_cairn_submission_envelope(
-    env: &CairnDagSubmissionEnvelope,
-    expected_group_binding_ref: &str,
-    expected_generation: u64,
-) -> Result<(), DagError> {
-    require_eq("schema", CAIRN_DAG_SUBMISSION_ENVELOPE_SCHEMA, &env.schema)?;
-    require_eq("partition", CAIRN_CHANGES_PARTITION_NAME, &env.partition)?;
-    let cid = validate_cairn_summary(&env.dag_summary)?;
-    bail_if! { env.change_id.trim().is_empty(), DagError::EmptySubjectId };
-    require_eq("change_id", cid, &env.change_id)?;
-    require_non_empty_non_claims(&env.non_claims, "submission envelope")?;
-    let exp_ref = validate_aspen_group_binding_ref(expected_group_binding_ref)?;
-    let act_ref = validate_aspen_group_binding_ref(&env.group_binding_ref)?;
-    bail_if! { expected_generation == 0 || env.generation == 0, DagError::InvalidPartitionGeneration(0) };
-    require_eq(
-        "generation",
-        &expected_generation.to_string(),
-        &env.generation.to_string(),
-    )?;
-    require_eq("group_binding_ref", exp_ref, act_ref)?;
-    let expected = compute_submission_envelope_digest(env);
-    bail_if! { env.envelope_digest != expected, mk! { DagError::EnvelopeDigestMismatch { expected, actual: env.envelope_digest } } };
-    Ok(())
-}
-
-fn require_eq(field: &'static str, expected: &str, actual: &str) -> Result<(), DagError> {
-    bail_if! { actual != expected, mk! { DagError::InvalidEnvelopeBinding { field, expected: expected.to_owned(), actual: actual.to_owned() } } };
-    Ok(())
-}
-fn validate_aspen_group_binding_ref(binding_ref: &str) -> Result<&str, DagError> {
-    let t = binding_ref.trim();
-    bail_if! { t.is_empty(), DagError::EmptyGroupBindingRef };
-    let bad = || mk! { DagError::InvalidGroupBindingRef { value: t.to_owned() } };
-    Blake3Hex64::parse(t.strip_prefix("blake3:").ok_or_else(bad)?).map_err(|_| bad())?;
-    Ok(t)
-}
-fn compute_submission_envelope_digest(env: &CairnDagSubmissionEnvelope) -> Blake3Hex64 {
-    let s = &env.dag_summary;
-    let mut h = blake3::Hasher::new();
-    h_put! { h, b"kiln2.cairn-dag-submission-envelope.v1\0", env.schema.as_bytes(), b"\0", env.partition.as_bytes(), b"\0", env.group_binding_ref.trim().as_bytes(), b"\0", env.change_id.as_bytes(), b"\0", s.dag_digest.as_bytes(), &env.generation.to_le_bytes(), &u64::try_from(s.node_count).unwrap_or(u64::MAX).to_le_bytes(), &u64::try_from(s.edge_count).unwrap_or(u64::MAX).to_le_bytes() };
-    for nc in &env.non_claims {
-        h_put! { h, b"\x1f", nc.as_bytes() };
+    #[derive(Clone, Debug, Eq, PartialEq)] pub struct SdlcExecutionDag { pub plan: ExecutionGraphPlan, pub summary: SdlcExecutionDagSummary }
+    impl SdlcExecutionDag {
+        pub fn ready_nodes(&self, states: &BTreeMap<String, StepState>) -> Vec<String> { ready_nodes(&self.plan, states) }
+        pub fn resume_decision(&self, states: &BTreeMap<String, StepState>, node_id: &str) -> ResumeDecision { resume_decision(&self.plan, states, node_id) }
+        pub fn would_create_cycle(&self, source: &str, target: &str) -> bool { would_create_cycle(self.plan.graph(), source, target) }
+        pub fn dependencies(&self, node_id: &str) -> Vec<String> { self.plan.dependencies(node_id) }
+        pub fn dependents(&self, node_id: &str) -> Vec<String> { self.plan.dependents(node_id) }
+        pub fn advance_step(&self, states: &mut BTreeMap<String, StepState>, node_id: &str, action: StepAction) -> Result<StepState, DagError> {
+            bail_if! { !self.summary.topological_order.iter().any(|c| c == node_id), mk! { DagError::UnknownNode { node_id: node_id.to_owned() } } };
+            let next = transition_step_state(states.get(node_id).copied().unwrap_or(StepState::Pending), action).map_err(|error| mk! { DagError::StepTransition { node_id: node_id.to_owned(), error } })?;
+            states.insert(node_id.to_owned(), next); Ok(next)
+        }
     }
-    crate::b3_done(&h)
-}
-fn admit_compiled(
-    kind: WorkflowKind,
-    subject_id: &str,
-    compiled: &CompiledWorkflow,
-) -> Result<SdlcExecutionDag, DagError> {
-    require_non_empty_non_claims(&compiled.capability_profile.non_claims, "compiled workflow")?;
-    let g = &compiled.request.graph;
-    for n in &g.nodes {
-        scan_stage_tokens(
-            n.id.as_str(),
-            &[n.id.as_str(), n.kind.as_str(), n.adapter_kind.as_str()],
-        )?;
+    pub fn admit_molten_node(id: &str, kind: &str, config: MoltenPackedValue, order: &impl AmbientTokenOrder) -> Result<MoltenPackedValue, DagError> {
+        scan_stage_tokens(id, &[id, kind])?;
+        Ok(job_node_value(mk! { NodeValueInput { id, kind, stage_artifact_ref: None, input_ports: &[], output_ports: &[], config, effect_manifest_refs: &[], policy_refs: &[], evidence_refs: &[] } }, order)?)
     }
-    let nodes = g
-        .nodes
-        .iter()
-        .map(|n| ExecutionGraphNode::new(n.id.as_str()))
-        .collect();
-    let edges = g
-        .edges
-        .iter()
-        .map(|e| ExecutionGraphEdge::new(e.source.as_str(), e.target.as_str()))
-        .collect();
-    admit_sdlc_dag(kind, subject_id, &ExecutionGraphTopology::new(nodes, edges))
+    pub fn schedule_molten_topology<V>(nodes: &[JobNode<V>], edges: &[JobEdge]) -> Result<MoltenExecutionPlan, DagError> { Ok(execution_plan(nodes, edges, &SdlcDependencyOracle)?) }
+    fn scan_stage_tokens(stage_id: &str, tokens: &[&str]) -> Result<(), DagError> {
+        validate_node_id(stage_id)?;
+        for &raw in tokens {
+            bail_if! { is_forbidden_shell_glue_executable(raw), JobDagError::rejected(format!("shell-glue `{raw}` on `{stage_id}`")).into() };
+            let lower = raw.trim().to_ascii_lowercase();
+            bail_if! { AMBIENT_JOB_TOKENS.contains(&lower.as_str()), JobDagError::rejected(format!("ambient token `{lower}` on `{stage_id}`")).into() };
+        }
+        Ok(())
+    }
+    fn require_non_empty_non_claims(non_claims: &[String], subject: &str) -> Result<(), DagError> { bail_if! { non_claims.is_empty() || non_claims.iter().any(|c| c.trim().is_empty()), JobDagError::rejected(format!("{subject} requires non-empty non_claims")).into() }; Ok(()) }
+    fn schedule_via_molten(topology: &ExecutionGraphTopology, order: &impl AmbientTokenOrder) -> Result<(JobDag, MoltenExecutionPlan), DagError> {
+        let mut node_ids: Vec<&str> = topology.nodes.iter().map(|n| n.id.as_str()).collect();
+        let mut edge_pairs: Vec<(&str, &str)> = topology.edges.iter().map(|e| (e.source.as_str(), e.target.as_str())).collect();
+        node_ids.sort_unstable(); edge_pairs.sort_unstable();
+        let nodes = node_ids.iter().map(|id| admit_molten_node(id, "map", builtin_stage_operation_value("identity")?, order)).collect::<Result<Vec<_>, _>>()?;
+        let edges = edge_pairs.iter().map(|&(from_node, to_node)| job_edge_value(mk! { EdgeValueInput { from_node, from_port: "out", to_node, to_port: "in", schema_ref: None, partitioning: "single", materialization: "typed-ref" } })).collect::<Result<Vec<_>, _>>()?;
+        let raw = job_dag_value(mk! { DagValueInput { nodes, edges, output_roots: &[], schema_refs: &[], effect_manifest_refs: &[], policy_refs: &[], evidence_refs: &[] } })?;
+        let dag = parse_job_dag_value(&raw, &SdlcDependencyOracle, &LegacyOnly, order)?;
+        let plan = execution_plan(&dag.nodes, &dag.edges, &SdlcDependencyOracle)?;
+        let mut done = Vec::with_capacity(plan.order_ids.len());
+        for id in &plan.order_ids {
+            bail_if! { !dependencies_ready(&plan, id, &done, &SdlcDependencyOracle), JobDagError::rejected(format!("stage `{id}` deps not ready")).into() };
+            if let Some(&idx) = plan.node_index.get(id) { done.push(idx); }
+        }
+        Ok((dag, plan))
+    }
+    // r[impl kiln2.triad_native.aspen_job_dag_compiler_delegation]
+    pub fn admit_sdlc_dag(workflow_kind: WorkflowKind, subject_id: &str, topology: &ExecutionGraphTopology) -> Result<SdlcExecutionDag, DagError> {
+        let subj = subject_id.trim();
+        bail_if! { subj.is_empty(), DagError::EmptySubjectId }; bail_if! { topology.nodes.is_empty(), DagError::EmptyGraph };
+        let plan = admit_graph(topology).map_err(|diagnostics| mk! { DagError::AdmissionFailed { diagnostics } })?;
+        let (molten_dag, molten_plan) = schedule_via_molten(topology, &SdlcAmbientTokenOrder)?;
+        let mut h = blake3::Hasher::new();
+        h_put! { h, b"kiln2.sdlc-execution-dag.v1\0", SDLC_EXECUTION_DAG_SCHEMA.as_bytes(), b"\0", workflow_kind.as_str().as_bytes(), b"\0", subj.as_bytes(), b"\0", molten_dag.job_ref.as_bytes() };
+        let summary = mk! { SdlcExecutionDagSummary { schema: SDLC_EXECUTION_DAG_SCHEMA.to_owned(), workflow_kind, subject_id: subj.to_owned(), node_count: molten_dag.nodes.len(), edge_count: molten_dag.edges.len(), topological_order: molten_plan.order_ids, parallel_groups: plan.parallel_groups(), critical_path: plan.critical_path(), bottlenecks: plan.bottlenecks(), dag_digest: crate::b3_done(&h) } };
+        Ok(mk! { SdlcExecutionDag { plan, summary } })
+    }
+    pub fn compile_workflow_execution_dag(compiled: &CompiledWorkflow) -> Result<SdlcExecutionDag, DagError> { admit_compiled(compiled.kind, compiled.request_identity.as_str(), compiled) }
+    pub fn compile_drain_execution_dag(plan: &HostDrainPlan, options: &HostDrainCompileOptions) -> Result<SdlcExecutionDag, DagError> { admit_compiled(WorkflowKind::HostDrain, &plan.plan_id.to_hex(), &compile_host_drain_workflow(plan, options)?) }
+    pub fn compile_merge_batch_dag(spec: &MergeTrainBatchSpec) -> Result<SdlcExecutionDag, DagError> { admit_compiled(WorkflowKind::MergeTrain, spec.batch_id.trim(), &compile_merge_train_workflow(spec)?) }
+    pub fn compile_cairn_execution_dag(spec: &CairnVerificationSpec) -> Result<SdlcExecutionDag, DagError> { admit_compiled(WorkflowKind::CairnVerification, spec.change_id.trim(), &compile_cairn_verification_workflow(spec)?) }
+    fn validate_cairn_summary(s: &SdlcExecutionDagSummary) -> Result<&str, DagError> {
+        bail_if! { s.workflow_kind != WorkflowKind::CairnVerification, mk! { DagError::InvalidWorkflowKind { expected: WorkflowKind::CairnVerification, actual: s.workflow_kind } } };
+        let cid = s.subject_id.trim();
+        bail_if! { cid.is_empty(), DagError::EmptySubjectId }; bail_if! { s.node_count == 0 || s.topological_order.is_empty(), DagError::EmptyGraph }; Ok(cid)
+    }
+    // r[impl kiln2.triad_native.live_aspen_lattice_dispatch]
+    // r[impl kiln2.triad_native.aspen_job_dag_compiler_delegation]
+    pub fn build_cairn_submission_envelope(dag: &AdmittedSdlcDag, group_binding_ref: &str, generation: u64) -> Result<CairnDagSubmissionEnvelope, DagError> {
+        let (cid, bref) = (validate_cairn_summary(&dag.summary)?, validate_aspen_group_binding_ref(group_binding_ref)?);
+        bail_if! { generation == 0, DagError::InvalidPartitionGeneration(0) };
+        let non_claims = crate::rising_tide_mandate::required_non_claims();
+        require_non_empty_non_claims(&non_claims, "submission envelope")?;
+        let mut env = mk! { CairnDagSubmissionEnvelope { schema: CAIRN_DAG_SUBMISSION_ENVELOPE_SCHEMA.to_owned(), partition: CAIRN_CHANGES_PARTITION_NAME.to_owned(), group_binding_ref: bref.to_owned(), generation, change_id: cid.to_owned(), dag_summary: dag.summary.clone(), non_claims, envelope_digest: Blake3Hex64::hash_bytes(&[]) } };
+        env.envelope_digest = compute_submission_envelope_digest(&env); Ok(env)
+    }
+    // r[impl kiln2.triad_native.live_aspen_lattice_dispatch]
+    // r[impl kiln2.triad_native.aspen_job_dag_compiler_delegation]
+    pub fn validate_cairn_submission_envelope(env: &CairnDagSubmissionEnvelope, expected_group_binding_ref: &str, expected_generation: u64) -> Result<(), DagError> {
+        require_eq("schema", CAIRN_DAG_SUBMISSION_ENVELOPE_SCHEMA, &env.schema)?;
+        require_eq("partition", CAIRN_CHANGES_PARTITION_NAME, &env.partition)?;
+        let cid = validate_cairn_summary(&env.dag_summary)?;
+        bail_if! { env.change_id.trim().is_empty(), DagError::EmptySubjectId };
+        require_eq("change_id", cid, &env.change_id)?;
+        require_non_empty_non_claims(&env.non_claims, "submission envelope")?;
+        let (exp_ref, act_ref) = (validate_aspen_group_binding_ref(expected_group_binding_ref)?, validate_aspen_group_binding_ref(&env.group_binding_ref)?);
+        bail_if! { expected_generation == 0 || env.generation == 0, DagError::InvalidPartitionGeneration(0) };
+        require_eq("generation", &expected_generation.to_string(), &env.generation.to_string())?;
+        require_eq("group_binding_ref", exp_ref, act_ref)?;
+        let expected = compute_submission_envelope_digest(env);
+        bail_if! { env.envelope_digest != expected, mk! { DagError::EnvelopeDigestMismatch { expected, actual: env.envelope_digest } } }; Ok(())
+    }
+    fn require_eq(field: &'static str, expected: &str, actual: &str) -> Result<(), DagError> { bail_if! { actual != expected, mk! { DagError::InvalidEnvelopeBinding { field, expected: expected.to_owned(), actual: actual.to_owned() } } }; Ok(()) }
+    fn validate_aspen_group_binding_ref(binding_ref: &str) -> Result<&str, DagError> { let t = binding_ref.trim(); bail_if! { t.is_empty(), DagError::EmptyGroupBindingRef }; let bad = || mk! { DagError::InvalidGroupBindingRef { value: t.to_owned() } }; Blake3Hex64::parse(t.strip_prefix("blake3:").ok_or_else(bad)?).map_err(|_| bad())?; Ok(t) }
+    fn compute_submission_envelope_digest(env: &CairnDagSubmissionEnvelope) -> Blake3Hex64 {
+        let (s, mut h) = (&env.dag_summary, blake3::Hasher::new());
+        h_put! { h, b"kiln2.cairn-dag-submission-envelope.v1\0", env.schema.as_bytes(), b"\0", env.partition.as_bytes(), b"\0", env.group_binding_ref.trim().as_bytes(), b"\0", env.change_id.as_bytes(), b"\0", s.dag_digest.as_bytes(), &env.generation.to_le_bytes(), &u64::try_from(s.node_count).unwrap_or(u64::MAX).to_le_bytes(), &u64::try_from(s.edge_count).unwrap_or(u64::MAX).to_le_bytes() };
+        for nc in &env.non_claims { h_put! { h, b"\x1f", nc.as_bytes() }; }
+        crate::b3_done(&h)
+    }
+    fn admit_compiled(kind: WorkflowKind, subject_id: &str, compiled: &CompiledWorkflow) -> Result<SdlcExecutionDag, DagError> {
+        require_non_empty_non_claims(&compiled.capability_profile.non_claims, "compiled workflow")?;
+        let g = &compiled.request.graph;
+        for n in &g.nodes { scan_stage_tokens(n.id.as_str(), &[n.id.as_str(), n.kind.as_str(), n.adapter_kind.as_str()])?; }
+        let nodes = g.nodes.iter().map(|n| ExecutionGraphNode::new(n.id.as_str())).collect();
+        let edges = g.edges.iter().map(|e| ExecutionGraphEdge::new(e.source.as_str(), e.target.as_str())).collect();
+        admit_sdlc_dag(kind, subject_id, &ExecutionGraphTopology::new(nodes, edges))
+    }
 }
 
 #[cfg(test)]

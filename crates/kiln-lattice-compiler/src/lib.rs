@@ -139,7 +139,8 @@ macro_rules! wire_enum {
         impl std::fmt::Display for $name { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.$fn()) } }
     };
 }
-pub(crate) use {bail_if, dto, err_enum, h_put, mk, wire_enum};
+macro_rules! def_fns { ($($item:item)*) => { $($item)* }; }
+pub(crate) use {bail_if, def_fns, dto, err_enum, h_put, mk, wire_enum};
 
 #[cfg(test)]
 mod tests {

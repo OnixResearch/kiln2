@@ -1,0 +1,64 @@
+{
+  "schema": "kiln2.wave22-cross-repo-100x-receipt.v1",
+  "recorded_at_utc": "2026-12-30T19:12:00Z",
+  "cluster": "onix-prod",
+  "claim_id": "claim-000024",
+  "nix_invocations": 0,
+  "ssh_invocations": 0,
+  "deliverables": {
+    "mantle": {
+      "branch": "main",
+      "commit": "6928df22e",
+      "merged_ff_only": true,
+      "items": ["crunch-delta DeltaCodec::Auto/BinaryDelta (98.59% / 71.3x reduction on shifted ELF)", "crunch-rust-cache{-core} SharedCasBackingBridge + QuicPeerCasFetcher"],
+      "tests_passed": 379,
+      "tests_failed": 0
+    },
+    "lattice": {
+      "branch": "main",
+      "commit": "298211a1",
+      "merged_ff_only": true,
+      "items": ["src/execution_binding/fs_cas_proof_store.rs (LATTICE_CAS_DIR)", "src/execution_binding/aspen_iroh_exec.rs (AspenIrohExecutorBridge)"],
+      "tests_passed": 8,
+      "tests_failed": 0
+    },
+    "vein_and_octet_deploy": {
+      "vein_commit": "d0c47cc",
+      "vein_deployed_blake3": "a47a689e65cd94db81a8185e150285f19d808b5104fbd4560ab483ab0bc2910a",
+      "vein_native_cas_verified": true,
+      "octet_public_main_commit": "9ec06c51",
+      "octet_internal_guard_preserved_blake3": "feda61914d15f26a1232b2f1c24216ace2641b14216fcbc902fc15981bdc574f",
+      "precommit_script_wired": "scripts/vein_octet_precommit.nu"
+    },
+    "kiln2": {
+      "scripts_added": ["scripts/kiln2_event_bus.nu", "scripts/kiln2_silicon_router.nu"],
+      "scripts_updated": ["scripts/vein_octet_precommit.nu"],
+      "deploy_updated": ["deploy/projects.ncl"],
+      "strict_repos": 75,
+      "strict_admitted": 73,
+      "strict_needs_attention": 2,
+      "observe_with_issues": 13,
+      "cas_cache_hit_rate_pct": 100,
+      "silicon_router_verify_ok": true,
+      "event_bus_verify_ok": true
+    },
+    "onix_core": {
+      "branch": "wave22-100x",
+      "commit": "60564252",
+      "merged_ff_only": false,
+      "reason_held": "canonical machines/aspen3/configuration.nix has uncommitted local changes; preserved cleanly on local branch wave22-100x",
+      "nix_parse_ok": true
+    },
+    "onixos": {
+      "head_commit": "f91210b3",
+      "clean_worktree_cairn_strict_valid": true
+    }
+  },
+  "non_claims": [
+    "mantle (6928df22e) and lattice (298211a1) are merged onto local main without pushing to remote; binaries are not yet rebuilt/deployed to /mantle/store",
+    "onix-core commit 60564252 (machines/{britton-desktop,aspen3}/kiln2.nix) is preserved on local branch wave22-100x because canonical machines/aspen3/configuration.nix has uncommitted local changes; no switch-to-configuration or onix-deploy was run",
+    "OnixResearch/octet main (9ec06c51) is the sanitized public branch lacking guard/seams subcommands, so live cargo-octet preserves the full internal binary while staging 9ec06c51 separately",
+    "OnixResearch/aspen remains untouched out of respect for active claim-000023",
+    "3rd Linux Tailscale witness host is currently offline (aspen1/aspen2-1/britton-mac-pro offline); 3-node witness deployment remains ready via scripts/kiln2_witness_deploy.nu once a 3rd voter is online"
+  ]
+}

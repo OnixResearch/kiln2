@@ -60,6 +60,80 @@ def octet-daemon-args []: nothing -> list<string> {
   }
 }
 
+def default-native-cas-dir []: nothing -> string {
+  let shared = "/var/lib/kiln2/cas"
+  let shared_writable = if ($shared | path exists) {
+    try {
+      let probe = ($shared | path join $".kiln2-cas-probe-(date now | format date '%s%f')")
+      "" | save --force $probe
+      rm -f $probe
+      true
+    } catch {
+      false
+    }
+  } else {
+    false
+  }
+
+  if $shared_writable {
+    $shared
+  } else {
+    let home = ($env.HOME? | default "")
+    if ($home | is-not-empty) {
+      let local_dir = ($home | path join ".local" "state" "kiln2" "cas-proofs" "native")
+      if not ($local_dir | path exists) {
+        mkdir $local_dir
+      }
+      $local_dir
+    } else {
+      ""
+    }
+  }
+}
+
+def native-cas-env []: nothing -> record {
+  let use_cache = (($env.KILN2_CAS_CACHE? | default "0") == "1")
+  let explicit_vein = ($env.VEIN_CAS_DIR? | default "")
+  let explicit_octet = ($env.OCTET_CAS_DIR? | default "")
+
+  if (not $use_cache) and ($explicit_vein | is-empty) and ($explicit_octet | is-empty) {
+    return {}
+  }
+
+  let fallback = if $use_cache {
+    default-native-cas-dir
+  } else {
+    ""
+  }
+
+  let vein_dir = if ($explicit_vein | is-not-empty) {
+    $explicit_vein
+  } else {
+    $fallback
+  }
+
+  let octet_dir = if ($explicit_octet | is-not-empty) {
+    $explicit_octet
+  } else {
+    $fallback
+  }
+
+  mut env_map = {}
+  if ($vein_dir | is-not-empty) {
+    if not ($vein_dir | path exists) {
+      mkdir $vein_dir
+    }
+    $env_map = ($env_map | insert VEIN_CAS_DIR $vein_dir)
+  }
+  if ($octet_dir | is-not-empty) {
+    if not ($octet_dir | path exists) {
+      mkdir $octet_dir
+    }
+    $env_map = ($env_map | insert OCTET_CAS_DIR $octet_dir)
+  }
+  $env_map
+}
+
 def list-target-rs-files [prefixes: list<string>, staged: bool]: nothing -> list<string> {
   let raw_files = if $staged {
     let res = (^git -c core.quotePath=false -c diff.renames=false diff --cached --name-only --no-renames --diff-filter=ACMT -- "crates/**/*.rs" | complete)
@@ -103,6 +177,7 @@ def "main octet-guard" [
   let receipt_args = (kamacite-receipt-args)
   let daemon_args = (octet-daemon-args)
   let pure_args = if $is_pure { ["--pure-core"] } else { [] }
+  let cas_env = (native-cas-env)
 
   mut failed = false
   for rel in $files {
@@ -113,9 +188,13 @@ def "main octet-guard" [
         $failed = true
         continue
       }
-      ($blob.stdout | ^cargo-octet guard $rel --stdin ...$pure_args ...$receipt_args ...$daemon_args --fail-on-findings | complete)
+      with-env $cas_env {
+        ($blob.stdout | ^cargo-octet guard $rel --stdin ...$pure_args ...$receipt_args ...$daemon_args --fail-on-findings | complete)
+      }
     } else {
-      (^cargo-octet guard $rel ...$pure_args ...$receipt_args ...$daemon_args --fail-on-findings | complete)
+      with-env $cas_env {
+        (^cargo-octet guard $rel ...$pure_args ...$receipt_args ...$daemon_args --fail-on-findings | complete)
+      }
     }
 
     if ($res.stdout | str trim | is-not-empty) {
@@ -156,18 +235,24 @@ def "main octet-seams" [
     }
   }
 
+  let extra_args = $extra
+  let cas_env = (native-cas-env)
   let res = (
-    ^cargo-octet seams .
-      --include-same-repo
-      --algo-equiv
-      --semantic-drift
-      --rust-nickel-drift
-      --nickel-drift
-      --ban-raw-domain-validators
-      --ban-raw-domain-strings
-      ...$extra
-      --output-format json
-    | complete
+    with-env $cas_env {
+      (
+        ^cargo-octet seams .
+          --include-same-repo
+          --algo-equiv
+          --semantic-drift
+          --rust-nickel-drift
+          --nickel-drift
+          --ban-raw-domain-validators
+          --ban-raw-domain-strings
+          ...$extra_args
+          --output-format json
+        | complete
+      )
+    }
   )
 
   if $res.exit_code != 0 {
@@ -198,16 +283,21 @@ def "main octet-seams" [
 # Run latest V4 `vein pre-commit` staged-file guard (weaker drift, pure-core effect leaks, fleet duplicates, Mneme guards).
 def "main vein-precommit" [] {
   require-tool "vein"
+  let cas_env = (native-cas-env)
 
   let res = (
-    ^vein pre-commit
-      --repo .
-      --pure-scope crates/kiln-domain/src
-      --pure-scope crates/kiln-aspen-actors/src
-      --pure-scope crates/kiln-lattice-compiler/src
-      --pure-scope crates/kiln-projections/src
-      --json
-    | complete
+    with-env $cas_env {
+      (
+        ^vein pre-commit
+          --repo .
+          --pure-scope crates/kiln-domain/src
+          --pure-scope crates/kiln-aspen-actors/src
+          --pure-scope crates/kiln-lattice-compiler/src
+          --pure-scope crates/kiln-projections/src
+          --json
+        | complete
+      )
+    }
   )
 
   if ($res.stdout | str trim | is-not-empty) {
@@ -229,6 +319,7 @@ const MIN_VEIN_CROSS_LANGUAGE_GROUPS = 17
 # Run latest Vein fail-closed semantic, Nickel-contract, and Rust<->Nickel drift regression gates.
 def "main vein-drift" [] {
   require-tool "vein"
+  let cas_env = (native-cas-env)
 
   let checks = [
     { name: "semantic-drift", args: ["--include-same-repo", "--find-semantic-drift", "--fail-on-weaker-drift"] }
@@ -238,7 +329,7 @@ def "main vein-drift" [] {
   ]
 
   for chk in $checks {
-    let res = (^vein . ...$chk.args | complete)
+    let res = (with-env $cas_env { ^vein . ...$chk.args | complete })
     if ($res.stdout | str trim | is-not-empty) {
       print -n $res.stdout
     }
@@ -250,7 +341,7 @@ def "main vein-drift" [] {
       exit 1
     }
     if $chk.name == "schema-drift" {
-      let json_res = (^vein . --include-same-repo --check-schema-drift --json | complete)
+      let json_res = (with-env $cas_env { ^vein . --include-same-repo --check-schema-drift --json | complete })
       if $json_res.exit_code != 0 {
         print -e $"vein-drift[schema-drift] [FAIL]: vein --json exited ($json_res.exit_code)"
         exit 1
@@ -288,7 +379,7 @@ def compute-vein-octet-cas-key []: nothing -> string {
     let h = (^b3sum --no-names $f | str trim)
     $"file:($f)=($h)"
   })
-  let bin_lines = (["vein", "octet"] | each {|b|
+  let bin_lines = (["vein", "cargo-octet"] | each {|b|
     let resolved = (try { which $b | get -o 0.path | default "" } catch { "" })
     let bh = if ($resolved | is-not-empty) and ($resolved | path exists) {
       ^b3sum --no-names $resolved | str trim

@@ -405,7 +405,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "factory",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/animus",
@@ -466,7 +466,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "lab-app",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/basalt",
@@ -609,7 +609,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "factory",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/cap-root",
@@ -667,7 +667,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "factory",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/compiler-lab",
@@ -702,7 +702,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "core-infra",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/content-identity-core",
@@ -775,7 +775,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "factory",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/docking-layout",
@@ -793,7 +793,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "ui",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/durable-authority-state",
@@ -828,7 +828,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "core-infra",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/durable-file-publication",
@@ -847,7 +847,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "core-infra",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/environment-lab",
@@ -865,7 +865,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "lab-app",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/executable-extent",
@@ -884,7 +884,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "core-infra",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/execution-graph",
@@ -937,7 +937,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "lab-app",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/graphics-lab",
@@ -954,7 +954,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "lab-app",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/hardened-wasmtime-runtime",
@@ -974,7 +974,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "core-infra",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/host-control",
@@ -1053,7 +1053,7 @@ in
       mneme_enabled = true,
       mantle_native = false,
       tier = "core-infra",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/kindling-spark-os",
@@ -1069,7 +1069,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "kernel",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/maker-lab",
@@ -1084,7 +1084,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "lab-app",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/memory-lab",
@@ -1102,7 +1102,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "lab-app",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/meshtop",
@@ -1116,7 +1116,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "ui",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/mneme-core",
@@ -1147,7 +1147,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "core-infra",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/nickel-eval",
@@ -1168,7 +1168,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "factory",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/nickel-export",
@@ -1190,7 +1190,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "factory",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/noble-lang",
@@ -1217,7 +1217,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "factory",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/onix-darwin",
@@ -1236,7 +1236,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "core-infra",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/onix-device-transfer",
@@ -1254,7 +1254,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "core-infra",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/onix-mesh",
@@ -1287,7 +1287,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "core-infra",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/openvmm",
@@ -1302,7 +1302,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "kernel",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/ore",
@@ -1320,7 +1320,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "factory",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/perception-lab",
@@ -1338,7 +1338,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "lab-app",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/preserves-admission-core",
@@ -1372,7 +1372,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "factory",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/radicle-cob-git-store",
@@ -1387,7 +1387,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "core-infra",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/research-lab",
@@ -1421,7 +1421,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "kernel",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/rsi-lab",
@@ -1440,7 +1440,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "lab-app",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/runtime-admission-core",
@@ -1454,7 +1454,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "core-infra",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/runtime-backend-authority-core",
@@ -1468,7 +1468,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "core-infra",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/schema-identity-core",
@@ -1488,7 +1488,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "core-infra",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/schema-migration-core",
@@ -1508,7 +1508,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "core-infra",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/secret-screen-core",
@@ -1568,7 +1568,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "ui",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/spark-nixos",
@@ -1586,7 +1586,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "kernel",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/systems-lab",
@@ -1622,7 +1622,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "ui",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/trace-lab",
@@ -1656,7 +1656,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "core-infra",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/trellis",
@@ -1693,7 +1693,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "core-infra",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/ucan",
@@ -1720,7 +1720,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "core-infra",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/valence",
@@ -1759,7 +1759,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "kernel",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/weft",
@@ -1773,7 +1773,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "factory",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/wiki",
@@ -1791,7 +1791,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "factory",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "brittonr/kiln-fleet-sandbox",
@@ -1805,7 +1805,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "factory",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
   ],
 } | ProjectsManifest

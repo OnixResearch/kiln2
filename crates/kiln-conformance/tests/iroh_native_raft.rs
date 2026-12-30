@@ -260,42 +260,43 @@ fn discover_endpoint_id(bin: &Path, dir: &Path, key_file: &Path) -> Result<Strin
     Ok(ep_id)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn spawn_iroh_node(
-    bin: &Path,
-    cluster: &str,
-    role: &str,
+struct SpawnIrohNode<'a> {
+    bin: &'a Path,
+    cluster: &'a str,
+    role: &'a str,
     http_addr: SocketAddr,
     iroh_bind: SocketAddr,
-    key_file: &Path,
-    peer_arg: &str,
-    db_path: &Path,
-    snap_path: &Path,
-    node_id: &str,
-) -> Result<ChildGuard, Box<dyn Error>> {
-    let child = Command::new(bin)
+    key_file: &'a Path,
+    peer_arg: &'a str,
+    db_path: &'a Path,
+    snap_path: &'a Path,
+    node_id: &'a str,
+}
+
+fn spawn_iroh_node(spec: &SpawnIrohNode<'_>) -> Result<ChildGuard, Box<dyn Error>> {
+    let child = Command::new(spec.bin)
         .args([
             "--cluster",
-            cluster,
+            spec.cluster,
             "fleet-serve",
             "--role",
-            role,
+            spec.role,
             "--bind",
-            &http_addr.to_string(),
+            &spec.http_addr.to_string(),
             "--max-requests",
             "0",
             "--redb-db-path",
-            &db_path.to_string_lossy(),
+            &spec.db_path.to_string_lossy(),
             "--redb-snapshot-path",
-            &snap_path.to_string_lossy(),
+            &spec.snap_path.to_string_lossy(),
             "--local-node-id",
-            node_id,
+            spec.node_id,
             "--iroh-secret-key-file",
-            &key_file.to_string_lossy(),
+            &spec.key_file.to_string_lossy(),
             "--iroh-bind",
-            &iroh_bind.to_string(),
+            &spec.iroh_bind.to_string(),
             "--iroh-peer",
-            peer_arg,
+            spec.peer_arg,
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -347,30 +348,32 @@ fn iroh_native_raft_replication_ctrl_rpc_and_negative_auth_enforcement() -> Test
     let follower_peer_str = format!("{leader_ep}@{leader_iroh}");
 
     // Start follower first, then leader — ZERO HTTP --replication-peer flags!
-    let _follower = spawn_iroh_node(
-        &bin,
+    let follower_db = tmp.path().join("follower.redb");
+    let leader_db = tmp.path().join("leader.redb");
+    let _follower = spawn_iroh_node(&SpawnIrohNode {
+        bin: &bin,
         cluster,
-        "follower",
-        follower_http,
-        follower_iroh,
-        &follower_key,
-        &follower_peer_str,
-        &tmp.path().join("follower.redb"),
-        &follower_snap,
-        &follower_ep,
-    )?;
-    let _leader = spawn_iroh_node(
-        &bin,
+        role: "follower",
+        http_addr: follower_http,
+        iroh_bind: follower_iroh,
+        key_file: &follower_key,
+        peer_arg: &follower_peer_str,
+        db_path: &follower_db,
+        snap_path: &follower_snap,
+        node_id: &follower_ep,
+    })?;
+    let _leader = spawn_iroh_node(&SpawnIrohNode {
+        bin: &bin,
         cluster,
-        "leader",
-        leader_http,
-        leader_iroh,
-        &leader_key,
-        &leader_peer_str,
-        &tmp.path().join("leader.redb"),
-        &leader_snap,
-        &leader_ep,
-    )?;
+        role: "leader",
+        http_addr: leader_http,
+        iroh_bind: leader_iroh,
+        key_file: &leader_key,
+        peer_arg: &leader_peer_str,
+        db_path: &leader_db,
+        snap_path: &leader_snap,
+        node_id: &leader_ep,
+    })?;
 
     let f_init = wait_ready(follower_http)?;
     let l_init = wait_ready(leader_http)?;
@@ -629,18 +632,19 @@ fn iroh_native_raft_replication_ctrl_rpc_and_negative_auth_enforcement() -> Test
     let rogue_snap = tmp.path().join("rogue-seed.json");
     let rogue_seed = build_empty_envelope(cluster, 9, 10, &rogue_ep)?;
     fs::write(&rogue_snap, serde_json::to_vec(&rogue_seed)?)?;
-    let _rogue = spawn_iroh_node(
-        &bin,
+    let rogue_db = tmp.path().join("rogue.redb");
+    let _rogue = spawn_iroh_node(&SpawnIrohNode {
+        bin: &bin,
         cluster,
-        "leader",
-        rogue_http,
-        rogue_iroh,
-        &rogue_key,
-        &leader_peer_str, // points at follower!
-        &tmp.path().join("rogue.redb"),
-        &rogue_snap,
-        &rogue_ep,
-    )?;
+        role: "leader",
+        http_addr: rogue_http,
+        iroh_bind: rogue_iroh,
+        key_file: &rogue_key,
+        peer_arg: &leader_peer_str, // points at follower!
+        db_path: &rogue_db,
+        snap_path: &rogue_snap,
+        node_id: &rogue_ep,
+    })?;
     let _ = wait_ready(rogue_http)?;
 
     let rogue_acq_body = serde_json::to_vec(&json!({

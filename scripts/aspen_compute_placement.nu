@@ -557,21 +557,32 @@ def build-host-entry-from-iroh-offer [
     }
     let daemon_obs_ms = ($daemon_doc.observed_at_ms? | default 0 | into int)
     let daemon_obs_secs = ($daemon_obs_ms // 1000)
-    let base = (normalize-offer $daemon_doc false)
-    let resolved_host = ($daemon_doc.host_id? | default $host_label | str trim)
+    let probe_doc = ($iroh_rec.probe_offer? | default null)
+    let has_probe = (($probe_doc != null) and (($probe_doc | describe | str starts-with "record")))
+    let base = if $has_probe {
+        normalize-offer $probe_doc false
+    } else {
+        normalize-offer $daemon_doc false
+    }
+    let resolved_host = ($daemon_doc.host_id? | default ($base.host_id? | default $host_label) | str trim)
     let host_id = if ($resolved_host | is-not-empty) { $resolved_host } else { $host_label }
     let observed_at = if $daemon_obs_secs > 0 { $daemon_obs_secs } else { $base.observed_at }
     let expires_at = if ($observed_at + 30) > $base.expires_at { ($observed_at + 30) } else { $base.expires_at }
     let inv_ref = if (is-valid-blake3-ref $base.inventory_ref) { $base.inventory_ref } else { $daemon_digest }
+    let free_storage_mib = ($iroh_rec.free_storage_mib? | default ($base.free_storage_mib? | default 0) | into int)
+    let cgroup_v2_delegated = ($iroh_rec.cgroup_v2_delegated? | default ($base.cgroup_v2_delegated? | default false))
 
     let offer = ($base | merge {
         host_id: $host_id
         observed_at: $observed_at
         expires_at: $expires_at
         inventory_ref: $inv_ref
+        free_storage_mib: $free_storage_mib
+        cgroup_v2_delegated: $cgroup_v2_delegated
         agent_service_active: true
     })
     let accels = (summarize-accelerators ($daemon_doc.accelerators? | default []))
+    let inv_src = if $has_probe { $probe_doc } else { $daemon_doc }
     {
         source: $"iroh-quic:($host_id)"
         offer_path: ($iroh_rec.path? | default $offer_path)
@@ -579,11 +590,11 @@ def build-host-entry-from-iroh-offer [
         revision: ($daemon_doc.revision? | default 0 | into int)
         topology_generation: ($daemon_doc.topology_generation? | default 0 | into int)
         observed_at_ms: $daemon_obs_ms
-        cpu_model: ($daemon_doc.inventory?.cpu?.model_name? | default "")
-        physical_cores: ($daemon_doc.inventory?.cpu?.physical_cores? | default 0 | into int)
-        logical_cores: ($daemon_doc.inventory?.cpu?.logical_cores? | default $offer.free_cpu_cores | into int)
-        topology: ($daemon_doc.topology? | default "")
-        backend: ($daemon_doc.backend? | default "iroh-1.5-quic")
+        cpu_model: ($inv_src.inventory?.cpu?.model_name? | default "")
+        physical_cores: ($inv_src.inventory?.cpu?.physical_cores? | default 0 | into int)
+        logical_cores: ($inv_src.inventory?.cpu?.logical_cores? | default $offer.free_cpu_cores | into int)
+        topology: ($inv_src.offer?.topology? | default ($daemon_doc.topology? | default ""))
+        backend: ($inv_src.offer?.backend? | default ($daemon_doc.backend? | default "iroh-1.5-quic"))
         accelerators: $accels
         peer_links: ($daemon_doc.peer_links? | default [])
         offer: $offer

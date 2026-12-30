@@ -863,6 +863,9 @@ impl IrohRuntimeHandle {
                         "blake3": v.get("blake3").cloned().unwrap_or(Value::Null),
                         "age_secs": v.get("age_secs").cloned().unwrap_or(Value::Null),
                         "offer": v.get("offer").cloned().unwrap_or(Value::Null),
+                        "probe_offer": v.get("probe_offer").cloned().unwrap_or(Value::Null),
+                        "free_storage_mib": v.get("free_storage_mib").cloned().unwrap_or(Value::Null),
+                        "cgroup_v2_delegated": v.get("cgroup_v2_delegated").cloned().unwrap_or(Value::Null),
                         "error": v.get("error").cloned().unwrap_or(Value::Null),
                     }),
                     Err(err) => json!({
@@ -936,7 +939,17 @@ pub fn read_local_compute_offer(path: &str) -> Value {
         .get("observed_at_secs")
         .and_then(Value::as_u64)
         .map(|obs| now_secs.saturating_sub(obs))
+        .or_else(|| {
+            offer
+                .get("observed_at_ms")
+                .and_then(Value::as_u64)
+                .map(|ms| now_secs.saturating_sub(ms / 1_000))
+        })
         .or(mtime_age);
+    let probe_offer = query_local_molten_compute_offer();
+    let free_storage_mib = query_local_free_storage_mib();
+    let cgroup_v2_delegated =
+        fs::read_to_string("/sys/fs/cgroup/cgroup.controllers").is_ok_and(|s| !s.trim().is_empty());
     json!({
         "schema": IROH_COMPUTE_OFFER_SCHEMA,
         "ok": true,
@@ -944,8 +957,48 @@ pub fn read_local_compute_offer(path: &str) -> Value {
         "blake3": digest,
         "age_secs": age_secs,
         "offer": offer,
+        "probe_offer": probe_offer,
+        "free_storage_mib": free_storage_mib,
+        "cgroup_v2_delegated": cgroup_v2_delegated,
         "error": Value::Null,
     })
+}
+
+fn query_local_molten_compute_offer() -> Value {
+    let args = ["compute", "offers", "--json"];
+    for exe in [
+        "/mantle/store/1f5cfb2fdfe7bb228ff4a4377ba57261-molten/bin/molten",
+        "molten",
+        "/run/current-system/sw/bin/molten",
+    ] {
+        if let Ok(out) = run_checked_command(exe, &args)
+            && out.status.success()
+            && let Ok(val) = serde_json::from_slice::<Value>(&out.stdout)
+        {
+            return val;
+        }
+    }
+    Value::Null
+}
+
+fn query_local_free_storage_mib() -> u64 {
+    let args = ["-f", "-c", "%a:%S", "/"];
+    let out = run_checked_command("/run/current-system/sw/bin/stat", &args)
+        .or_else(|_| run_checked_command("stat", &args));
+    let Ok(out) = out else {
+        return 0;
+    };
+    if !out.status.success() {
+        return 0;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Some((blocks_raw, bsize_raw)) = text.trim().split_once(':') else {
+        return 0;
+    };
+    let (Ok(blocks), Ok(bsize)) = (blocks_raw.parse::<u128>(), bsize_raw.parse::<u128>()) else {
+        return 0;
+    };
+    u64::try_from(blocks.saturating_mul(bsize) / 1_048_576).unwrap_or(u64::MAX)
 }
 
 pub fn collect_local_drift_metadata() -> (String, Option<String>, Vec<Value>) {

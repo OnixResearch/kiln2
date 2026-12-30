@@ -1,20 +1,23 @@
 #!/usr/bin/env nu
-# Pure-Nushell Wave 14 Multi-Repo Enrollment, Read-Only Repo Audit & GitHub Webhook Smoke CLI
-# for OnixResearch/kiln2.
+# Pure-Nushell Full-Fleet Multi-Repo Auto-Discovery, Tiered Enrollment, Read-Only Repo Audit
+# & GitHub Webhook Smoke CLI for OnixResearch/kiln2.
 #
 # Zero `.py`/`.sh`, zero POSIX/bash shell glue, zero `nix` invocations, zero hardcoded host
 # home paths, zero echoed secrets, and RFC 4231 in-process HMAC-SHA256 signing.
 #
 # Usage:
 #   nu scripts/fleet_projects.nu list [--manifest deploy/projects.ncl] [--json]
+#   nu scripts/fleet_projects.nu discover [--manifest deploy/projects.ncl] [--json]
 #   nu scripts/fleet_projects.nu audit-repos [--manifest deploy/projects.ncl] [--json]
-#   nu scripts/fleet_projects.nu enroll-live [--manifest deploy/projects.ncl] [--endpoint http://127.0.0.1:8096] [--peer-endpoint http://100.108.13.4:8096] [--json]
+#   nu scripts/fleet_projects.nu enroll-live [--manifest deploy/projects.ncl] [--endpoint http://127.0.0.1:8096] [--peer-endpoint http://100.108.13.4:8096] [--peer-ssh root@100.108.13.4] [--batch-size 16] [--json]
 #   nu scripts/fleet_projects.nu webhook-smoke [--endpoint http://127.0.0.1:8096] [--secret-path /etc/kiln2/github-webhook.secret] [--json]
 
 const DEFAULT_MANIFEST = "deploy/projects.ncl"
 const DEFAULT_ENDPOINT = "http://127.0.0.1:8096"
 const DEFAULT_PEER_ENDPOINT = "http://100.108.13.4:8096"
 const DEFAULT_WEBHOOK_SECRET_PATH = "/etc/kiln2/github-webhook.secret"
+const DEFAULT_ENROLL_BATCH_SIZE = 16
+const MAX_FLEET_HTTP_BYTES = 262144
 const EXPECTED_SCHEMA_VERSION = "kiln2.projects.v1"
 const NIX_INVOCATIONS = 0
 
@@ -41,6 +44,61 @@ def resolve-manifest-path [manifest: string]: nothing -> string {
         } else {
             error make { msg: $"projects manifest not found: ($manifest)" }
         }
+    }
+}
+
+def resolve-repo-dir [repo: string]: nothing -> string {
+    let lower = ($repo | str lowercase)
+    if $lower == "onixcomputer/onix-core" {
+        return ($env.HOME | path join "git" "onix-core")
+    }
+    if $lower == "brittonr/kiln-fleet-sandbox" {
+        return ($env.HOME | path join "git" "kiln-fleet-sandbox")
+    }
+    let parts = ($repo | split row "/")
+    if ($parts | length) != 2 {
+        return ($env.HOME | path join "git" $repo)
+    }
+    let org = ($parts | get 0)
+    let name = ($parts | get 1)
+    let primary = ($env.HOME | path join "git" $org $name)
+    if ($primary | path exists) {
+        $primary
+    } else {
+        let flat = ($env.HOME | path join "git" $name)
+        if ($flat | path exists) { $flat } else { $primary }
+    }
+}
+
+def projects-index-cache-path []: nothing -> string {
+    $env.HOME | path join ".local" "state" "kiln2" "projects-index.json"
+}
+
+def write-projects-index [evaled: record]: nothing -> record {
+    let cache_path = (projects-index-cache-path)
+    let parent_dir = ($cache_path | path dirname)
+    mkdir $parent_dir
+    let by_repo = ($evaled.projects | reduce -f {} {|p, acc|
+        $acc | insert $p.repo {
+            claim_units: $p.claim_units
+            tier: $p.tier
+            gate_mode: ($p.gate_mode? | default "observe")
+            vcs: $p.vcs
+            default_branch: $p.default_branch
+        }
+    })
+    let index_doc = {
+        schema: "kiln2.projects-index.v1"
+        manifest_digest: $evaled.manifest_digest
+        count: ($evaled.projects | length)
+        by_repo: $by_repo
+    }
+    let raw = ($index_doc | to json --raw)
+    $raw | save --force $cache_path
+    {
+        written: true
+        count: ($evaled.projects | length)
+        index_digest: (blake3-text $raw)
     }
 }
 
@@ -72,6 +130,20 @@ def eval-projects-manifest [manifest: string]: nothing -> record {
         manifest_digest: (blake3-text $raw_json)
         projects: $projects
         raw_json: $raw_json
+    }
+}
+
+def project-to-wire [p: record]: nothing -> record {
+    {
+        repo: $p.repo
+        vcs: $p.vcs
+        default_branch: $p.default_branch
+        claim_units: $p.claim_units
+        cairn_enabled: $p.cairn_enabled
+        vein_octet_enabled: $p.vein_octet_enabled
+        mneme_enabled: $p.mneme_enabled
+        mantle_native: $p.mantle_native
+        tier: $p.tier
     }
 }
 
@@ -134,6 +206,27 @@ def http-get-json [url: string]: nothing -> record {
     $res
 }
 
+def ssh-get-json [ssh_target: string, remote_url: string]: nothing -> record {
+    let cmd = $"curl -sf ($remote_url)"
+    let res = (^ssh -o ConnectTimeout=8 $ssh_target $cmd | complete)
+    if $res.exit_code != 0 {
+        return {
+            transport_ok: false
+            http_status: 0
+            parsed: {}
+            error: ($res.stderr | str trim | default $"ssh curl exited ($res.exit_code)")
+        }
+    }
+    let txt = ($res.stdout | str trim)
+    let parsed = (try { $txt | from json } catch { { raw: $txt } })
+    {
+        transport_ok: true
+        http_status: 200
+        parsed: $parsed
+        error: ""
+    }
+}
+
 def http-post-raw [url: string, raw_body: string, headers: record]: nothing -> record {
     let raw_bytes = ($raw_body | into binary)
     let full_headers = ($headers | upsert "Content-Type" "application/json")
@@ -176,17 +269,73 @@ def find-mneme-files [repo_dir: string]: nothing -> list<string> {
     | sort
 }
 
+def inspect-vcs-dir [repo_dir: string]: nothing -> record {
+    let git_marker = ($repo_dir | path join ".git")
+    let pijul_marker = ($repo_dir | path join ".pijul")
+    let jj_marker = ($repo_dir | path join ".jj")
+    let jj_repo_marker = ($repo_dir | path join ".jj" "repo")
+
+    let has_git = ($git_marker | path exists)
+    let has_pijul = ($pijul_marker | path exists)
+    let has_jj = ($jj_marker | path exists)
+
+    let is_git_worktree = ($has_git and (($git_marker | path type) == "file"))
+    let is_jj_workspace = ($has_jj and ($jj_repo_marker | path exists) and (($jj_repo_marker | path type) == "file"))
+    let is_worktree = ($is_git_worktree or $is_jj_workspace)
+    let is_canonical_vcs = ((not $is_worktree) and ($has_git or $has_pijul or $has_jj))
+
+    let vcs = if ($has_pijul and $has_git) {
+        "pijul+git"
+    } else if $has_pijul {
+        "pijul"
+    } else if $has_jj {
+        "jj"
+    } else if $has_git {
+        "git"
+    } else {
+        "none"
+    }
+
+    let default_branch = if $has_git and (not $is_worktree) {
+        let head = (^git -C $repo_dir rev-parse --abbrev-ref HEAD | complete)
+        let head_br = if $head.exit_code == 0 { $head.stdout | str trim } else { "" }
+        if ($head_br in ["main", "master", "molten"]) {
+            $head_br
+        } else {
+            let sym = (^git -C $repo_dir symbolic-ref --short refs/remotes/origin/HEAD | complete)
+            if $sym.exit_code == 0 {
+                $sym.stdout | str trim | str replace "origin/" ""
+            } else if ($head_br | is-not-empty) and ($head_br != "HEAD") {
+                $head_br
+            } else {
+                "main"
+            }
+        }
+    } else {
+        "main"
+    }
+
+    {
+        has_git: $has_git
+        has_pijul: $has_pijul
+        has_jj: $has_jj
+        is_worktree: $is_worktree
+        is_canonical_vcs: $is_canonical_vcs
+        vcs: $vcs
+        default_branch: $default_branch
+    }
+}
+
 def audit-single-repo [project: record]: nothing -> record {
-    let parts = ($project.repo | split row "/")
-    let org = ($parts | get 0)
-    let name = ($parts | get 1)
-    let repo_dir = ($env.HOME | path join "git" $org $name)
+    let repo_dir = (resolve-repo-dir $project.repo)
     let checkout_exists = ($repo_dir | path exists)
+    let gate_mode = ($project.gate_mode? | default "observe")
 
     if not $checkout_exists {
         return {
             repo: $project.repo
             tier: $project.tier
+            gate_mode: $gate_mode
             manifest_vcs: $project.vcs
             manifest_default_branch: $project.default_branch
             checkout_exists: false
@@ -209,21 +358,8 @@ def audit-single-repo [project: record]: nothing -> record {
         }
     }
 
-    let has_pijul = (($repo_dir | path join ".pijul") | path exists)
-    let has_jj = (($repo_dir | path join ".jj") | path exists)
-    let has_git = (($repo_dir | path join ".git") | path exists)
-    let detected_vcs = if ($has_pijul and $has_git) {
-        "pijul+git"
-    } else if $has_pijul {
-        "pijul"
-    } else if $has_jj {
-        "jj"
-    } else if $has_git {
-        "git"
-    } else {
-        "none"
-    }
-    let vcs_matches = ($detected_vcs == $project.vcs)
+    let vcs_info = (inspect-vcs-dir $repo_dir)
+    let vcs_matches = ($vcs_info.vcs == $project.vcs)
     let cairn_dir = (($repo_dir | path join ".cairn") | path exists)
     let claim_units_ncl = (($repo_dir | path join ".cairn" "claim-units.ncl") | path exists)
     let mneme_files = (find-mneme-files $repo_dir)
@@ -248,13 +384,14 @@ def audit-single-repo [project: record]: nothing -> record {
     {
         repo: $project.repo
         tier: $project.tier
+        gate_mode: $gate_mode
         manifest_vcs: $project.vcs
         manifest_default_branch: $project.default_branch
         checkout_exists: true
-        detected_pijul: $has_pijul
-        detected_jj: $has_jj
-        detected_git: $has_git
-        detected_vcs: $detected_vcs
+        detected_pijul: $vcs_info.has_pijul
+        detected_jj: $vcs_info.has_jj
+        detected_git: $vcs_info.has_git
+        detected_vcs: $vcs_info.vcs
         vcs_matches_manifest: $vcs_matches
         cairn_dir: $cairn_dir
         claim_units_ncl: $claim_units_ncl
@@ -297,6 +434,7 @@ def "main list" [
                 vcs: $p.vcs
                 branch: $p.default_branch
                 tier: $p.tier
+                gate_mode: ($p.gate_mode? | default "observe")
                 cairn: $p.cairn_enabled
                 vein_octet: $p.vein_octet_enabled
                 mneme: $p.mneme_enabled
@@ -305,6 +443,141 @@ def "main list" [
             }
         })
         print $rows
+    }
+}
+
+# Read-only discovery scan of local canonical VCS repositories vs deploy/projects.ncl.
+def "main discover" [
+    --manifest: string = $DEFAULT_MANIFEST # Path to projects Nickel manifest
+    --json                                 # Emit structured JSON output
+] {
+    let evaled = (eval-projects-manifest $manifest)
+    let enrolled_map = ($evaled.projects | reduce -f {} {|p, acc|
+        $acc | insert $p.repo $p
+    })
+
+    let onix_dir = ($env.HOME | path join "git" "OnixResearch")
+    mut candidates: list<record> = []
+    if ($onix_dir | path exists) {
+        let entries = (ls --long $onix_dir | where type == "dir" | sort-by name)
+        for e in $entries {
+            let dir_name = ($e.name | path basename)
+            $candidates = ($candidates | append {
+                dir_path: $e.name
+                dir_name: $dir_name
+                repo: $"OnixResearch/($dir_name)"
+            })
+        }
+    }
+
+    let onix_core_dir = ($env.HOME | path join "git" "onix-core")
+    if ($onix_core_dir | path exists) {
+        $candidates = ($candidates | append {
+            dir_path: $onix_core_dir
+            dir_name: "onix-core"
+            repo: "OnixComputer/onix-core"
+        })
+    }
+
+    let sandbox_dir = ($env.HOME | path join "git" "kiln-fleet-sandbox")
+    if ($sandbox_dir | path exists) {
+        $candidates = ($candidates | append {
+            dir_path: $sandbox_dir
+            dir_name: "kiln-fleet-sandbox"
+            repo: "brittonr/kiln-fleet-sandbox"
+        })
+    }
+
+    mut discovered: list<record> = []
+    mut skipped_worktrees: list<string> = []
+    mut skipped_non_vcs: list<string> = []
+
+    for c in $candidates {
+        let vcs_info = (inspect-vcs-dir $c.dir_path)
+        if $vcs_info.is_worktree {
+            $skipped_worktrees = ($skipped_worktrees | append $c.dir_name)
+            continue
+        }
+        if not $vcs_info.is_canonical_vcs {
+            $skipped_non_vcs = ($skipped_non_vcs | append $c.dir_name)
+            continue
+        }
+        let cairn_dir = (($c.dir_path | path join ".cairn") | path exists)
+        let claim_units_ncl = (($c.dir_path | path join ".cairn" "claim-units.ncl") | path exists)
+        let mneme_files = (find-mneme-files $c.dir_path)
+        let mantle_ncl = (($c.dir_path | path join "mantle.ncl") | path exists)
+        let flake_nix = (($c.dir_path | path join "flake.nix") | path exists)
+        let manifest_entry = ($enrolled_map | get -o $c.repo)
+        let is_enrolled = ($manifest_entry != null)
+
+        $discovered = ($discovered | append {
+            repo: $c.repo
+            dir_name: $c.dir_name
+            vcs: $vcs_info.vcs
+            default_branch: $vcs_info.default_branch
+            cairn_dir: $cairn_dir
+            claim_units_ncl: $claim_units_ncl
+            mneme_count: ($mneme_files | length)
+            mantle_ncl: $mantle_ncl
+            flake_nix: $flake_nix
+            enrolled: $is_enrolled
+            manifest_tier: (if $is_enrolled { $manifest_entry.tier } else { "" })
+            manifest_gate_mode: (if $is_enrolled { $manifest_entry.gate_mode? | default "observe" } else { "" })
+        })
+    }
+
+    let discovered_sorted = ($discovered | sort-by repo)
+    let discovered_slugs = ($discovered_sorted | get repo)
+    let unenrolled = ($discovered_sorted | where enrolled == false | get repo)
+    let missing_local = ($evaled.projects | get repo | where {|r| $r not-in $discovered_slugs })
+
+    let report = {
+        schema: "kiln2.fleet-projects-discover.v1"
+        observed_at_secs: (date now | format date "%s" | into int)
+        nix_invocations: $NIX_INVOCATIONS
+        manifest: $evaled.manifest
+        schema_version: $evaled.schema_version
+        manifest_digest: $evaled.manifest_digest
+        ok: (($unenrolled | is-empty) and ($missing_local | is-empty))
+        summary: {
+            discovered_count: ($discovered_sorted | length)
+            manifest_count: ($evaled.projects | length)
+            enrolled_count: ($discovered_sorted | where enrolled == true | length)
+            unenrolled_count: ($unenrolled | length)
+            unenrolled_repos: $unenrolled
+            missing_local_from_manifest: $missing_local
+            skipped_worktrees_count: ($skipped_worktrees | length)
+            skipped_non_vcs_count: ($skipped_non_vcs | length)
+            cairn_dir_present: ($discovered_sorted | where cairn_dir == true | length)
+            mantle_ncl_present: ($discovered_sorted | where mantle_ncl == true | length)
+            mneme_repos_present: ($discovered_sorted | where mneme_count > 0 | length)
+        }
+        repos: $discovered_sorted
+        non_claims: [
+            "read-only discovery inspects canonical local VCS repositories under the user git checkout root while skipping linked git worktrees and jj workspaces; it does not mutate any repository or verify remote kiln2 enrollment"
+        ]
+    }
+
+    if $json {
+        print ($report | to json --indent 2)
+    } else {
+        let rows = ($discovered_sorted | each {|r|
+            {
+                repo: $r.repo
+                vcs: $r.vcs
+                branch: $r.default_branch
+                cairn: $r.cairn_dir
+                mneme: $r.mneme_count
+                mantle: $r.mantle_ncl
+                enrolled: $r.enrolled
+                tier: $r.manifest_tier
+                gate_mode: $r.manifest_gate_mode
+            }
+        })
+        print $rows
+    }
+    if not $report.ok {
+        exit 1
     }
 }
 
@@ -353,6 +626,8 @@ def "main audit-repos" [
         let summary_rows = ($rows | each {|r|
             {
                 repo: $r.repo
+                tier: $r.tier
+                gate_mode: $r.gate_mode
                 exists: $r.checkout_exists
                 vcs: $r.detected_vcs
                 match: $r.vcs_matches_manifest
@@ -371,29 +646,80 @@ def "main audit-repos" [
     }
 }
 
-# Evaluate deploy/projects.ncl, enroll projects on live kiln2, and verify primary + peer convergence.
+# Evaluate deploy/projects.ncl, chunk-enroll projects on live kiln2, cache fast hook index,
+# and verify primary + peer convergence.
 def "main enroll-live" [
     --manifest: string = $DEFAULT_MANIFEST          # Path to projects Nickel manifest
     --endpoint: string = $DEFAULT_ENDPOINT          # Primary kiln2 HTTP endpoint
     --peer-endpoint: string = $DEFAULT_PEER_ENDPOINT # Optional peer kiln2 HTTP endpoint (empty to skip)
+    --peer-ssh: string = ""                         # Optional SSH target to probe peer loopback :8096
+    --batch-size: int = $DEFAULT_ENROLL_BATCH_SIZE  # Chunk size per POST /v1/projects/enroll (15-20 recommended)
     --json                                          # Emit structured JSON output
 ] {
+    if ($batch_size < 1) or ($batch_size > 25) {
+        error make { msg: $"--batch-size must be between 1 and 25, got ($batch_size)" }
+    }
     let evaled = (eval-projects-manifest $manifest)
     let primary = (trim-slash $endpoint)
     let peer = (trim-slash $peer_endpoint)
+    let peer_ssh_clean = ($peer_ssh | str trim)
     let expected_count = ($evaled.projects | length)
-    let enroll_payload = ({ projects: $evaled.projects } | to json --raw)
+    let wire_projects = ($evaled.projects | each {|p| project-to-wire $p })
+    let batches = ($wire_projects | chunks $batch_size)
 
-    mut violations = []
+    mut violations: list<string> = []
+    mut batch_receipts: list<record> = []
+    mut batch_idx = 0
 
-    let enroll_resp = (http-post-raw $"($primary)/v1/projects/enroll" $enroll_payload {})
-    if (not $enroll_resp.transport_ok) or ($enroll_resp.http_status != 200) {
-        $violations = ($violations | append $"ENROLL_POST_FAILED: status=($enroll_resp.http_status) err=($enroll_resp.error)")
+    for batch in $batches {
+        $batch_idx = ($batch_idx + 1)
+        let payload = ({
+            schema_version: $EXPECTED_SCHEMA_VERSION
+            projects: $batch
+        } | to json --raw)
+        let payload_bytes = ($payload | into binary | bytes length)
+        if $payload_bytes > $MAX_FLEET_HTTP_BYTES {
+            $violations = ($violations | append $"ENROLL_BATCH_OVERSIZED: batch=($batch_idx) bytes=($payload_bytes) max=($MAX_FLEET_HTTP_BYTES)")
+            $batch_receipts = ($batch_receipts | append {
+                batch_index: $batch_idx
+                batch_size: ($batch | length)
+                payload_bytes: $payload_bytes
+                http_status: 0
+                total_projects: 0
+                commit_index: 0
+                replicated_peers_ok: 0
+                error: "payload exceeds MAX_FLEET_HTTP_BYTES"
+            })
+            continue
+        }
+        let resp = (http-post-raw $"($primary)/v1/projects/enroll" $payload {})
+        if (not $resp.transport_ok) or ($resp.http_status != 200) {
+            let err_detail = if ($resp.error | is-not-empty) {
+                $resp.error
+            } else {
+                $resp.parsed | to json --raw
+            }
+            $violations = ($violations | append $"ENROLL_POST_FAILED: batch=($batch_idx) status=($resp.http_status) err=($err_detail)")
+        }
+        $batch_receipts = ($batch_receipts | append {
+            batch_index: $batch_idx
+            batch_size: ($batch | length)
+            payload_bytes: $payload_bytes
+            http_status: $resp.http_status
+            total_projects: ($resp.parsed.total_projects? | default 0)
+            commit_index: ($resp.parsed.commit_index? | default 0)
+            replicated_peers_ok: ($resp.parsed.replicated_peers_ok? | default 0)
+            error: $resp.error
+        })
     }
 
+    let index_cache = (write-projects-index $evaled)
+
     let primary_get = (http-get-json $"($primary)/v1/projects")
+    let primary_health = (http-get-json $"($primary)/v1/health")
     let primary_count = ($primary_get.parsed.count? | default (-1))
     let primary_digest = ($primary_get.parsed.projects_digest? | default "")
+    let primary_state_digest = ($primary_health.parsed.state_digest? | default "")
     if (not $primary_get.transport_ok) or ($primary_get.http_status != 200) {
         $violations = ($violations | append $"PRIMARY_GET_PROJECTS_FAILED: status=($primary_get.http_status) err=($primary_get.error)")
     } else {
@@ -406,21 +732,36 @@ def "main enroll-live" [
     }
 
     mut peer_checked = false
+    mut peer_via = "none"
     mut peer_status = 0
     mut peer_count = -1
     mut peer_digest = ""
+    mut peer_state_digest = ""
     mut peer_error = ""
     mut digests_match = false
+    mut state_digests_match = false
 
-    if ($peer | is-not-empty) {
+    if ($peer | is-not-empty) or ($peer_ssh_clean | is-not-empty) {
         $peer_checked = true
-        let peer_get = (http-get-json $"($peer)/v1/projects")
+        let peer_get = if ($peer | is-not-empty) {
+            $peer_via = "http"
+            http-get-json $"($peer)/v1/projects"
+        } else {
+            $peer_via = "ssh"
+            ssh-get-json $peer_ssh_clean "http://127.0.0.1:8096/v1/projects"
+        }
+        let peer_health = if ($peer | is-not-empty) {
+            http-get-json $"($peer)/v1/health"
+        } else {
+            ssh-get-json $peer_ssh_clean "http://127.0.0.1:8096/v1/health"
+        }
         $peer_status = $peer_get.http_status
         $peer_count = ($peer_get.parsed.count? | default (-1))
         $peer_digest = ($peer_get.parsed.projects_digest? | default "")
+        $peer_state_digest = ($peer_health.parsed.state_digest? | default "")
         $peer_error = $peer_get.error
         if (not $peer_get.transport_ok) or ($peer_get.http_status != 200) {
-            $violations = ($violations | append $"PEER_GET_PROJECTS_FAILED: status=($peer_get.http_status) err=($peer_get.error)")
+            $violations = ($violations | append $"PEER_GET_PROJECTS_FAILED: via=($peer_via) status=($peer_get.http_status) err=($peer_get.error)")
         } else {
             if $peer_count != $expected_count {
                 $violations = ($violations | append $"PEER_COUNT_MISMATCH: expected ($expected_count), got ($peer_count)")
@@ -429,9 +770,14 @@ def "main enroll-live" [
             if not $digests_match {
                 $violations = ($violations | append $"PROJECTS_DIGEST_MISMATCH: primary=($primary_digest) peer=($peer_digest)")
             }
+            $state_digests_match = (($primary_state_digest | is-not-empty) and ($primary_state_digest == $peer_state_digest))
+            if not $state_digests_match {
+                $violations = ($violations | append $"STATE_DIGEST_MISMATCH: primary=($primary_state_digest) peer=($peer_state_digest)")
+            }
         }
     } else {
         $digests_match = ($primary_digest | is-not-empty)
+        $state_digests_match = ($primary_state_digest | is-not-empty)
     }
 
     let report = {
@@ -442,30 +788,35 @@ def "main enroll-live" [
         manifest: $evaled.manifest
         manifest_digest: $evaled.manifest_digest
         expected_count: $expected_count
+        batch_size: $batch_size
+        batch_count: ($batch_receipts | length)
+        batches: $batch_receipts
+        index_cache: $index_cache
         primary: {
             endpoint: $primary
-            enroll_http_status: $enroll_resp.http_status
-            enroll_response: $enroll_resp.parsed
-            enroll_error: $enroll_resp.error
             get_http_status: $primary_get.http_status
             count: $primary_count
             projects_digest: $primary_digest
+            state_digest: $primary_state_digest
             commit_index: ($primary_get.parsed.commit_index? | default 0)
             sequence: ($primary_get.parsed.sequence? | default 0)
             get_error: $primary_get.error
         }
         peer: {
             checked: $peer_checked
-            endpoint: $peer
+            via: $peer_via
+            endpoint: (if ($peer | is-not-empty) { $peer } else { $peer_ssh_clean })
             get_http_status: $peer_status
             count: $peer_count
             projects_digest: $peer_digest
+            state_digest: $peer_state_digest
             error: $peer_error
         }
         digests_match: $digests_match
+        state_digests_match: $state_digests_match
         violations: $violations
         non_claims: [
-            "live project enrollment verifies /v1/projects/enroll HTTP admission and primary/peer projects_digest equality; it does not enroll offline nodes that are not queried"
+            "live project enrollment verifies chunked /v1/projects/enroll HTTP admission, primary/peer projects_digest and state_digest equality, and local projects-index cache refresh; it does not enroll offline nodes that are not queried"
         ]
     }
 
@@ -680,9 +1031,9 @@ def "main webhook-smoke" [
     }
 }
 
-# Multi-repo enrollment catalog, local repo audit, live enrollment, and webhook smoke CLI.
+# Multi-repo discovery, enrollment catalog, local repo audit, live enrollment, and webhook smoke CLI.
 def main [] {
-    print "Usage: nu scripts/fleet_projects.nu <list|audit-repos|enroll-live|webhook-smoke> [flags]"
+    print "Usage: nu scripts/fleet_projects.nu <list|discover|audit-repos|enroll-live|webhook-smoke> [flags]"
     print $"Default manifest: ($DEFAULT_MANIFEST)"
     print $"Default endpoint: ($DEFAULT_ENDPOINT)"
 }

@@ -1,12 +1,13 @@
 #!/usr/bin/env nu
-# Pure-Nushell Wave 15 Event-Driven 10-Repo Autonomous Software Factory Orchestrator
+# Pure-Nushell Full-Fleet 88-Repo Autonomous Software Factory Orchestrator
 # for OnixResearch/kiln2.
 #
 # Evaluates `deploy/projects.ncl` via `mantle eval`, routes compute placement via
 # `scripts/silicon_scheduler.nu`, plans isolated Aspen World CoW branches, constructs each
 # repository's exact gate DAG (`cairn`, `vein+octet`, `mneme`, `mantle`, `cargo test`),
-# classifies `tcb_required` vs `review_inversion_auto_admit`, runs strictly read-only on-disk
-# + live enrollment verifications, and emits BLAKE3-signed proof receipts with `non_claims`.
+# enforces `gate_mode` (`strict` vs `observe`), classifies `tcb_required` vs
+# `review_inversion_auto_admit`, runs strictly read-only on-disk + live enrollment
+# verifications, and emits BLAKE3-signed proof receipts with `non_claims`.
 #
 # Zero `.py`/`.sh`, zero `nix` invocations, zero hardcoded host paths, zero placeholder hex digests,
 # and mandatory non-empty `non_claims`.
@@ -14,7 +15,7 @@
 # Usage:
 #   nu scripts/factory_orchestrator.nu plan --repo <org/name> [--trigger webhook|cairn|manual] [--workload <class>] [--json]
 #   nu scripts/factory_orchestrator.nu dispatch --repo <org/name> [--trigger webhook|cairn|manual] [--workload <class>] [--execute] [--json]
-#   nu scripts/factory_orchestrator.nu sweep [--trigger webhook|cairn|manual] [--workload <class>] [--json]
+#   nu scripts/factory_orchestrator.nu sweep [--trigger webhook|cairn|manual] [--workload <class>] [--tier all|core-infra|factory|kernel|ui|lab-app] [--gate-mode all|strict|observe] [--json]
 
 const DEFAULT_MANIFEST = "deploy/projects.ncl"
 const DEFAULT_PROFILES = "deploy/silicon-profiles.ncl"
@@ -23,11 +24,15 @@ const DEFAULT_ENDPOINT = "http://127.0.0.1:8096"
 const DEFAULT_WORKLOAD = "rust_build_heavy"
 const EXPECTED_PROJECTS_SCHEMA = "kiln2.projects.v1"
 const VALID_TRIGGERS = ["webhook", "cairn", "manual"]
+const VALID_TIERS = ["all", "core-infra", "factory", "kernel", "ui", "lab-app"]
+const VALID_GATE_MODES = ["all", "strict", "observe"]
+const SWEEP_THREADS = 8
 const NIX_INVOCATIONS = 0
 
 const FACTORY_NON_CLAIMS = [
     "factory orchestrator executes strictly read-only repository checks, live enrollment queries, and silicon placement reads without mutating working trees, Aspen World branches, or live systemd services"
-    "a verdict of 'admitted' proves local manifest alignment, live enrollment, and read-only gate checks (cairn/mneme/mantle) at observation time; it does not execute cargo test or grant merge authority"
+    "a verdict of 'admitted' proves strict-tier local manifest alignment, live enrollment, and passing read-only gate checks (cairn/mneme/mantle) at observation time; it does not execute cargo test or grant merge authority"
+    "a verdict of 'admitted_observe' proves observe-tier enrollment and checkout alignment while preserving raw cairn/mneme/mantle findings in checks and observed_issues without hiding onboarding debt"
     "review_inversion_auto_admit classification reflects declared gate coverage in deploy/projects.ncl and remains bounded by Rising-Tide and Cairn policy enforcement"
 ]
 
@@ -79,6 +84,64 @@ def validate-trigger [trigger: string]: nothing -> string {
     } else {
         error make { msg: $"invalid trigger '($trigger)'; expected one of: ($VALID_TRIGGERS | str join ', ')" }
     }
+}
+
+def validate-tier [tier: string]: nothing -> string {
+    let t = ($tier | str trim | str lowercase)
+    if ($t in $VALID_TIERS) {
+        $t
+    } else {
+        error make { msg: $"invalid tier '($tier)'; expected one of: ($VALID_TIERS | str join ', ')" }
+    }
+}
+
+def validate-gate-mode [gate_mode: string]: nothing -> string {
+    let g = ($gate_mode | str trim | str lowercase)
+    if ($g in $VALID_GATE_MODES) {
+        $g
+    } else {
+        error make { msg: $"invalid gate_mode '($gate_mode)'; expected one of: ($VALID_GATE_MODES | str join ', ')" }
+    }
+}
+
+def project-gate-mode [project: record]: nothing -> string {
+    let raw = ($project.gate_mode? | default "observe" | str trim | str lowercase)
+    if ($raw in ["strict", "observe"]) {
+        $raw
+    } else {
+        "observe"
+    }
+}
+
+def resolve-repo-dir [repo: string]: nothing -> string {
+    let lower = ($repo | str lowercase)
+    if $lower == "onixcomputer/onix-core" {
+        return ($env.HOME | path join "git" "onix-core")
+    }
+    if $lower == "brittonr/kiln-fleet-sandbox" {
+        return ($env.HOME | path join "git" "kiln-fleet-sandbox")
+    }
+    let parts = ($repo | split row "/")
+    if ($parts | length) != 2 {
+        return ($env.HOME | path join "git" $repo)
+    }
+    let org = ($parts | get 0)
+    let name = ($parts | get 1)
+    let primary = ($env.HOME | path join "git" $org $name)
+    if ($primary | path exists) {
+        $primary
+    } else {
+        let flat = ($env.HOME | path join "git" $name)
+        if ($flat | path exists) { $flat } else { $primary }
+    }
+}
+
+def redact-host-paths [text: string, repo_dir: string]: nothing -> string {
+    $text
+    | str replace --all $"($repo_dir)/" ""
+    | str replace --all $repo_dir "."
+    | str replace --all $"($env.HOME)/" "~/"
+    | str replace --all $env.HOME "~"
 }
 
 def load-projects-manifest [manifest: string]: nothing -> record {
@@ -326,11 +389,13 @@ def build-repo-plan [
     let branch_id = $"world/($branch_name)"
     let dag = (build-gate-dag $project $branch_name)
     let admission = (classify-admission-lane $project)
+    let gate_mode = (project-gate-mode $project)
 
     let canonical_plan = ({
         schema: "kiln2.factory-plan.v1"
         manifest_digest: $manifest_meta.manifest_digest
         repo: $project.repo
+        gate_mode: $gate_mode
         trigger: $trigger
         workload: $workload
         selected_host: ($placement.selected_host? | default "")
@@ -349,6 +414,7 @@ def build-repo-plan [
         manifest_digest: $manifest_meta.manifest_digest
         repo: $project.repo
         tier: $project.tier
+        gate_mode: $gate_mode
         vcs: $project.vcs
         default_branch: $project.default_branch
         trigger: $trigger
@@ -395,13 +461,12 @@ def verify-repo-readonly [
     live_enrollment: record
     execute_mode: bool
 ]: nothing -> record {
-    let parts = ($project.repo | split row "/")
-    let org = ($parts | get 0)
-    let name = ($parts | get 1)
-    let repo_dir = ($env.HOME | path join "git" $org $name)
+    let gate_mode = (project-gate-mode $project)
+    let repo_dir = (resolve-repo-dir $project.repo)
     let checkout_exists = ($repo_dir | path exists)
 
     mut attention = []
+    mut gate_issues = []
 
     let enrolled_live = ($live_enrollment.reachable and ($project.repo in $live_enrollment.enrolled_repos))
     if not $live_enrollment.reachable {
@@ -423,7 +488,7 @@ def verify-repo-readonly [
     mut mantle_check = { invoked: false, present: false, required: $project.mantle_native, passed: (not $project.mantle_native), exit_code: 0, detail: "mantle.ncl absent" }
 
     if not $checkout_exists {
-        $attention = ($attention | append $"CHECKOUT_MISSING: repository checkout absent under git/($org)/($name)")
+        $attention = ($attention | append $"CHECKOUT_MISSING: repository checkout absent for ($project.repo)")
     } else {
         let has_pijul = (($repo_dir | path join ".pijul") | path exists)
         let has_jj = (($repo_dir | path join ".jj") | path exists)
@@ -460,7 +525,7 @@ def verify-repo-readonly [
                     receipt_hash: ""
                     detail: ".cairn directory missing"
                 }
-                $attention = ($attention | append "CAIRN_DIR_MISSING: cairn_enabled=true but .cairn/ absent")
+                $gate_issues = ($gate_issues | append "CAIRN_DIR_MISSING: cairn_enabled=true but .cairn/ absent")
             } else {
                 let c_res = (^cairn validate --root $repo_dir --strict | complete)
                 let c_parsed = (try { $c_res.stdout | from json } catch { {} })
@@ -483,7 +548,7 @@ def verify-repo-readonly [
                     detail: $detail
                 }
                 if not $c_valid {
-                    $attention = ($attention | append $"CAIRN_STRICT_FAILED: ($detail)")
+                    $gate_issues = ($gate_issues | append $"CAIRN_STRICT_FAILED: ($detail)")
                 }
             }
         }
@@ -500,7 +565,7 @@ def verify-repo-readonly [
                     let err_txt = ($m_res.stderr | str trim)
                     if ($err_txt | is-not-empty) { $err_txt } else { ($m_res.stdout | str trim) }
                 }
-                let m_msg = ($m_raw_msg | str replace --all $"($repo_dir)/" "" | str replace --all $repo_dir ".")
+                let m_msg = (redact-host-paths $m_raw_msg $repo_dir)
                 $mneme_checks = ($mneme_checks | append {
                     file: $rel_m
                     passed: $m_ok
@@ -509,12 +574,12 @@ def verify-repo-readonly [
                 })
                 if not $m_ok {
                     $mneme_all_ok = false
-                    $attention = ($attention | append $"MNEME_STRICT_FAILED: ($rel_m) \(exit=($m_res.exit_code)\)")
+                    $gate_issues = ($gate_issues | append $"MNEME_STRICT_FAILED: ($rel_m) \(exit=($m_res.exit_code)\)")
                 }
             }
         } else if $project.mneme_enabled {
             $mneme_all_ok = false
-            $attention = ($attention | append "MNEME_FILES_MISSING: mneme_enabled=true but no *.mneme files found")
+            $gate_issues = ($gate_issues | append "MNEME_FILES_MISSING: mneme_enabled=true but no *.mneme files found")
         }
 
         let mantle_ncl_path = ($repo_dir | path join "mantle.ncl")
@@ -522,16 +587,17 @@ def verify-repo-readonly [
             let mt_res = (^mantle eval $mantle_ncl_path | complete)
             let mt_ok = ($mt_res.exit_code == 0)
             let mt_digest = if $mt_ok { (blake3-text ($mt_res.stdout | str trim)) } else { "" }
+            let mt_err = (redact-host-paths ($mt_res.stderr | str trim) $repo_dir)
             $mantle_check = {
                 invoked: true
                 present: true
                 required: $project.mantle_native
                 passed: $mt_ok
                 exit_code: $mt_res.exit_code
-                detail: (if $mt_ok { $"evaluated ok \(($mt_digest)\)" } else { $"mantle eval failed: ($mt_res.stderr | str trim)" })
+                detail: (if $mt_ok { $"evaluated ok \(($mt_digest)\)" } else { $"mantle eval failed: ($mt_err)" })
             }
             if not $mt_ok {
-                $attention = ($attention | append $"MANTLE_EVAL_FAILED: mantle.ncl \(exit=($mt_res.exit_code)\)")
+                $gate_issues = ($gate_issues | append $"MANTLE_EVAL_FAILED: mantle.ncl \(exit=($mt_res.exit_code)\)")
             }
         } else if $project.mantle_native {
             $mantle_check = {
@@ -542,15 +608,31 @@ def verify-repo-readonly [
                 exit_code: 1
                 detail: "mantle_native=true but mantle.ncl missing"
             }
-            $attention = ($attention | append "MANTLE_NCL_MISSING: mantle_native=true but mantle.ncl absent")
+            $gate_issues = ($gate_issues | append "MANTLE_NCL_MISSING: mantle_native=true but mantle.ncl absent")
         }
     }
 
-    let verdict = if ($attention | is-empty) { "admitted" } else { "needs_attention" }
+    let observed_issues = if $gate_mode == "observe" {
+        $gate_issues
+    } else {
+        []
+    }
+    if $gate_mode == "strict" {
+        $attention = ($attention | append $gate_issues)
+    }
+
+    let verdict = if ($attention | is-not-empty) {
+        "needs_attention"
+    } else if $gate_mode == "observe" {
+        "admitted_observe"
+    } else {
+        "admitted"
+    }
 
     let receipt_payload = ({
         schema: "kiln2.factory-dispatch.v1"
         repo: $project.repo
+        gate_mode: $gate_mode
         trigger: $plan.trigger
         plan_digest: $plan.plan_digest
         selected_host: $plan.silicon_placement.selected_host
@@ -565,6 +647,7 @@ def verify-repo-readonly [
         mantle_passed: $mantle_check.passed
         verdict: $verdict
         attention_reasons: $attention
+        observed_issues: $observed_issues
     } | to json --raw)
     let proof_receipt_digest = (blake3-text $receipt_payload)
 
@@ -575,6 +658,7 @@ def verify-repo-readonly [
         execution_mode: (if $execute_mode { "read-only-verified-dispatch" } else { "dry-run-verified-plan" })
         repo: $project.repo
         tier: $project.tier
+        gate_mode: $gate_mode
         trigger: $plan.trigger
         workload: $plan.workload
         admission_class: $plan.admission_class
@@ -611,6 +695,7 @@ def verify-repo-readonly [
             mantle: $mantle_check
         }
         attention_reasons: $attention
+        observed_issues: $observed_issues
         non_claims: $FACTORY_NON_CLAIMS
     }
 }
@@ -633,7 +718,7 @@ def "main plan" [
     if $json {
         print ($plan | to json --indent 2)
     } else {
-        print $"Repo: ($plan.repo) \(tier=($plan.tier), vcs=($plan.vcs)\)"
+        print $"Repo: ($plan.repo) \(tier=($plan.tier), gate_mode=($plan.gate_mode), vcs=($plan.vcs)\)"
         print $"  trigger=($plan.trigger) workload=($plan.workload) -> host=($plan.silicon_placement.selected_host)"
         print $"  world_branch=($plan.aspen_world.branch_name) admission=($plan.admission_class)"
         print $"  gates=($plan.gate_dag.gate_names | str join ' -> ')"
@@ -663,26 +748,35 @@ def "main dispatch" [
     if $json {
         print ($receipt | to json --indent 2)
     } else {
-        print $"Dispatch: ($receipt.repo) verdict=($receipt.verdict) host=($receipt.selected_host) branch=($receipt.world_branch)"
+        print $"Dispatch: ($receipt.repo) gate_mode=($receipt.gate_mode) verdict=($receipt.verdict) host=($receipt.selected_host) branch=($receipt.world_branch)"
         print $"  admission=($receipt.admission_class) enrolled=($receipt.checks.live_enrollment.enrolled) receipt=($receipt.proof_receipt_digest)"
         if ($receipt.attention_reasons | is-not-empty) {
             for r in $receipt.attention_reasons {
                 print $"  attention: ($r)"
             }
         }
+        if ($receipt.observed_issues | is-not-empty) {
+            for r in $receipt.observed_issues {
+                print $"  observed_issue: ($r)"
+            }
+        }
     }
 }
 
-# Plan and verify readiness across all 10 enrolled repositories in a single pass.
+# Plan and verify readiness across all 88 enrolled repositories (with optional --tier and --gate-mode filters).
 def "main sweep" [
     --trigger: string = "manual"           # Event trigger: webhook | cairn | manual
     --workload: string = $DEFAULT_WORKLOAD # Silicon workload class for repo builds
+    --tier: string = "all"                 # Tier filter: all | core-infra | factory | kernel | ui | lab-app
+    --gate-mode: string = "all"            # Gate mode filter: all | strict | observe
     --endpoint: string = $DEFAULT_ENDPOINT # Live kiln2 HTTP endpoint for enrollment verification
     --manifest: string = $DEFAULT_MANIFEST # Path to deploy/projects.ncl
     --profiles: string = $DEFAULT_PROFILES # Path to deploy/silicon-profiles.ncl
     --json                                 # Emit structured JSON output
 ] {
     let trig = (validate-trigger $trigger)
+    let tier_filter = (validate-tier $tier)
+    let gate_mode_filter = (validate-gate-mode $gate_mode)
     let manifest_meta = (load-projects-manifest $manifest)
     let plan_all = (invoke-silicon-plan-all $profiles)
     let matching_placements = ($plan_all.placements? | default [] | where workload == $workload)
@@ -692,30 +786,62 @@ def "main sweep" [
     let placement = ($matching_placements | get 0)
     let live_enrollment = (query-live-projects $endpoint)
 
-    mut repo_results = []
-    for project in $manifest_meta.projects {
-        let plan = (build-repo-plan $manifest_meta $project $trig $workload $placement)
-        let dispatch = (verify-repo-readonly $project $plan $live_enrollment true)
-        $repo_results = ($repo_results | append {
-            repo: $project.repo
-            tier: $project.tier
-            vcs: $project.vcs
-            workload: $workload
-            selected_host: $plan.silicon_placement.selected_host
-            world_branch: $plan.aspen_world.branch_name
-            gate_names: $plan.gate_dag.gate_names
-            admission_class: $plan.admission_class
-            enrolled_live: $dispatch.checks.live_enrollment.enrolled
-            verdict: $dispatch.verdict
-            plan_digest: $plan.plan_digest
-            proof_receipt_digest: $dispatch.proof_receipt_digest
-            checks: $dispatch.checks
-            attention_reasons: $dispatch.attention_reasons
-        })
+    let selected_projects = (
+        $manifest_meta.projects
+        | where {|p|
+            let tier_ok = ($tier_filter == "all") or ($p.tier == $tier_filter)
+            let gm_ok = ($gate_mode_filter == "all") or ((project-gate-mode $p) == $gate_mode_filter)
+            $tier_ok and $gm_ok
+        }
+    )
+
+    let repo_results = if ($selected_projects | is-empty) {
+        []
+    } else {
+        $selected_projects
+        | enumerate
+        | par-each --threads $SWEEP_THREADS {|row|
+            let project = $row.item
+            let gm = (project-gate-mode $project)
+            let plan = (build-repo-plan $manifest_meta $project $trig $workload $placement)
+            let dispatch = (verify-repo-readonly $project $plan $live_enrollment true)
+            {
+                idx: $row.index
+                item: {
+                    repo: $project.repo
+                    tier: $project.tier
+                    gate_mode: $gm
+                    vcs: $project.vcs
+                    workload: $workload
+                    selected_host: $plan.silicon_placement.selected_host
+                    world_branch: $plan.aspen_world.branch_name
+                    gate_names: $plan.gate_dag.gate_names
+                    admission_class: $plan.admission_class
+                    enrolled_live: $dispatch.checks.live_enrollment.enrolled
+                    verdict: $dispatch.verdict
+                    plan_digest: $plan.plan_digest
+                    proof_receipt_digest: $dispatch.proof_receipt_digest
+                    checks: $dispatch.checks
+                    attention_reasons: $dispatch.attention_reasons
+                    observed_issues: $dispatch.observed_issues
+                }
+            }
+        }
+        | sort-by idx
+        | get item
     }
 
     let total = ($repo_results | length)
+    let manifest_total = ($manifest_meta.projects | length)
     let enrolled_count = ($repo_results | where enrolled_live == true | length)
+    let checkout_missing_count = ($repo_results | where {|r| not $r.checks.checkout_exists } | length)
+    let strict_repos_count = ($repo_results | where gate_mode == "strict" | length)
+    let strict_admitted_count = ($repo_results | where {|r| $r.gate_mode == "strict" and $r.verdict == "admitted" } | length)
+    let strict_needs_attention_count = ($repo_results | where {|r| $r.gate_mode == "strict" and $r.verdict == "needs_attention" } | length)
+    let observe_repos_count = ($repo_results | where gate_mode == "observe" | length)
+    let observe_tracked_count = ($repo_results | where verdict == "admitted_observe" | length)
+    let observe_clean_count = ($repo_results | where {|r| $r.verdict == "admitted_observe" and ($r.observed_issues | is-empty) } | length)
+    let observe_with_issues_count = ($repo_results | where {|r| $r.gate_mode == "observe" and ($r.observed_issues | is-not-empty) } | length)
     let admitted_count = ($repo_results | where verdict == "admitted" | length)
     let needs_attention_count = ($repo_results | where verdict == "needs_attention" | length)
     let tcb_count = ($repo_results | where admission_class == "tcb_required" | length)
@@ -724,6 +850,7 @@ def "main sweep" [
     let canonical_sweep = ($repo_results | each {|r|
         {
             repo: $r.repo
+            gate_mode: $r.gate_mode
             selected_host: $r.selected_host
             enrolled_live: $r.enrolled_live
             verdict: $r.verdict
@@ -740,6 +867,10 @@ def "main sweep" [
         manifest_digest: $manifest_meta.manifest_digest
         trigger: $trig
         workload: $workload
+        filters: {
+            tier: $tier_filter
+            gate_mode: $gate_mode_filter
+        }
         silicon_schedule_digest: ($plan_all.schedule_digest? | default "")
         silicon_routing_map: ($plan_all.routing_map? | default {})
         live_enrollment: {
@@ -751,10 +882,20 @@ def "main sweep" [
         }
         summary: {
             total_repos: $total
+            manifest_total_repos: $manifest_total
             planned_repos: $total
             verified_repos: $total
             enrolled_repos: $enrolled_count
+            checkout_missing: $checkout_missing_count
+            strict_repos: $strict_repos_count
+            strict_admitted: $strict_admitted_count
+            strict_needs_attention: $strict_needs_attention_count
+            observe_repos: $observe_repos_count
+            observe_tracked: $observe_tracked_count
+            observe_clean: $observe_clean_count
+            observe_with_issues: $observe_with_issues_count
             admitted_repos: $admitted_count
+            admitted_observe_repos: $observe_tracked_count
             needs_attention_repos: $needs_attention_count
             tcb_required_repos: $tcb_count
             review_inversion_auto_admit_repos: $auto_admit_count
@@ -771,20 +912,22 @@ def "main sweep" [
             {
                 repo: $r.repo
                 tier: $r.tier
+                gate_mode: $r.gate_mode
                 host: $r.selected_host
                 branch: $r.world_branch
                 admission: $r.admission_class
                 enrolled: $r.enrolled_live
                 verdict: $r.verdict
+                observed_issues: ($r.observed_issues | length)
                 gates: ($r.gate_names | str join ",")
             }
         })
         print $rows
-        print $"Summary: ($total)/($total) planned & verified | enrolled=($enrolled_count)/($total) | admitted=($admitted_count) | needs_attention=($needs_attention_count) | digest=($sweep_receipt_digest)"
+        print $"Summary: ($total)/($manifest_total) verified | enrolled=($enrolled_count)/($total) | checkout_missing=($checkout_missing_count) | strict_admitted=($strict_admitted_count)/($strict_repos_count) | observe_tracked=($observe_tracked_count)/($observe_repos_count) \(with_issues=($observe_with_issues_count)\) | needs_attention=($needs_attention_count) | digest=($sweep_receipt_digest)"
     }
 }
 
-# Event-Driven 10-Repo Autonomous Software Factory Orchestrator CLI.
+# Full-Fleet 88-Repo Autonomous Software Factory Orchestrator CLI.
 def main [] {
     print "Usage: nu scripts/factory_orchestrator.nu <plan|dispatch|sweep> [flags]"
     print $"Default manifest: ($DEFAULT_MANIFEST)"

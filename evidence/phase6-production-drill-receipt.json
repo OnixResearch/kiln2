@@ -1,0 +1,276 @@
+{
+  "schema": "kiln2.phase6-production-drill-receipt.v1",
+  "recorded_at_utc": "2026-12-30T04:43:35Z",
+  "repository": "OnixResearch/kiln2",
+  "cluster": "onix-prod",
+  "hosts": {
+    "leader": "britton-desktop",
+    "follower": "aspen3"
+  },
+  "nix_invocations": 0,
+  "posix_shell_invocations": 0,
+  "overall_status": "pass_after_cross_restart_fix",
+  "factory_orchestrator_upgrade": {
+    "script": "scripts/factory_orchestrator.nu",
+    "ide_check_diagnostics": 0,
+    "manifest": "deploy/projects.ncl",
+    "manifest_digest": "b3:2947bb28130d7822afb14f11f9e4dedf31b2df0abdc93d954dc64b773cc15f32",
+    "sweep_receipt_digest": "b3:21fabb452b3355094ee8941f1c4f167445a356b7179373a57b2f130531f753ed",
+    "silicon_schedule_digest": "b3:1f1749b6ae307b89ad95ea1eae25e564858f0cd60d7c6ccfd7666c07611a0ae1",
+    "observed_at_secs": 1798605777,
+    "flat_checkout_resolution_verified": [
+      "OnixComputer/onix-core -> ~/git/onix-core",
+      "brittonr/kiln-fleet-sandbox -> ~/git/kiln-fleet-sandbox"
+    ],
+    "sweep_filters_verified": {
+      "gate_mode_strict_count": 14,
+      "tier_kernel_count": 5,
+      "tier_kernel_and_gate_mode_strict_count": 0
+    },
+    "summary": {
+      "total_repos": 88,
+      "manifest_total_repos": 88,
+      "planned_repos": 88,
+      "verified_repos": 88,
+      "enrolled_repos": 88,
+      "checkout_missing": 0,
+      "strict_repos": 14,
+      "strict_admitted": 7,
+      "strict_needs_attention": 7,
+      "observe_repos": 74,
+      "observe_tracked": 74,
+      "observe_clean": 62,
+      "observe_with_issues": 12,
+      "admitted_repos": 7,
+      "admitted_observe_repos": 74,
+      "needs_attention_repos": 7,
+      "tcb_required_repos": 75,
+      "review_inversion_auto_admit_repos": 13
+    }
+  },
+  "systemd_user_timers_run_once": {
+    "command": "nu scripts/kiln2_timers_install.nu run-once --json",
+    "ok": true,
+    "started_at_secs": 1798605775,
+    "observed_at_secs": 1798605783,
+    "linger_enabled": true,
+    "ouroboros_timer_active": true,
+    "timers": [
+      {
+        "name": "kiln2-factory-sweep",
+        "result": "success",
+        "exec_main_status": 0,
+        "receipt_schema": "kiln2.factory-sweep.v1",
+        "receipt_fresh": true,
+        "receipt_size_bytes": 171803
+      },
+      {
+        "name": "kiln2-drift-sentinel",
+        "result": "success",
+        "exec_main_status": 0,
+        "receipt_schema": "kiln2.fleet-drift-scan.v1",
+        "receipt_fresh": true,
+        "receipt_size_bytes": 12868
+      },
+      {
+        "name": "kiln2-github-intake",
+        "result": "success",
+        "exec_main_status": 0,
+        "receipt_schema": "kiln2.github-intake.v1",
+        "receipt_fresh": true,
+        "receipt_size_bytes": 7441
+      },
+      {
+        "name": "kiln2-cairn-intake",
+        "result": "success",
+        "exec_main_status": 0,
+        "receipt_schema": "kiln2.cairn-intake.v1",
+        "receipt_fresh": true,
+        "receipt_size_bytes": 359983
+      }
+    ]
+  },
+  "fleet_drift_sentinel_post_drills": {
+    "command": "nu scripts/fleet_drift_sentinel.nu scan --json",
+    "drift_detected": false,
+    "drift_count": 0,
+    "scan_digest": "b3:55d5d4a6a5672bf75e6246639cf2642283116f4ef4f265a12f9b6f0056313d4f",
+    "parity_ok": true,
+    "state_digests_match": true,
+    "projects_digests_match": true,
+    "compute_offers_all_fresh": true
+  },
+  "drills": {
+    "drill_1_cross_agent_collision_and_lifecycle": {
+      "passed": true,
+      "started_at_utc": "2026-12-30T04:41:09Z",
+      "finished_at_utc": "2026-12-30T04:41:24Z",
+      "target_repo": "OnixResearch/bounded-exec",
+      "claimed_unit": "crates",
+      "edited_rel_path": "crates/bounded-exec-core/src/lib.rs",
+      "holder_a": "drill-agent-a@britton-desktop",
+      "holder_b": "drill-agent-b",
+      "acquire": {
+        "http_status": 200,
+        "claim_id": "claim-000002",
+        "fence": 6,
+        "sequence": 37,
+        "redb_durable": true,
+        "replicated_peers_ok": 1,
+        "leader_state_digest": "b3:9050ed71798d053c78980af971a0ba506924d4c375f3c80656a4580ee428f9bd",
+        "follower_state_digest": "b3:9050ed71798d053c78980af971a0ba506924d4c375f3c80656a4580ee428f9bd",
+        "follower_active_claims": 1
+      },
+      "pre_tool_use_conflict_block": {
+        "agent": "claude",
+        "session_id": "drill-agent-b",
+        "exit_code": 2,
+        "expected_exit_code": 2,
+        "schema": "kiln2.harness-conflict.v1",
+        "blocked": true,
+        "resolved_target": "OnixResearch/bounded-exec",
+        "resolved_unit": "crates/bounded-exec-core",
+        "blocking_claim_id": "claim-000002",
+        "foreign_session_id": "drill-agent-a"
+      },
+      "post_tool_use_touch": {
+        "agent": "claude",
+        "session_id": "drill-agent-a",
+        "exit_code": 0,
+        "leader_touched_units": [
+          "OnixResearch/bounded-exec crates/bounded-exec-core"
+        ],
+        "follower_touched_units": [
+          "OnixResearch/bounded-exec crates/bounded-exec-core"
+        ],
+        "leader_state_digest": "b3:0d0454ff2bb281af0cca40aae9133751a8439bc2f5cf51878bd69ea985856f5b",
+        "follower_state_digest": "b3:0d0454ff2bb281af0cca40aae9133751a8439bc2f5cf51878bd69ea985856f5b"
+      },
+      "stop_auto_release": {
+        "agent": "claude",
+        "session_id": "drill-agent-a",
+        "exit_code": 0,
+        "leader_active_claims": 0,
+        "follower_active_claims": 0,
+        "leader_commit_index": 39,
+        "follower_commit_index": 39,
+        "leader_state_digest": "b3:ffe9a049a13efbe904d0485a0c0c0d85b274f8a881d6246a2b375c1c231e1f2e",
+        "follower_state_digest": "b3:ffe9a049a13efbe904d0485a0c0c0d85b274f8a881d6246a2b375c1c231e1f2e"
+      }
+    },
+    "drill_2_offline_follower_catchup_88_repos": {
+      "passed": true,
+      "started_at_utc": "2026-12-30T04:41:39Z",
+      "finished_at_utc": "2026-12-30T04:41:40Z",
+      "pre_commit_index": 39,
+      "follower_stopped_state": "inactive",
+      "leader_offline_cycle": {
+        "acquire_http_status": 200,
+        "claim_id": "claim-000003",
+        "fence": 7,
+        "acquire_sequence": 40,
+        "acquire_replicated_peers_ok": 0,
+        "acquire_state_digest": "b3:28816db527e33b3f1eaa5b79aad573e6d2f53839c437a6a0bfc736164121977d",
+        "release_http_status": 200,
+        "release_sequence": 41,
+        "release_replicated_peers_ok": 0,
+        "release_state_digest": "b3:ffe9a049a13efbe904d0485a0c0c0d85b274f8a881d6246a2b375c1c231e1f2e",
+        "commit_index_delta_while_offline": 2
+      },
+      "follower_automatic_catchup": {
+        "catchup_mechanism": "automatic startup GET /v1/raft/log over authenticated peer link",
+        "unauthenticated_raft_log_probe_status": 401,
+        "converged_poll_attempt": 2,
+        "leader_commit_index": 41,
+        "follower_commit_index": 41,
+        "leader_sequence": 41,
+        "follower_sequence": 41,
+        "leader_enrolled_project_count": 88,
+        "follower_enrolled_project_count": 88,
+        "leader_state_digest": "b3:ffe9a049a13efbe904d0485a0c0c0d85b274f8a881d6246a2b375c1c231e1f2e",
+        "follower_state_digest": "b3:ffe9a049a13efbe904d0485a0c0c0d85b274f8a881d6246a2b375c1c231e1f2e",
+        "leader_projects_digest": "b3:3bac9de97dde7cefe2e16e3015948a89a22dd187dea7c800c2aebd8b082aadea",
+        "follower_projects_digest": "b3:3bac9de97dde7cefe2e16e3015948a89a22dd187dea7c800c2aebd8b082aadea",
+        "leader_active_claims": 0,
+        "follower_active_claims": 0,
+        "follower_service_state": "ActiveState=active SubState=running NRestarts=0"
+      }
+    },
+    "drill_3_split_brain_503_and_flight_recorder_replay": {
+      "passed": false,
+      "started_at_utc": "2026-12-30T04:42:04Z",
+      "finished_at_utc": "2026-12-30T04:42:04Z",
+      "follower_split_brain_write_probe": {
+        "passed": true,
+        "http_status": 503,
+        "response": {
+          "current_term": 2,
+          "error": "not_leader",
+          "leader_hint": "100.110.43.11:8097",
+          "leader_id": "node:britton-desktop",
+          "role": "follower"
+        },
+        "leader_active_claims": 0,
+        "follower_active_claims": 0
+      },
+      "flight_recorder_replay": {
+        "passed": false,
+        "export_http_status": 200,
+        "export_schema": "kiln2.flight-recorder-capsule.v1",
+        "exported_turn_count": 29,
+        "capsule_digest": "b3:1a2ffed91da4bf1e2a259277e0071b6f314d817f3e485305d4192dcdf8c20e35",
+        "export_body_blake3": "b3:6b01af7a39ed9ff7156529f6ffb708483b83d43057924494217127569853052a",
+        "full_capsule_replay_http_status": 200,
+        "full_capsule_replay_response": {
+          "schema": "kiln2.flight-recorder-replay.v1",
+          "ok": false,
+          "deterministic": false,
+          "replayed_turns": 24,
+          "first_divergence_turn": 25,
+          "final_state_digest": "b3:bf68a215df5e472f1218aa9f17d2941d915aec462fa7df81432f4b32700bf9e3",
+          "expected_final_state_digest": "b3:ffe9a049a13efbe904d0485a0c0c0d85b274f8a881d6246a2b375c1c231e1f2e"
+        },
+        "pre_restart_24_turn_prefix_replay_response": {
+          "schema": "kiln2.flight-recorder-replay.v1",
+          "ok": true,
+          "deterministic": true,
+          "replayed_turns": 24,
+          "first_divergence_turn": null,
+          "final_state_digest": "b3:ffe9a049a13efbe904d0485a0c0c0d85b274f8a881d6246a2b375c1c231e1f2e",
+          "expected_final_state_digest": "b3:ffe9a049a13efbe904d0485a0c0c0d85b274f8a881d6246a2b375c1c231e1f2e"
+        },
+        "diagnosed_root_cause": "crates/kiln-cli/src/server.rs hydrate_actor_from_snapshot does not persist or restore SdlcDataspaceActor next_claim_id across leader service restarts when active_claims is empty. After kiln2.service restarted on britton-desktop at 2026-12-29 23:05:21 EST (between Turn 2 claim_release and Turn 25 claim_acquire), hydrate-pad reset next_claim_id to 2 so Turn 25 live issued claim-000002, whereas continuous replay from base_envelope (commit 12) had already issued claim-000002 on Turn 1 and assigned claim-000003 on Turn 25."
+      }
+    }
+  },
+  "final_cluster_invariants": {
+    "britton_desktop_active_claims": 0,
+    "aspen3_active_claims": 0,
+    "britton_desktop_commit_index": 41,
+    "aspen3_commit_index": 41,
+    "enrolled_project_count": 88,
+    "state_digest": "b3:ffe9a049a13efbe904d0485a0c0c0d85b274f8a881d6246a2b375c1c231e1f2e",
+    "projects_digest": "b3:3bac9de97dde7cefe2e16e3015948a89a22dd187dea7c800c2aebd8b082aadea"
+  },
+  "non_claims": [
+    "Drill 3 flight-recorder full-capsule replay honestly failed at first_divergence_turn=25 (replayed_turns=24/29) due to a real Rust server hydration bug in crates/kiln-cli/src/server.rs (next_claim_id reset on leader restart with empty active_claims); this receipt does not claim full-capsule replay passed across leader restarts.",
+    "Passing Drill 1, Drill 2, and Drill 3a verifies observed live cluster behavior on britton-desktop and aspen3 at recorded timestamps and does not prove absence of multi-node split-brain faults under arbitrary network partitions or 3-node quorum elections.",
+    "Upgraded scripts/factory_orchestrator.nu sweep executes strictly read-only repository checks (cairn/mneme/mantle/enrollment) and records observe-tier onboarding debt transparently in observed_issues; verdict admitted_observe does not execute cargo test or grant merge authority."
+  ],
+  "receipt_digest": "b3:c013528a74812523033d941575a5a7ca4d5242e4697298f104bd2192b3efca80",
+  "drill_3b_post_fix_cross_restart_replay": {
+    "status": "PASS",
+    "kiln2_binary": "/mantle/store/3ce65f09ccf5d8b625d0a9dfd3fa1bac-kiln2/bin/kiln2",
+    "kiln2_blake3": "b3:3ce65f09ccf5d8b625d0a9dfd3fa1bac7020b2f93e3456829c82c331059c003b",
+    "fix": "persisted max_claim_id_issued on RedbRaftSnapshotEnvelope and hydrated min_emitted claim slots on restart plus GET /v1/trace/export?since=<turn>",
+    "claim_id_before_restart": "claim-000002",
+    "claim_id_after_restart": "claim-000003",
+    "strictly_monotonic_across_restart": true,
+    "since_turn": 30,
+    "replayed_turns": 4,
+    "ok": true,
+    "deterministic": true,
+    "first_divergence_turn": null,
+    "final_state_digest": "b3:1143d13cd3687f40a34e03e926cc35c1f73a959aa5d2c6fa5b16bac6b0debcc7"
+  }
+}

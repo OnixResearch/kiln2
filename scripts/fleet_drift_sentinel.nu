@@ -32,7 +32,7 @@ const DEFAULT_REMOTE_SSH = "root@100.108.13.4"
 const DEFAULT_KILN2_LOOPBACK = "http://127.0.0.1:8096"
 const DEFAULT_OFFER_PATH = "/run/molten/compute-offer.v1.json"
 const EXPECTED_OFFER_SCHEMA = "molten.compute.offer.v1"
-const EXPECTED_ENROLLED_PROJECTS = 10
+const EXPECTED_ENROLLED_PROJECTS = 88
 const DEFAULT_MAX_OFFER_AGE_SECS = 60
 const NIX_INVOCATIONS = 0
 

@@ -5,19 +5,25 @@
 #
 # Usage:
 #   nu scripts/fleet_enroll.nu inventory [--json]
+#   nu scripts/fleet_enroll.nu profiles [--direct-lan] [--roaming] [--json]
 #   nu scripts/fleet_enroll.nu check <host> [--json]
-#   nu scripts/fleet_enroll.nu plan <host> [--direct-lan] [--roaming] [--json]
-#   nu scripts/fleet_enroll.nu enroll <host> [--dry-run] [--direct-lan] [--roaming] [--json]
+#   nu scripts/fleet_enroll.nu plan <host> [--direct-lan] [--roaming] [--role <leader|follower|witness>] [--json]
+#   nu scripts/fleet_enroll.nu enroll <host> [--dry-run] [--direct-lan] [--roaming] [--role <leader|follower|witness>] [--json]
 
 const NIX_INVOCATIONS = 0
 const CLUSTER_ID = "onix-prod"
 const STORE_PREFIX = "/mantle/store"
 const PERSISTENT_UNIT_DIR = "/usr/local/lib/systemd/system"
-const KILN2_BINARY = "/mantle/store/8f54a0b986f9a309aa9970c1473618e6-kiln2/bin/kiln2"
-const KILN2_STORE_DIR = "/mantle/store/8f54a0b986f9a309aa9970c1473618e6-kiln2"
-const KILN2_EXPECTED_BLAKE3 = "af13e2da4d4db9998ff8da3e2cad3dc455e75829ab5bd72b61b226d057c02ada"
+const KILN2_BINARY = "/mantle/store/3ce65f09ccf5d8b625d0a9dfd3fa1bac-kiln2/bin/kiln2"
+const KILN2_STORE_DIR = "/mantle/store/3ce65f09ccf5d8b625d0a9dfd3fa1bac-kiln2"
+const KILN2_EXPECTED_BLAKE3 = "4eabd55407d5ccf25f7cc5a7557e696d20dca451fc29e8e30ac80bf47d505352"
+const KILN2_COCKPIT_WEB_DIR = "/mantle/store/85191b418738537ecf9b21d025539110-kiln-cockpit-web"
+const KILN2_GITHUB_WEBHOOK_SECRET_PATH = "/etc/kiln2/github-webhook.secret"
+const KILN2_CONFIG_DIR = "/etc/kiln2"
 const KILN2_HTTP_BIND = "127.0.0.1:8096"
+const KILN2_REPLICATION_PORT = 8097
 const KILN2_STATE_DIR = "/var/lib/kiln2"
+const KILN2_REDB_DB = "/var/lib/kiln2/state.redb"
 const KILN2_REDB_SNAPSHOT = "/var/lib/kiln2/redb-snapshot.json"
 const VAULT_HTTP_BIND = "127.0.0.1:8443"
 const FABRIC_PORT = 9444
@@ -27,6 +33,7 @@ const TAILSCALE_PREFIX = "100."
 const SSH_CONNECT_TIMEOUT = 3
 const FLEET_TCB_CA_PATH = "/mantle/store/611e7831d72e8be615d37b921f78b262-noble-fleet-tcb-npkg-v3-74855007"
 const FLEET_TCB_MANIFEST_BLAKE3 = "611e7831d72e8be615d37b921f78b26283e150e416b40ed6dd673e5028e7fe69"
+const VALID_RAFT_ROLES = ["leader", "follower", "witness"]
 
 def fleet-hosts []: nothing -> table {
     [
@@ -36,8 +43,14 @@ def fleet-hosts []: nothing -> table {
             lan_ip: "192.168.1.252"
             tailscale_ip: "100.110.43.11"
             os: "nixos"
-            role: "primary-coordinator"
+            role: "leader"
+            raft_role: "leader"
+            quorum_voter: true
             default_fabric_peer: "aspen3"
+            quorum_replication_peers: ["aspen3", "britton-mac-pro"]
+            trusted_peer_hosts: ["aspen3", "britton-mac-pro", "aspen1", "aspen2"]
+            serve_cockpit_web: true
+            enable_webhook_secret: true
             trusted_source_gate_pubkey: "791690b59e613b4bfd3bd17120bf106b824d37fd0cb67f4265180c225f316e1a"
         }
         {
@@ -46,8 +59,14 @@ def fleet-hosts []: nothing -> table {
             lan_ip: "192.168.1.239"
             tailscale_ip: "100.100.103.95"
             os: "nixos"
-            role: "cluster-peer"
+            role: "follower"
+            raft_role: "follower"
+            quorum_voter: true
             default_fabric_peer: "britton-desktop"
+            quorum_replication_peers: ["britton-desktop", "aspen3"]
+            trusted_peer_hosts: ["britton-desktop", "aspen3", "aspen2", "britton-mac-pro"]
+            serve_cockpit_web: true
+            enable_webhook_secret: true
             trusted_source_gate_pubkey: ""
         }
         {
@@ -56,8 +75,14 @@ def fleet-hosts []: nothing -> table {
             lan_ip: "192.168.1.130"
             tailscale_ip: "100.82.25.30"
             os: "nixos"
-            role: "cluster-peer"
+            role: "follower"
+            raft_role: "follower"
+            quorum_voter: true
             default_fabric_peer: "britton-desktop"
+            quorum_replication_peers: ["britton-desktop", "aspen3"]
+            trusted_peer_hosts: ["britton-desktop", "aspen3", "aspen1", "britton-mac-pro"]
+            serve_cockpit_web: true
+            enable_webhook_secret: true
             trusted_source_gate_pubkey: ""
         }
         {
@@ -66,8 +91,14 @@ def fleet-hosts []: nothing -> table {
             lan_ip: "192.168.1.132"
             tailscale_ip: "100.108.13.4"
             os: "nixos"
-            role: "cluster-peer"
+            role: "follower"
+            raft_role: "follower"
+            quorum_voter: true
             default_fabric_peer: "britton-desktop"
+            quorum_replication_peers: ["britton-desktop", "britton-mac-pro"]
+            trusted_peer_hosts: ["britton-desktop", "britton-mac-pro", "aspen1", "aspen2"]
+            serve_cockpit_web: true
+            enable_webhook_secret: true
             trusted_source_gate_pubkey: "fdefe85311d2294f18ed9bafb6efdcd39b0b9f4b2a82b37476346b274de5ce9f"
         }
         {
@@ -76,8 +107,14 @@ def fleet-hosts []: nothing -> table {
             lan_ip: "192.168.1.52"
             tailscale_ip: "100.106.23.67"
             os: "macos"
-            role: "vault-peer"
+            role: "witness"
+            raft_role: "witness"
+            quorum_voter: true
             default_fabric_peer: "britton-desktop"
+            quorum_replication_peers: ["britton-desktop", "aspen3"]
+            trusted_peer_hosts: ["britton-desktop", "aspen3", "aspen1", "aspen2"]
+            serve_cockpit_web: false
+            enable_webhook_secret: false
             trusted_source_gate_pubkey: ""
         }
     ]
@@ -332,6 +369,7 @@ def detect-active-binds-local []: nothing -> record {
     }
 
     let vault_candidates = [
+        "/etc/systemd/system.control/aspen-vault.service.d/20-roaming-bind.conf"
         "/etc/systemd/system.control/aspen-vault.service.d/30-mantle.conf"
         "/usr/local/lib/systemd/system/aspen-vault.service"
     ]
@@ -345,12 +383,24 @@ def detect-active-binds-local []: nothing -> record {
     }
 
     let kiln2_unit = ($PERSISTENT_UNIT_DIR | path join "kiln2.service")
-    let kiln2_peer = if ($kiln2_unit | path exists) {
-        let content = (open --raw $kiln2_unit)
-        let m = ($content | parse --regex '--fabric-peer (?P<uri>iroh://[0-9a-f]{64}@[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+)')
-        if ($m | is-empty) { "" } else { $m | get 0.uri }
-    } else {
+    let kiln2_content = if ($kiln2_unit | path exists) { open --raw $kiln2_unit } else { "" }
+    let kiln2_peer = if ($kiln2_content | is-empty) {
         ""
+    } else {
+        let m = ($kiln2_content | parse --regex '--fabric-peer (?P<uri>iroh://[0-9a-f]{64}@[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+)')
+        if ($m | is-empty) { "" } else { $m | get 0.uri }
+    }
+    let kiln2_role = if ($kiln2_content | is-empty) {
+        ""
+    } else {
+        let m = ($kiln2_content | parse --regex '--role (?P<role>leader|follower|witness)')
+        if ($m | is-empty) { "" } else { $m | get 0.role }
+    }
+    let kiln2_rep_bind = if ($kiln2_content | is-empty) {
+        ""
+    } else {
+        let m = ($kiln2_content | parse --regex '--replication-bind (?P<addr>[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+)')
+        if ($m | is-empty) { "" } else { $m | get 0.addr }
     }
 
     let peer_map_path = "/etc/aspen-vault/peer-map.json"
@@ -364,6 +414,8 @@ def detect-active-binds-local []: nothing -> record {
         molten_fabric_live_bind: $fabric_bind
         aspen_vault_iroh_listen: $vault_bind
         kiln2_fabric_peer: $kiln2_peer
+        kiln2_raft_role: $kiln2_role
+        kiln2_replication_bind: $kiln2_rep_bind
         peer_map_entries: $peer_map_count
     }
 }
@@ -406,10 +458,13 @@ let units = \(['kiln2.service', 'molten-fabric.service', 'aspen-vault.service'] 
 }\)
 let f_file = \(['/etc/molten/fabric-serve-mantle.nu', '/etc/molten/fabric-serve.nu'] | where {|p| $p | path exists } | get -o 0 | default ''\)
 let f_bind = if \($f_file | is-empty\) { '' } else { \(open --raw $f_file | parse --regex '--live-bind \(?P<addr>[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+:[0-9]+\)' | get -o 0.addr | default ''\) }
-let v_file = \(['/etc/systemd/system.control/aspen-vault.service.d/30-mantle.conf', '/usr/local/lib/systemd/system/aspen-vault.service'] | where {|p| $p | path exists } | get -o 0 | default ''\)
+let v_file = \(['/etc/systemd/system.control/aspen-vault.service.d/20-roaming-bind.conf', '/etc/systemd/system.control/aspen-vault.service.d/30-mantle.conf', '/usr/local/lib/systemd/system/aspen-vault.service'] | where {|p| $p | path exists } | get -o 0 | default ''\)
 let v_bind = if \($v_file | is-empty\) { '' } else { \(open --raw $v_file | parse --regex '--iroh-listen \(?P<addr>[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+:[0-9]+\)' | get -o 0.addr | default ''\) }
 let k_file = \($unit_dir | path join 'kiln2.service'\)
-let k_peer = if \($k_file | path exists\) { \(open --raw $k_file | parse --regex '--fabric-peer \(?P<uri>iroh://[0-9a-f]{64}@[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+:[0-9]+\)' | get -o 0.uri | default ''\) } else { '' }
+let k_txt = if \($k_file | path exists\) { open --raw $k_file } else { '' }
+let k_peer = if \($k_txt | is-empty\) { '' } else { \($k_txt | parse --regex '--fabric-peer \(?P<uri>iroh://[0-9a-f]{64}@[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+:[0-9]+\)' | get -o 0.uri | default ''\) }
+let k_role = if \($k_txt | is-empty\) { '' } else { \($k_txt | parse --regex '--role \(?P<role>leader|follower|witness\)' | get -o 0.role | default ''\) }
+let k_rep = if \($k_txt | is-empty\) { '' } else { \($k_txt | parse --regex '--replication-bind \(?P<addr>[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+:[0-9]+\)' | get -o 0.addr | default ''\) }
 let pm = if \('/etc/aspen-vault/peer-map.json' | path exists\) { \(try { open /etc/aspen-vault/peer-map.json | get peers | columns | length } catch { 0 }\) } else { 0 }
 print \({
     binary: {
@@ -428,6 +483,8 @@ print \({
         molten_fabric_live_bind: $f_bind
         aspen_vault_iroh_listen: $v_bind
         kiln2_fabric_peer: $k_peer
+        kiln2_raft_role: $k_role
+        kiln2_replication_bind: $k_rep
         peer_map_entries: $pm
     }
 } | to json -r\)
@@ -458,11 +515,100 @@ def resolve-bind-mode [entry: record, reach: record, direct_lan: bool, roaming: 
     }
 }
 
-def render-kiln2-unit [entry: record, peer_entry: record, peer_ip: string]: nothing -> string {
+def resolve-raft-role [entry: record, role_override: string]: nothing -> string {
+    if ($role_override | is-empty) {
+        $entry.raft_role
+    } else if $role_override in $VALID_RAFT_ROLES {
+        $role_override
+    } else {
+        let allowed = ($VALID_RAFT_ROLES | str join ", ")
+        error make { msg: $"invalid --role '($role_override)'; valid roles: ($allowed)" }
+    }
+}
+
+def host-ip-for-mode [entry: record, mode: string]: nothing -> string {
+    if $mode == "direct-lan" { $entry.lan_ip } else { $entry.tailscale_ip }
+}
+
+def build-peer-trust-root-csv [entry: record]: nothing -> string {
+    let ordered_hosts = ([$entry.default_fabric_peer] | append $entry.trusted_peer_hosts | uniq)
+    $ordered_hosts
+    | each {|h| (lookup-host $h).iroh_endpoint_id }
+    | uniq
+    | str join ","
+}
+
+def build-replication-peer-addrs [entry: record, mode: string]: nothing -> list<string> {
+    $entry.quorum_replication_peers
+    | each {|h|
+        let p = (lookup-host $h)
+        let ip = (host-ip-for-mode $p $mode)
+        $"($ip):($KILN2_REPLICATION_PORT)"
+    }
+}
+
+def render-kiln2-exec-args [entry: record, peer_entry: record, mode: string, raft_role: string]: nothing -> list<string> {
+    let local_ip = (host-ip-for-mode $entry $mode)
+    let peer_ip = (host-ip-for-mode $peer_entry $mode)
     let fabric_peer_uri = $"iroh://($peer_entry.iroh_endpoint_id)@($peer_ip):($FABRIC_PORT)"
+    let peer_trust_root_csv = (build-peer-trust-root-csv $entry)
+    let rep_bind = $"($local_ip):($KILN2_REPLICATION_PORT)"
+    let rep_peers = (build-replication-peer-addrs $entry $mode)
+    let binary = if $entry.os == "macos" { "kiln2" } else { $KILN2_BINARY }
+
+    mut args = [
+        $binary
+        "--cluster"
+        $CLUSTER_ID
+        "--fabric-peer"
+        $fabric_peer_uri
+        "fleet-serve"
+        "--bind"
+        $KILN2_HTTP_BIND
+        "--replication-bind"
+        $rep_bind
+    ]
+    for rp in $rep_peers {
+        $args = ($args | append ["--replication-peer", $rp])
+    }
+    $args = ($args | append [
+        "--role"
+        $raft_role
+        "--generation"
+        "1"
+        "--max-requests"
+        "0"
+        "--redb-db-path"
+        $KILN2_REDB_DB
+        "--redb-snapshot-path"
+        $KILN2_REDB_SNAPSHOT
+        "--peer-trust-root"
+        $peer_trust_root_csv
+        "--local-node-id"
+        $entry.iroh_endpoint_id
+    ])
+    if $entry.enable_webhook_secret and ($raft_role != "witness") {
+        $args = ($args | append ["--github-webhook-secret-path", $KILN2_GITHUB_WEBHOOK_SECRET_PATH])
+    }
+    if $entry.serve_cockpit_web and ($raft_role != "witness") {
+        $args = ($args | append ["--cockpit-web-dir", $KILN2_COCKPIT_WEB_DIR])
+    }
+    $args
+}
+
+def render-kiln2-unit [entry: record, peer_entry: record, mode: string, raft_role: string]: nothing -> string {
+    let exec_line = ((render-kiln2-exec-args $entry $peer_entry $mode $raft_role) | str join " ")
+    mut ro_paths = [$KILN2_STORE_DIR]
+    if $entry.serve_cockpit_web and ($raft_role != "witness") {
+        $ro_paths = ($ro_paths | append $KILN2_COCKPIT_WEB_DIR)
+    }
+    if $entry.enable_webhook_secret and ($raft_role != "witness") {
+        $ro_paths = ($ro_paths | append $KILN2_CONFIG_DIR)
+    }
+    let ro_joined = ($ro_paths | uniq | str join " ")
     [
         "[Unit]"
-        "Description=kiln2 Wave 11 Live Production Cluster Service (Mantle static musl, zero Nix, zero SQLite)"
+        $"Description=kiln2 Wave 15 Live Raft-($raft_role)+Delta+FlightRecorder+WebCockpit Cluster Service \(Mantle static musl, zero Nix, zero SQLite\)"
         "After=network-online.target molten-fabric.service aspen-vault.service"
         "Wants=network-online.target"
         $"ConditionPathExists=($KILN2_REDB_SNAPSHOT)"
@@ -472,7 +618,7 @@ def render-kiln2-unit [entry: record, peer_entry: record, peer_ip: string]: noth
         "User=molten"
         "Group=molten"
         $"WorkingDirectory=($KILN2_STATE_DIR)"
-        $"ExecStart=($KILN2_BINARY) --cluster ($CLUSTER_ID) --fabric-peer ($fabric_peer_uri) fleet-serve --bind ($KILN2_HTTP_BIND) --generation 1 --max-requests 0 --redb-snapshot-path ($KILN2_REDB_SNAPSHOT) --peer-trust-root ($peer_entry.iroh_endpoint_id) --local-node-id ($entry.iroh_endpoint_id)"
+        $"ExecStart=($exec_line)"
         "Restart=on-failure"
         "RestartSec=2s"
         "NoNewPrivileges=yes"
@@ -480,7 +626,7 @@ def render-kiln2-unit [entry: record, peer_entry: record, peer_ip: string]: noth
         "PrivateTmp=yes"
         "ProtectHome=yes"
         "ProtectSystem=strict"
-        $"ReadOnlyPaths=($KILN2_STORE_DIR)"
+        $"ReadOnlyPaths=($ro_joined)"
         $"ReadWritePaths=($KILN2_STATE_DIR)"
         "UMask=0077"
         ""
@@ -489,18 +635,101 @@ def render-kiln2-unit [entry: record, peer_entry: record, peer_ip: string]: noth
     ] | str join "\n"
 }
 
-def build-enroll-plan [host: string, direct_lan: bool, roaming: bool]: nothing -> record {
-    let entry = (lookup-host $host)
-    let peer_entry = (lookup-host $entry.default_fabric_peer)
-    let reach = (probe-host-reachability $entry)
-    let mode = (resolve-bind-mode $entry $reach $direct_lan $roaming)
+def render-macos-witness-plist [exec_args: list<string>]: nothing -> string {
+    let arg_tags = ($exec_args | each {|a| $"        <string>($a)</string>" } | str join "\n")
+    [
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+        '<plist version="1.0">'
+        '<dict>'
+        '    <key>Label</key>'
+        '    <string>dev.onix.kiln2.witness</string>'
+        '    <key>ProgramArguments</key>'
+        '    <array>'
+        $arg_tags
+        '    </array>'
+        '    <key>WorkingDirectory</key>'
+        $"    <string>($KILN2_STATE_DIR)</string>"
+        '    <key>RunAtLoad</key>'
+        '    <true/>'
+        '    <key>KeepAlive</key>'
+        '    <true/>'
+        '</dict>'
+        '</plist>'
+    ] | str join "\n"
+}
 
-    let target_local_ip = if $mode == "direct-lan" { $entry.lan_ip } else { $entry.tailscale_ip }
-    let target_peer_ip = if $mode == "direct-lan" { $peer_entry.lan_ip } else { $peer_entry.tailscale_ip }
+def build-host-profile [entry: record, mode: string, role_override: string]: nothing -> record {
+    let peer_entry = (lookup-host $entry.default_fabric_peer)
+    let raft_role = (resolve-raft-role $entry $role_override)
+    let target_local_ip = (host-ip-for-mode $entry $mode)
+    let target_peer_ip = (host-ip-for-mode $peer_entry $mode)
     let target_fabric_bind = $"($target_local_ip):($FABRIC_PORT)"
     let target_vault_bind = $"($target_local_ip):($VAULT_PORT)"
+    let target_replication_bind = $"($target_local_ip):($KILN2_REPLICATION_PORT)"
+    let target_replication_peers = (build-replication-peer-addrs $entry $mode)
     let target_fabric_peer_uri = $"iroh://($peer_entry.iroh_endpoint_id)@($target_peer_ip):($FABRIC_PORT)"
-    let unit_text = (render-kiln2-unit $entry $peer_entry $target_peer_ip)
+    let peer_trust_root_csv = (build-peer-trust-root-csv $entry)
+    let exec_args = (render-kiln2-exec-args $entry $peer_entry $mode $raft_role)
+    let exec_command = ($exec_args | str join " ")
+    let unit_text = if $entry.os == "nixos" {
+        render-kiln2-unit $entry $peer_entry $mode $raft_role
+    } else {
+        ""
+    }
+    let launchd_plist = if $entry.os == "macos" {
+        render-macos-witness-plist $exec_args
+    } else {
+        ""
+    }
+    let join_command = if $entry.os == "macos" {
+        $exec_command
+    } else {
+        let mode_flag = if $mode == "direct-lan" { "--direct-lan" } else { "--roaming" }
+        $"nu scripts/fleet_enroll.nu enroll ($entry.host) ($mode_flag) --role ($raft_role) --json"
+    }
+    let voter_count = (($target_replication_peers | length) + 1)
+    let quorum_needed = (($voter_count // 2) + 1)
+
+    {
+        host: $entry.host
+        os: $entry.os
+        raft_role: $raft_role
+        quorum_voter: $entry.quorum_voter
+        voter_count: $voter_count
+        quorum_needed: $quorum_needed
+        bind_mode: $mode
+        iroh_endpoint_id: $entry.iroh_endpoint_id
+        lan_ip: $entry.lan_ip
+        tailscale_ip: $entry.tailscale_ip
+        target_binds: {
+            molten_fabric_live_bind: $target_fabric_bind
+            aspen_vault_iroh_listen: $target_vault_bind
+            kiln2_http_bind: $KILN2_HTTP_BIND
+            kiln2_replication_bind: $target_replication_bind
+            kiln2_replication_peers: $target_replication_peers
+            kiln2_fabric_peer: $target_fabric_peer_uri
+            peer_trust_root: $peer_trust_root_csv
+            trusted_peer_count: ($peer_trust_root_csv | split row "," | length)
+            local_node_id: $entry.iroh_endpoint_id
+            redb_db_path: $KILN2_REDB_DB
+            redb_snapshot_path: $KILN2_REDB_SNAPSHOT
+            github_webhook_secret_path: (if $entry.enable_webhook_secret and ($raft_role != "witness") { $KILN2_GITHUB_WEBHOOK_SECRET_PATH } else { "" })
+            cockpit_web_dir: (if $entry.serve_cockpit_web and ($raft_role != "witness") { $KILN2_COCKPIT_WEB_DIR } else { "" })
+            raft_catchup_endpoint: "GET /v1/raft/log?since=<commit_index>"
+        }
+        one_command_join: $join_command
+        rendered_kiln2_command: $exec_command
+        rendered_kiln2_service: $unit_text
+        rendered_launchd_plist: $launchd_plist
+    }
+}
+
+def build-enroll-plan [host: string, direct_lan: bool, roaming: bool, role_override: string]: nothing -> record {
+    let entry = (lookup-host $host)
+    let reach = (probe-host-reachability $entry)
+    let mode = (resolve-bind-mode $entry $reach $direct_lan $roaming)
+    let profile = (build-host-profile $entry $mode $role_override)
 
     let aspen3_home_lan_auto_switch = if $entry.host == "aspen3" {
         {
@@ -521,50 +750,52 @@ def build-enroll-plan [host: string, direct_lan: bool, roaming: bool]: nothing -
         {
             applies: false
             selected_bind_mode: $mode
-            action_summary: $"bind ($entry.host) to ($target_fabric_bind) \(($mode)\)"
+            action_summary: $"bind ($entry.host) to ($profile.target_binds.molten_fabric_live_bind) \(($mode)\)"
         }
     }
 
     let steps = if $entry.os == "macos" {
         [
-            $"1. Verify ($entry.host) vault peer entry ($entry.iroh_endpoint_id) in /etc/aspen-vault/peer-map.json across Linux cluster nodes"
-            $"2. macOS host ($entry.host) participates as Aspen Vault peer only \(no systemd units\)"
+            $"1. Verify ($entry.host) endpoint ($entry.iroh_endpoint_id) is included in comma-separated --peer-trust-root on leader/follower peers"
+            $"2. Ensure durable ($KILN2_REDB_SNAPSHOT) and ($KILN2_STATE_DIR) exist on ($entry.host)"
+            $"3. Start lightweight Wave 15 Raft witness voter \(--role ($profile.raft_role), --replication-bind ($profile.target_binds.kiln2_replication_bind)\) via one_command_join or rendered_launchd_plist"
+            "4. Witness automatically runs startup GET /v1/raft/log catch-up against leader/follower peers and participates in 3-voter quorum elections"
         ]
     } else {
         [
-            $"1. Sync static musl ($KILN2_BINARY) \(b3:($KILN2_EXPECTED_BLAKE3)\) via signed Aspen Iroh QUIC DAG sync \(zero ad-hoc scp, zero nix\)"
+            $"1. Sync Wave 15 static musl ($KILN2_BINARY) \(b3:($KILN2_EXPECTED_BLAKE3)\) and ($KILN2_COCKPIT_WEB_DIR) via signed Aspen Iroh QUIC DAG sync \(zero ad-hoc scp, zero nix\)"
             $"2. Verify 0 NEEDED ELF entries, 0 /nix/store/[0-9a-z]{32}- refs, and exact BLAKE3 match on ($entry.host)"
-            $"3. Ensure Ed25519 /var/lib/molten-fabric/source-gate-trust.json, /etc/aspen-vault/peer-map.json \(5 fleet peers\), and durable ($KILN2_REDB_SNAPSHOT) \(zero SQLite\)"
-            $"4. Bind molten-fabric to ($target_fabric_bind) and aspen-vault to ($target_vault_bind) \(mode=($mode)\)"
-            $"5. Install persistent ($PERSISTENT_UNIT_DIR)/kiln2.service and multi-user.target.wants/kiln2.service symlink pointing to ($KILN2_BINARY)"
-            $"6. Reload systemd and verify kiln2.service, molten-fabric.service, and aspen-vault.service ActiveState=active with NRestarts=0"
+            $"3. Ensure Ed25519 /var/lib/molten-fabric/source-gate-trust.json, /etc/aspen-vault/peer-map.json \(5 fleet peers\), ($KILN2_GITHUB_WEBHOOK_SECRET_PATH), and durable ($KILN2_REDB_SNAPSHOT) \(zero SQLite\)"
+            $"4. Bind molten-fabric to ($profile.target_binds.molten_fabric_live_bind), aspen-vault to ($profile.target_binds.aspen_vault_iroh_listen), and kiln2 replication to ($profile.target_binds.kiln2_replication_bind) \(mode=($mode), role=($profile.raft_role)\)"
+            $"5. Install persistent ($PERSISTENT_UNIT_DIR)/kiln2.service with comma-separated multi-peer --peer-trust-root and multi-user.target.wants/kiln2.service symlink"
+            "6. Reload systemd; kiln2 automatically executes GET /v1/raft/log catch-up on boot and verify ActiveState=active with NRestarts=0"
         ]
     }
 
     {
-        schema: "kiln2.fleet-enroll-plan.v1"
+        schema: "kiln2.fleet-enroll-plan.v2"
         nix_invocations: $NIX_INVOCATIONS
         cluster_id: $CLUSTER_ID
         host: $entry.host
         os: $entry.os
-        role: $entry.role
+        role: $profile.raft_role
+        raft_role: $profile.raft_role
+        quorum_topology: {
+            voter_count: $profile.voter_count
+            quorum_needed: $profile.quorum_needed
+            replication_peers: $profile.target_binds.kiln2_replication_peers
+            trusted_peer_count: $profile.target_binds.trusted_peer_count
+        }
         iroh_endpoint_id: $entry.iroh_endpoint_id
         lan_ip: $entry.lan_ip
         tailscale_ip: $entry.tailscale_ip
         reachability: $reach
         bind_mode: $mode
-        target_binds: {
-            molten_fabric_live_bind: $target_fabric_bind
-            aspen_vault_iroh_listen: $target_vault_bind
-            kiln2_http_bind: $KILN2_HTTP_BIND
-            kiln2_fabric_peer: $target_fabric_peer_uri
-            peer_trust_root: $peer_entry.iroh_endpoint_id
-            local_node_id: $entry.iroh_endpoint_id
-            redb_snapshot_path: $KILN2_REDB_SNAPSHOT
-        }
+        target_binds: $profile.target_binds
         binary_requirement: {
             path: $KILN2_BINARY
             expected_blake3: $KILN2_EXPECTED_BLAKE3
+            cockpit_web_dir: $KILN2_COCKPIT_WEB_DIR
             max_needed_entries: 0
             max_nix_store_refs: 0
             store_prefix: $STORE_PREFIX
@@ -574,7 +805,10 @@ def build-enroll-plan [host: string, direct_lan: bool, roaming: bool]: nothing -
         persistent_unit_path: ($PERSISTENT_UNIT_DIR | path join "kiln2.service")
         persistent_wants_symlink: ($PERSISTENT_UNIT_DIR | path join "multi-user.target.wants" "kiln2.service")
         aspen3_home_lan_switch: $aspen3_home_lan_auto_switch
-        rendered_kiln2_service: $unit_text
+        one_command_join: $profile.one_command_join
+        rendered_kiln2_command: $profile.rendered_kiln2_command
+        rendered_kiln2_service: $profile.rendered_kiln2_service
+        rendered_launchd_plist: $profile.rendered_launchd_plist
         steps: $steps
         non_claims: [
             "enrollment planning does not mutate remote host systemd units, credentials, or /mantle/store binaries"
@@ -717,15 +951,51 @@ def "main check" [host: string, --json] {
     print ($report | to json --indent 2)
 }
 
-# Compute deterministic enrollment & bind-switch plan for a fleet host (direct-LAN vs roaming).
-def "main plan" [
-    host: string
+# Emit ready-to-run Wave 15 3-voter quorum + waking-host 1-command join profiles for all 5 fleet hosts (zero SSH, zero mutation).
+def "main profiles" [
     --direct-lan
     --roaming
     --json
 ] {
     let _ = $json
-    let plan = (build-enroll-plan $host $direct_lan $roaming)
+    if $direct_lan and $roaming {
+        error make { msg: "cannot specify both --direct-lan and --roaming" }
+    }
+    let mode = if $direct_lan { "direct-lan" } else { "roaming" }
+    let profiles = (fleet-hosts | each {|entry| build-host-profile $entry $mode "" })
+    let report = {
+        schema: "kiln2.fleet-quorum-profiles.v1"
+        nix_invocations: $NIX_INVOCATIONS
+        cluster_id: $CLUSTER_ID
+        bind_mode: $mode
+        canonical_kiln2_binary: $KILN2_BINARY
+        canonical_kiln2_blake3: $KILN2_EXPECTED_BLAKE3
+        cockpit_web_dir: $KILN2_COCKPIT_WEB_DIR
+        github_webhook_secret_path: $KILN2_GITHUB_WEBHOOK_SECRET_PATH
+        quorum_kit: {
+            primary_three_voters: ["britton-desktop", "aspen3", "britton-mac-pro"]
+            quorum_size: 2
+            total_voters: 3
+            catchup_protocol: "automatic startup GET /v1/raft/log?since=<commit_index> with multi-peer comma-separated --peer-trust-root"
+        }
+        profiles: $profiles
+        non_claims: [
+            "profile rendering is purely deterministic and offline; live 3-voter quorum requires starting the witness or waking follower host and verifying /v1/health commit_index parity"
+        ]
+    }
+    print ($report | to json --indent 2)
+}
+
+# Compute deterministic enrollment & bind-switch plan for a fleet host (direct-LAN vs roaming).
+def "main plan" [
+    host: string
+    --direct-lan
+    --roaming
+    --role: string = ""
+    --json
+] {
+    let _ = $json
+    let plan = (build-enroll-plan $host $direct_lan $roaming $role)
     print ($plan | to json --indent 2)
 }
 
@@ -735,19 +1005,22 @@ def "main enroll" [
     --dry-run
     --direct-lan
     --roaming
+    --role: string = ""
     --json
 ] {
     let _ = $json
-    let plan = (build-enroll-plan $host $direct_lan $roaming)
+    let plan = (build-enroll-plan $host $direct_lan $roaming $role)
 
     if $dry_run {
         let receipt = {
-            schema: "kiln2.fleet-enroll-receipt.v1"
+            schema: "kiln2.fleet-enroll-receipt.v2"
             dry_run: true
             mutated: false
             nix_invocations: $NIX_INVOCATIONS
             host: $plan.host
             os: $plan.os
+            raft_role: $plan.raft_role
+            quorum_topology: $plan.quorum_topology
             reachable: $plan.reachability.reachable
             transport: $plan.reachability.transport
             bind_mode: $plan.bind_mode
@@ -756,8 +1029,11 @@ def "main enroll" [
             persistent_unit_path: $plan.persistent_unit_path
             persistent_wants_symlink: $plan.persistent_wants_symlink
             aspen3_home_lan_switch: $plan.aspen3_home_lan_switch
+            one_command_join: $plan.one_command_join
             steps: $plan.steps
+            rendered_kiln2_command: $plan.rendered_kiln2_command
             rendered_kiln2_service: $plan.rendered_kiln2_service
+            rendered_launchd_plist: $plan.rendered_launchd_plist
             non_claims: [
                 "dry-run enrollment emits the exact deterministic unit and bind-switch plan without modifying remote files or restarting services"
                 "target host reachability and signed /mantle/store binary replication must hold before non-dry-run activation"
@@ -834,6 +1110,6 @@ print $state
 }
 
 def main [] {
-    print "usage: nu scripts/fleet_enroll.nu (inventory | check <host> | plan <host> [--direct-lan] [--roaming] | enroll <host> [--dry-run] [--direct-lan] [--roaming]) [--json]"
+    print "usage: nu scripts/fleet_enroll.nu (inventory | profiles [--direct-lan] [--roaming] | check <host> | plan <host> [--direct-lan] [--roaming] [--role <leader|follower|witness>] | enroll <host> [--dry-run] [--direct-lan] [--roaming] [--role <leader|follower|witness>]) [--json]"
     exit 2
 }

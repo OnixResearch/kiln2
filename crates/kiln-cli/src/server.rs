@@ -75,7 +75,7 @@ dto! {
     pub RedbHardState { pub term: u64, #[serde(default, skip_serializing_if = "Option::is_none")] pub voted_for: Option<String>, pub commit_index: u64, pub applied_index: u64, pub prevote_enabled: bool, pub transfer_leadership_supported: bool, pub storage_backend: RaftStorageBackend, pub quorum: QuorumStatus, #[serde(default = "default_term_one")] pub current_term: u64, #[serde(default, skip_serializing_if = "Option::is_none")] pub leader_id: Option<String>, #[serde(default)] pub leader_lease_until_ms: u64 }
     pub EnrolledProject { pub repo: String, pub vcs: String, pub default_branch: String, #[serde(default)] pub claim_units: Vec<String>, #[serde(default)] pub cairn_enabled: bool, #[serde(default)] pub vein_octet_enabled: bool, #[serde(default)] pub mneme_enabled: bool, #[serde(default)] pub mantle_native: bool, #[serde(default, skip_serializing_if = "Option::is_none")] pub tier: Option<String> }
     pub VerifiedForgeEvent { pub delivery_id: String, pub event: String, pub repo: String, #[serde(default, skip_serializing_if = "Option::is_none")] pub action: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] pub pr_number: Option<u64>, #[serde(default, skip_serializing_if = "Option::is_none")] pub head_sha: Option<String>, pub payload_blake3: Blake3Hex64 }
-    pub RedbRaftSnapshotEnvelope { pub schema: String, pub cluster_id: String, pub generation: u64, pub leader_node_id: String, pub hard_state: RedbHardState, pub log_digest: Blake3Hex64, pub snapshot_blake3: Blake3Hex64, pub snapshot: Snap, pub non_claims: Vec<String>, #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub projects: BTreeMap<String, EnrolledProject>, #[serde(default, skip_serializing_if = "Vec::is_empty")] pub forge_events: Vec<VerifiedForgeEvent>, #[serde(default)] pub ext_sequence: u64 }
+    pub RedbRaftSnapshotEnvelope { pub schema: String, pub cluster_id: String, pub generation: u64, pub leader_node_id: String, pub hard_state: RedbHardState, pub log_digest: Blake3Hex64, pub snapshot_blake3: Blake3Hex64, pub snapshot: Snap, pub non_claims: Vec<String>, #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub projects: BTreeMap<String, EnrolledProject>, #[serde(default, skip_serializing_if = "Vec::is_empty")] pub forge_events: Vec<VerifiedForgeEvent>, #[serde(default)] pub ext_sequence: u64, #[serde(default)] pub max_claim_id_issued: u64 }
     pub TransferLeadershipReceipt { pub from_leader: String, pub to_leader: String, pub term: u64, pub commit_index: u64, pub generation: u64, pub non_claims: Vec<String> }
     pub MoltenFabricPeerConfig { pub protocol: PeerTransportProtocol, pub peer_uri: String, pub peer_trust_root_hex: String, pub local_node_id_hex: String }
     pub VerifiedRuntimeReceipt { pub schema: String, pub cluster_id: String, pub generation: u64, pub term: u64, pub commit_index: u64, pub leader_node_id: String, pub state_digest: Blake3Hex64, pub snapshot_blake3: Blake3Hex64, pub schema_blake3: String, pub non_claims: Vec<String> }
@@ -379,7 +379,8 @@ def_fns! {
     }
     fn slot_unit(k: u64) -> BTreeSet<ClaimScope> { let mut s = BTreeSet::new(); s.insert(mk! { ClaimScope { target: "hydrate-slot".into(), unit: format!("s-{k}") } }); s }
     fn lease_cap(scopes: &BTreeSet<ClaimScope>) -> (bool, u64) { let w = scopes.iter().any(ClaimScope::is_whole_target); (w, if w { MAX_WHOLE_REPO_LEASE_MS } else { MAX_NARROW_LEASE_MS }) }
-    pub fn hydrate_actor_from_snapshot(snap: &Snap) -> Res<asp::SdlcDataspaceActor> {
+    pub fn hydrate_actor_from_snapshot(snap: &Snap) -> Res<asp::SdlcDataspaceActor> { hydrate_actor_from_snapshot_min(snap, 0) }
+    fn hydrate_actor_from_snapshot_min(snap: &Snap, min_emitted: u64) -> Res<asp::SdlcDataspaceActor> {
         let mut actor = asp::SdlcDataspaceActor::new(&snap.cluster_id, if snap.actor_id.trim().is_empty() { "kiln2-fleet-serve" } else { snap.actor_id.as_str() }, 1)?;
         let mut claims = snap.active_claims.clone();
         claims.sort_by(|a, b| (claim_num(&a.id.0).unwrap_or(u64::MAX), a.created_at_ms, &a.id.0).cmp(&(claim_num(&b.id.0).unwrap_or(u64::MAX), b.created_at_ms, &b.id.0)));
@@ -416,6 +417,13 @@ def_fns! {
             if let Some(cur) = find_claim(&actor, &c.id) && cur.fence < c.fence { transfer_fence_to(&mut actor, &cur.id, &cur.holder.host, &c.holder.host, cur.fence, c.fence)?; }
         }
         for v in snap.merge_verdicts.values() { actor.apply(asp::SdlcCommand::RecordMergeVerdict(v.clone()))?; }
+        let needs_pad = actor.claims().current_fence() < snap.current_fence || actor.sequence() < snap.sequence;
+        let target_before_pad = if needs_pad { min_emitted.saturating_sub(1) } else { min_emitted };
+        for _ in 0..target_before_pad.saturating_sub(emitted_id).min(1_024) {
+            let r = actor.apply(asp::SdlcCommand::AcquireClaim(mk! { ClaimRequest { holder: mk! { HolderId { session_id: "hydrate-slot".into(), host: "hydrate-h1".into() } }, scopes: slot_unit(emitted_id.saturating_add(1)), purpose: "hydrate slot".into(), lease_ms: 60_000, now_ms: cur_ms, force_whole: false, whole_reason: None } }))?;
+            if let asp::SdlcTransitionOutcome::ClaimAcquired(l) = r.outcome { actor.apply(asp::SdlcCommand::ReleaseClaim { claim_id: l.id, expected_fence: l.fence })?; }
+            emitted_id = emitted_id.saturating_add(1);
+        }
         if actor.claims().current_fence() < snap.current_fence || actor.sequence() < snap.sequence {
             let pad = actor.apply(asp::SdlcCommand::AcquireClaim(mk! { ClaimRequest { holder: mk! { HolderId { session_id: "hydrate-pad".into(), host: "hydrate-h1".into() } }, scopes: slot_unit(0), purpose: "hydrate seq".into(), lease_ms: 60_000, now_ms: cur_ms, force_whole: false, whole_reason: None } }))?;
             if let asp::SdlcTransitionOutcome::ClaimAcquired(mut l) = pad.outcome {
@@ -427,7 +435,7 @@ def_fns! {
         }
         Ok(actor)
     }
-    fn hydrate_actor_from_envelope(env: &Env) -> Res<asp::SdlcDataspaceActor> { let mut base = env.snapshot.clone(); base.sequence = base.sequence.saturating_sub(env.ext_sequence); hydrate_actor_from_snapshot(&base) }
+    fn hydrate_actor_from_envelope(env: &Env) -> Res<asp::SdlcDataspaceActor> { let mut base = env.snapshot.clone(); base.sequence = base.sequence.saturating_sub(env.ext_sequence); hydrate_actor_from_snapshot_min(&base, env.max_claim_id_issued) }
     fn persist_durable(db: Option<&Database>, snap_path: Option<&str>, env: &Env) -> Res<()> {
         let bytes = serde_json::to_vec(env)?;
         if let Some(d) = db { redb_commit_envelope(d, env, &bytes)?; }
@@ -680,15 +688,17 @@ def_fns! {
     }
     fn handle_trace_export(req: &ParsedReq, st: &ServeState) -> (u16, String) {
         if req.method != "GET" { return http_err(405, "GET required for trace export"); }
+        let since = match parse_since(&req.query) { Ok(v) => v, Err(e) => return e };
+        let turns: Vec<TraceTurnRecord> = st.trace_turns.iter().filter(|t| t.turn_index > since).cloned().collect();
         let snap = match effective_snap(&st.actor, &st.env) { Ok(s) => s, Err(e) => return http_err(500, &e.to_string()) };
-        let turn_count = u64::try_from(st.trace_turns.len()).unwrap_or(u64::MAX);
+        let turn_count = u64::try_from(turns.len()).unwrap_or(u64::MAX);
         let actor_id = Some(snap.actor_id.clone());
-        let base_envelope = st.trace_turns.first().and_then(|first| {
+        let base_envelope = turns.first().and_then(|first| {
             let empty_matches = asp::SdlcDataspaceActor::new(&snap.cluster_id, &snap.actor_id, 1).ok().is_some_and(|e| e.snapshot().state_digest == first.pre_state_digest);
             if empty_matches { None } else { redb_read_log_since(st.db.as_ref(), &st.env, 0).ok().and_then(|entries| entries.into_iter().filter(|e| e.hard_state.commit_index < first.commit_index).last()) }
         });
-        let capsule_digest = match serde_json::to_vec(&(FLIGHT_RECORDER_CAPSULE_SCHEMA, &snap.cluster_id, &actor_id, &base_envelope, turn_count, &snap.state_digest, &st.trace_turns)) { Ok(b) => Blake3Hex64::hash_bytes(&b).to_wire(), Err(e) => return http_err(500, &e.to_string()) };
-        let cap = mk! { FlightRecorderCapsule { schema: FLIGHT_RECORDER_CAPSULE_SCHEMA.into(), cluster: snap.cluster_id, actor_id, base_envelope, turn_count, final_state_digest: snap.state_digest, capsule_digest, turns: st.trace_turns.clone() } };
+        let capsule_digest = match serde_json::to_vec(&(FLIGHT_RECORDER_CAPSULE_SCHEMA, &snap.cluster_id, &actor_id, &base_envelope, turn_count, &snap.state_digest, &turns)) { Ok(b) => Blake3Hex64::hash_bytes(&b).to_wire(), Err(e) => return http_err(500, &e.to_string()) };
+        let cap = mk! { FlightRecorderCapsule { schema: FLIGHT_RECORDER_CAPSULE_SCHEMA.into(), cluster: snap.cluster_id, actor_id, base_envelope, turn_count, final_state_digest: snap.state_digest, capsule_digest, turns } };
         serde_json::to_string(&cap).map_or_else(|e| http_err(500, &e.to_string()), |b| (200, b))
     }
     fn replay_one_turn(actor: &mut asp::SdlcDataspaceActor, projects: &mut BTreeMap<String, EnrolledProject>, forge_events: &mut Vec<VerifiedForgeEvent>, turn: &TraceTurnRecord) -> Result<(), ()> {
@@ -877,6 +887,7 @@ def_fns! {
                 let pre_digest = match effective_snap(&st.actor, &st.env) { Ok(s) => s.state_digest, Err(e) => return jr(http_err(500, &e.to_string())) };
                 let payload_val: serde_json::Value = match serde_json::from_slice(&req.body) { Ok(v) => v, Err(e) => return jr(http_err(400, &format!("invalid claim request: {e}"))) };
                 let (mut resp, kind, ts) = match run_claim_write_resp(p, cfg.shadow_readonly, &mut st.actor, &mut st.last_now_ms, &req.body) { Ok(v) => v, Err(e) => return jr(e) };
+                if let Some(n) = claim_num(&resp.lease.id.0) { st.env.max_claim_id_issued = st.env.max_claim_id_issued.max(n); }
                 let snap = match commit_and_replicate(cfg, st) { Ok(s) => s, Err(e) => return jr(e) };
                 if let Err(e) = record_trace_turn(st, kind, pre_digest, snap.state_digest, ts, payload_val) { return jr(e); }
                 (resp.sequence, resp.state_digest, resp.redb_durable, resp.replicated_peers_ok, resp.replication_peer_count) = (snap.sequence, snap.state_digest, st.db.is_some(), st.replicated_peers_ok, cfg.replication_peers.len());
@@ -1006,6 +1017,7 @@ mod tests {
             projects: BTreeMap::new(),
             forge_events: Vec::new(),
             ext_sequence: 0,
+            max_claim_id_issued: 0,
         })
     }
 

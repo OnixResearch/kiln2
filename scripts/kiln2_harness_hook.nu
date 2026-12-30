@@ -206,7 +206,33 @@ def projects-manifest-path []: nothing -> string {
     ""
 }
 
+def projects-index-cache-path []: nothing -> string {
+    $env.HOME | path join ".local" "state" "kiln2" "projects-index.json"
+}
+
+def load-claim-units-from-cache [target: string]: nothing -> list<string> {
+    let cache_path = (projects-index-cache-path)
+    if not ($cache_path | path exists) {
+        return []
+    }
+    try {
+        let doc = (open $cache_path)
+        let entry = ($doc.by_repo? | default {} | get -o $target)
+        if $entry == null {
+            []
+        } else {
+            $entry.claim_units? | default []
+        }
+    } catch {
+        []
+    }
+}
+
 def load-claim-units-for-repo [target: string]: nothing -> list<string> {
+    let cached = (load-claim-units-from-cache $target)
+    if ($cached | is-not-empty) {
+        return $cached
+    }
     let manifest = (projects-manifest-path)
     if ($manifest | is-empty) {
         return []
@@ -250,6 +276,9 @@ def resolve-claim-unit [target: string, rel_path: string]: nothing -> string {
     mut best = ""
     for u in $claim_units {
         let cu = ($u | str trim --char '/')
+        if ($cu == ".") {
+            continue
+        }
         if ($clean_rel == $cu) or (path-is-prefix $cu $clean_rel) {
             if ($cu | str length) > ($best | str length) {
                 $best = $cu
@@ -284,17 +313,40 @@ def map-file-to-repo [raw_path: string]: nothing -> record {
     if (path-is-prefix $git_root $abs_path) {
         let tail = ($abs_path | str substring (($git_root | str length) + 1)..)
         let segs = ($tail | split row "/" | where {|s| $s | is-not-empty })
-        if ($segs | length) >= 2 {
-            let org = ($segs | get 0)
-            let repo = ($segs | get 1)
-            let target = $"($org)/($repo)"
-            let rel_path = if ($segs | length) > 2 {
-                $segs | skip 2 | str join "/"
-            } else {
-                "."
+        if ($segs | is-not-empty) {
+            let first = ($segs | get 0)
+            if $first == "onix-core" {
+                let target = "OnixComputer/onix-core"
+                let rel_path = if ($segs | length) > 1 {
+                    $segs | skip 1 | str join "/"
+                } else {
+                    "."
+                }
+                let unit = (resolve-claim-unit $target $rel_path)
+                return { matched: true, target: $target, rel_path: $rel_path, unit: $unit }
             }
-            let unit = (resolve-claim-unit $target $rel_path)
-            return { matched: true, target: $target, rel_path: $rel_path, unit: $unit }
+            if $first == "kiln-fleet-sandbox" {
+                let target = "brittonr/kiln-fleet-sandbox"
+                let rel_path = if ($segs | length) > 1 {
+                    $segs | skip 1 | str join "/"
+                } else {
+                    "."
+                }
+                let unit = (resolve-claim-unit $target $rel_path)
+                return { matched: true, target: $target, rel_path: $rel_path, unit: $unit }
+            }
+            if ($segs | length) >= 2 {
+                let org = $first
+                let repo = ($segs | get 1)
+                let target = $"($org)/($repo)"
+                let rel_path = if ($segs | length) > 2 {
+                    $segs | skip 2 | str join "/"
+                } else {
+                    "."
+                }
+                let unit = (resolve-claim-unit $target $rel_path)
+                return { matched: true, target: $target, rel_path: $rel_path, unit: $unit }
+            }
         }
     }
 
@@ -305,7 +357,11 @@ def map-file-to-repo [raw_path: string]: nothing -> record {
         if ($segs | length) >= 3 {
             let org = ($segs | get 0)
             let repo = ($segs | get 1)
-            let target = $"($org)/($repo)"
+            let target = if ($repo == "onix-core") and (($org | str lowercase) in ["onixcomputer", "onixresearch"]) {
+                "OnixComputer/onix-core"
+            } else {
+                $"($org)/($repo)"
+            }
             let rel_path = if ($segs | length) > 3 {
                 $segs | skip 3 | str join "/"
             } else {

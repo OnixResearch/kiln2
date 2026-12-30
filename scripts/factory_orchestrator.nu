@@ -14,8 +14,16 @@
 #
 # Usage:
 #   nu scripts/factory_orchestrator.nu plan --repo <org/name> [--trigger webhook|cairn|manual] [--workload <class>] [--json]
-#   nu scripts/factory_orchestrator.nu dispatch --repo <org/name> [--trigger webhook|cairn|manual] [--workload <class>] [--execute] [--json]
-#   nu scripts/factory_orchestrator.nu sweep [--trigger webhook|cairn|manual] [--workload <class>] [--tier all|core-infra|factory|kernel|ui|lab-app] [--gate-mode all|strict|observe] [--json]
+#   nu scripts/factory_orchestrator.nu dispatch --repo <org/name> [--trigger webhook|cairn|manual] [--workload <class>] [--execute] [--no-cache] [--json]
+#   nu scripts/factory_orchestrator.nu sweep [--trigger webhook|cairn|manual] [--workload <class>] [--tier all|core-infra|factory|kernel|ui|lab-app] [--gate-mode all|strict|observe] [--no-cache] [--json]
+
+use kiln2_cas_cache.nu [
+    cas-default-cache-dir
+    cas-precompute-tool-hashes
+    cas-compute-input-hash
+    cas-lookup
+    cas-store
+]
 
 const DEFAULT_MANIFEST = "deploy/projects.ncl"
 const DEFAULT_PROFILES = "deploy/silicon-profiles.ncl"
@@ -51,7 +59,7 @@ def has-placeholder-hex-run [hex_str: string]: nothing -> bool {
 }
 
 def blake3-text [text: string]: nothing -> string {
-    let out = ($text | ^b3sum --no-names | complete)
+    let out = ($text | ^b3sum --num-threads 1 --no-names | complete)
     if $out.exit_code != 0 {
         error make { msg: $"b3sum failed: ($out.stderr | str trim)" }
     }
@@ -137,9 +145,14 @@ def resolve-repo-dir [repo: string]: nothing -> string {
 }
 
 def redact-host-paths [text: string, repo_dir: string]: nothing -> string {
-    $text
-    | str replace --all $"($repo_dir)/" ""
-    | str replace --all $repo_dir "."
+    let step1 = if ($repo_dir | is-not-empty) {
+        $text
+        | str replace --all $"($repo_dir)/" ""
+        | str replace --all $repo_dir "."
+    } else {
+        $text
+    }
+    $step1
     | str replace --all $"($env.HOME)/" "~/"
     | str replace --all $env.HOME "~"
 }
@@ -455,11 +468,203 @@ def find-mneme-files [repo_dir: string]: nothing -> list<string> {
     | sort
 }
 
+def run-repo-checks [
+    project: record
+    repo_dir: string
+    use_cache: bool
+    cache_dir: string
+    endpoint: string
+    tool_hashes: record
+]: nothing -> record {
+    mut gate_issues = []
+    mut cache_hits = 0
+    mut cache_misses = 0
+    mut cairn_check = { invoked: false, required: $project.cairn_enabled, passed: (not $project.cairn_enabled), exit_code: 0, receipt_hash: "", detail: "not enabled in manifest" }
+    mut mneme_checks = []
+    mut mneme_all_ok = true
+    mut mantle_check = { invoked: false, present: false, required: $project.mantle_native, passed: (not $project.mantle_native), exit_code: 0, detail: "mantle.ncl absent" }
+
+    if $project.cairn_enabled {
+        let cairn_dir_exists = (($repo_dir | path join ".cairn") | path exists)
+        if not $cairn_dir_exists {
+            $cairn_check = {
+                invoked: false
+                required: true
+                passed: false
+                exit_code: 1
+                receipt_hash: ""
+                detail: ".cairn directory missing"
+            }
+            $gate_issues = ($gate_issues | append "CAIRN_DIR_MISSING: cairn_enabled=true but .cairn/ absent")
+        } else {
+            let input_info = (cas-compute-input-hash $repo_dir "cairn-validate" --tool-binary-blake3 $tool_hashes.cairn)
+            let lookup = if $use_cache {
+                cas-lookup $input_info.input_blake3 --cache-dir $cache_dir
+            } else {
+                { hit: false, verified: false, payload: null }
+            }
+            if $use_cache and $lookup.hit and $lookup.verified {
+                $cache_hits = $cache_hits + 1
+                $cairn_check = ($lookup.payload.check | upsert required true)
+                if not $cairn_check.passed {
+                    $gate_issues = ($gate_issues | append $"CAIRN_STRICT_FAILED: ($cairn_check.detail)")
+                }
+            } else {
+                $cache_misses = $cache_misses + 1
+                let c_res = (^cairn validate --root $repo_dir --strict | complete)
+                let c_parsed = (try { $c_res.stdout | from json } catch { {} })
+                let c_hash = ($c_parsed.receipt_hash? | default "")
+                let c_valid = (($c_res.exit_code == 0) and ($c_parsed.valid? | default true))
+                let issue_count = (($c_parsed.issues? | default []) | length)
+                let change_issue_count = (($c_parsed.change_issues? | default []) | length)
+                let spec_issue_count = (($c_parsed.spec_issues? | default []) | length)
+                let detail = if $c_valid {
+                    $"valid \(specs=($c_parsed.specs_validated? | default 0), changes=($c_parsed.changes? | default 0)\)"
+                } else {
+                    $"cairn validate --strict failed \(exit=($c_res.exit_code), issues=($issue_count), change_issues=($change_issue_count), spec_issues=($spec_issue_count)\)"
+                }
+                $cairn_check = {
+                    invoked: true
+                    required: true
+                    passed: $c_valid
+                    exit_code: $c_res.exit_code
+                    receipt_hash: $c_hash
+                    detail: $detail
+                }
+                let _ = (cas-store $input_info.input_blake3 {
+                    action: "cairn-validate"
+                    repo: $project.repo
+                    check: $cairn_check
+                } --cache-dir $cache_dir --endpoint $endpoint)
+                if not $c_valid {
+                    $gate_issues = ($gate_issues | append $"CAIRN_STRICT_FAILED: ($detail)")
+                }
+            }
+        }
+    }
+
+    let mneme_files = (find-mneme-files $repo_dir)
+    if ($mneme_files | is-not-empty) {
+        let input_info = (cas-compute-input-hash $repo_dir "mneme-check" --tool-binary-blake3 $tool_hashes.mneme)
+        let lookup = if $use_cache {
+            cas-lookup $input_info.input_blake3 --cache-dir $cache_dir
+        } else {
+            { hit: false, verified: false, payload: null }
+        }
+        if $use_cache and $lookup.hit and $lookup.verified {
+            $cache_hits = $cache_hits + 1
+            $mneme_checks = ($lookup.payload.results? | default [])
+            $mneme_all_ok = ($lookup.payload.passed? | default true)
+            let cached_issues = ($lookup.payload.gate_issues? | default [])
+            $gate_issues = ($gate_issues | append $cached_issues)
+        } else {
+            $cache_misses = $cache_misses + 1
+            mut mneme_gate_issues = []
+            for rel_m in $mneme_files {
+                let full_m = ($repo_dir | path join $rel_m)
+                let m_res = (^mneme check --strict $full_m | complete)
+                let m_ok = ($m_res.exit_code == 0)
+                let m_raw_msg = if $m_ok {
+                    ($m_res.stdout | str trim)
+                } else {
+                    let err_txt = ($m_res.stderr | str trim)
+                    if ($err_txt | is-not-empty) { $err_txt } else { ($m_res.stdout | str trim) }
+                }
+                let m_msg = (redact-host-paths $m_raw_msg $repo_dir)
+                $mneme_checks = ($mneme_checks | append {
+                    file: $rel_m
+                    passed: $m_ok
+                    exit_code: $m_res.exit_code
+                    detail: $m_msg
+                })
+                if not $m_ok {
+                    $mneme_all_ok = false
+                    $mneme_gate_issues = ($mneme_gate_issues | append $"MNEME_STRICT_FAILED: ($rel_m) \(exit=($m_res.exit_code)\)")
+                }
+            }
+            let _ = (cas-store $input_info.input_blake3 {
+                action: "mneme-check"
+                repo: $project.repo
+                results: $mneme_checks
+                passed: $mneme_all_ok
+                gate_issues: $mneme_gate_issues
+            } --cache-dir $cache_dir --endpoint $endpoint)
+            $gate_issues = ($gate_issues | append $mneme_gate_issues)
+        }
+    } else if $project.mneme_enabled {
+        $mneme_all_ok = false
+        $gate_issues = ($gate_issues | append "MNEME_FILES_MISSING: mneme_enabled=true but no *.mneme files found")
+    }
+
+    let mantle_ncl_path = ($repo_dir | path join "mantle.ncl")
+    if ($mantle_ncl_path | path exists) {
+        let input_info = (cas-compute-input-hash $repo_dir "mantle-eval" --tool-binary-blake3 $tool_hashes.mantle)
+        let lookup = if $use_cache {
+            cas-lookup $input_info.input_blake3 --cache-dir $cache_dir
+        } else {
+            { hit: false, verified: false, payload: null }
+        }
+        if $use_cache and $lookup.hit and $lookup.verified {
+            $cache_hits = $cache_hits + 1
+            $mantle_check = ($lookup.payload.check | upsert required $project.mantle_native)
+            if not $mantle_check.passed {
+                $gate_issues = ($gate_issues | append $"MANTLE_EVAL_FAILED: mantle.ncl \(exit=($mantle_check.exit_code)\)")
+            }
+        } else {
+            $cache_misses = $cache_misses + 1
+            let mt_res = (^mantle eval $mantle_ncl_path | complete)
+            let mt_ok = ($mt_res.exit_code == 0)
+            let mt_digest = if $mt_ok { (blake3-text ($mt_res.stdout | str trim)) } else { "" }
+            let mt_err = (redact-host-paths ($mt_res.stderr | str trim) $repo_dir)
+            $mantle_check = {
+                invoked: true
+                present: true
+                required: $project.mantle_native
+                passed: $mt_ok
+                exit_code: $mt_res.exit_code
+                detail: (if $mt_ok { $"evaluated ok \(($mt_digest)\)" } else { $"mantle eval failed: ($mt_err)" })
+            }
+            let _ = (cas-store $input_info.input_blake3 {
+                action: "mantle-eval"
+                repo: $project.repo
+                check: $mantle_check
+            } --cache-dir $cache_dir --endpoint $endpoint)
+            if not $mt_ok {
+                $gate_issues = ($gate_issues | append $"MANTLE_EVAL_FAILED: mantle.ncl \(exit=($mt_res.exit_code)\)")
+            }
+        }
+    } else if $project.mantle_native {
+        $mantle_check = {
+            invoked: false
+            present: false
+            required: true
+            passed: false
+            exit_code: 1
+            detail: "mantle_native=true but mantle.ncl missing"
+        }
+        $gate_issues = ($gate_issues | append "MANTLE_NCL_MISSING: mantle_native=true but mantle.ncl absent")
+    }
+
+    {
+        cairn_check: $cairn_check
+        mneme_checks: $mneme_checks
+        mneme_all_ok: $mneme_all_ok
+        mantle_check: $mantle_check
+        gate_issues: $gate_issues
+        cache_hits: $cache_hits
+        cache_misses: $cache_misses
+    }
+}
+
 def verify-repo-readonly [
     project: record
     plan: record
     live_enrollment: record
     execute_mode: bool
+    use_cache: bool
+    cache_dir: string
+    endpoint: string
+    tool_hashes: record
 ]: nothing -> record {
     let gate_mode = (project-gate-mode $project)
     let repo_dir = (resolve-repo-dir $project.repo)
@@ -486,6 +691,8 @@ def verify-repo-readonly [
     mut mneme_checks = []
     mut mneme_all_ok = true
     mut mantle_check = { invoked: false, present: false, required: $project.mantle_native, passed: (not $project.mantle_native), exit_code: 0, detail: "mantle.ncl absent" }
+    mut cache_hits = 0
+    mut cache_misses = 0
 
     if not $checkout_exists {
         $attention = ($attention | append $"CHECKOUT_MISSING: repository checkout absent for ($project.repo)")
@@ -514,102 +721,14 @@ def verify-repo-readonly [
             $attention = ($attention | append $"MISSING_CLAIM_UNITS: ($missing_units | str join ', ')")
         }
 
-        if $project.cairn_enabled {
-            let cairn_dir_exists = (($repo_dir | path join ".cairn") | path exists)
-            if not $cairn_dir_exists {
-                $cairn_check = {
-                    invoked: false
-                    required: true
-                    passed: false
-                    exit_code: 1
-                    receipt_hash: ""
-                    detail: ".cairn directory missing"
-                }
-                $gate_issues = ($gate_issues | append "CAIRN_DIR_MISSING: cairn_enabled=true but .cairn/ absent")
-            } else {
-                let c_res = (^cairn validate --root $repo_dir --strict | complete)
-                let c_parsed = (try { $c_res.stdout | from json } catch { {} })
-                let c_hash = ($c_parsed.receipt_hash? | default "")
-                let c_valid = (($c_res.exit_code == 0) and ($c_parsed.valid? | default true))
-                let issue_count = (($c_parsed.issues? | default []) | length)
-                let change_issue_count = (($c_parsed.change_issues? | default []) | length)
-                let spec_issue_count = (($c_parsed.spec_issues? | default []) | length)
-                let detail = if $c_valid {
-                    $"valid \(specs=($c_parsed.specs_validated? | default 0), changes=($c_parsed.changes? | default 0)\)"
-                } else {
-                    $"cairn validate --strict failed \(exit=($c_res.exit_code), issues=($issue_count), change_issues=($change_issue_count), spec_issues=($spec_issue_count)\)"
-                }
-                $cairn_check = {
-                    invoked: true
-                    required: true
-                    passed: $c_valid
-                    exit_code: $c_res.exit_code
-                    receipt_hash: $c_hash
-                    detail: $detail
-                }
-                if not $c_valid {
-                    $gate_issues = ($gate_issues | append $"CAIRN_STRICT_FAILED: ($detail)")
-                }
-            }
-        }
-
-        let mneme_files = (find-mneme-files $repo_dir)
-        if ($mneme_files | is-not-empty) {
-            for rel_m in $mneme_files {
-                let full_m = ($repo_dir | path join $rel_m)
-                let m_res = (^mneme check --strict $full_m | complete)
-                let m_ok = ($m_res.exit_code == 0)
-                let m_raw_msg = if $m_ok {
-                    ($m_res.stdout | str trim)
-                } else {
-                    let err_txt = ($m_res.stderr | str trim)
-                    if ($err_txt | is-not-empty) { $err_txt } else { ($m_res.stdout | str trim) }
-                }
-                let m_msg = (redact-host-paths $m_raw_msg $repo_dir)
-                $mneme_checks = ($mneme_checks | append {
-                    file: $rel_m
-                    passed: $m_ok
-                    exit_code: $m_res.exit_code
-                    detail: $m_msg
-                })
-                if not $m_ok {
-                    $mneme_all_ok = false
-                    $gate_issues = ($gate_issues | append $"MNEME_STRICT_FAILED: ($rel_m) \(exit=($m_res.exit_code)\)")
-                }
-            }
-        } else if $project.mneme_enabled {
-            $mneme_all_ok = false
-            $gate_issues = ($gate_issues | append "MNEME_FILES_MISSING: mneme_enabled=true but no *.mneme files found")
-        }
-
-        let mantle_ncl_path = ($repo_dir | path join "mantle.ncl")
-        if ($mantle_ncl_path | path exists) {
-            let mt_res = (^mantle eval $mantle_ncl_path | complete)
-            let mt_ok = ($mt_res.exit_code == 0)
-            let mt_digest = if $mt_ok { (blake3-text ($mt_res.stdout | str trim)) } else { "" }
-            let mt_err = (redact-host-paths ($mt_res.stderr | str trim) $repo_dir)
-            $mantle_check = {
-                invoked: true
-                present: true
-                required: $project.mantle_native
-                passed: $mt_ok
-                exit_code: $mt_res.exit_code
-                detail: (if $mt_ok { $"evaluated ok \(($mt_digest)\)" } else { $"mantle eval failed: ($mt_err)" })
-            }
-            if not $mt_ok {
-                $gate_issues = ($gate_issues | append $"MANTLE_EVAL_FAILED: mantle.ncl \(exit=($mt_res.exit_code)\)")
-            }
-        } else if $project.mantle_native {
-            $mantle_check = {
-                invoked: false
-                present: false
-                required: true
-                passed: false
-                exit_code: 1
-                detail: "mantle_native=true but mantle.ncl missing"
-            }
-            $gate_issues = ($gate_issues | append "MANTLE_NCL_MISSING: mantle_native=true but mantle.ncl absent")
-        }
+        let check_res = (run-repo-checks $project $repo_dir $use_cache $cache_dir $endpoint $tool_hashes)
+        $cairn_check = $check_res.cairn_check
+        $mneme_checks = $check_res.mneme_checks
+        $mneme_all_ok = $check_res.mneme_all_ok
+        $mantle_check = $check_res.mantle_check
+        $gate_issues = ($gate_issues | append $check_res.gate_issues)
+        $cache_hits = $check_res.cache_hits
+        $cache_misses = $check_res.cache_misses
     }
 
     let observed_issues = if $gate_mode == "observe" {
@@ -669,6 +788,11 @@ def verify-repo-readonly [
         plan_digest: $plan.plan_digest
         verdict: $verdict
         proof_receipt_digest: $proof_receipt_digest
+        cas_cache: {
+            enabled: $use_cache
+            cache_hits: $cache_hits
+            cache_misses: $cache_misses
+        }
         checks: {
             checkout_exists: $checkout_exists
             detected_vcs: $detected_vcs
@@ -732,24 +856,31 @@ def "main dispatch" [
     --trigger: string = "manual"           # Event trigger: webhook | cairn | manual
     --workload: string = $DEFAULT_WORKLOAD # Silicon workload class from deploy/silicon-profiles.ncl
     --execute                              # Record verified read-only dispatch mode
+    --no-cache                             # Bypass BLAKE3 CA proof cache lookup (force fresh run and populate cache)
     --endpoint: string = $DEFAULT_ENDPOINT # Live kiln2 HTTP endpoint for enrollment verification
     --manifest: string = $DEFAULT_MANIFEST # Path to deploy/projects.ncl
     --profiles: string = $DEFAULT_PROFILES # Path to deploy/silicon-profiles.ncl
     --json                                 # Emit structured JSON output
 ] {
+    let started_at = (date now)
+    let use_cache = (not $no_cache)
+    let cache_dir = (cas-default-cache-dir)
     let trig = (validate-trigger $trigger)
     let manifest_meta = (load-projects-manifest $manifest)
     let project = (find-project $manifest_meta $repo)
     let placement = (invoke-silicon-place $workload $profiles)
     let plan = (build-repo-plan $manifest_meta $project $trig $workload $placement)
     let live_enrollment = (query-live-projects $endpoint)
-    let receipt = (verify-repo-readonly $project $plan $live_enrollment $execute)
+    let tool_hashes = (cas-precompute-tool-hashes)
+    let receipt_raw = (verify-repo-readonly $project $plan $live_enrollment $execute $use_cache $cache_dir $endpoint $tool_hashes)
+    let elapsed_ms = ((((date now) - $started_at) | into int) / 1_000_000 | math round)
+    let receipt = ($receipt_raw | upsert elapsed_ms $elapsed_ms)
 
     if $json {
         print ($receipt | to json --indent 2)
     } else {
         print $"Dispatch: ($receipt.repo) gate_mode=($receipt.gate_mode) verdict=($receipt.verdict) host=($receipt.selected_host) branch=($receipt.world_branch)"
-        print $"  admission=($receipt.admission_class) enrolled=($receipt.checks.live_enrollment.enrolled) receipt=($receipt.proof_receipt_digest)"
+        print $"  admission=($receipt.admission_class) enrolled=($receipt.checks.live_enrollment.enrolled) cache_hits=($receipt.cas_cache.cache_hits) cache_misses=($receipt.cas_cache.cache_misses) elapsed=($receipt.elapsed_ms)ms receipt=($receipt.proof_receipt_digest)"
         if ($receipt.attention_reasons | is-not-empty) {
             for r in $receipt.attention_reasons {
                 print $"  attention: ($r)"
@@ -769,11 +900,15 @@ def "main sweep" [
     --workload: string = $DEFAULT_WORKLOAD # Silicon workload class for repo builds
     --tier: string = "all"                 # Tier filter: all | core-infra | factory | kernel | ui | lab-app
     --gate-mode: string = "all"            # Gate mode filter: all | strict | observe
+    --no-cache                             # Bypass BLAKE3 CA proof cache lookup (force cold run and populate cache)
     --endpoint: string = $DEFAULT_ENDPOINT # Live kiln2 HTTP endpoint for enrollment verification
     --manifest: string = $DEFAULT_MANIFEST # Path to deploy/projects.ncl
     --profiles: string = $DEFAULT_PROFILES # Path to deploy/silicon-profiles.ncl
     --json                                 # Emit structured JSON output
 ] {
+    let sweep_started_at = (date now)
+    let use_cache = (not $no_cache)
+    let cache_dir = (cas-default-cache-dir)
     let trig = (validate-trigger $trigger)
     let tier_filter = (validate-tier $tier)
     let gate_mode_filter = (validate-gate-mode $gate_mode)
@@ -785,6 +920,7 @@ def "main sweep" [
     }
     let placement = ($matching_placements | get 0)
     let live_enrollment = (query-live-projects $endpoint)
+    let tool_hashes = (cas-precompute-tool-hashes)
 
     let selected_projects = (
         $manifest_meta.projects
@@ -804,7 +940,7 @@ def "main sweep" [
             let project = $row.item
             let gm = (project-gate-mode $project)
             let plan = (build-repo-plan $manifest_meta $project $trig $workload $placement)
-            let dispatch = (verify-repo-readonly $project $plan $live_enrollment true)
+            let dispatch = (verify-repo-readonly $project $plan $live_enrollment true $use_cache $cache_dir $endpoint $tool_hashes)
             {
                 idx: $row.index
                 item: {
@@ -821,6 +957,7 @@ def "main sweep" [
                     verdict: $dispatch.verdict
                     plan_digest: $plan.plan_digest
                     proof_receipt_digest: $dispatch.proof_receipt_digest
+                    cas_cache: $dispatch.cas_cache
                     checks: $dispatch.checks
                     attention_reasons: $dispatch.attention_reasons
                     observed_issues: $dispatch.observed_issues
@@ -846,6 +983,17 @@ def "main sweep" [
     let needs_attention_count = ($repo_results | where verdict == "needs_attention" | length)
     let tcb_count = ($repo_results | where admission_class == "tcb_required" | length)
     let auto_admit_count = ($repo_results | where admission_class == "review_inversion_auto_admit" | length)
+    let total_cache_hits = if ($repo_results | is-empty) { 0 } else { $repo_results | get cas_cache.cache_hits | math sum }
+    let total_cache_misses = if ($repo_results | is-empty) { 0 } else { $repo_results | get cas_cache.cache_misses | math sum }
+    let total_cache_ops = ($total_cache_hits + $total_cache_misses)
+    let cache_hit_rate_pct = if $total_cache_ops <= 0 or $total_cache_hits <= 0 {
+        0.0
+    } else if $total_cache_hits == $total_cache_ops {
+        100
+    } else {
+        ((($total_cache_hits * 100.0) / $total_cache_ops) | math round --precision 2)
+    }
+    let elapsed_ms = ((((date now) - $sweep_started_at) | into int) / 1_000_000 | math round)
 
     let canonical_sweep = ($repo_results | each {|r|
         {
@@ -862,6 +1010,10 @@ def "main sweep" [
     let report = {
         schema: "kiln2.factory-sweep.v1"
         observed_at_secs: (date now | format date "%s" | into int)
+        elapsed_ms: $elapsed_ms
+        cache_hits: $total_cache_hits
+        cache_misses: $total_cache_misses
+        cache_hit_rate_pct: $cache_hit_rate_pct
         nix_invocations: $NIX_INVOCATIONS
         manifest: $manifest_meta.manifest
         manifest_digest: $manifest_meta.manifest_digest
@@ -870,6 +1022,15 @@ def "main sweep" [
         filters: {
             tier: $tier_filter
             gate_mode: $gate_mode_filter
+        }
+        cas_cache: {
+            enabled: $use_cache
+            cache_dir: (redact-host-paths $cache_dir "")
+            cache_hits: $total_cache_hits
+            cache_misses: $total_cache_misses
+            cache_ops: $total_cache_ops
+            cache_hit_rate_pct: $cache_hit_rate_pct
+            tool_binary_hashes: $tool_hashes
         }
         silicon_schedule_digest: ($plan_all.schedule_digest? | default "")
         silicon_routing_map: ($plan_all.routing_map? | default {})
@@ -899,6 +1060,10 @@ def "main sweep" [
             needs_attention_repos: $needs_attention_count
             tcb_required_repos: $tcb_count
             review_inversion_auto_admit_repos: $auto_admit_count
+            cache_hits: $total_cache_hits
+            cache_misses: $total_cache_misses
+            cache_hit_rate_pct: $cache_hit_rate_pct
+            elapsed_ms: $elapsed_ms
         }
         sweep_receipt_digest: $sweep_receipt_digest
         repos: $repo_results
@@ -923,7 +1088,7 @@ def "main sweep" [
             }
         })
         print $rows
-        print $"Summary: ($total)/($manifest_total) verified | enrolled=($enrolled_count)/($total) | checkout_missing=($checkout_missing_count) | strict_admitted=($strict_admitted_count)/($strict_repos_count) | observe_tracked=($observe_tracked_count)/($observe_repos_count) \(with_issues=($observe_with_issues_count)\) | needs_attention=($needs_attention_count) | digest=($sweep_receipt_digest)"
+        print $"Summary: ($total)/($manifest_total) verified | enrolled=($enrolled_count)/($total) | checkout_missing=($checkout_missing_count) | strict_admitted=($strict_admitted_count)/($strict_repos_count) | observe_tracked=($observe_tracked_count)/($observe_repos_count) \(with_issues=($observe_with_issues_count)\) | needs_attention=($needs_attention_count) | cache=($total_cache_hits)/($total_cache_ops) \(($cache_hit_rate_pct)%\) | elapsed=($elapsed_ms)ms | digest=($sweep_receipt_digest)"
     }
 }
 

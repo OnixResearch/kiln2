@@ -1,0 +1,235 @@
+{
+  "schema": "kiln2.wave18-quic-delta-and-iroh-receipt.v1",
+  "recorded_at_utc": "2026-12-30T06:08:00Z",
+  "repository": "OnixResearch/kiln2",
+  "cluster": "onix-prod",
+  "wave": "wave18-leaps-2-and-4",
+  "nix_invocations": 0,
+  "rust_loc_changed": 0,
+  "posix_shell_scripts_added": 0,
+  "python_scripts_added": 0,
+  "overall_status": "pass",
+  "scripts_delivered": [
+    {
+      "path": "scripts/mantle_quic_delta.nu",
+      "ide_check_diagnostics": 0,
+      "subcommands": [
+        "status",
+        "publish",
+        "pull",
+        "deploy-delta"
+      ]
+    },
+    {
+      "path": "scripts/iroh_gossip_bridge.nu",
+      "ide_check_diagnostics": 0,
+      "subcommands": [
+        "status",
+        "announce-roots",
+        "probe-live"
+      ]
+    }
+  ],
+  "live_cas_quic_services": {
+    "transport": "quic",
+    "alpn": "/onix/mantle-delta/1",
+    "max_payload_bytes": 67108864,
+    "peers_config_path": "/etc/kiln2/cas-quic-peers.json",
+    "britton_desktop": {
+      "host": "britton-desktop",
+      "service": "kiln2-cas-quic.service",
+      "fragment_path": "/usr/local/lib/systemd/system/kiln2-cas-quic.service",
+      "enabled_symlink": "/usr/local/lib/systemd/system/multi-user.target.wants/kiln2-cas-quic.service",
+      "enabled_reboot_safe": true,
+      "active_state": "active",
+      "sub_state": "running",
+      "n_restarts": 0,
+      "listen_addr": "100.110.43.11:9455",
+      "endpoint_id": "a03bf4cc024f3c89f4a5b70dfeaca779c75e4536e54614292b97dd0f2c45eeb9",
+      "endpoint_matches_live_journal": true,
+      "secret_key_path": "/etc/kiln2/cas-quic.key",
+      "secret_key_mode": "0600",
+      "secret_key_owner": "molten:molten",
+      "secret_key_bytes": 32,
+      "cas_dir": "/var/lib/kiln2/cas",
+      "cas_dir_mode": "0750",
+      "cas_dir_owner": "molten:brittonr"
+    },
+    "aspen3": {
+      "host": "aspen3",
+      "service": "kiln2-cas-quic.service",
+      "fragment_path": "/usr/local/lib/systemd/system/kiln2-cas-quic.service",
+      "enabled_symlink": "/usr/local/lib/systemd/system/multi-user.target.wants/kiln2-cas-quic.service",
+      "enabled_reboot_safe": true,
+      "active_state": "active",
+      "sub_state": "running",
+      "n_restarts": 0,
+      "listen_addr": "100.108.13.4:9455",
+      "endpoint_id": "20193240b0f3f753edb7414c24b6419b74dcdfe89c8ecb47962e29bae32ff7bc",
+      "endpoint_matches_live_journal": true,
+      "secret_key_path": "/etc/kiln2/cas-quic.key",
+      "secret_key_mode": "0600",
+      "secret_key_owner": "molten:molten",
+      "secret_key_bytes": 32,
+      "cas_dir": "/var/lib/kiln2/cas",
+      "cas_dir_mode": "0750",
+      "cas_dir_owner": "molten:molten"
+    }
+  },
+  "published_kiln2_binaries_in_cas": [
+    {
+      "label": "wave15-kiln2",
+      "store_path": "/mantle/store/4eabd55407d5ccf25f7cc5a7557e696d-kiln2/bin/kiln2",
+      "blake3": "b3:4eabd55407d5ccf25f7cc5a7557e696d20dca451fc29e8e30ac80bf47d505352",
+      "bytes": 8048984,
+      "cas_path": "/var/lib/kiln2/cas/4eabd55407d5ccf25f7cc5a7557e696d20dca451fc29e8e30ac80bf47d505352",
+      "mode": "0444"
+    },
+    {
+      "label": "current-kiln2",
+      "store_path": "/mantle/store/3ce65f09ccf5d8b625d0a9dfd3fa1bac-kiln2/bin/kiln2",
+      "blake3": "b3:3ce65f09ccf5d8b625d0a9dfd3fa1bac7020b2f93e3456829c82c331059c003b",
+      "bytes": 8062728,
+      "cas_path": "/var/lib/kiln2/cas/3ce65f09ccf5d8b625d0a9dfd3fa1bac7020b2f93e3456829c82c331059c003b",
+      "mode": "0444"
+    }
+  ],
+  "live_cross_host_quic_delta_proofs": {
+    "wave15_to_current_verified_delta": {
+      "command": "nu scripts/mantle_quic_delta.nu deploy-delta --file /mantle/store/3ce65f09ccf5d8b625d0a9dfd3fa1bac-kiln2/bin/kiln2 --basis /mantle/store/4eabd55407d5ccf25f7cc5a7557e696d-kiln2/bin/kiln2 --remote-host aspen3 --dest /tmp/kiln2-w18-deploy-delta-test-bin --executable --json",
+      "source_host": "britton-desktop",
+      "source_addr": "100.110.43.11:9455",
+      "pinned_endpoint_id": "a03bf4cc024f3c89f4a5b70dfeaca779c75e4536e54614292b97dd0f2c45eeb9",
+      "destination_host": "aspen3",
+      "transport": "quic",
+      "alpn": "/onix/mantle-delta/1",
+      "min_savings_bps": 0,
+      "mode": "VerifiedDelta",
+      "source_blake3": "4eabd55407d5ccf25f7cc5a7557e696d20dca451fc29e8e30ac80bf47d505352",
+      "target_blake3": "3ce65f09ccf5d8b625d0a9dfd3fa1bac7020b2f93e3456829c82c331059c003b",
+      "target_bytes": 8062728,
+      "wire_bytes": 7719195,
+      "framed_wire_bytes": 7847966,
+      "wire_bytes_saved": 343533,
+      "framed_bytes_saved": 214762,
+      "savings_bps": 426,
+      "wire_saved_pct": 4.261,
+      "wire_ratio_ppm": 957392,
+      "framed_wire_ratio_ppm": 973363,
+      "zero_scp": true,
+      "zero_cat_ssh_pipe": true,
+      "b3sum_verified": true,
+      "temp_output_deleted": true
+    },
+    "default_savings_floor_observation": {
+      "description": "Without --min-savings-bps 0, mantle store delta pull honestly fell back to FullBlob (BelowSavingsThreshold) because independently recompiled static musl Rust ELF binaries shared 4.26% FastCDC chunks below the default floor; passing --min-savings-bps 0 enables VerifiedDelta whenever wire_bytes < target_bytes.",
+      "mode": "FullBlob",
+      "fallback_reason": "BelowSavingsThreshold",
+      "target_bytes": 8062728,
+      "wire_bytes": 8062728,
+      "framed_wire_bytes": 8062774,
+      "verified": true
+    },
+    "identical_basis_idempotent_redeploy": {
+      "mode": "Identical",
+      "source_blake3": "3ce65f09ccf5d8b625d0a9dfd3fa1bac7020b2f93e3456829c82c331059c003b",
+      "target_blake3": "3ce65f09ccf5d8b625d0a9dfd3fa1bac7020b2f93e3456829c82c331059c003b",
+      "target_bytes": 8062728,
+      "wire_bytes": 0,
+      "framed_wire_bytes": 13,
+      "wire_bytes_saved": 8062728,
+      "savings_bps": 10000,
+      "verified": true
+    },
+    "bidirectional_aspen3_to_britton_desktop_probe": {
+      "source_host": "aspen3",
+      "source_addr": "100.108.13.4:9455",
+      "pinned_endpoint_id": "20193240b0f3f753edb7414c24b6419b74dcdfe89c8ecb47962e29bae32ff7bc",
+      "destination_host": "britton-desktop",
+      "target_blake3": "5cf8b7f2b3a326545851c0eb714980f881389af240951df1d5305e2926a76f04",
+      "target_bytes": 18,
+      "wire_bytes": 18,
+      "verified": true,
+      "probe_blob_cleaned_up": true
+    },
+    "negative_auth_wrong_endpoint_id": {
+      "target_addr": "100.110.43.11:9455",
+      "actual_endpoint_id": "a03bf4cc024f3c89f4a5b70dfeaca779c75e4536e54614292b97dd0f2c45eeb9",
+      "wrong_pinned_endpoint_id": "20193240b0f3f753edb7414c24b6419b74dcdfe89c8ecb47962e29bae32ff7bc",
+      "failed_closed": true,
+      "exit_code": 3,
+      "error": "connecting to Ed25519 QUIC store delta peer 100.110.43.11:9455: cas-http-io:quic-alpn-ed25519-handshake:100.110.43.11:9455:the cryptographic handshake failed: error 42: invalid peer certificate: NotValidForName",
+      "output_file_absent": true
+    }
+  },
+  "live_iroh_gossip_root_bridge_proof": {
+    "command": "nu scripts/iroh_gossip_bridge.nu probe-live --json",
+    "ok": true,
+    "observed_at_secs": 1798610855,
+    "iroh_hosts": {
+      "britton_desktop": {
+        "node_id": "node:britton-desktop",
+        "identity": "b3:bafbdbacc13ed63189462232dacd1a441eceefc149a2dd3f30d61db571fceeb6",
+        "iroh_endpoint": "iroh:6b1ce7f65211514efe098a5e5a400a3c312dec1a45684a461e60f303b4e14d9d",
+        "cas_quic_endpoint_id": "a03bf4cc024f3c89f4a5b70dfeaca779c75e4536e54614292b97dd0f2c45eeb9",
+        "ticket_checks_pass": true,
+        "molten_lifecycle": "initialized"
+      },
+      "aspen3": {
+        "node_id": "node:aspen3",
+        "identity": "b3:467ab909275e904c637027f7bc03994d4f80c4cc282609bdadede3f910132018",
+        "iroh_endpoint": "iroh:81569c3d6e7c6d978b76864c69807b752826affd2452dea876fa8e068836dc76",
+        "cas_quic_endpoint_id": "20193240b0f3f753edb7414c24b6419b74dcdfe89c8ecb47962e29bae32ff7bc",
+        "ticket_checks_pass": true,
+        "molten_lifecycle": "initialized"
+      }
+    },
+    "announcement": {
+      "schema": "kiln2.iroh-root-announcement.v1",
+      "announcement_root": "b3:f9f3f496d927469779016ab6ca86f466b13d5c61117538704cf2f778ff90d6c0",
+      "announcement_hex": "f9f3f496d927469779016ab6ca86f466b13d5c61117538704cf2f778ff90d6c0",
+      "announcement_bytes": 2805,
+      "cas_path": "/var/lib/kiln2/cas/f9f3f496d927469779016ab6ca86f466b13d5c61117538704cf2f778ff90d6c0",
+      "zero_ip_literals_in_bundle": true,
+      "roots": {
+        "raft_head": {
+          "commit_index": 48,
+          "current_term": 2,
+          "current_fence": 9,
+          "enrolled_project_count": 88,
+          "state_digest": "b3:7977c6bd728f73f1800055197d53813c60b62f5285c6e23ed3f684a2e7f61ec2",
+          "projects_digest": "b3:9cdc86a7418d4e05273b08aee48fb5ef5504e79c36e78df628bf5f26a79b6e12"
+        },
+        "claims_root": "b3:8b3cc6a930030fdee05ea2923b48be3f12ad8d9cca8a509e3747a2d48c1e0d24",
+        "compute_offer_root": "b3:9c903ff53427e88114959a2387ccb73c224c471eb031170e1d1e27de328d898b",
+        "compute_offer_roots_by_host": {
+          "britton_desktop": "b3:677c0f25121e76fb3ab89290f69c38e1c45906af7eae3442ac42ed2162ecae73",
+          "aspen3": "b3:8980bc0d1513dddaf9b2f4b584e0f17ab6a21f5fde2058f2de243aa028c35b7e"
+        },
+        "drift_root": "b3:55d5d4a6a5672bf75e6246639cf2642283116f4ef4f265a12f9b6f0056313d4f",
+        "drift_detected": false,
+        "drift_count": 0
+      }
+    },
+    "aspen3_quic_pull": {
+      "transport": "quic",
+      "alpn": "/onix/mantle-delta/1",
+      "endpoint_id": "a03bf4cc024f3c89f4a5b70dfeaca779c75e4536e54614292b97dd0f2c45eeb9",
+      "mode": "FullBlob",
+      "target_bytes": 2805,
+      "wire_bytes": 2805,
+      "framed_wire_bytes": 2851,
+      "mantle_verified": true,
+      "remote_b3sum_matches": true,
+      "schema_matches": true,
+      "all_four_roots_match": true
+    }
+  },
+  "non_claims": [
+    "Ed25519 QUIC FastCDC delta transfer verifies transport peer identity and BLAKE3 target integrity but does not itself authorize systemd unit reloads, binary cutover, or cluster write authority",
+    "FastCDC delta savings on independently recompiled static musl Rust binaries are bounded by instruction-offset shift across .text (4.261% raw wire savings, 343,533 B saved on 8,062,728 B kiln2 binary with --min-savings-bps 0); identical basis re-deploys achieve 100.00% raw wire savings (0 wire bytes, 13 framed bytes)",
+    "Iroh live-ticket bootstrap discovery and kiln2.iroh-root-announcement.v1 CAS publication provide zero-IP-hardcoding control-plane root distribution without replacing Molten Raft consensus or explicit authority grants",
+    "deploy-delta invokes SSH strictly as a control-plane trigger for remote mantle store delta pull and b3sum verification while transmitting zero artifact payload bytes over scp or cat|ssh pipes",
+    "All service health and drift measurements reflect live state at observation time and do not guarantee future availability across host reboots or Tailscale partitions"
+  ]
+}

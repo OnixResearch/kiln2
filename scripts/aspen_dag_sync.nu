@@ -15,7 +15,7 @@
 
 const BAO_CHUNK_BYTES = 16384
 const EXPECTED_STORE_PREFIX = "/mantle/store/"
-const DEFAULT_LIVE_KILN2_BIN = "/mantle/store/3ce65f09ccf5d8b625d0a9dfd3fa1bac-kiln2/bin/kiln2"
+const DEFAULT_LIVE_KILN2_BIN = "/mantle/store/6f0c1eaf3af13668376b6ba0046f5dae-kiln2/bin/kiln2"
 const DEFAULT_REMOTE_HOST = "aspen3"
 const DEFAULT_FABRIC_PEER = "iroh:81569c3d6e7c6d978b76864c69807b752826affd2452dea876fa8e068836dc76"
 const EXPECTED_TRANSPORT = "iroh-quic"

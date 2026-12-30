@@ -1,0 +1,125 @@
+{
+  "schema": "kiln2.wave18-cas-workspace-handoff-receipt.v1",
+  "recorded_at_utc": "2026-12-30T06:07:22Z",
+  "wave": "wave-18-leap-6-cas-cow-workspaces",
+  "verdict": "PASS",
+  "ok": true,
+  "provenance_class": "fresh_physical_host",
+  "repo": "OnixResearch/kiln2",
+  "script": {
+    "path": "scripts/cas_workspace.nu",
+    "blake3": "b960a0b07cd37599ec7ff54a8d87f4ab8d45a20ece44883a72771ebe5da772a5",
+    "bytes": 41817,
+    "executable": true,
+    "ide_check_diagnostics": 0,
+    "subcommands": [
+      "snapshot",
+      "diff-roots",
+      "materialize",
+      "verify-roundtrip"
+    ],
+    "tree_manifest_schema": "kiln2.cas-workspace-tree.v1",
+    "quic_delta_transport": "mantle store delta pull --transport quic"
+  },
+  "policy_counters": {
+    "rust_loc_added": 0,
+    "nix_invocations": 0,
+    "posix_shell_scripts": 0,
+    "python_scripts": 0,
+    "hardcoded_host_paths": 0,
+    "placeholder_hex_digests": 0,
+    "leftover_tmp_dirs": 0
+  },
+  "nix_invocations": 0,
+  "root_a": "b3:ea589a9a9779a4676d28920ed0bab0a134d80e47714d2cb3223425a0db678526",
+  "root_a_hex": "ea589a9a9779a4676d28920ed0bab0a134d80e47714d2cb3223425a0db678526",
+  "root_b": "b3:aa8406bab501d5b33691c00841acac320e0eb6deb98d65922ff57d5b163d15af",
+  "root_b_hex": "aa8406bab501d5b33691c00841acac320e0eb6deb98d65922ff57d5b163d15af",
+  "file_count": 334,
+  "unique_blob_count": 327,
+  "total_bytes": 3698009,
+  "dedup_blobs_reused": 327,
+  "second_snapshot_new_blobs_written": 0,
+  "bit_identical_roundtrip": true,
+  "mutated_file_rel": ".ignore",
+  "modified_blob_count": 1,
+  "transfer_bytes": 68,
+  "total_target_bytes": 3698035,
+  "bandwidth_saved_pct": 99.9982,
+  "tamper_rejected": true,
+  "tamper_rejection_reason": "CAS_BLOB_BLAKE3_MISMATCH: cached blob 341f5267b0396f003a52e265f8a24d66461789f01c189929fdadb0361beb4bfd failed integrity verification (actual=4e2e2869ca5d92287ff2738c888b617bb1d6dc2f0e08d68d9191170936db3f6c)",
+  "path_traversal_dotdot_rejected": true,
+  "path_traversal_absolute_rejected": true,
+  "path_traversal_rejected": true,
+  "verify_roundtrip_output": {
+    "schema": "kiln2.cas-workspace-roundtrip-verify.v1",
+    "verified_at_utc": "2026-12-30T06:07:22Z",
+    "ok": true,
+    "steps": {
+      "snapshot_1": {
+        "schema": "kiln2.cas-workspace-snapshot.v1",
+        "tree_schema": "kiln2.cas-workspace-tree.v1",
+        "workspace_root": "b3:ea589a9a9779a4676d28920ed0bab0a134d80e47714d2cb3223425a0db678526",
+        "root_hex": "ea589a9a9779a4676d28920ed0bab0a134d80e47714d2cb3223425a0db678526",
+        "file_count": 334,
+        "unique_blob_count": 327,
+        "total_bytes": 3698009,
+        "new_blobs_written": 327,
+        "dedup_blobs_reused": 0
+      },
+      "snapshot_2": {
+        "schema": "kiln2.cas-workspace-snapshot.v1",
+        "tree_schema": "kiln2.cas-workspace-tree.v1",
+        "workspace_root": "b3:ea589a9a9779a4676d28920ed0bab0a134d80e47714d2cb3223425a0db678526",
+        "root_hex": "ea589a9a9779a4676d28920ed0bab0a134d80e47714d2cb3223425a0db678526",
+        "file_count": 334,
+        "unique_blob_count": 327,
+        "total_bytes": 3698009,
+        "new_blobs_written": 0,
+        "dedup_blobs_reused": 327
+      },
+      "materialize_a": {
+        "schema": "kiln2.cas-workspace-materialize.v1",
+        "ok": true,
+        "workspace_root": "b3:ea589a9a9779a4676d28920ed0bab0a134d80e47714d2cb3223425a0db678526",
+        "root_hex": "ea589a9a9779a4676d28920ed0bab0a134d80e47714d2cb3223425a0db678526",
+        "files_materialized": 334,
+        "verified_bytes": 3698009,
+        "quic_blobs_fetched": 0
+      },
+      "resnapshot_a": {
+        "schema": "kiln2.cas-workspace-snapshot.v1",
+        "tree_schema": "kiln2.cas-workspace-tree.v1",
+        "workspace_root": "b3:ea589a9a9779a4676d28920ed0bab0a134d80e47714d2cb3223425a0db678526",
+        "root_hex": "ea589a9a9779a4676d28920ed0bab0a134d80e47714d2cb3223425a0db678526",
+        "file_count": 334,
+        "unique_blob_count": 327,
+        "total_bytes": 3698009,
+        "new_blobs_written": 0,
+        "dedup_blobs_reused": 327
+      },
+      "delta_diff": {
+        "schema": "kiln2.cas-workspace-diff.v1",
+        "from_root": "b3:ea589a9a9779a4676d28920ed0bab0a134d80e47714d2cb3223425a0db678526",
+        "to_root": "b3:aa8406bab501d5b33691c00841acac320e0eb6deb98d65922ff57d5b163d15af",
+        "added": [],
+        "modified": [
+          ".ignore"
+        ],
+        "deleted": [],
+        "unchanged_count": 333,
+        "transfer_blob_hashes": [
+          "341f5267b0396f003a52e265f8a24d66461789f01c189929fdadb0361beb4bfd"
+        ],
+        "transfer_bytes": 68,
+        "total_target_bytes": 3698035,
+        "bandwidth_saved_pct": 99.9982
+      }
+    }
+  },
+  "non_claims": [
+    "This receipt proves live local content-addressed BLAKE3 workspace snapshotting, 100% CAS blob deduplication, bit-identical materialization roundtrip, 1-file delta transfer computation, 1-byte tamper fail-closed rejection, and path-traversal rejection in an isolated temporary CAS store on a single physical host.",
+    "This receipt does not claim live multi-host QUIC peer transfer across physical machines; remote QUIC blob pull via `mantle store delta pull --transport quic` is wired in `materialize` when `--peer-addr` and `--peer-endpoint-id` are supplied for absent blobs.",
+    "Because this evidence receipt records `root_a` from the verification run immediately preceding its update, subsequent snapshots of the repository after updating this file compute a workspace root reflecting the updated receipt."
+  ]
+}

@@ -40,7 +40,7 @@ cmd::plain_struct! { DispatchOutput { stdout: String, exit_code: ExitCode } }
 cmd::def_fns! {
     fn out<T: Serialize>(v: &T, ok: bool) -> Result<DispatchOutput, cmd::CliError> { Ok(cmd::mk! { DispatchOutput { stdout: serde_json::to_string_pretty(v)?, exit_code: if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE } } }) }
     fn snap(l: &server::LiveEndpoints, c: &str) -> Result<SdlcDataspaceSnapshot, cmd::CliError> { if l.is_live() { return server::FleetTransportClient::new(l.clone(), 1)?.fetch_snapshot(c); } Ok(SdlcDataspaceActor::new(c, "kiln2-cli", 1)?.snapshot()) }
-    fn main() -> ExitCode { map_match! { dispatch(Cli::parse()) => { Ok(o) => { println!("{}", o.stdout); o.exit_code }, Err(e) => { eprintln!("kiln2 error: {e}"); ExitCode::FAILURE } } } }
+    fn main() -> ExitCode { map_match! { dispatch(Cli::parse()) => { Ok(o) => { if !o.stdout.is_empty() { println!("{}", o.stdout); } o.exit_code }, Err(e) => { eprintln!("kiln2 error: {e}"); ExitCode::FAILURE } } } }
     fn dispatch(cli: Cli) -> Result<DispatchOutput, cmd::CliError> {
         use mcp::McpTrustDomain::{DevEphemeral, Production};
         let (l, c) = (cli.live, cli.cluster);
@@ -58,7 +58,7 @@ cmd::def_fns! {
             Command::EpistemicCockpit(a) => out(&cmd::run_epistemic_cockpit(&snap(&l, &c)?, &a)?, true),
             Command::CockpitSteer(a) => { let dec = cmd::run_cockpit_steer(&c, &a)?; out(&dec, dec.admitted) },
             Command::McpDescribe => out(&cmd::describe_mcp_surface(), true),
-            Command::McpServe { dev_domain, shadow_readonly } => { if l.is_live() { server::FleetTransportClient::new(l, 1)?.fetch_snapshot(&c)?; } let dom = if dev_domain { DevEphemeral } else { Production }; let mut st = if shadow_readonly { mcp::McpServerState::new_with_mode(&c, dom, 1, mcp::McpWriteMode::ShadowReadOnly)? } else { mcp::McpServerState::new(&c, dom, 1)? }; out(&serde_json::json!({ "handled": mcp::run_mcp_stdio_loop(io::stdin().lock(), &mut io::stdout().lock(), &mut st)? }), true) },
+            Command::McpServe { dev_domain, shadow_readonly } => { if l.is_live() { server::FleetTransportClient::new(l, 1)?.fetch_snapshot(&c)?; } let dom = if dev_domain { DevEphemeral } else { Production }; let mut st = if shadow_readonly { mcp::McpServerState::new_with_mode(&c, dom, 1, mcp::McpWriteMode::ShadowReadOnly)? } else { mcp::McpServerState::new(&c, dom, 1)? }; st.live_endpoint = std::env::var("KILN2_ENDPOINT").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()); let handled = mcp::run_mcp_stdio_loop(io::stdin().lock(), &mut io::stdout().lock(), &mut st)?; if st.live_endpoint.is_some() { Ok(cmd::mk! { DispatchOutput { stdout: String::new(), exit_code: ExitCode::SUCCESS } }) } else { out(&serde_json::json!({ "handled": handled }), true) } },
             Command::FleetServe(cfg) => out(&server::serve_fleet_http(&cfg, &l, &c)?, true), Command::VaultVerify(a) => out(&vault::run_vault_verify(&a)?, true),
         } }
     }

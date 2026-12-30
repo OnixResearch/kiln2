@@ -448,7 +448,7 @@ def_fns! {
             _ => Err(http_err(404, "unknown claim mutation route")),
         } }
     }
-    fn peer_http(raw: &str, method: &str, path: &str, peer_id: &str, body: Option<&[u8]>, max_resp: u64) -> Option<(u16, String)> {
+    pub(crate) fn peer_http(raw: &str, method: &str, path: &str, peer_id: &str, body: Option<&[u8]>, max_resp: u64) -> Option<(u16, String)> {
         let hp = raw.trim().strip_prefix("http://").unwrap_or(raw.trim()).trim_end_matches('/');
         let tmo = Duration::from_secs(2);
         let mut sock = TcpStream::connect_timeout(&hp.to_socket_addrs().ok()?.next()?, tmo).ok()?;

@@ -451,7 +451,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "core-infra",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/audio-lab",
@@ -505,7 +505,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "core-infra",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/bounded-exec",
@@ -545,7 +545,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "core-infra",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/bounded-observability",
@@ -567,7 +567,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "core-infra",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/bounded-tree",
@@ -587,7 +587,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "core-infra",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/campaign",
@@ -623,7 +623,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "core-infra",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/chaoscontrol",
@@ -645,7 +645,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "factory",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/choregraph",
@@ -721,7 +721,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "core-infra",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/credential-broker",
@@ -735,7 +735,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "core-infra",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/data-lab",
@@ -814,7 +814,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "core-infra",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/durable-bundle-publication",
@@ -904,7 +904,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "core-infra",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/fabric-lab",
@@ -990,7 +990,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "core-infra",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/inference-lab",
@@ -1133,7 +1133,7 @@ in
       mneme_enabled = true,
       mantle_native = false,
       tier = "factory",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/native-sandbox-core",
@@ -1357,7 +1357,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "core-infra",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/quantity-contracts",
@@ -1523,7 +1523,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "core-infra",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/security-lab",

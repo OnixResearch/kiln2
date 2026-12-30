@@ -73,7 +73,7 @@ pub enum NodeRole {
 }
 cli_args! {
     LiveEndpoints { #[arg(long, global = true)] aspen_endpoint: Option<String>, #[arg(long, global = true)] lattice_endpoint: Option<String>, #[arg(long, global = true)] fabric_peer: Option<String>, #[arg(long, global = true)] authority_response_path: Option<String> }
-    FleetServerConfig { #[arg(long, default_value = "127.0.0.1:0")] bind: String, #[arg(long, default_value_t = 1)] generation: u64, #[arg(long, default_value_t = 1)] max_requests: usize, #[arg(long)] shadow_readonly: bool, #[arg(long)] redb_snapshot_path: Option<String>, #[arg(long)] redb_db_path: Option<String>, #[arg(long)] peer_trust_root: Option<String>, #[arg(long)] local_node_id: Option<String>, #[arg(long)] leadership_transfer_path: Option<String>, #[arg(long = "replication-peer")] replication_peers: Vec<String>, #[arg(long)] replication_bind: Option<String>, #[arg(long)] github_webhook_secret_path: Option<String>, #[arg(long, value_enum, default_value_t = NodeRole::Leader)] role: NodeRole, #[arg(long)] cockpit_web_dir: Option<String>, #[arg(long)] cas_dir: Option<String>, #[arg(long, default_value_t = 0)] auto_elect_timeout_ms: u64, #[arg(long)] iroh_secret_key_file: Option<String>, #[arg(long)] iroh_bind: Option<String>, #[arg(long = "iroh-peer")] iroh_peers: Vec<String> }
+    FleetServerConfig { #[arg(long, default_value = "127.0.0.1:0")] bind: String, #[arg(long, default_value_t = 1)] generation: u64, #[arg(long, default_value_t = 1)] max_requests: usize, #[arg(long)] shadow_readonly: bool, #[arg(long)] redb_snapshot_path: Option<String>, #[arg(long)] redb_db_path: Option<String>, #[arg(long)] peer_trust_root: Option<String>, #[arg(long)] local_node_id: Option<String>, #[arg(long)] leadership_transfer_path: Option<String>, #[arg(long = "replication-peer")] replication_peers: Vec<String>, #[arg(long)] replication_bind: Option<String>, #[arg(long)] github_webhook_secret_path: Option<String>, #[arg(long, value_enum, default_value_t = NodeRole::Leader)] role: NodeRole, #[arg(long)] cockpit_web_dir: Option<String>, #[arg(long)] cas_dir: Option<String>, #[arg(long, default_value_t = 0)] auto_elect_timeout_ms: u64, #[arg(long)] iroh_secret_key_file: Option<String>, #[arg(long)] iroh_bind: Option<String>, #[arg(long = "iroh-peer")] iroh_peers: Vec<String>, #[arg(long)] local_write_token_file: Option<String> }
 }
 impl LiveEndpoints {
     cgetters! { pub fn is_live(&self) -> bool { self.aspen_endpoint.is_some() || self.lattice_endpoint.is_some() || self.fabric_peer.is_some() } }
@@ -303,6 +303,13 @@ def_fns! {
         let Some(expected) = cfg.peer_trust_root.as_deref().filter(|s| !s.trim().is_empty()) else { return Err(http_err(unset_code, "peer_trust_root unconfigured")); };
         if !req.hdr("x-kiln2-peer-id").is_some_and(|got| peer_id_matches(expected, got)) { return Err(http_err(bad_code, "missing or invalid X-Kiln2-Peer-Id")); }
         Ok(())
+    }
+    fn require_local_write_auth(cfg: &Cfg, req: &ParsedReq) -> Result<(), (u16, String)> {
+        let Some(path) = cfg.local_write_token_file.as_deref().map(str::trim).filter(|s| !s.is_empty()) else { return Ok(()); };
+        let raw = fs::read_to_string(path).map_err(|_| http_err(503, "local write token file unavailable"))?;
+        let exp = raw.trim(); if exp.is_empty() { return Err(http_err(503, "local write token file empty")); }
+        let got = req.hdr("authorization").and_then(|v| v.split_once(' ')).filter(|(s, _)| s.eq_ignore_ascii_case("bearer")).map(|(_, t)| t.trim());
+        if got.is_some_and(|t| ct_eq(exp, t)) { Ok(()) } else { Err(http_err(401, "missing or invalid Authorization Bearer token")) }
     }
     fn total_replication_peers(cfg: &Cfg, st: &ServeState) -> usize {
         if let Some(iroh) = st.iroh.as_ref() && !iroh.peers().is_empty() { iroh.peers().len() } else { cfg.replication_peers.len() }
@@ -1087,6 +1094,7 @@ def_fns! {
     fn dispatch_fleet_http(cfg: &Cfg, cl: &str, st: &mut ServeState, req: HttpReq) -> (u16, &'static str, Option<String>, Vec<u8>) {
         let jr = |(c, b): (u16, String)| (c, "application/json", None, b.into_bytes());
         let req = match req { Ok(v) => v, Err(e) => return jr(e) };
+        if (is_claim_write_route(&req.path) || matches!(req.path.as_str(), "/v1/projects/enroll" | "/v1/cas/put" | "/v1/raft/elect" | "/v1/cockpit/steer")) && let Err(e) = require_local_write_auth(cfg, &req) { return jr(e); }
         match req.path.as_str() {
             "/v1/raft/replicate" => return jr(handle_raft_replicate(cfg, cl, &req, st)), "/v1/raft/log" => return jr(handle_raft_log(cfg, &req, st)),
             "/v1/raft/catchup" => return jr(handle_raft_catchup(cfg, cl, &req, st)), "/v1/raft/vote" => return jr(handle_raft_vote(cfg, &req, st)),
@@ -1139,12 +1147,9 @@ def_fns! {
                         headers.insert("x-kiln2-peer-id".into(), call.remote_endpoint_id);
                         let req = mk! { ParsedReq { method: rr.method, path: rr.path, query: rr.query, headers, body: rr.body, iroh_verified: true } };
                         match req.path.as_str() {
-                            "/v1/raft/replicate" => handle_raft_replicate(cfg, cl, &req, st),
-                            "/v1/raft/append" => handle_raft_append(cfg, cl, &req, st),
-                            "/v1/raft/vote" => handle_raft_vote(cfg, &req, st),
-                            "/v1/raft/log" => handle_raft_log(cfg, &req, st),
-                            "/v1/raft/sync-root" => handle_raft_sync_root(cfg, &req, st),
-                            _ => http_err(404, "unknown iroh raft route"),
+                            "/v1/raft/replicate" => handle_raft_replicate(cfg, cl, &req, st), "/v1/raft/append" => handle_raft_append(cfg, cl, &req, st),
+                            "/v1/raft/vote" => handle_raft_vote(cfg, &req, st), "/v1/raft/log" => handle_raft_log(cfg, &req, st),
+                            "/v1/raft/sync-root" => handle_raft_sync_root(cfg, &req, st), _ => http_err(404, "unknown iroh raft route"),
                         }
                     }
                     Err(e) => http_err(400, &format!("invalid iroh raft frame: {e}")),

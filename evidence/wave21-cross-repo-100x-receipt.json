@@ -1,0 +1,208 @@
+{
+  "schema": "kiln2.wave21-cross-repo-100x-audit-receipt.v1",
+  "auditor": "w21-aspen-audit",
+  "audited_at_utc": "2026-12-30T18:14:04Z",
+  "overall_verdict": "PASS_WITH_LIVE_ASPEN3_DRIFT_FINDINGS",
+  "wave21_deliverables_passed": true,
+  "live_cluster_strict_convergence_passed": false,
+  "fence_compliance": {
+    "claim_000015_aspen_respected_readonly": true,
+    "claim_000016_mantle_onixos_onixcore_zero_overlap": true,
+    "upstream_aspen_spec_path": "evidence/wave21-aspen-upstream-spec.md",
+    "tmp_w21_leftovers": 0
+  },
+  "ephemeral_worktrees": [
+    {
+      "repo": "OnixResearch/mantle",
+      "branch": "wave21-100x",
+      "commit": "16ac5ee8e3547c53b905564fce9ba66987a2cb6e",
+      "git_status_clean": true,
+      "files_changed": 2,
+      "touched_paths": [
+        "crates/crunch-delta-core/src/binary_delta.rs",
+        "crates/crunch-delta-core/src/lib.rs"
+      ],
+      "claim_fence_overlap": false
+    },
+    {
+      "repo": "OnixResearch/lattice",
+      "branch": "wave21-100x",
+      "commit": "604954be4a924289097303435b4befceee708370",
+      "git_status_clean": true,
+      "files_changed": 14,
+      "cairn_validate_strict_passed": true,
+      "cairn_validate_issues": 0,
+      "claim_fence_overlap": false
+    },
+    {
+      "repo": "OnixResearch/vein",
+      "branch": "wave21-100x",
+      "commit": "d0c47cc43baa7480d2ddbd9773734230e4617dfa",
+      "git_status_clean": true,
+      "files_changed": 7,
+      "claim_fence_overlap": false
+    },
+    {
+      "repo": "OnixResearch/octet",
+      "branch": "wave21-100x",
+      "commit": "b744a3364caafbab72daa10488be8068b982b776",
+      "git_status_clean": true,
+      "files_changed": 5,
+      "claim_fence_overlap": false
+    },
+    {
+      "repo": "OnixResearch/kiln-cockpit-gui",
+      "branch": "wave21-100x",
+      "commit": "752a83d4aada29c374fa600123237d55643c2fa8",
+      "git_status_clean": true,
+      "files_changed": 19,
+      "claim_fence_overlap": false
+    },
+    {
+      "repo": "onixcomputer/onix-core",
+      "branch": "wave21-100x",
+      "commit": "a92a21a40414ee89ffae91b995b623e4e7498f96",
+      "git_status_clean": true,
+      "files_changed": 1,
+      "touched_paths": [
+        "modules/kiln2/default.nix"
+      ],
+      "nix_instantiate_parse_ok": true,
+      "claim_fence_overlap": false
+    }
+  ],
+  "kiln2_live_cluster": {
+    "health": {
+      "status": "ok",
+      "cluster": "onix-prod",
+      "role": "leader",
+      "leader_id": "node:britton-desktop",
+      "transport": "molten-fabric-transport.iroh-quic.v1",
+      "iroh_enabled": true,
+      "redb_durable": true,
+      "replicated_peers_ok": 1,
+      "replication_peer_count": 1,
+      "enrolled_project_count": 88,
+      "active_claim_count": 3,
+      "commit_index": 85,
+      "state_digest": "b3:fd61d9e5c7df0a03c696d0b92fc494ebb9090b521a106540d2350b189de951a0"
+    },
+    "britton_desktop_services": {
+      "core_services_active_running": "5/5",
+      "core_services_zero_restarts": true,
+      "kiln2_cas_quic_active_running": true,
+      "kiln2_cas_quic_restarts": 0,
+      "local_legacy_8097_listeners": 0,
+      "user_timers_enabled": "6/6",
+      "kiln2_prolly_gc_timer_enabled": true,
+      "kiln2_prolly_gc_service_result": "success",
+      "kiln2_prolly_gc_service_exit_status": 0
+    },
+    "aspen3_services": {
+      "core_services_active_running": "5/5",
+      "clean_services": "3/5",
+      "drift_count": 2,
+      "drifts": [
+        {
+          "code": "SERVICE_RESTARTS_NONZERO",
+          "host": "aspen3",
+          "service": "molten-fabric.service",
+          "observed": "NRestarts=1",
+          "expected": "NRestarts=0"
+        },
+        {
+          "code": "NIX_STORE_UNIT_OR_DROPIN_REGRESSION",
+          "host": "aspen3",
+          "service": "aspen-vault.service",
+          "observed": "FragmentPath=/etc/systemd/system/aspen-vault.service; DropInPaths=/nix/store/s0mmgpg3kjnlc1ii52sa66dxq63lmr9j-onixos-system-aspen3/etc/systemd/system/aspen-vault.service.d/20-roaming-bind.conf",
+          "expected": "Mantle-native unit under /usr/local/lib/systemd/system/ or /etc/systemd/system/ with zero /nix/store/ drop-ins"
+        }
+      ]
+    },
+    "aspen_compute_placement_live_offers": {
+      "ok": true,
+      "transport": "iroh-quic",
+      "ssh_invocations": 0,
+      "host_count": 2,
+      "all_hosts_fresh": true,
+      "destination_host": "aspen3",
+      "rejected": []
+    },
+    "kiln2_autonomous_loop_verify": {
+      "ok": true,
+      "leftover_claims": 0,
+      "leftover_temp_files": 0,
+      "nix_invocations": 0,
+      "receipt_digest": "b3:5da1f6d4a2e005154cca0ae4c66f707421f9330da85e15a56965e05468bd1852"
+    },
+    "kiln2_witness_deploy_contract": {
+      "ok": true,
+      "quorum_3node": 2,
+      "surviving_voters_on_leader_loss": 2,
+      "auto_elect_timeout_ms": 5000,
+      "zero_legacy_8097": true,
+      "zero_nix_refs": true,
+      "receipt_digest": "b3:4d2427a4339628b874d8373d585236aa443a7df432f1d8ff02a11aaad88a8ff9"
+    },
+    "factory_orchestrator_sweep": {
+      "ok": true,
+      "total_repos": 88,
+      "strict_repos": 28,
+      "strict_admitted": 26,
+      "strict_needs_attention": 2,
+      "observe_repos": 60,
+      "cache_hits": 69,
+      "cache_misses": 0,
+      "cache_hit_rate_pct": 100,
+      "elapsed_ms": 2656,
+      "sweep_receipt_digest": "b3:f41eef2cad992564f27181c3508dfdc7ded99952e4554b62444a867dbd04e2c5"
+    },
+    "fleet_drift_sentinel": {
+      "transport": "iroh-quic",
+      "ssh_invocations": 0,
+      "drift_detected": true,
+      "drift_count": 2,
+      "scan_digest": "b3:b7c21bc71bc45fa620ebc0ab6e73dd7526a177c423fea3c48dbbd4400b7635ef"
+    },
+    "shadow_convergence_probe_live_strict": {
+      "admitted": false,
+      "violation_count": 18,
+      "root_cause": "aspen3 molten-fabric.service has NRestarts=1 (healthy=false), failing Track B strict convergence fail-closed",
+      "qualification_digest": "b3:0f8b86b7a6a460cdd106870edb74b26250698a0f2a4ebd119b6c03a1328afb7b"
+    },
+    "aspen_dag_sync_verify": {
+      "verdict": "PASS",
+      "ok": true,
+      "matched_chunks": 771,
+      "chunk_count": 771,
+      "exact_bit_for_bit_parity": true,
+      "scp_invocations": 0,
+      "tar_invocations": 0,
+      "nix_invocations": 0,
+      "bao_root_blake3": "fe3460b1b236cfcf2ac8d7a608872e33e6a00633059a714231e155d75d96b6e0"
+    },
+    "cockpit_web_verify": {
+      "ok": true,
+      "web_dir_bundle_digest": "b3:85191b418738537ecf9b21d025539110f9c4dee559c292d05189705cf0ca5b3b"
+    }
+  },
+  "kiln2_static_and_hygiene_gates": {
+    "cairn_validate_strict_valid": true,
+    "cairn_validate_issues": 0,
+    "cairn_receipt_hash": "9ea2a8666442358044897c99859ceb464b59201d010aa2ba8ca23821fecedaca",
+    "mneme_check_strict_ok": true,
+    "mneme_statements": 108,
+    "mneme_assertions": 69,
+    "cargo_deny_advisories_bans_ok": true,
+    "py_sh_files": 0,
+    "home_refs": 0,
+    "unsafe_or_unix_or_allow": 0
+  },
+  "non_claims": [
+    "Wave 21's --local-write-token-file Rust changes in kiln2 passed full tests/clippy/invariants prior to claim-000015 temporarily adding nightly #![feature(register_tool)] to aspen/crates/molten-core/src/lib.rs; live hosts remain on Wave 20.1 (/mantle/store/fe3460b1b236cfcf2ac8d7a608872e33-kiln2/bin/kiln2) until claim-000015 completes (respecting claim-000015 without mutating aspen).",
+    "All 6 sibling ephemeral worktree branches (wave21-100x across mantle, lattice, vein, octet, kiln-cockpit-gui, and onix-core) are cleanly committed and verified in isolation without mutating dirty canonical checkouts or pushing to remotes; they remain ready for operator merge/deploy.",
+    "This independent audit honestly surfaced 2 pre-existing/live drifts on aspen3 (molten-fabric.service NRestarts=1 and aspen-vault.service /nix/store/.../20-roaming-bind.conf drop-in), causing fleet_drift_sentinel.nu (drift_count=2) and shadow-convergence/verify.nu --probe-live --strict (admitted=false, violation_count=18) to fail closed; no passes were fabricated.",
+    "The polite coordination ping to bots.general via swarm-news timed out connecting to swarm.blr.dev over iroh during Phase 1; the upstream handoff spec remains persisted at evidence/wave21-aspen-upstream-spec.md.",
+    "This receipt verifies observed point-in-time artifact, worktree, and live-cluster facts and does not grant merge, push, or host-deployment authority."
+  ]
+}

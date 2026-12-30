@@ -86,15 +86,45 @@
       "mode": "0444"
     },
     {
-      "label": "current-kiln2",
-      "store_path": "/mantle/store/3ce65f09ccf5d8b625d0a9dfd3fa1bac-kiln2/bin/kiln2",
-      "blake3": "b3:3ce65f09ccf5d8b625d0a9dfd3fa1bac7020b2f93e3456829c82c331059c003b",
-      "bytes": 8062728,
-      "cas_path": "/var/lib/kiln2/cas/3ce65f09ccf5d8b625d0a9dfd3fa1bac7020b2f93e3456829c82c331059c003b",
+      "label": "wave18-kiln2",
+      "store_path": "/mantle/store/6f0c1eaf3af13668376b6ba0046f5dae-kiln2/bin/kiln2",
+      "blake3": "b3:6f0c1eaf3af13668376b6ba0046f5dae5a8d158a2c138db3100735ba72a7ee06",
+      "bytes": 8154728,
+      "cas_path": "/var/lib/kiln2/cas/6f0c1eaf3af13668376b6ba0046f5dae5a8d158a2c138db3100735ba72a7ee06",
+      "mode": "0444"
+    },
+    {
+      "label": "wave19-live-kiln2",
+      "store_path": "/mantle/store/c3c9b70b702eed86ba7e0d6a7c38daec-kiln2/bin/kiln2",
+      "blake3": "b3:c3c9b70b702eed86ba7e0d6a7c38daec151282dfc587fa2325844be30d9f9394",
+      "bytes": 8162920,
+      "cas_path": "/var/lib/kiln2/cas/c3c9b70b702eed86ba7e0d6a7c38daec151282dfc587fa2325844be30d9f9394",
       "mode": "0444"
     }
   ],
   "live_cross_host_quic_delta_proofs": {
+    "wave18_to_wave19_live_verified_delta": {
+      "source_host": "britton-desktop",
+      "source_addr": "100.110.43.11:9455",
+      "pinned_endpoint_id": "a03bf4cc024f3c89f4a5b70dfeaca779c75e4536e54614292b97dd0f2c45eeb9",
+      "destination_host": "aspen3",
+      "transport": "quic",
+      "alpn": "/onix/mantle-delta/1",
+      "min_savings_bps": 0,
+      "mode": "VerifiedDelta",
+      "source_blake3": "6f0c1eaf3af13668376b6ba0046f5dae5a8d158a2c138db3100735ba72a7ee06",
+      "target_blake3": "c3c9b70b702eed86ba7e0d6a7c38daec151282dfc587fa2325844be30d9f9394",
+      "target_bytes": 8162920,
+      "wire_bytes": 8028641,
+      "framed_wire_bytes": 8159948,
+      "wire_bytes_saved": 134279,
+      "framed_bytes_saved": 2972,
+      "savings_bps": 164,
+      "wire_saved_pct": 1.645,
+      "zero_scp": true,
+      "zero_cat_ssh_pipe": true,
+      "b3sum_verified": true
+    },
     "wave15_to_current_verified_delta": {
       "command": "nu scripts/mantle_quic_delta.nu deploy-delta --file /mantle/store/3ce65f09ccf5d8b625d0a9dfd3fa1bac-kiln2/bin/kiln2 --basis /mantle/store/4eabd55407d5ccf25f7cc5a7557e696d-kiln2/bin/kiln2 --remote-host aspen3 --dest /tmp/kiln2-w18-deploy-delta-test-bin --executable --json",
       "source_host": "britton-desktop",

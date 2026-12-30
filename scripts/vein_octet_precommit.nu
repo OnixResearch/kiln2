@@ -267,8 +267,58 @@ def "main vein-drift" [] {
   print $"vein-drift: PASS \(semantic-drift=0, nickel-drift=0, rust-nickel-drift=0, schema-drift=0, groups>=($MIN_VEIN_CROSS_LANGUAGE_GROUPS)\)"
 }
 
+def compute-vein-octet-cas-key []: nothing -> string {
+  let patterns = [
+    "crates/**/*.rs"
+    "contracts/**/*.ncl"
+    "schemas/**/*.ncl"
+    "workflows/**/*.ncl"
+    "checks/**/*.nu"
+    "docs/**/*.mneme"
+    "Cargo.toml"
+    "Cargo.lock"
+  ]
+  mut files = []
+  for pat in $patterns {
+    let found = (try { glob $pat } catch { [] })
+    $files = ($files | append $found)
+  }
+  let sorted = ($files | uniq | where {|f| ($f | path type) == "file" } | sort)
+  let file_lines = ($sorted | each {|f|
+    let h = (^b3sum --no-names $f | str trim)
+    $"file:($f)=($h)"
+  })
+  let bin_lines = (["vein", "octet"] | each {|b|
+    let resolved = (try { which $b | get -o 0.path | default "" } catch { "" })
+    let bh = if ($resolved | is-not-empty) and ($resolved | path exists) {
+      ^b3sum --no-names $resolved | str trim
+    } else {
+      "missing"
+    }
+    $"bin:($b)=($bh)"
+  })
+  ($file_lines | append $bin_lines | str join "\n" | ^b3sum --no-names | str trim)
+}
+
 # Run the entire full-repo Vein + Octet verification suite (for CI and audits).
 def "main all" [] {
+  let use_cache = (($env.KILN2_CAS_CACHE? | default "0") == "1")
+  let cas_key = if $use_cache { compute-vein-octet-cas-key } else { "" }
+  let cache_file = if $use_cache {
+    $env.HOME | path join ".local" "state" "kiln2" "cas-proofs" $"vein-octet-($cas_key).json"
+  } else { "" }
+  if $use_cache and ($cache_file | path exists) {
+    let entry = (try { open $cache_file } catch { null })
+    if ($entry != null) and (($entry.input_blake3? | default "") == $cas_key) and (($entry.passed? | default false) == true) {
+      let expected = ($entry.proof_digest? | default "")
+      let recomputed = ({ input_blake3: $cas_key, passed: true, schema: "kiln2.vein-octet-cas-proof.v1" } | to json --raw | ^b3sum --no-names | str trim)
+      if $expected == $"b3:($recomputed)" {
+        print $"vein-octet-cas-cache: HIT \(input_blake3=b3:($cas_key), groups>=($MIN_VEIN_CROSS_LANGUAGE_GROUPS)\)"
+        return
+      }
+    }
+  }
+
   main octet-guard --mode pure-core
   main octet-guard --mode workspace
   main octet-seams
@@ -284,6 +334,19 @@ def "main all" [] {
   }
   if $anti.exit_code != 0 {
     exit $anti.exit_code
+  }
+
+  if $use_cache {
+    mkdir ($cache_file | path dirname)
+    let digest = ({ input_blake3: $cas_key, passed: true, schema: "kiln2.vein-octet-cas-proof.v1" } | to json --raw | ^b3sum --no-names | str trim)
+    let tmp = $"($cache_file).tmp.(date now | format date '%s%f')"
+    {
+      schema: "kiln2.vein-octet-cas-proof.v1"
+      input_blake3: $cas_key
+      passed: true
+      proof_digest: $"b3:($digest)"
+    } | to json --indent 2 | save --force $tmp
+    mv --force $tmp $cache_file
   }
 }
 

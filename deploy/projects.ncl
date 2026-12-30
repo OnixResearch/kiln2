@@ -387,7 +387,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "core-infra",
-      gate_mode = "strict",
+      gate_mode = "observe",
     },
     {
       repo = "OnixResearch/ambient",

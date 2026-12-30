@@ -359,6 +359,16 @@ def "main select-worker" [
   require-tool "mantle"
   require-tool "molten"
 
+  if ($offers_file | str trim | is-empty) and ($static_host | str trim | is-empty) and (not $execute) {
+    let live_res = (^nu scripts/aspen_compute_placement.nu live-offers --json | complete)
+    emit-output $live_res
+    if $live_res.exit_code != 0 {
+      print -e $"cairn-self-build select-worker [FAIL]: Aspen Liquid Compute live-offers placement failed \(exit=($live_res.exit_code)\)"
+      exit $live_res.exit_code
+    }
+    return
+  }
+
   mut args = [
     "scripts/aspen_compute_placement.nu"
     "plan-reservation"

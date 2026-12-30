@@ -997,3 +997,218 @@ fn merkle_chained_flight_recorder_turns_cas_fetch_replay_and_tamper_denial() -> 
     assert_eq!(legacy_ok.get("merkle_chain_valid"), Some(&json!(true)));
     Ok(())
 }
+
+#[test]
+fn wave19_follower_replicates_merkle_trace_turns_and_auto_elect_watchdog_promotes() -> TestResult {
+    let bin = kiln2_binary()?;
+    let dir = TempDirGuard::new("w19-trace-and-elect")?;
+    let id_leader = Blake3Hex64::hash_bytes(b"w19-leader").to_hex();
+    let id_follower = Blake3Hex64::hash_bytes(b"w19-follower").to_hex();
+    let id_witness = Blake3Hex64::hash_bytes(b"w19-witness").to_hex();
+    let (leader_bind, follower_bind, witness_bind) = (
+        reserve_loopback_addr()?,
+        reserve_loopback_addr()?,
+        reserve_loopback_addr()?,
+    );
+    let seed = build_empty_envelope("wave19-cluster", 1, 0, &id_leader)?;
+    let (l_snap, f_snap, w_snap) = (
+        dir.path().join("l-seed.json"),
+        dir.path().join("f-seed.json"),
+        dir.path().join("w-seed.json"),
+    );
+    for p in [&l_snap, &f_snap, &w_snap] {
+        fs::write(p, serde_json::to_vec_pretty(&seed)?)?;
+    }
+    let (l_db, f_db, w_db, f_cas) = (
+        dir.path().join("l.redb"),
+        dir.path().join("f.redb"),
+        dir.path().join("w.redb"),
+        dir.path().join("f-cas"),
+    );
+
+    // Part A: Leader replicates Merkle trace turns to follower (both Redb trace log + CAS block + --cas-dir).
+    let _follower = spawn_node(
+        &bin,
+        &NodeSpec {
+            cluster: "wave19-cluster",
+            bind: follower_bind,
+            role: "follower",
+            shadow_readonly: false,
+            db_path: Some(&f_db),
+            snap_path: &f_snap,
+            cas_dir: Some(&f_cas),
+            fabric_peer_id: &id_leader,
+            peer_trust_root: &id_leader,
+            local_node_id: &id_follower,
+        },
+    )?;
+    assert_eq!(
+        json_http(follower_bind, "GET", "/v1/health", &[], None)?.0,
+        200
+    );
+
+    let mut l_cmd = Command::new(&bin);
+    l_cmd
+        .args(["--cluster", "wave19-cluster", "--fabric-peer"])
+        .arg(format!("iroh://{id_follower}@10.42.0.12:7781"))
+        .args(["fleet-serve", "--bind"])
+        .arg(leader_bind.to_string())
+        .args([
+            "--generation",
+            "1",
+            "--max-requests",
+            "0",
+            "--role",
+            "leader",
+        ])
+        .args(["--redb-snapshot-path"])
+        .arg(&l_snap)
+        .args(["--redb-db-path"])
+        .arg(&l_db)
+        .args([
+            "--peer-trust-root",
+            &id_follower,
+            "--local-node-id",
+            &id_leader,
+        ])
+        .args(["--replication-peer"])
+        .arg(format!("http://{follower_bind}"));
+    l_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let _leader = ChildGuard::new(l_cmd.spawn()?);
+    assert_eq!(
+        json_http(leader_bind, "GET", "/v1/health", &[], None)?.0,
+        200
+    );
+
+    let (code, acq) = json_http(
+        leader_bind,
+        "POST",
+        "/v1/claims/acquire",
+        &[],
+        Some(&json!({
+            "holder": {"session_id": "w19-test", "host": "test-host"},
+            "scopes": [{"target": "OnixResearch/kiln2", "unit": "crates/kiln-cli"}],
+            "purpose": "wave19 follower trace replication test",
+            "lease_secs": 60
+        })),
+    )?;
+    assert_eq!(code, 200, "acquire failed: {acq}");
+    assert_eq!(acq.get("replicated_peers_ok"), Some(&json!(1)));
+
+    let (code, l_trace) = json_http(leader_bind, "GET", "/v1/trace/export", &[], None)?;
+    assert_eq!(code, 200);
+    let (code, f_trace) = json_http(follower_bind, "GET", "/v1/trace/export", &[], None)?;
+    assert_eq!(code, 200);
+    assert_eq!(l_trace.get("turn_count"), Some(&json!(1)));
+    assert_eq!(f_trace.get("turn_count"), Some(&json!(1)));
+    let th = f_trace
+        .pointer("/turns/0/turn_hash")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err_msg("missing follower turn_hash"))?;
+    assert_eq!(
+        l_trace
+            .pointer("/turns/0/turn_hash")
+            .and_then(Value::as_str),
+        Some(th)
+    );
+    let hex = th
+        .strip_prefix("b3:")
+        .ok_or_else(|| err_msg("missing b3: prefix"))?;
+    let (c, head, body) = raw_http_bytes(
+        follower_bind,
+        "GET",
+        &format!("/v1/trace/turn/{hex}"),
+        &[],
+        "application/json",
+        None,
+    )?;
+    assert_eq!(c, 200, "follower GET /v1/trace/turn/{hex} must return 200");
+    assert_eq!(
+        header_value(&head, "x-kiln2-blake3"),
+        Some(format!("b3:{hex}").as_str())
+    );
+    assert_eq!(Blake3Hex64::hash_bytes(&body).to_hex(), hex);
+
+    let (code, replay) = json_http(
+        follower_bind,
+        "POST",
+        "/v1/trace/replay",
+        &[],
+        Some(&f_trace),
+    )?;
+    assert_eq!(code, 200);
+    assert_eq!(replay.get("ok"), Some(&json!(true)));
+    assert_eq!(replay.get("merkle_chain_valid"), Some(&json!(true)));
+
+    // Part B: Automatic Raft failover watchdog (`--auto-elect-timeout-ms 150`) promotes follower with witness quorum.
+    let _witness = spawn_node(
+        &bin,
+        &NodeSpec {
+            cluster: "wave19-cluster",
+            bind: witness_bind,
+            role: "witness",
+            shadow_readonly: false,
+            db_path: Some(&w_db),
+            snap_path: &w_snap,
+            cas_dir: None,
+            fabric_peer_id: &id_follower,
+            peer_trust_root: &id_follower,
+            local_node_id: &id_witness,
+        },
+    )?;
+    assert_eq!(
+        json_http(witness_bind, "GET", "/v1/health", &[], None)?.0,
+        200
+    );
+
+    let auto_bind = reserve_loopback_addr()?;
+    let auto_snap = dir.path().join("a-seed.json");
+    let auto_db = dir.path().join("a.redb");
+    fs::write(&auto_snap, serde_json::to_vec_pretty(&seed)?)?;
+    let mut a_cmd = Command::new(&bin);
+    a_cmd
+        .args(["--cluster", "wave19-cluster", "--fabric-peer"])
+        .arg(format!("iroh://{id_witness}@10.42.0.12:7781"))
+        .args(["fleet-serve", "--bind"])
+        .arg(auto_bind.to_string())
+        .args([
+            "--generation",
+            "1",
+            "--max-requests",
+            "0",
+            "--role",
+            "follower",
+        ])
+        .args(["--auto-elect-timeout-ms", "150"])
+        .args(["--redb-snapshot-path"])
+        .arg(&auto_snap)
+        .args(["--redb-db-path"])
+        .arg(&auto_db)
+        .args([
+            "--peer-trust-root",
+            &id_witness,
+            "--local-node-id",
+            &id_follower,
+        ])
+        .args(["--replication-peer"])
+        .arg(format!("http://{witness_bind}"));
+    a_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let _auto = ChildGuard::new(a_cmd.spawn()?);
+
+    let mut promoted = false;
+    for _ in 0..40 {
+        std::thread::sleep(Duration::from_millis(75));
+        if let Ok((200, h)) = json_http(auto_bind, "GET", "/v1/health", &[], None)
+            && h.get("role") == Some(&json!("leader"))
+            && h.get("current_term").and_then(Value::as_u64).unwrap_or(0) >= 2
+        {
+            promoted = true;
+            break;
+        }
+    }
+    assert!(
+        promoted,
+        "follower with --auto-elect-timeout-ms 150 must auto-promote to leader"
+    );
+    Ok(())
+}

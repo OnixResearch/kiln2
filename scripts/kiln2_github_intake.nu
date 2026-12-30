@@ -213,42 +213,115 @@ def resolve-target-repos [base_endpoint: string, repos_csv: string]: nothing -> 
     { source: "default_tier01_list", repos: ($DEFAULT_REPOS | sort-by repo) }
 }
 
-def gh-api-get [api_path: string]: nothing -> record {
-    let res = (try {
-        ^gh api --method GET $api_path | complete
-    } catch {|e|
-        { exit_code: 1, stdout: "", stderr: ($e.msg? | default "gh invocation failed") }
-    })
-    if $res.exit_code == 0 {
-        let parsed = (try {
-            $res.stdout | from json
-        } catch {|e|
-            return {
-                ok: false
-                status: "json_error"
-                data: null
-                error: ($e.msg? | default "invalid JSON from gh api")
-            }
-        })
-        {
-            ok: true
-            status: "ok"
-            data: $parsed
-            error: ""
-        }
+const DEFAULT_ETAG_CACHE_REL = ".local/state/kiln2/github-etag-cache.json"
+
+def etag-cache-path []: nothing -> string {
+    $env.HOME | path join $DEFAULT_ETAG_CACHE_REL
+}
+
+def load-etag-cache []: nothing -> record {
+    let p = (etag-cache-path)
+    if ($p | path exists) {
+        try { open $p } catch { {} }
     } else {
-        let combined = $"($res.stderr) ($res.stdout)"
-        let status = if ($combined | str contains "HTTP 404") or ($combined | str contains '"status":"404"') or ($combined | str contains "Not Found") {
-            "not_found"
+        {}
+    }
+}
+
+def save-etag-cache [cache: record]: nothing -> nothing {
+    let p = (etag-cache-path)
+    let dir = ($p | path dirname)
+    mkdir $dir
+    let tmp = $"($p).tmp.(date now | format date '%s%f')"
+    $cache | to json --indent 2 | save --force $tmp
+    mv --force $tmp $p
+}
+
+def gh-api-get [api_path: string]: nothing -> record {
+    let cache = (load-etag-cache)
+    let cached_entry = ($cache | get -o $api_path)
+    let cached_etag = if ($cached_entry != null) { ($cached_entry.etag? | default "") } else { "" }
+
+    mut attempt = 0
+    mut last_res = { exit_code: 1, stdout: "", stderr: "unattempted" }
+    while $attempt < 2 {
+        $attempt = ($attempt + 1)
+        let args = if ($cached_etag | is-not-empty) {
+            ["api", "--method", "GET", "--include", "-H", $"If-None-Match: ($cached_etag)", $api_path]
         } else {
-            "api_error"
+            ["api", "--method", "GET", "--include", $api_path]
         }
-        {
-            ok: false
-            status: $status
-            data: null
-            error: ($res.stderr | str trim | str substring 0..<240)
+        let res = (try {
+            ^gh ...$args | complete
+        } catch {|e|
+            { exit_code: 1, stdout: "", stderr: ($e.msg? | default "gh invocation failed") }
+        })
+        $last_res = $res
+        let combined_out = $"($res.stdout)\n($res.stderr)"
+        if ($combined_out | str contains "304 Not Modified") and ($cached_entry != null) {
+            return {
+                ok: true
+                status: "not_modified_etag"
+                data: ($cached_entry.data? | default [])
+                error: ""
+            }
         }
+        if $res.exit_code == 0 {
+            let split_parts = ($res.stdout | split row "\r\n\r\n")
+            let hdr_body = if ($split_parts | length) >= 2 {
+                { headers: ($split_parts | get 0), body: ($split_parts | skip 1 | str join "\r\n\r\n") }
+            } else {
+                let lf_parts = ($res.stdout | split row "\n\n")
+                if ($lf_parts | length) >= 2 {
+                    { headers: ($lf_parts | get 0), body: ($lf_parts | skip 1 | str join "\n\n") }
+                } else {
+                    { headers: "", body: $res.stdout }
+                }
+            }
+            let parsed = (try {
+                $hdr_body.body | from json
+            } catch {|e|
+                return {
+                    ok: false
+                    status: "json_error"
+                    data: null
+                    error: ($e.msg? | default "invalid JSON from gh api")
+                }
+            })
+            let etag_line = ($hdr_body.headers | lines | where {|l| ($l | str lowercase | str starts-with "etag:") } | get -o 0 | default "")
+            if ($etag_line | is-not-empty) {
+                let new_etag = ($etag_line | split row ":" | skip 1 | str join ":" | str trim)
+                if ($new_etag | is-not-empty) {
+                    let next_cache = ($cache | upsert $api_path { etag: $new_etag, data: $parsed })
+                    try { save-etag-cache $next_cache } catch { }
+                }
+            }
+            return {
+                ok: true
+                status: "ok"
+                data: $parsed
+                error: ""
+            }
+        }
+        let is_transient = (($combined_out | str contains "TLS handshake timeout") or ($combined_out | str contains "i/o timeout") or ($combined_out | str contains "connection reset") or ($combined_out | str contains "EOF"))
+        if $is_transient and ($attempt < 2) {
+            sleep 1500ms
+            continue
+        }
+        break
+    }
+
+    let combined = $"($last_res.stderr) ($last_res.stdout)"
+    let status = if ($combined | str contains "HTTP 404") or ($combined | str contains '"status":"404"') or ($combined | str contains "Not Found") {
+        "not_found"
+    } else {
+        "api_error"
+    }
+    {
+        ok: false
+        status: $status
+        data: null
+        error: ($last_res.stderr | str trim | str substring 0..<240)
     }
 }
 

@@ -23,7 +23,7 @@ dto! {
     pub McpRequest { pub jsonrpc: String, #[serde(default)] pub id: Value, pub method: String, #[serde(default)] pub params: Value }
     pub McpErrorBody { pub code: i32, pub message: String }
     pub McpResponse { pub jsonrpc: String, pub id: Value, #[serde(skip_serializing_if = "Option::is_none")] pub result: Option<Value>, #[serde(skip_serializing_if = "Option::is_none")] pub error: Option<McpErrorBody> }
-    ToolCallParams { name: String, #[serde(default)] arguments: Value }
+    ToolCallParams { name: String, #[serde(default)] arguments: Value, #[serde(default, rename = "_meta")] _meta: Option<Value> }
     ApplyCommandArgs { capability_token: String, group_id: String, profile: String, generation: u64, group_binding_ref: String, command: SdlcCommand }
 }
 plain_struct! {
@@ -421,7 +421,7 @@ mod tests {
         let before = state.actor.snapshot().state_digest;
 
         let proj_resp = handle_mcp_jsonrpc_line(
-            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"kiln2_epistemic_cockpit","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"kiln2_epistemic_cockpit","arguments":{},"_meta":{"progressToken":"tok-1"}}}"#,
             &mut state,
         );
         assert!(proj_resp.error.is_none(), "err: {:?}", proj_resp.error);

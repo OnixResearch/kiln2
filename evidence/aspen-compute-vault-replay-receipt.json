@@ -1,0 +1,215 @@
+{
+  "schema": "kiln2.aspen-compute-vault-replay-receipt.v1",
+  "recorded_utc": "2026-12-30T01:07:15Z",
+  "repository": "OnixResearch/kiln2",
+  "track": "upgrade-6-compute-vault-replay",
+  "deploy_backend": "mantle",
+  "store_prefix": "/mantle/store",
+  "nix_invocations": 0,
+  "posix_shell_invocations": 0,
+  "python_invocations": 0,
+  "secrets_echoed": 0,
+  "binaries": {
+    "molten": {
+      "path": "/mantle/store/1f5cfb2fdfe7bb228ff4a4377ba57261-molten/bin/molten",
+      "blake3": "b3:1f5cfb2fdfe7bb228ff4a4377ba57261566ac1a0620cbe5c1f736a5b10cfec9e",
+      "static_musl": true
+    },
+    "aspen_vault": {
+      "path": "/mantle/store/238ae823d423040c1baf45b355949c43-aspen-vault/bin/aspen-vault",
+      "blake3": "b3:238ae823d423040c1baf45b355949c43e2f4bfd59f2b3dbb5db1665367dc7581",
+      "static_musl": true
+    }
+  },
+  "live_compute_offers": {
+    "script": "scripts/aspen_compute_placement.nu",
+    "subcommand": "live-offers",
+    "agent_service": "aspen-compute-agent.service",
+    "offer_path": "/run/molten/compute-offer.v1.json",
+    "observed_at_secs": 1798592834,
+    "all_hosts_fresh": true,
+    "live_offers_digest": "b3:d5e7bda87c9366d511360dff0dc679fbc017a9ac3b2eceae92c4ff6898d8c1bc",
+    "live_offers_stdout_blake3": "b3:4184ab210ffcd55f7306b5c2706d9e4f24436e9983df20173f62da63b4bf98c8",
+    "hosts": [
+      {
+        "host_id": "britton-desktop",
+        "systemd_unit_path": "/usr/local/lib/systemd/system/aspen-compute-agent.service",
+        "enabled_in_multi_user_target": true,
+        "active_state": "active",
+        "sub_state": "running",
+        "n_restarts": 0,
+        "offer_file_digest": "b3:74cdfc97d853a948d4c260f6adbe2b1522174a6725df93027a9d30022b0550a2",
+        "inventory_ref": "blake3:ac6431540171fb4beb32749e007f9ec67403dd2144a8a36b73ff19853d63d664",
+        "revision": 49,
+        "observed_at_ms": 1798592831856,
+        "backend": "tenstorrent",
+        "topology": "p150a-x2",
+        "cpu_model": "AMD Ryzen 9 9950X3D 16-Core Processor",
+        "physical_cores": 16,
+        "logical_cores": 32,
+        "total_memory_mib": 61913,
+        "free_memory_mib": 4985,
+        "free_storage_mib": 565758,
+        "cgroup_v2_delegated": true,
+        "accelerators": [
+          {
+            "device_id": "amd-gpu-0",
+            "kind": "amd_rocm_gpu",
+            "label": "AMD ROCm/Vulkan GPU (0x13c0)",
+            "vram_total_mib": 33004,
+            "vram_free_mib": 32975,
+            "unified_memory_pool": true
+          },
+          {
+            "device_id": "tenstorrent-0",
+            "kind": "tenstorrent_blackhole",
+            "label": "Tenstorrent Blackhole P150a",
+            "vram_total_mib": 32768,
+            "vram_free_mib": 32768,
+            "unified_memory_pool": false
+          },
+          {
+            "device_id": "tenstorrent-1",
+            "kind": "tenstorrent_blackhole",
+            "label": "Tenstorrent Blackhole P150a",
+            "vram_total_mib": 32768,
+            "vram_free_mib": 32768,
+            "unified_memory_pool": false
+          }
+        ],
+        "peer_link_count": 3
+      },
+      {
+        "host_id": "aspen3",
+        "systemd_dropin_path": "/etc/systemd/system.control/aspen-compute-agent.service.d/20-mantle-musl.conf",
+        "active_state": "active",
+        "sub_state": "running",
+        "n_restarts": 0,
+        "offer_file_digest": "b3:4ba6390f4e34afa594a290c2e9fa8c5ad5aac626f3e47447fe116532c0766f76",
+        "inventory_ref": "blake3:6749a5b24a40daf9a2b97eb10a7e1329d7814b8af994858ead8c7df6e6858d4e",
+        "revision": 49,
+        "observed_at_ms": 1798592834269,
+        "backend": "rocm-vulkan",
+        "topology": "strix-halo-unified",
+        "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+        "physical_cores": 16,
+        "logical_cores": 32,
+        "total_memory_mib": 124411,
+        "free_memory_mib": 63902,
+        "free_storage_mib": 31909,
+        "cgroup_v2_delegated": true,
+        "accelerators": [
+          {
+            "device_id": "amd-gpu-0",
+            "kind": "amd_rocm_gpu",
+            "label": "AMD Radeon 8060S (gfx1151)",
+            "vram_total_mib": 66301,
+            "vram_free_mib": 65059,
+            "unified_memory_pool": true
+          },
+          {
+            "device_id": "amd-xdna-0",
+            "kind": "amd_xdna_npu",
+            "label": "AMD XDNA 2 NPU",
+            "vram_total_mib": 0,
+            "vram_free_mib": 0,
+            "unified_memory_pool": false
+          }
+        ],
+        "peer_link_count": 0
+      }
+    ],
+    "placement_verdicts": {
+      "cairn_self_build": {
+        "admitted": true,
+        "destination_host": "aspen3"
+      },
+      "shadow_deploy": {
+        "admitted": true,
+        "destination_host": "aspen3"
+      },
+      "host_drain_evacuate": {
+        "from_britton_desktop": {
+          "admitted": true,
+          "destination_host": "aspen3"
+        },
+        "from_aspen3": {
+          "admitted": true,
+          "destination_host": "britton-desktop"
+        }
+      }
+    }
+  },
+  "aspen_vault_unix_socket": {
+    "host_id": "britton-desktop",
+    "service": "aspen-vault.service",
+    "systemd_unit_path": "/usr/local/lib/systemd/system/aspen-vault.service",
+    "active_state": "active",
+    "sub_state": "running",
+    "n_restarts": 0,
+    "script": "scripts/aspen_vault_unix.nu",
+    "socket_path": "/run/aspen-vault/vault.sock",
+    "socket_mode": "0660",
+    "socket_owner": "molten",
+    "socket_group": "brittonr",
+    "peer_allowlist_path": "/etc/aspen-vault/unix-peers.json",
+    "peer_allowlist_digest": "b3:edf6f0f54cc2e8c40eddaf2bb4908242c5ca14bfa220ce2411ee995d6f096e23",
+    "enrolled_uid_principals": {
+      "959": "britton-desktop",
+      "1555": "britton-desktop-operator"
+    },
+    "health_probe_http_status": 200,
+    "health_response_digest": "b3:2e8695703aea085ce6815032cad9640dd5a29e0cc712e22729bd93b726dfc18f",
+    "molten_uid_959_health_http_status": 200,
+    "unauthorized_uid_0_http_status": 403,
+    "unauthorized_uid_0_error_code": "vault_peercred_unauthorized",
+    "admin_route_list_http_status": 403,
+    "admin_route_list_error_code": "vault_unix_route_forbidden",
+    "admin_route_deny_digest": "b3:f3446f790109f6c8ba5ee5717c7bcd823d89749ca7729689ff52f1c961ba41b9",
+    "probe_digest": "b3:ef2eb270dfaed7c362bf11079bcd1912920e7d0a7bbdd68630fd72bd72f4b036",
+    "probe_stdout_blake3": "b3:57e150d0692949086dceb6ab2b3b9a74c1ce8dc05877d3b13daf5ce76a13510b",
+    "aspen3_production_vault_untouched": {
+      "active_state": "active",
+      "sub_state": "running",
+      "n_restarts": 0,
+      "vault_catalog_bytes": 1144456
+    }
+  },
+  "molten_trace_replay": {
+    "host_id": "britton-desktop",
+    "molten_fabric_service_state": "active/running",
+    "molten_fabric_n_restarts": 0,
+    "molten_fabric_health_receipt_digest": "b3:23aff357d8fb23c7f7c4c9c2050da1db6f9aab01b56c2ff3e30bcd50b22f7e5b",
+    "capsule_id": "kiln2-live-replay-1",
+    "capsule_kind": "replay-complete",
+    "capture_scope": "observe:trace-capture-replay-complete",
+    "grant_generation": 1,
+    "capsule_turn_count": 1,
+    "capsule_file_digest": "b3:77443f784c340d3057eb989f06e370973934bb4c1192bed87686487d0c16730f",
+    "capture_receipt_digest": "b3:86f7682c4f466f4f161af8325a58fde0db5bff65e03ac33b55f1c30ce66d0327",
+    "offline_empty_root_replay": {
+      "is_network_disabled": true,
+      "turn_count": 1,
+      "cursor": 1,
+      "diff_entry_count": 1,
+      "first_divergence_turn": null,
+      "first_divergence_key": null,
+      "deterministic_two_run_match": true,
+      "replay_debug_digest": "b3:ff8c56654abcfb3c2eab796a67d17bf565b308df8e3fafeafcbb9ec1a56b59d9"
+    },
+    "negative_deny_scope_check": {
+      "requested_kind": "replay-complete",
+      "held_scope": "observe:trace-capture",
+      "denied": true,
+      "error_kind": "UnauthorizedCaptureScope"
+    },
+    "temp_dir_cleaned": true
+  },
+  "non_claims": [
+    "Live aspen-compute-agent.service offers and placement verdicts reflect observed headroom at capture time on britton-desktop and aspen3; they do not acquire live cgroup v2 leases or guarantee future host uptime.",
+    "britton-desktop aspen-vault AF_UNIX SO_PEERCRED probe verifies kernel-authenticated read-only health (200), unauthorized UID rejection (403), and admin-route denial (403) with zero secrets echoed; aspen3's production vault service and 1.1 MB vault-catalog.json were neither restarted nor mutated.",
+    "molten trace capture CLI currently seals its built-in deterministic FlightRecorder fixture rather than ingesting live actor turns from /var/lib/molten-fabric; offline replay verifies deterministic empty-state-root capsule decoding, stepping, scope gating, and zero-divergence comparison.",
+    "This receipt records live runtime verification only and does not commit, record, or push changes to Git or Pijul."
+  ],
+  "receipt_digest": "b3:3a9907fb95b4be49145efc9c429d52ea8bc0add442c6740a236facba8749903c"
+}

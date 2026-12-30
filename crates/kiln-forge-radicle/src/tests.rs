@@ -691,14 +691,14 @@ fn molten_vcs_core_validates_radicle_workspace_lease_commit_tree_and_receipt_non
         blob.size_bytes,
     )?;
     let tree = VcsTree::from_entries(vec![entry])?;
-    let commit = VcsCommit::new(
-        Vec::new(),
-        tree.digest.clone(),
-        "onix-bot".to_string(),
-        1_700_000_000,
-        "Radicle patch commit".to_string(),
-        Some(TEST_HEAD_OID.to_string()),
-    )?;
+    let commit = VcsCommit::new(molten_vcs_core::VcsRevisionDraft {
+        parents: Vec::new(),
+        tree_digest: tree.digest.clone(),
+        author: "onix-bot".to_string(),
+        timestamp_epoch: 1_700_000_000,
+        message: "Radicle patch commit".to_string(),
+        git_oid: Some(TEST_HEAD_OID.to_string()),
+    })?;
     let lease = VirtualWorkspaceLease {
         workspace_id: "ws-radicle-1".to_string(),
         repo: "OnixResearch/kiln2".to_string(),

@@ -8,8 +8,9 @@
 # and emits bounded cgroup v2 reservation plans for host drain and Cairn self-build workflows.
 #
 # Usage:
-#   nu scripts/aspen_compute_placement.nu select-destination [--profile <NAME>] [--source-host <HOST>] [--offers-file <PATH>] [--now-secs <INT>] [--ttl-secs <INT>] [--static-host <HOST>] [--json]
-#   nu scripts/aspen_compute_placement.nu plan-reservation [--profile <NAME>] [--source-host <HOST>] [--offers-file <PATH>] [--now-secs <INT>] [--ttl-secs <INT>] [--consumer <ID>] [--static-host <HOST>] [--execute] [--json]
+#   nu scripts/aspen_compute_placement.nu live-offers [--profile <NAME>] [--source-host <HOST>] [--remote-hosts <CSV>] [--offer-path <PATH>] [--ttl-secs <INT>] [--consumer <ID>] [--json]
+#   nu scripts/aspen_compute_placement.nu select-destination [--profile <NAME>] [--source-host <HOST>] [--offers-file <PATH>] [--remote-hosts <CSV>] [--now-secs <INT>] [--ttl-secs <INT>] [--static-host <HOST>] [--json]
+#   nu scripts/aspen_compute_placement.nu plan-reservation [--profile <NAME>] [--source-host <HOST>] [--offers-file <PATH>] [--remote-hosts <CSV>] [--now-secs <INT>] [--ttl-secs <INT>] [--consumer <ID>] [--static-host <HOST>] [--execute] [--json]
 #   nu scripts/aspen_compute_placement.nu verify-contract [--json]
 
 const CAPACITY_MANIFEST_REL = "deploy/aspen-compute-capacity.ncl"
@@ -17,6 +18,8 @@ const SHADOW_MANIFEST_REL = "deploy/kiln2-shadow.ncl"
 const EXPECTED_STORE_PREFIX = "/mantle/store"
 const EXPECTED_OFFER_SCHEMA = "molten.compute.offer.v1"
 const EXPECTED_AGENT_SERVICE = "aspen-compute-agent.service"
+const DEFAULT_LIVE_OFFER_PATH = "/run/molten/compute-offer.v1.json"
+const STATIC_MOLTEN_BIN = "/mantle/store/1f5cfb2fdfe7bb228ff4a4377ba57261-molten/bin/molten"
 const MIN_RESERVATION_TTL_SECS = 1
 const MAX_RESERVATION_TTL_SECS = 86400
 const MIN_GC_LEASE_TTL_SECS = 1
@@ -182,8 +185,29 @@ def resolve-profile [manifest: record, profile_name: string]: nothing -> record 
     $prof
 }
 
+def resolve-molten-bin []: nothing -> string {
+    if ($STATIC_MOLTEN_BIN | path exists) {
+        return $STATIC_MOLTEN_BIN
+    }
+    let found = (which "molten" | get -o 0.path | default "")
+    if ($found | is-empty) {
+        error make { msg: "molten CLI not found at /mantle/store or PATH; cannot probe live aspen-compute-agent.service offers" }
+    }
+    $found
+}
+
+def blake3-text [text: string]: nothing -> string {
+    let hex = ($text | ^b3sum --no-names | str trim)
+    let digest = $"b3:($hex)"
+    if not (is-valid-blake3-ref $digest) {
+        error make { msg: $"computed invalid or placeholder BLAKE3 digest: ($digest)" }
+    }
+    $digest
+}
+
 def normalize-offer [raw: record, is_live_local: bool]: nothing -> record {
     let inner = if ($raw.offer? != null) { $raw.offer } else { $raw }
+    let inv = ($raw.inventory? | default {})
     let pools = ($inner.pools? | default [])
     let ram_pool = ($pools | where {|p| ($p.id? | default "") == "pool:host-ram" } | get -o 0)
     let mem_from_pool = if $ram_pool != null {
@@ -195,11 +219,24 @@ def normalize-offer [raw: record, is_live_local: bool]: nothing -> record {
         ($inner.free_memory_mib | into int)
     } else if $mem_from_pool >= 0 {
         $mem_from_pool
+    } else if ($inv.memory?.available_bytes? != null) {
+        (($inv.memory.available_bytes | into int) // 1048576)
+    } else {
+        0
+    }
+    let total_memory_mib = if ($inner.total_memory_mib? != null) {
+        ($inner.total_memory_mib | into int)
+    } else if ($ram_pool != null) and ($ram_pool.total? != null) {
+        (($ram_pool.total | into int) // 1048576)
+    } else if ($inv.memory?.total_bytes? != null) {
+        (($inv.memory.total_bytes | into int) // 1048576)
     } else {
         0
     }
     let free_cpu_cores = if ($inner.free_cpu_cores? != null) {
         ($inner.free_cpu_cores | into int)
+    } else if ($inv.cpu?.logical_cores? != null) {
+        ($inv.cpu.logical_cores | into int)
     } else if $is_live_local {
         (sys cpu | length)
     } else {
@@ -235,15 +272,30 @@ def normalize-offer [raw: record, is_live_local: bool]: nothing -> record {
     let view_ids = ($raw_views | each {|v|
         if (($v | describe) == "string") { $v } else { $v.id? | default "" }
     } | where {|v| $v | is-not-empty })
+    let observed_at = if ($inner.observed_at? != null) {
+        ($inner.observed_at | into int)
+    } else if ($inner.observed_at_ms? != null) {
+        (($inner.observed_at_ms | into int) // 1000)
+    } else {
+        0
+    }
+    let expires_at = if ($inner.expires_at? != null) {
+        ($inner.expires_at | into int)
+    } else if $observed_at > 0 {
+        ($observed_at + 30)
+    } else {
+        0
+    }
 
     {
         schema: ($inner.schema? | default "")
         host_id: ($inner.host_id? | default "" | str trim)
-        observed_at: ($inner.observed_at? | default 0 | into int)
-        expires_at: ($inner.expires_at? | default 0 | into int)
+        observed_at: $observed_at
+        expires_at: $expires_at
         inventory_ref: ($inner.inventory_ref? | default "" | str trim)
         free_cpu_cores: $free_cpu_cores
         free_memory_mib: $free_memory_mib
+        total_memory_mib: $total_memory_mib
         free_storage_mib: $free_storage_mib
         cgroup_v2_delegated: $cgroup_v2_delegated
         agent_service_active: $agent_service_active
@@ -252,16 +304,188 @@ def normalize-offer [raw: record, is_live_local: bool]: nothing -> record {
     }
 }
 
-def probe-live-offers []: nothing -> list<record> {
-    if (which "molten" | is-empty) {
-        error make { msg: "molten CLI not found in PATH; cannot probe live aspen-compute-agent.service offers" }
+def summarize-accelerators [accels: list<any>]: nothing -> list<record> {
+    $accels | each {|a|
+        let total_mib = if ($a.vram_total_mib? != null) {
+            ($a.vram_total_mib | into int)
+        } else if ($a.vram_total_bytes? != null) {
+            (($a.vram_total_bytes | into int) // 1048576)
+        } else {
+            0
+        }
+        let used_mib = if ($a.vram_used_mib? != null) {
+            ($a.vram_used_mib | into int)
+        } else if ($a.vram_used_bytes? != null) {
+            (($a.vram_used_bytes | into int) // 1048576)
+        } else {
+            0
+        }
+        {
+            device_id: ($a.device_id? | default ($a.id? | default ""))
+            kind: ($a.kind? | default "")
+            label: ($a.label? | default ($a.model? | default ""))
+            vram_total_mib: $total_mib
+            vram_used_mib: $used_mib
+            vram_free_mib: (if $total_mib >= $used_mib { $total_mib - $used_mib } else { 0 })
+            unified_memory_pool: ($a.unified_memory_pool? | default false | into bool)
+            hotplug_state: ($a.hotplug_state? | default "attached")
+        }
     }
-    let out = (^molten compute offers --json | complete)
-    if $out.exit_code != 0 {
-        error make { msg: $"molten compute offers --json failed \(exit=($out.exit_code)\): ($out.stderr | str trim)" }
+}
+
+def read-live-host-offer-local [offer_path: string]: nothing -> record {
+    if not ($offer_path | path exists) {
+        error make { msg: $"live aspen-compute-agent.service offer file missing at ($offer_path)" }
     }
-    let parsed = ($out.stdout | from json)
-    [(normalize-offer $parsed true)]
+    let raw_daemon = (open --raw $offer_path | str trim)
+    if ($raw_daemon | is-empty) {
+        error make { msg: $"live offer file ($offer_path) is empty" }
+    }
+    let daemon_doc = ($raw_daemon | from json)
+    if ($daemon_doc.schema? | default "") != $EXPECTED_OFFER_SCHEMA {
+        error make { msg: $"local live offer ($offer_path) has unexpected schema: ($daemon_doc.schema? | default '')" }
+    }
+    let daemon_digest = (blake3-text $raw_daemon)
+    let daemon_obs_ms = ($daemon_doc.observed_at_ms? | default 0 | into int)
+    let daemon_obs_secs = ($daemon_obs_ms // 1000)
+
+    let molten_bin = (resolve-molten-bin)
+    let probe_out = (^$molten_bin compute offers --json | complete)
+    if $probe_out.exit_code != 0 {
+        error make { msg: $"($molten_bin) compute offers --json failed \(exit=($probe_out.exit_code)\): ($probe_out.stderr | str trim)" }
+    }
+    let probe_doc = ($probe_out.stdout | from json)
+    let base = (normalize-offer $probe_doc true)
+    let host_id = ($daemon_doc.host_id? | default $base.host_id | str trim)
+    let observed_at = if $daemon_obs_secs > 0 { $daemon_obs_secs } else { $base.observed_at }
+    let expires_at = if ($observed_at + 30) > $base.expires_at { ($observed_at + 30) } else { $base.expires_at }
+
+    let offer = ($base | merge {
+        host_id: $host_id
+        observed_at: $observed_at
+        expires_at: $expires_at
+        agent_service_active: true
+    })
+    let accels = (summarize-accelerators ($daemon_doc.accelerators? | default []))
+    {
+        source: "local-live-daemon"
+        offer_path: $offer_path
+        offer_file_digest: $daemon_digest
+        revision: ($daemon_doc.revision? | default 0 | into int)
+        topology_generation: ($daemon_doc.topology_generation? | default 0 | into int)
+        observed_at_ms: $daemon_obs_ms
+        cpu_model: ($probe_doc.inventory?.cpu?.model_name? | default "")
+        physical_cores: ($probe_doc.inventory?.cpu?.physical_cores? | default 0 | into int)
+        logical_cores: ($probe_doc.inventory?.cpu?.logical_cores? | default $offer.free_cpu_cores | into int)
+        topology: ($probe_doc.offer?.topology? | default "")
+        backend: ($probe_doc.offer?.backend? | default "")
+        accelerators: $accels
+        peer_links: ($daemon_doc.peer_links? | default [])
+        offer: $offer
+    }
+}
+
+def read-live-host-offer-remote [host: string, offer_path: string]: nothing -> record {
+    let trimmed_host = ($host | str trim)
+    if ($trimmed_host | is-empty) {
+        error make { msg: "remote host name must not be empty" }
+    }
+    if (has-forbidden-host-path $trimmed_host) {
+        error make { msg: $"forbidden host path in remote host argument: ($trimmed_host)" }
+    }
+    let cat_res = (^ssh -o BatchMode=yes -o ConnectTimeout=5 $trimmed_host cat $offer_path | complete)
+    if $cat_res.exit_code != 0 {
+        error make { msg: $"SSH read-only cat ($offer_path) on ($trimmed_host) failed \(exit=($cat_res.exit_code)\): ($cat_res.stderr | str trim)" }
+    }
+    let raw_daemon = ($cat_res.stdout | str trim)
+    if ($raw_daemon | is-empty) {
+        error make { msg: $"remote live offer ($trimmed_host):($offer_path) is empty" }
+    }
+    let daemon_doc = ($raw_daemon | from json)
+    if ($daemon_doc.schema? | default "") != $EXPECTED_OFFER_SCHEMA {
+        error make { msg: $"remote live offer ($trimmed_host):($offer_path) has unexpected schema: ($daemon_doc.schema? | default '')" }
+    }
+    let daemon_digest = (blake3-text $raw_daemon)
+    let daemon_obs_ms = ($daemon_doc.observed_at_ms? | default 0 | into int)
+    let daemon_obs_secs = ($daemon_obs_ms // 1000)
+
+    let probe_res = (^ssh -o BatchMode=yes -o ConnectTimeout=5 $trimmed_host $STATIC_MOLTEN_BIN compute offers --json | complete)
+    if $probe_res.exit_code != 0 {
+        error make { msg: $"SSH read-only molten compute offers on ($trimmed_host) failed \(exit=($probe_res.exit_code)\): ($probe_res.stderr | str trim)" }
+    }
+    let probe_doc = ($probe_res.stdout | from json)
+
+    let stat_res = (^ssh -o BatchMode=yes -o ConnectTimeout=5 $trimmed_host stat -f -c "%a:%S" / | complete)
+    let free_storage_mib = if $stat_res.exit_code == 0 {
+        let parts = ($stat_res.stdout | str trim | split row ":" | where {|x| $x | is-not-empty })
+        if ($parts | length) >= 2 {
+            ((($parts | get 0 | into int) * ($parts | get 1 | into int)) // 1048576)
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+
+    let cgroup_res = (^ssh -o BatchMode=yes -o ConnectTimeout=5 $trimmed_host cat /sys/fs/cgroup/cgroup.controllers | complete)
+    let cgroup_v2_delegated = (($cgroup_res.exit_code == 0) and ($cgroup_res.stdout | str trim | is-not-empty))
+
+    let base = (normalize-offer $probe_doc false)
+    let host_id = ($daemon_doc.host_id? | default $base.host_id | str trim)
+    let observed_at = if $daemon_obs_secs > 0 { $daemon_obs_secs } else { $base.observed_at }
+    let expires_at = if ($observed_at + 30) > $base.expires_at { ($observed_at + 30) } else { $base.expires_at }
+
+    let offer = ($base | merge {
+        host_id: $host_id
+        observed_at: $observed_at
+        expires_at: $expires_at
+        free_storage_mib: $free_storage_mib
+        cgroup_v2_delegated: $cgroup_v2_delegated
+        agent_service_active: true
+    })
+    let accels = (summarize-accelerators ($daemon_doc.accelerators? | default []))
+    {
+        source: $"ssh-read-only:($trimmed_host)"
+        offer_path: $offer_path
+        offer_file_digest: $daemon_digest
+        revision: ($daemon_doc.revision? | default 0 | into int)
+        topology_generation: ($daemon_doc.topology_generation? | default 0 | into int)
+        observed_at_ms: $daemon_obs_ms
+        cpu_model: ($probe_doc.inventory?.cpu?.model_name? | default "")
+        physical_cores: ($probe_doc.inventory?.cpu?.physical_cores? | default 0 | into int)
+        logical_cores: ($probe_doc.inventory?.cpu?.logical_cores? | default $offer.free_cpu_cores | into int)
+        topology: ($probe_doc.offer?.topology? | default "")
+        backend: ($probe_doc.offer?.backend? | default "")
+        accelerators: $accels
+        peer_links: ($daemon_doc.peer_links? | default [])
+        offer: $offer
+    }
+}
+
+def probe-live-offers [
+    --remote-hosts: string = ""
+    --offer-path: string = $DEFAULT_LIVE_OFFER_PATH
+]: nothing -> list<record> {
+    mut results = []
+    if ($offer_path | path exists) {
+        let local_entry = (read-live-host-offer-local $offer_path)
+        $results = ($results | append $local_entry.offer)
+    } else {
+        let molten_bin = (resolve-molten-bin)
+        let out = (^$molten_bin compute offers --json | complete)
+        if $out.exit_code != 0 {
+            error make { msg: $"molten compute offers --json failed \(exit=($out.exit_code)\): ($out.stderr | str trim)" }
+        }
+        let parsed = ($out.stdout | from json)
+        $results = ($results | append (normalize-offer $parsed true))
+    }
+
+    let remotes = ($remote_hosts | split row "," | each {|h| $h | str trim } | where {|h| $h | is-not-empty })
+    for host in $remotes {
+        let remote_entry = (read-live-host-offer-remote $host $offer_path)
+        $results = ($results | append $remote_entry.offer)
+    }
+    $results
 }
 
 def load-offers-from-file [path: string]: nothing -> list<record> {
@@ -499,11 +723,121 @@ def check-cli-help [bin: string, args: list<string>]: nothing -> record {
     { command: $"($bin) ($args | str join ' ')", available: true }
 }
 
+# Probe LIVE `/run/molten/compute-offer.v1.json` across local host (`britton-desktop`) and remote cluster hosts (`aspen3`)
+# and compute deterministic fail-closed placement verdicts over the live hardware offers.
+def "main live-offers" [
+    --profile: string = "cairn_self_build"
+    --source-host: string = ""
+    --remote-hosts: string = "aspen3"
+    --offer-path: string = $DEFAULT_LIVE_OFFER_PATH
+    --ttl-secs: int = 0
+    --consumer: string = "kiln2-live-placement"
+    --json
+] {
+    let _ = $json
+    let root = (resolve-repo-root)
+    let manifest = (load-capacity-manifest $root)
+    let now = (current-epoch-secs)
+    let max_age = ($manifest.offer_freshness?.max_offer_age_secs? | default 60)
+
+    mut host_entries = [(read-live-host-offer-local $offer_path)]
+    let remotes = ($remote_hosts | split row "," | each {|h| $h | str trim } | where {|h| $h | is-not-empty })
+    for host in $remotes {
+        $host_entries = ($host_entries | append (read-live-host-offer-remote $host $offer_path))
+    }
+
+    let offers = ($host_entries | each {|e| $e.offer })
+    let non_claims = [
+        "live-offers reads /run/molten/compute-offer.v1.json and live hardware probes at observation time; it does not acquire cgroup v2 reservations or guarantee future host uptime"
+        "remote host offers are fetched via read-only SSH cat of /run/molten/compute-offer.v1.json without mutating remote host state"
+    ]
+
+    let requested_verdict = (evaluate-placement $manifest $profile $offers $now $source_host $ttl_secs "" $consumer $non_claims)
+    let build_verdict = (evaluate-placement $manifest "cairn_self_build" $offers $now "" 1800 "" "kiln2-self-build" $non_claims)
+    let shadow_verdict = (evaluate-placement $manifest "shadow_deploy" $offers $now "" 1800 "" "kiln2-shadow-deploy" $non_claims)
+
+    let host_ids = ($host_entries | each {|e| $e.offer.host_id })
+    mut drain_verdicts = {}
+    for src in $host_ids {
+        let dv = (evaluate-placement $manifest "host_drain_evacuate" $offers $now $src 900 "" $"kiln2-drain-($src)" $non_claims)
+        $drain_verdicts = ($drain_verdicts | upsert $src {
+            admitted: $dv.admitted
+            destination_host: $dv.destination_host
+            denial_reasons: ($dv.denial_reasons? | default [])
+        })
+    }
+
+    let host_summaries = ($host_entries | each {|e|
+        let age_secs = ($now - $e.offer.observed_at)
+        {
+            host_id: $e.offer.host_id
+            source: $e.source
+            offer_path: $e.offer_path
+            offer_file_digest: $e.offer_file_digest
+            inventory_ref: $e.offer.inventory_ref
+            schema: $e.offer.schema
+            revision: $e.revision
+            topology_generation: $e.topology_generation
+            observed_at_ms: $e.observed_at_ms
+            observed_age_secs: $age_secs
+            fresh: (($age_secs >= (-2)) and ($age_secs <= $max_age))
+            backend: $e.backend
+            topology: $e.topology
+            cpu_model: $e.cpu_model
+            physical_cores: $e.physical_cores
+            logical_cores: $e.logical_cores
+            free_cpu_cores: $e.offer.free_cpu_cores
+            total_memory_mib: $e.offer.total_memory_mib
+            free_memory_mib: $e.offer.free_memory_mib
+            free_storage_mib: $e.offer.free_storage_mib
+            cgroup_v2_delegated: $e.offer.cgroup_v2_delegated
+            agent_service_active: $e.offer.agent_service_active
+            views: $e.offer.views
+            accelerators: $e.accelerators
+            peer_link_count: ($e.peer_links | length)
+        }
+    })
+
+    let core_payload = {
+        schema: "kiln2.aspen-compute-live-offers.v1"
+        observed_at_secs: $now
+        agent_service: $EXPECTED_AGENT_SERVICE
+        offer_path: $offer_path
+        store_prefix: $EXPECTED_STORE_PREFIX
+        nix_invocations_allowed: 0
+        host_count: ($host_summaries | length)
+        all_hosts_fresh: ($host_summaries | all {|h| $h.fresh })
+        hosts: $host_summaries
+        requested_placement: $requested_verdict
+        verdicts: {
+            cairn_self_build: {
+                admitted: $build_verdict.admitted
+                destination_host: $build_verdict.destination_host
+                denial_reasons: ($build_verdict.denial_reasons? | default [])
+            }
+            shadow_deploy: {
+                admitted: $shadow_verdict.admitted
+                destination_host: $shadow_verdict.destination_host
+                denial_reasons: ($shadow_verdict.denial_reasons? | default [])
+            }
+            host_drain_evacuate: $drain_verdicts
+        }
+        non_claims: $non_claims
+    }
+    let live_digest = (blake3-text ($core_payload | to json --raw))
+    let report = ($core_payload | merge { live_offers_digest: $live_digest })
+    print ($report | to json --indent 2)
+    if (not $report.all_hosts_fresh) or (not $requested_verdict.admitted) {
+        exit 1
+    }
+}
+
 # Select a verified destination host from live `aspen-compute-agent.service` offers (or an offers JSON file).
 def "main select-destination" [
     --profile: string = "host_drain_evacuate"
     --source-host: string = ""
     --offers-file: string = ""
+    --remote-hosts: string = ""
     --now-secs: int = 0
     --ttl-secs: int = 0
     --static-host: string = ""
@@ -517,7 +851,7 @@ def "main select-destination" [
     let offers = if ($offers_file | str trim | is-not-empty) {
         load-offers-from-file $offers_file
     } else {
-        probe-live-offers
+        probe-live-offers --remote-hosts $remote_hosts
     }
     let non_claims = [
         "capacity offer selection verifies observed headroom at probe time and does not guarantee host survival after dispatch"
@@ -535,6 +869,7 @@ def "main plan-reservation" [
     --profile: string = "cairn_self_build"
     --source-host: string = ""
     --offers-file: string = ""
+    --remote-hosts: string = ""
     --now-secs: int = 0
     --ttl-secs: int = 0
     --consumer: string = "kiln2-self-build"
@@ -549,7 +884,7 @@ def "main plan-reservation" [
     let offers = if ($offers_file | str trim | is-not-empty) {
         load-offers-from-file $offers_file
     } else {
-        probe-live-offers
+        probe-live-offers --remote-hosts $remote_hosts
     }
     let non_claims = [
         "dry-run reservation plan does not allocate host cgroup v2 slices until --execute acquires a bounded lease"
@@ -623,9 +958,11 @@ def "main verify-contract" [--json] {
     }
 
     # 2. Verify live Aspen compute CLI surfaces & read-only live offer schema.
+    let molten_bin = (resolve-molten-bin)
     let cli_checks = [
-        (check-cli-help "molten" ["compute", "offers", "--help"])
-        (check-cli-help "molten" ["compute", "reserve", "--help"])
+        (check-cli-help $molten_bin ["compute", "offers", "--help"])
+        (check-cli-help $molten_bin ["compute", "reserve", "--help"])
+        (check-cli-help $molten_bin ["compute", "serve", "--help"])
     ]
     let live_offers = (probe-live-offers)
     let live_first = ($live_offers | get 0)
@@ -814,6 +1151,6 @@ def "main verify-contract" [--json] {
 }
 
 def main [] {
-    print "usage: nu scripts/aspen_compute_placement.nu (select-destination | plan-reservation | verify-contract) [OPTIONS]"
+    print "usage: nu scripts/aspen_compute_placement.nu (live-offers | select-destination | plan-reservation | verify-contract) [OPTIONS]"
     exit 2
 }

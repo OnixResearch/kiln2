@@ -1,0 +1,269 @@
+{
+  "schema": "kiln2.aspen-iroh-bao-world-receipt.v1",
+  "recorded_at_utc": "2026-12-30T01:13:00Z",
+  "verdict": "PASS",
+  "provenance_class": "fresh_physical_host",
+  "distinct_physical_hosts": [
+    "britton-desktop",
+    "aspen3"
+  ],
+  "binaries": {
+    "molten_static_musl": {
+      "path": "/mantle/store/1f5cfb2fdfe7bb228ff4a4377ba57261-molten/bin/molten",
+      "present_on_both_hosts": true
+    },
+    "kiln2_static_musl": {
+      "path": "/mantle/store/28e827a1103324e4f6505597a2f1cb36-kiln2/bin/kiln2",
+      "blake3": "28e827a1103324e4f6505597a2f1cb361a535b674a5f4e4e3e196868d061d5f8",
+      "total_bytes": 6470824,
+      "present_on_both_hosts": true
+    }
+  },
+  "policy_counters": {
+    "scp_invocations": 0,
+    "tar_invocations": 0,
+    "nix_invocations": 0,
+    "hardcoded_home_paths": 0,
+    "placeholder_hex_digests": 0
+  },
+  "iroh_quic_control_plane": {
+    "transport": "iroh-gossip",
+    "topic": "node-control",
+    "live_delivery_mechanism": "molten node live-workflow-bundle-apply --send --live-bind <routable_ip:port>",
+    "nodes": {
+      "britton-desktop": {
+        "node_id": "node:britton-desktop",
+        "iroh_endpoint": "iroh:6b1ce7f65211514efe098a5e5a400a3c312dec1a45684a461e60f303b4e14d9d",
+        "live_bind_address": "100.110.43.11:9444",
+        "sender_bind_address": "100.110.43.11:9445",
+        "live_ticket_path": "/var/lib/molten-fabric/live-ticket.preserves",
+        "live_ticket_canonical_ref": "blake3:59e839a6c8747da83f495e2f18ba826329c56c267512e981971cc24326d0de04",
+        "live_ticket_file_blake3": "f5e64dc26f6fe31bee3064b1687ce105362f72751848fa9d03c46d76e5da4ef0",
+        "admitted_peer_aspen3_ref": "blake3:5521599f6cfcec66eb4f6b093ff727fcc29f44df0c1922869715280a8015fdb0",
+        "admitted_peer_decision": "pass",
+        "issued_authority_grant_for_aspen3_ref": "blake3:60e4e25031e2569650308c5d649429ba0f8b67268ff70833b3d40c4e0f65cf81",
+        "imported_aspen3_ticket_receipt_ref": "blake3:372631e18c50d864ac2fce92d88512c261dc08a5c38dfdcad799d84f0ba645f4",
+        "imported_aspen3_ticket_decision": "pass",
+        "imported_aspen3_grant_receipt_ref": "blake3:4d729ba893e84218648222ee5281ec11a27fe06bbd8441d5041a45e3e96d4eed",
+        "imported_aspen3_grant_decision": "pass"
+      },
+      "aspen3": {
+        "node_id": "node:aspen3",
+        "iroh_endpoint": "iroh:81569c3d6e7c6d978b76864c69807b752826affd2452dea876fa8e068836dc76",
+        "live_bind_address": "100.108.13.4:9444",
+        "sender_bind_address": "100.108.13.4:9445",
+        "live_ticket_path": "/var/lib/molten-fabric/live-ticket.preserves",
+        "live_ticket_canonical_ref": "blake3:6c78cdbf37d70b5e0d8d4abea0f9c7ec9b5835de4b5d6081f58004159aded58e",
+        "live_ticket_file_blake3": "da3d236e1748f6123295509ce31e7994da35afd752c1f8e715f8eefd8ee7d171",
+        "admitted_peer_britton_desktop_ref": "blake3:c2a3d62a1c796fade9ebacb7ae1abbb863ac8ecb0fa203544b5f17978645adc1",
+        "admitted_peer_decision": "pass",
+        "issued_authority_grant_for_britton_desktop_ref": "blake3:7d97f555580b144e5241e0126ef58b6722bf6b1dbd80ac9f085464b6fa7f0ef9",
+        "imported_britton_desktop_ticket_receipt_ref": "blake3:2b05704af60a5b203f8909c40618754b54c4e750102b29dad6f4dddf8fa6cdc9",
+        "imported_britton_desktop_ticket_decision": "pass",
+        "imported_britton_desktop_grant_receipt_ref": "blake3:a60bb1f5d2b3b7cbb4d0e614c9b7a38b449c6ad6e1cac6856c26fb7361402103",
+        "imported_britton_desktop_grant_decision": "pass"
+      }
+    },
+    "bidirectional_live_deliveries": {
+      "britton_desktop_to_aspen3": {
+        "from_peer": "node:britton-desktop",
+        "to_node": "node:aspen3",
+        "sender_bind": "100.110.43.11:9445",
+        "receiver_address": "100.108.13.4:9444",
+        "request_ref": "blake3:2b73e7a53bf5a738ed38e627b44cd202521f2b35f9674c638f2f155cc4544dfd",
+        "envelope_ref": "blake3:1c2dbf884926213f177d4445bb569d1208a3afc17e75fa37fa41a0fe0e093ec4",
+        "operation_ref": "blake3:72165ae402a28d1560ba90d8b02c460e93863caab01f45b8aa55ac618da7fdfb",
+        "bundle_ref": "blake3:e4aa7a61dbea26a292ef1541085cddb8c2ee708ff2b3569e36e91abac9e2c2fe",
+        "bundle_export_receipt_ref": "blake3:c18cd314c97d7ba4ebdfcafadd8dbe9759a0d1db340d57fc0a109727c8485750",
+        "bundle_verify_receipt_ref": "blake3:6c070a9c6a573d40587738d45b34e7c9842221b0ac791c537ef696a0f98f9012",
+        "bundle_gate_receipt_ref": "blake3:1227f31287556df80dbe2406f182985d4bcb54b45ee0a8cba8805f51224a47e5",
+        "bundle_apply_receipt_ref": "blake3:79c2ec8d6588af775ff807e7fd0ddee8d43257fa3a16498c3b2d3c581ec15cb7",
+        "bundle_apply_decision": "pass",
+        "send_receipt_ref": "blake3:5abe6abd39affc9a1ff9cd03461815cdf0ba068778f2e799afe0cd47cdff9e45",
+        "send_decision": "pass",
+        "transport_receipt_ref": "blake3:ec3f1a421ef106ff12664714c9bbc64e7113a251b2c5e51c3b3542e8c47c09f7",
+        "receiver_listener_receipt_ref": "blake3:8ca0822c188aa6f8932b7f59f074e57d016af2452cb7f803861c27b0536ac511",
+        "receiver_observed_neighbor_events": [
+          "up:iroh:6b1ce7f65211514efe098a5e5a400a3c312dec1a45684a461e60f303b4e14d9d",
+          "down:iroh:6b1ce7f65211514efe098a5e5a400a3c312dec1a45684a461e60f303b4e14d9d"
+        ],
+        "receiver_live_receive_file_blake3": "46fc6dadddf802c70e910bdce5e9e39cfb4f7cb87ebf6f37d3e1c8338b9661a3",
+        "receiver_authority_receipt_file_blake3": "793e1eefa1c039c4f9a8de7d10bef71cf4eaf5db71b8b520a3f9413ffc196fbe",
+        "receiver_authority_decision": "pass",
+        "receiver_ingress_receipt_ref": "blake3:253a622232b90e6208a0ec6cead2e646379bf2bb3725fe46ac86035d695ab99d",
+        "receiver_ingress_decision": "deny"
+      },
+      "aspen3_to_britton_desktop": {
+        "from_peer": "node:aspen3",
+        "to_node": "node:britton-desktop",
+        "sender_bind": "100.108.13.4:9445",
+        "receiver_address": "100.110.43.11:9444",
+        "request_ref": "blake3:2096ae9e05f950d9dc7a275403daeee374a79372e41991c5866b4799835510cc",
+        "envelope_ref": "blake3:8b2219c5c0614d66d54e35080b832659ff9d5053c923b8cd09b5c3ec1da36489",
+        "operation_ref": "blake3:1edac66483adbee888f06bde5ece8e655280468bb1be604db54ce517cfc744b2",
+        "bundle_ref": "blake3:c373083d834328cb150fa00d0d0cb965bd5ea1c4c599a3f960ba3cad8a6821f7",
+        "bundle_export_receipt_ref": "blake3:9c69962f3d883757cdfa681888e031d2a7c934d45de7fa02f3d12fbddefe4898",
+        "bundle_verify_receipt_ref": "blake3:3d4381b0f14617835fa6d32da82cf7aec10c1e396f385e17452267d37093ed9d",
+        "bundle_gate_receipt_ref": "blake3:67d0624449c419fb40a2c7684201a5459585f37ffe50052ee6ea28ff14ebe0b1",
+        "bundle_apply_receipt_ref": "blake3:7120cc0c2aafc06dc9a2ad1ad05415ccd53976821abfd967130adbd0c675fd38",
+        "bundle_apply_decision": "pass",
+        "send_receipt_ref": "blake3:dd9eb53d182668bbee8df6f3fa4828cb48d5258ebdcf780e10d5e3c42a605f91",
+        "send_decision": "pass",
+        "transport_receipt_ref": "blake3:33e89607b66613f89cd1b0c18efa8534d373ca727a7d9d15b9b1a2207394e0e3",
+        "receiver_listener_receipt_ref": "blake3:428a9534224e357bf6eed8159de6337668a908e31ffdc3c82fceb26859ba3823",
+        "receiver_observed_neighbor_events": [
+          "up:iroh:81569c3d6e7c6d978b76864c69807b752826affd2452dea876fa8e068836dc76",
+          "down:iroh:81569c3d6e7c6d978b76864c69807b752826affd2452dea876fa8e068836dc76"
+        ],
+        "receiver_live_receive_file_blake3": "73f6e6231b1d82607ea24af785f69207cc68bea60c72d67e1b13f75281eee6ba",
+        "receiver_authority_receipt_file_blake3": "325ae1f5971d4ca0a587e631d057af3f7e42e621e0882f9a4699b24645b073af",
+        "receiver_authority_decision": "pass",
+        "receiver_ingress_receipt_ref": "blake3:58f71333ccc557848514bfabdb9916e79555e59c3222b07659358d9a26e33e2d",
+        "receiver_ingress_decision": "deny"
+      }
+    }
+  },
+  "bao_16kib_cross_host_sync": {
+    "script": "scripts/aspen_dag_sync.nu",
+    "subcommands_verified": [
+      "sync-verify",
+      "verify-contract"
+    ],
+    "artifact_path": "/mantle/store/28e827a1103324e4f6505597a2f1cb36-kiln2/bin/kiln2",
+    "bao_chunk_bytes": 16384,
+    "total_bytes": 6470824,
+    "chunk_count": 395,
+    "final_chunk_bytes": 15528,
+    "matched_chunks": 395,
+    "mismatched_chunks": 0,
+    "exact_bit_for_bit_parity": true,
+    "bao_root_blake3": "28e827a1103324e4f6505597a2f1cb361a535b674a5f4e4e3e196868d061d5f8",
+    "chunk_manifest_blake3": "6d12b57ca0aedc37da87ac5e94994cabfc65c5f788ec99b359e2f8f6228c5290",
+    "first_chunk_blake3": "1dad8b378e01960217c198c6b6c03d9b83b8f219fcd9acaf6eca76230aa57ae0",
+    "last_chunk_blake3": "25f01084efbe92a85e9311c9aacaa5b63b43d016876bc37c8559c79c242ee547",
+    "kiln2_cas_plan": {
+      "schema": "kiln2.bao-cas-plan.v1",
+      "mantle_store_path": "/mantle/store/28g827a1103324g4f6505597a2f1cb36-kiln2-binary",
+      "aspen_lease_ttl_secs": 86400,
+      "require_signed_pull": true,
+      "plan_digest": "b3:8fdcd5838faa5d4fce0b3aea39e32edcf6cf7a7a49d4200daefd427ef2c879dd"
+    },
+    "scp_invocations": 0,
+    "tar_invocations": 0,
+    "nix_invocations": 0
+  },
+  "aspen_worlds_cow_branches": {
+    "script": "scripts/aspen_worlds.nu",
+    "ouroboros_wiring_script": "scripts/lattice_ouroboros.nu",
+    "world_root": "/var/lib/kiln2/worlds",
+    "world_name": "kiln2-prod",
+    "supported_cow_providers": [
+      "molten-vcs-core",
+      "aspen-vcs-gateway",
+      "aspen-world-branch"
+    ],
+    "hosts": {
+      "britton-desktop": {
+        "filesystem_type": "ext4",
+        "cow_mode": "isolated-directory-cow-overlay-ext4",
+        "world_ref": "blake3:db4531062ceab46a3f57cd3b265fae4865b0ebf9fff2023edb44017f6853587f",
+        "generation": 2,
+        "checkpoint": {
+          "checkpoint_id": "ckpt-genesis-001",
+          "commit_ref": "blake3:529ee35a84f1ffbdfe70122e6c5a5cb697e16644cc3b6a5357c5cfa8dd0bceaf",
+          "tree_digest": "blake3:d32877c5596311de2e5e25ee624880c22ae9f8c3e69cf3a9f9ff7e86577c9351",
+          "molten_checkpoint_plan_ref": "blake3:fae54e48bec11d5e4b2716d722f903be077884c50a20959e8e654f48ddf14bf5",
+          "molten_checkpoint_summary_ref": "blake3:b449d3730653ca41aae24186f26ea5f2626e08ce0b3194f5748f5dd06ce4bb67",
+          "record_blake3": "da6affd4b358ef7fd501a54eba8ca29fdab2193f7126801f4f2ae05815ab84bd"
+        },
+        "branch": {
+          "branch_name": "cow-wave-live-01",
+          "branch_id": "world/cow-wave-live-01",
+          "branch_commit_ref": "blake3:edd47144e864776beb4ef49fe86f15ba1efb86f33efb0cc92a6aa1dd4408d116",
+          "tree_digest": "blake3:fdebf26377003c45266b27fbb7120599097a1c2b42df7c1185603ebe8114ca35",
+          "molten_branch_plan_ref": "blake3:99fc4f003675b013add17cbfa2a329ca3ef26a521fc14e3d076ae1c88ab2831b",
+          "molten_branch_summary_ref": "blake3:5d7e5639efafa33cc445c7610dbe35691382ae2afd8f6cf530b4d293aeea831a",
+          "record_blake3": "9ff02f01aca45b8e297bb19ee9b0d7e0b935c303e4b96b376a177b7615c3f1d1"
+        },
+        "diff": {
+          "added_paths": [
+            "branch-delta.json"
+          ],
+          "modified_paths": [],
+          "removed_paths": [],
+          "unchanged_paths": [
+            "seed-manifest.json",
+            "world-policy.json"
+          ],
+          "molten_diff_plan_ref": "blake3:c5460ef93e03f8d4c0cab6bf96b20f0ed8f645ef21408212d8f32397d5133c43",
+          "molten_diff_summary_ref": "blake3:6b220d0cdba260015d07180d465b0cd58c117af8ab6b2ea5bec7e7adfab8b774",
+          "diff_digest": "blake3:2e5eaf9aeeaf3f6ae533cbb5f127e4f0ed653a0ec2ac1bc0391ca93308e338bf"
+        },
+        "verify": {
+          "verdict": "PASS",
+          "molten_verify_plan_ref": "blake3:013cfeced5a862ec908bff213e165e29445a484dca6f57b2bb1fedc742df8c43",
+          "molten_verify_summary_ref": "blake3:b626b5cee77c109bdff2f9cc165724b12a61db2e93269f20d002110b4c24a14b",
+          "verify_digest": "blake3:95594c9c2e73ddd5f6098fcbc65bd869fc2a5a6c628782f0f430d3753f2f7c01"
+        }
+      },
+      "aspen3": {
+        "filesystem_type": "zfs",
+        "cow_mode": "native-reflink-cow-zfs",
+        "world_ref": "blake3:e85515b26bb044c500981690315329f5656826bd2ade07859c60057afaa84e2d",
+        "generation": 2,
+        "checkpoint": {
+          "checkpoint_id": "ckpt-genesis-001",
+          "commit_ref": "blake3:e713b83fd1a528fd1eb49163ae5e3eb5ecbaebfad2911c86151cf68b4a5dd231",
+          "tree_digest": "blake3:d801c75fbbb9f14b2349228d7b83b0b7a5186e352f92d24c37ede5ecb5897047",
+          "molten_checkpoint_plan_ref": "blake3:3e888e146fc039bb138cb60ba4c6bc1ae52284349fe5f7a6689f645e8523bf79",
+          "molten_checkpoint_summary_ref": "blake3:dc2ec1b3b8770ba357d27a02f23e1493d8825b0288d0e5b491917a7e3355d2b7",
+          "record_blake3": "c71134b1daa5275a3f1f6d3a37dd022268358c52f97961aeebbed20d5fb06f8b"
+        },
+        "branch": {
+          "branch_name": "cow-wave-live-01",
+          "branch_id": "world/cow-wave-live-01",
+          "branch_commit_ref": "blake3:bfd3e61ee343f589ddd85a051e636f1b7b0829dc5c7ade10befbb749c66fcdbb",
+          "tree_digest": "blake3:0188c931cb2fadcbd90d4d083f8f384b248a20a6a093202b12eda136a1a711d9",
+          "molten_branch_plan_ref": "blake3:af79a4953e68a0478185c270b845ed5c07020543336a39abac9da20d16a4e28d",
+          "molten_branch_summary_ref": "blake3:a7ecd025d8589c68e66ae2962e9d0efe4cc721d4804580482bf54722dcb8e0f8",
+          "record_blake3": "576021d2c33f8c188bd316c0c3bc403429612169b06975c52c464ab2917b1b80"
+        },
+        "diff": {
+          "added_paths": [
+            "branch-delta.json"
+          ],
+          "modified_paths": [],
+          "removed_paths": [],
+          "unchanged_paths": [
+            "seed-manifest.json",
+            "world-policy.json"
+          ],
+          "molten_diff_plan_ref": "blake3:5b269efce46544d6ac91ee1a05625c42fd90e97ed2ad65460cb083712a0d68d7",
+          "molten_diff_summary_ref": "blake3:a53521a4ae7a7fabef880d35584ef3cc285329e3cc6ad5cf05a69e1b185c1740",
+          "diff_digest": "blake3:fd251f51c686b4fa064195491bf72ca913b5b84ab95828c830785cb6c3ebcfda"
+        },
+        "verify": {
+          "verdict": "PASS",
+          "molten_verify_plan_ref": "blake3:86b75378bdcc6059f5c9e0dee8ea4f3aba2ea69f3bec8a69e4caf9146164fff6",
+          "molten_verify_summary_ref": "blake3:479778ae0085e5511474c7304e7240ac3f79e1fb9583738d94c98cdf55d7b3fb",
+          "verify_digest": "blake3:38fbc7604bc3d70d734a188f549500b47b452dd5d70426c7169d0aa7b6114b18"
+        }
+      }
+    },
+    "lattice_ouroboros_verification": {
+      "verify_dispatch_contract_verdict": "PASS",
+      "wave_manifest_digest_aspen_world_branch": "7cc19ec111e78cc8fe6426695aeb0b682e9a06f1da5c59e71884267864320da4",
+      "wave_manifest_digest_aspen_vcs_gateway": "c414b96413c2aaa0ae47dcd8ffca40e09d07c3ada09d00afd1f70cb714483355",
+      "systemd_user_service": "kiln2-lattice-ouroboros.service",
+      "systemd_user_result": "success",
+      "systemd_user_exit_status": 0
+    }
+  },
+  "non_claims": [
+    "molten node control-ingress-live-send currently defaults its sender socket to 127.0.0.1 with no --live-bind CLI flag; bidirectional cross-host Iroh QUIC gossip delivery was executed via molten node live-workflow-bundle-apply --send --live-bind on routable Tailscale UDP addresses (100.110.43.11:9445 <-> 100.108.13.4:9444 and 100.108.13.4:9445 <-> 100.110.43.11:9444)",
+    "both Iroh receivers verified peer bootstrap, policy, resource, and authority grants (authority decision=pass) over live QUIC gossip and fail-closed denied durable inbox enqueue due to sequence gap (sequence 2 before expected 1) and authority-delegation-before-enqueue (publication reconciliation unresolved: Rejected), confirming zero-ambient-authority enforcement",
+    "16 KiB Bao chunk-by-chunk parity confirms exact bit-for-bit identity of /mantle/store/28e827a1103324e4f6505597a2f1cb36-kiln2/bin/kiln2 (395/395 chunks) across britton-desktop and aspen3 without transferring bytes over scp or tar, and does not substitute for Ed25519 signature verification or runtime cutover authorization",
+    "molten world operator plans and Preserves receipts record typed world-workflow evidence without granting ambient branch mutation or effect dispatch authority; local CoW branch block-sharing depends on host filesystem (ZFS block cloning on aspen3 vs isolated directory CoW layout on ext4 on britton-desktop)",
+    "this receipt covers Track B (Iroh QUIC delivery, 16 KiB Bao verification, and Aspen Worlds CoW branches) on britton-desktop and aspen3 only and does not claim cluster-wide consensus finality across offline or unenrolled hosts"
+  ]
+}

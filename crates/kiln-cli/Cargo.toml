@@ -20,6 +20,7 @@ kiln-forge-github = { workspace = true }
 kiln-forge-radicle = { workspace = true }
 kiln-lattice-compiler = { workspace = true }
 kiln-projections = { workspace = true }
+redb = { workspace = true }
 secret-screen-core = { workspace = true }
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true }

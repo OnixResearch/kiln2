@@ -10,10 +10,14 @@
 # Usage:
 #   nu scripts/aspen_dag_sync.nu plan-sync [--artifact <PATH>] [--kind binary|artifact-dag|cow-vcs-workspace] [--store-path <PATH>] [--lease-ttl-secs <INT>] [--transport <NAME>] [--trusted-pubkey <HEX>] [--json]
 #   nu scripts/aspen_dag_sync.nu verify-transfer --payload <PATH> --expected-bao-root <HEX> --store-path <PATH> [--lease-ttl-secs <INT>] [--transport <NAME>] [--trusted-pubkey <HEX>] [--signature-verified] [--command-argv <CSV>] [--json]
+#   nu scripts/aspen_dag_sync.nu sync-verify [--artifact <PATH>] [--kiln2-bin <PATH>] [--remote-host <HOST>] [--fabric-peer <IROH_REF>] [--lease-ttl-secs <INT>] [--json]
 #   nu scripts/aspen_dag_sync.nu verify-contract [--json]
 
 const BAO_CHUNK_BYTES = 16384
 const EXPECTED_STORE_PREFIX = "/mantle/store/"
+const DEFAULT_LIVE_KILN2_BIN = "/mantle/store/1d2898b858aa8ba550b0e59c2cb4f6f9-kiln2/bin/kiln2"
+const DEFAULT_REMOTE_HOST = "aspen3"
+const DEFAULT_FABRIC_PEER = "iroh:81569c3d6e7c6d978b76864c69807b752826affd2452dea876fa8e068836dc76"
 const EXPECTED_TRANSPORT = "iroh-quic"
 const EXPECTED_VCS_GATEWAY = "aspen-vcs-gateway.service"
 const MIN_ASPEN_LEASE_TTL_SECS = 1
@@ -663,7 +667,245 @@ def "main verify-contract" [--json] {
     }
 }
 
+def compute-bao-chunks-local [path: string]: nothing -> record {
+    if not ($path | path exists) {
+        error make { msg: $"local artifact missing: ($path)" }
+    }
+    let raw = (open --raw $path | into binary)
+    let total = ($raw | bytes length)
+    if $total <= 0 {
+        error make { msg: $"local artifact is empty: ($path)" }
+    }
+    let count = (($total + $BAO_CHUNK_BYTES - 1) // $BAO_CHUNK_BYTES)
+    let rem = ($total mod $BAO_CHUNK_BYTES)
+    let final_bytes = if $rem == 0 { $BAO_CHUNK_BYTES } else { $rem }
+    let bao_root = (compute-b3-hex $path)
+    let hashes = (0..<$count | each {|i|
+        let start = ($i * $BAO_CHUNK_BYTES)
+        let end = ([($start + $BAO_CHUNK_BYTES), $total] | math min)
+        let out = ($raw | bytes at $start..<$end | ^b3sum --no-names | complete)
+        if $out.exit_code != 0 {
+            error make { msg: $"chunk ($i) b3sum failed on ($path): ($out.stderr | str trim)" }
+        }
+        let h = ($out.stdout | str trim)
+        if not (is-valid-hex64 $h) {
+            error make { msg: $"invalid chunk ($i) BLAKE3 digest on ($path): ($h)" }
+        }
+        $h
+    })
+    let manifest_out = ($hashes | str join "\n" | ^b3sum --no-names | complete)
+    if $manifest_out.exit_code != 0 {
+        error make { msg: $"chunk manifest b3sum failed: ($manifest_out.stderr | str trim)" }
+    }
+    let manifest_b3 = ($manifest_out.stdout | str trim)
+    if not (is-valid-hex64 $manifest_b3) {
+        error make { msg: $"invalid chunk manifest BLAKE3 digest: ($manifest_b3)" }
+    }
+    let host_name = ((sys host).hostname? | default "local-host" | str trim)
+    {
+        host: $host_name
+        artifact_path: $path
+        total_bytes: $total
+        bao_chunk_bytes: $BAO_CHUNK_BYTES
+        chunk_count: $count
+        final_chunk_bytes: $final_bytes
+        bao_root_blake3: $bao_root
+        chunk_manifest_blake3: $manifest_b3
+        first_chunk_blake3: ($hashes | first)
+        last_chunk_blake3: ($hashes | last)
+        chunk_hashes: $hashes
+    }
+}
+
+def compute-bao-chunks-remote [remote_host: string, path: string]: nothing -> record {
+    let target = $"root@($remote_host)"
+    let remote_nu = 'let path = "' + $path + '"
+if not ($path | path exists) { error make { msg: $"remote artifact missing: ($path)" } }
+let raw = (open --raw $path | into binary)
+let total = ($raw | bytes length)
+let chunk_size = 16384
+let count = (($total + $chunk_size - 1) // $chunk_size)
+let rem = ($total mod $chunk_size)
+let final_bytes = if $rem == 0 { $chunk_size } else { $rem }
+let bao_root = (^b3sum --no-names $path | str trim)
+let hashes = (0..<$count | each {|i|
+    let start = ($i * $chunk_size)
+    let end = ([($start + $chunk_size), $total] | math min)
+    $raw | bytes at $start..<$end | ^b3sum --no-names | str trim
+})
+let manifest_b3 = ($hashes | str join "\n" | ^b3sum --no-names | str trim)
+let host_name = ((sys host).hostname? | default "' + $remote_host + '" | str trim)
+{
+    host: $host_name
+    artifact_path: $path
+    total_bytes: $total
+    bao_chunk_bytes: $chunk_size
+    chunk_count: $count
+    final_chunk_bytes: $final_bytes
+    bao_root_blake3: $bao_root
+    chunk_manifest_blake3: $manifest_b3
+    first_chunk_blake3: ($hashes | first)
+    last_chunk_blake3: ($hashes | last)
+    chunk_hashes: $hashes
+} | to json --raw'
+    let nu_candidates = [
+        "/mantle/store/4ebfd3c9b5fd2bd617b49a2c72f3e6e8-nushell/bin/nu"
+        "/mantle/store/2463190325fd12dbebdbfd0c38d26bdb-nushell/bin/nu"
+        "/etc/profiles/per-user/brittonr/bin/nu"
+        "nu"
+    ]
+    mut last_err = ""
+    mut ok = false
+    mut found: record = {}
+    for nu_bin in $nu_candidates {
+        let res = ($remote_nu | ^ssh -o BatchMode=yes -o ConnectTimeout=5 $target $nu_bin --no-config-file /dev/stdin | complete)
+        if $res.exit_code == 0 {
+            let parsed = ($res.stdout | str trim | from json)
+            if not (is-valid-hex64 ($parsed.bao_root_blake3? | default "")) {
+                error make { msg: $"remote host ($remote_host) returned invalid bao_root_blake3" }
+            }
+            if not (is-valid-hex64 ($parsed.chunk_manifest_blake3? | default "")) {
+                error make { msg: $"remote host ($remote_host) returned invalid chunk_manifest_blake3" }
+            }
+            $found = $parsed
+            $ok = true
+            break
+        }
+        $last_err = ($res.stderr | str trim)
+    }
+    if not $ok {
+        error make { msg: $"failed to verify 16 KiB Bao chunks on ($remote_host): ($last_err)" }
+    }
+    $found
+}
+
+# Compute a real `kiln2 cas-plan` 16 KiB Bao plan and verify chunk-by-chunk BLAKE3 parity across BOTH physical hosts (zero scp/tar).
+def "main sync-verify" [
+    --artifact: string = "/mantle/store/1d2898b858aa8ba550b0e59c2cb4f6f9-kiln2/bin/kiln2"
+    --kiln2-bin: string = "/mantle/store/1d2898b858aa8ba550b0e59c2cb4f6f9-kiln2/bin/kiln2"
+    --remote-host: string = "aspen3"
+    --fabric-peer: string = "iroh:81569c3d6e7c6d978b76864c69807b752826affd2452dea876fa8e068836dc76"
+    --lease-ttl-secs: int = 86400
+    --json
+] {
+    if not (is-valid-mantle-store-path $artifact) {
+        error make { msg: $"artifact must be a canonical /mantle/store/ path: ($artifact)" }
+    }
+    if not (is-valid-mantle-store-path $kiln2_bin) {
+        error make { msg: $"kiln2 binary must be a canonical /mantle/store/ path: ($kiln2_bin)" }
+    }
+    if not ($kiln2_bin | path exists) {
+        error make { msg: $"kiln2 binary missing at ($kiln2_bin)" }
+    }
+    let host_trim = ($remote_host | str trim)
+    if ($host_trim | is-empty) or (has-forbidden-host-path $host_trim) {
+        error make { msg: $"invalid remote host: ($remote_host)" }
+    }
+
+    let local_bao = (compute-bao-chunks-local $artifact)
+    let cas_store_path = (derive-mantle-store-path $local_bao.bao_root_blake3 "binary")
+    let cas_out = (^$kiln2_bin cas-plan --bao-root $local_bao.bao_root_blake3 --total-bytes ($local_bao.total_bytes | into string) --store-path $cas_store_path --fabric-peer $fabric_peer --ttl-secs ($lease_ttl_secs | into string) | complete)
+    if $cas_out.exit_code != 0 {
+        error make { msg: $"kiln2 cas-plan failed: ($cas_out.stderr | str trim) ($cas_out.stdout | str trim)" }
+    }
+    let cas_plan = ($cas_out.stdout | str trim | from json)
+    let cas_plan_digest = ($cas_plan.plan_digest? | default "")
+    if not (is-valid-hex64 $cas_plan_digest) {
+        error make { msg: $"kiln2 cas-plan emitted invalid plan_digest: ($cas_plan_digest)" }
+    }
+    if (($cas_plan.chunk_bytes? | default 0) != $BAO_CHUNK_BYTES) or (($cas_plan.total_bytes? | default 0) != $local_bao.total_bytes) or (($cas_plan.chunk_count? | default 0) != $local_bao.chunk_count) or (($cas_plan.final_chunk_bytes? | default 0) != $local_bao.final_chunk_bytes) {
+        error make { msg: "kiln2 cas-plan geometry mismatch against observed local artifact" }
+    }
+    let cas_nc = (validate-non-claims ($cas_plan.non_claims? | default []))
+    if not $cas_nc.ok {
+        error make { msg: $"kiln2 cas-plan non_claims invalid: ($cas_nc.reason)" }
+    }
+
+    let remote_bao = (compute-bao-chunks-remote $host_trim $artifact)
+    if ($remote_bao.total_bytes != $local_bao.total_bytes) or ($remote_bao.chunk_count != $local_bao.chunk_count) {
+        error make { msg: $"cross-host size/chunk mismatch: local=($local_bao.total_bytes)B/($local_bao.chunk_count) vs ($host_trim)=($remote_bao.total_bytes)B/($remote_bao.chunk_count)" }
+    }
+
+    mut matched = 0
+    mut mismatched_indices = []
+    for idx in 0..<($local_bao.chunk_count) {
+        let lh = ($local_bao.chunk_hashes | get $idx)
+        let rh = ($remote_bao.chunk_hashes | get $idx)
+        if $lh == $rh {
+            $matched = ($matched + 1)
+        } else {
+            $mismatched_indices = ($mismatched_indices | append $idx)
+        }
+    }
+
+    let root_match = ($local_bao.bao_root_blake3 == $remote_bao.bao_root_blake3)
+    let manifest_match = ($local_bao.chunk_manifest_blake3 == $remote_bao.chunk_manifest_blake3)
+    let exact_parity = ($root_match and $manifest_match and ($matched == $local_bao.chunk_count) and ($mismatched_indices | is-empty))
+
+    let non_claims = [
+        "cross-host 16 KiB Bao chunk-by-chunk parity verifies identical materialized /mantle/store bytes without re-transferring payload bytes over scp or tar"
+        "kiln2 cas-plan and BLAKE3 chunk verification do not substitute for Ed25519 signature verification or runtime generation cutover authority"
+    ]
+
+    let report = {
+        schema: "kiln2.aspen-bao-sync-verify.v1"
+        verdict: (if $exact_parity { "PASS" } else { "FAIL" })
+        ok: $exact_parity
+        artifact_path: $artifact
+        kiln2_binary: $kiln2_bin
+        transport_policy: $EXPECTED_TRANSPORT
+        fabric_peer: $fabric_peer
+        bao_chunk_bytes: $BAO_CHUNK_BYTES
+        total_bytes: $local_bao.total_bytes
+        chunk_count: $local_bao.chunk_count
+        final_chunk_bytes: $local_bao.final_chunk_bytes
+        matched_chunks: $matched
+        mismatched_chunks: ($mismatched_indices | length)
+        mismatched_indices: $mismatched_indices
+        exact_bit_for_bit_parity: $exact_parity
+        bao_root_blake3: $local_bao.bao_root_blake3
+        chunk_manifest_blake3: $local_bao.chunk_manifest_blake3
+        first_chunk_blake3: $local_bao.first_chunk_blake3
+        last_chunk_blake3: $local_bao.last_chunk_blake3
+        cas_plan: {
+            schema: ($cas_plan.schema? | default "")
+            mantle_store_path: ($cas_plan.mantle_store_path? | default "")
+            aspen_lease_ttl_secs: ($cas_plan.aspen_lease_ttl_secs? | default $lease_ttl_secs)
+            require_signed_pull: ($cas_plan.require_signed_pull? | default true)
+            plan_digest: $cas_plan_digest
+        }
+        hosts: [
+            {
+                host: $local_bao.host
+                bao_root_blake3: $local_bao.bao_root_blake3
+                chunk_manifest_blake3: $local_bao.chunk_manifest_blake3
+                chunk_count: $local_bao.chunk_count
+                total_bytes: $local_bao.total_bytes
+            }
+            {
+                host: $remote_bao.host
+                bao_root_blake3: $remote_bao.bao_root_blake3
+                chunk_manifest_blake3: $remote_bao.chunk_manifest_blake3
+                chunk_count: $remote_bao.chunk_count
+                total_bytes: $remote_bao.total_bytes
+            }
+        ]
+        scp_invocations: 0
+        tar_invocations: 0
+        nix_invocations: 0
+        non_claims: $non_claims
+    }
+
+    if $json {
+        print ($report | to json --indent 2)
+    } else {
+        print $"($report.verdict): 16 KiB Bao chunked parity verified across ($local_bao.host) and ($remote_bao.host) \(artifact=($artifact), bytes=($local_bao.total_bytes), chunks=($matched)/($local_bao.chunk_count), root=($local_bao.bao_root_blake3), manifest=($local_bao.chunk_manifest_blake3), cas_plan=($cas_plan_digest), scp=0, tar=0, nix=0\)"
+    }
+    if not $exact_parity {
+        exit 1
+    }
+}
+
 def main [] {
-    print "usage: nu scripts/aspen_dag_sync.nu (plan-sync | verify-transfer | verify-contract) [OPTIONS]"
-    exit 2
+    ^nu $env.CURRENT_FILE --help
 }

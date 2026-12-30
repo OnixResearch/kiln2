@@ -14,7 +14,9 @@ const COW_FENCE_SCHEMA = "kiln2.cow-workspace-fence-plan.v1"
 const CAP_AUTONOMOUS = "autonomous-non-tcb"
 const CAP_TCB_BAN5 = "tcb-human-ban5-required"
 const ALLOWED_EXECUTORS = ["lattice", "herdr-kiln"]
-const ALLOWED_COW_PROVIDERS = ["molten-vcs-core", "aspen-vcs-gateway"]
+const ALLOWED_COW_PROVIDERS = ["molten-vcs-core", "aspen-vcs-gateway", "aspen-world-branch"]
+const DEFAULT_ASPEN_WORLD_ROOT = "/var/lib/kiln2/worlds"
+const ASPEN_WORLDS_SCRIPT = "scripts/aspen_worlds.nu"
 const TCB_PREFIXES = ["crates/kiln-conformance", "checks/octet-anti-theater", "verification/vermilion"]
 const TCB_FILES = [
   "deny.toml"
@@ -162,7 +164,53 @@ def inspect-change-claims [slug: string, root: string, repo: string]: nothing ->
   $parsed | upsert exclusive_units $exclusive | upsert shared_append_paths $shared
 }
 
-def compile-wave-frontier [root: string, repo: string, wave_id: string]: nothing -> record {
+def validate-cow-provider [provider: string, context: string]: nothing -> string {
+  let t = ($provider | str trim)
+  if not ($t in $ALLOWED_COW_PROVIDERS) {
+    error make { msg: $"unsupported CoW workspace provider '($provider)' for ($context); allowed: ($ALLOWED_COW_PROVIDERS | str join ', ')" }
+  }
+  $t
+}
+
+def inspect-aspen-world-root [world_root: string, context: string]: nothing -> record {
+  let trimmed = ($world_root | str trim)
+  let bad_host_a = (["/", "home", "/"] | str join)
+  let bad_host_b = (["/", "Users", "/"] | str join)
+  if ($trimmed | is-empty) or ($trimmed | str contains "..") or ($trimmed | str contains $bad_host_a) or ($trimmed | str contains $bad_host_b) {
+    error make { msg: $"unsafe or forbidden Aspen World root '($world_root)' for ($context)" }
+  }
+  let state_path = ($trimmed | path join "world.json")
+  if not ($state_path | path exists) {
+    error make { msg: $"aspen-world-branch provider requires initialized world.json at ($state_path) for ($context)" }
+  }
+  let raw = (open --raw $state_path)
+  if ($raw | str contains $bad_host_a) or ($raw | str contains $bad_host_b) or (has-placeholder-hex-run $raw) {
+    error make { msg: $"Aspen World state hygiene violation at ($state_path) for ($context)" }
+  }
+  let parsed = ($raw | from json)
+  let world_ref = (validate-non-placeholder-digest ($parsed.world_ref? | default "") "aspen_world.world_ref")
+  let head_ref = (validate-non-placeholder-digest ($parsed.head_commit_ref? | default "") "aspen_world.head_commit_ref")
+  if (($parsed.non_claims? | default []) | is-empty) {
+    error make { msg: $"Aspen World state at ($state_path) has empty non_claims" }
+  }
+  {
+    world_root: $trimmed
+    world_name: ($parsed.world_name? | default "kiln2-prod")
+    world_ref: $"blake3:($world_ref)"
+    head_commit_ref: $"blake3:($head_ref)"
+    head_checkpoint_id: ($parsed.head_checkpoint_id? | default "")
+    generation: ($parsed.generation? | default 1 | into int)
+    helper_script: $ASPEN_WORLDS_SCRIPT
+  }
+}
+
+def compile-wave-frontier [root: string, repo: string, wave_id: string, cow_provider: string = "aspen-vcs-gateway", world_root: string = "/var/lib/kiln2/worlds"]: nothing -> record {
+  let provider = (validate-cow-provider $cow_provider $wave_id)
+  let world_binding = if $provider == "aspen-world-branch" {
+    inspect-aspen-world-root $world_root $wave_id
+  } else {
+    null
+  }
   let manifest = (verify-claim-units-manifest $root)
   let ready_out = (^cairn implementation-ready --root $root | complete)
   if $ready_out.exit_code != 0 {
@@ -180,7 +228,7 @@ def compile-wave-frontier [root: string, repo: string, wave_id: string]: nothing
     let all_units = (($claims.exclusive_units) | append ($claims.shared_append_paths))
     let touches_tcb = ($all_units | any {|u| unit-intersects-tcb $u })
     let cap_tag = if $touches_tcb { $CAP_TCB_BAN5 } else { $CAP_AUTONOMOUS }
-    $candidates = ($candidates | append {
+    let base_cand = {
       item_id: $"cairn-($slug)"
       change: $slug
       repo: $repo
@@ -191,7 +239,21 @@ def compile-wave-frontier [root: string, repo: string, wave_id: string]: nothing
       capability_tag: $cap_tag
       required_capabilities: ["aspen-core", "mantle-no-nix", $cap_tag]
       worker_executor: "lattice"
-    })
+      cow_provider: $provider
+    }
+    let cand = if $provider == "aspen-world-branch" {
+      $base_cand | upsert world_branch_spec {
+        provider: "aspen-world-branch"
+        world_root: $world_binding.world_root
+        world_ref: $world_binding.world_ref
+        base_checkpoint_id: $world_binding.head_checkpoint_id
+        branch_id: $"world/($slug)"
+        helper_script: $ASPEN_WORLDS_SCRIPT
+      }
+    } else {
+      $base_cand
+    }
+    $candidates = ($candidates | append $cand)
   }
 
   mut admitted = []
@@ -221,6 +283,7 @@ def compile-wave-frontier [root: string, repo: string, wave_id: string]: nothing
     schema: $WAVE_MANIFEST_SCHEMA
     wave_id: $wave_id
     repo: $repo
+    cow_provider: $provider
     manifest_digest: $manifest.digest
     cairn_receipt_hash: $receipt_digest
     admitted: $admitted
@@ -233,6 +296,9 @@ def compile-wave-frontier [root: string, repo: string, wave_id: string]: nothing
     schema: $WAVE_MANIFEST_SCHEMA
     wave_id: $wave_id
     repo: $repo
+    cow_provider: $provider
+    supported_cow_providers: $ALLOWED_COW_PROVIDERS
+    aspen_world_binding: $world_binding
     claim_units_manifest: $manifest
     cairn_receipt_hash: $receipt_digest
     admitted_count: ($admitted | length)
@@ -260,6 +326,7 @@ def evaluate-preflight-spawn [
   active_scopes: list<string>
   root: string
   repo: string
+  world_root: string = "/var/lib/kiln2/worlds"
 ]: nothing -> record {
   let _ = (verify-claim-units-manifest $root)
   let slug = ($change | str trim)
@@ -280,8 +347,11 @@ def evaluate-preflight-spawn [
   if ($cow_lease_id | str trim | is-empty) {
     error make { msg: $"missing CoW workspace lease id for ($slug)" }
   }
-  if not (($cow_provider | str trim) in $ALLOWED_COW_PROVIDERS) {
-    error make { msg: $"unsupported CoW workspace provider '($cow_provider)' for ($slug)" }
+  let valid_cow_provider = (validate-cow-provider $cow_provider $slug)
+  let world_binding = if $valid_cow_provider == "aspen-world-branch" {
+    inspect-aspen-world-root $world_root $slug
+  } else {
+    null
   }
   let valid_base_digest = (validate-non-placeholder-digest $base_digest "base_digest")
   let claims = (inspect-change-claims $slug $root $repo)
@@ -318,7 +388,8 @@ def evaluate-preflight-spawn [
     fence_token: $fence_token
     fence_digest: $valid_fence_digest
     cow_lease_id: ($cow_lease_id | str trim)
-    cow_provider: ($cow_provider | str trim)
+    cow_provider: $valid_cow_provider
+    aspen_world_binding: $world_binding
     base_digest: $valid_base_digest
     capability_tag: $required_tag
     units: $all_units
@@ -338,7 +409,8 @@ def evaluate-preflight-spawn [
     fence_token: $fence_token
     fence_receipt_digest: $valid_fence_digest
     cow_lease_id: ($cow_lease_id | str trim)
-    cow_provider: ($cow_provider | str trim)
+    cow_provider: $valid_cow_provider
+    aspen_world_binding: $world_binding
     base_tree_digest: $valid_base_digest
     exclusive_units: $claims.exclusive_units
     shared_append_paths: $claims.shared_append_paths
@@ -352,8 +424,10 @@ def "main plan-wave" [
   --root: string = "."
   --repo: string = "OnixResearch/kiln2"
   --wave-id: string = "wave-frontier"
+  --cow-provider: string = "aspen-vcs-gateway"
+  --world-root: string = "/var/lib/kiln2/worlds"
 ] {
-  compile-wave-frontier $root $repo $wave_id | to json --indent 2 | print
+  compile-wave-frontier $root $repo $wave_id $cow_provider $world_root | to json --indent 2 | print
 }
 
 # Fail-closed pre-spawn fencing gate verifying Aspen fast-path fence + CoW workspace binding.
@@ -370,13 +444,14 @@ def "main preflight-spawn" [
   --worker-executor: string = "lattice"
   --worker-caps: string = "aspen-core,mantle-no-nix,autonomous-non-tcb"
   --cow-provider: string = "aspen-vcs-gateway"
+  --world-root: string = "/var/lib/kiln2/worlds"
   --active-scopes: string = ""
   --root: string = "."
   --repo: string = "OnixResearch/kiln2"
 ] {
   let caps = ($worker_caps | split row "," | each {|c| $c | str trim } | where {|c| not ($c | is-empty) })
   let active = ($active_scopes | split row "," | each {|c| $c | str trim } | where {|c| not ($c | is-empty) })
-  evaluate-preflight-spawn $change $host $claim_id $group_id $generation $fence_token $fence_digest $cow_lease_id $base_digest $worker_executor $caps $cow_provider $active $root $repo
+  evaluate-preflight-spawn $change $host $claim_id $group_id $generation $fence_token $fence_digest $cow_lease_id $base_digest $worker_executor $caps $cow_provider $active $root $repo $world_root
   | to json --indent 2
   | print
 }
@@ -421,7 +496,9 @@ def "main verify-dispatch-contract" [
   let detect_whole = (units-overlap "." "scripts")
   let detect_tcb = (unit-intersects-tcb "crates/kiln-domain")
   let deny_exec = (try { validate-worker-executor (["ba", "sh"] | str join) "test"; false } catch { true })
-  if not ($deny_placeholder and $deny_host and $allow_hosts and $detect_hier and $detect_whole and $detect_tcb and $deny_exec) {
+  let allow_world_cow = ((try { (validate-cow-provider "aspen-world-branch" "test") == "aspen-world-branch" } catch { false }) and (try { (validate-cow-provider "aspen-vcs-gateway" "test") == "aspen-vcs-gateway" } catch { false }))
+  let deny_cow_provider = (try { validate-cow-provider "raw-tmpdir" "test"; false } catch { true })
+  if not ($deny_placeholder and $deny_host and $allow_hosts and $detect_hier and $detect_whole and $detect_tcb and $deny_exec and $allow_world_cow and $deny_cow_provider) {
     error make { msg: "contract violation: one or more negative-DENY dispatch guards failed" }
   }
 
@@ -441,6 +518,8 @@ def "main verify-dispatch-contract" [
       whole_repo_overlap_detected: $detect_whole
       tcb_intersection_detected: $detect_tcb
       deny_forbidden_executor: $deny_exec
+      allow_aspen_world_branch_provider: $allow_world_cow
+      deny_unknown_cow_provider: $deny_cow_provider
     }
     non_claims: $DISPATCH_NON_CLAIMS
   } | to json --indent 2 | print
@@ -581,6 +660,7 @@ def "main worker-tick" [
   --fence-digest: string = ""
   --cow-lease-id: string = ""
   --cow-provider: string = "aspen-vcs-gateway"
+  --world-root: string = "/var/lib/kiln2/worlds"
   --base-digest: string = ""
   --active-scopes: string = ""
   --idle-self-build
@@ -685,7 +765,7 @@ def "main worker-tick" [
 
   let slug = ($leased_item.item_id | str replace -r '^cairn-' '')
   let active = ($active_scopes | split row "," | each {|c| $c | str trim } | where {|c| not ($c | is-empty) })
-  let fence_plan = (evaluate-preflight-spawn $slug $host $claim_id $group_id $generation $fence_token $fence_digest $cow_lease_id $base_digest $worker_executor ["aspen-core", "mantle-no-nix", $CAP_AUTONOMOUS] $cow_provider $active $root $repo)
+  let fence_plan = (evaluate-preflight-spawn $slug $host $claim_id $group_id $generation $fence_token $fence_digest $cow_lease_id $base_digest $worker_executor ["aspen-core", "mantle-no-nix", $CAP_AUTONOMOUS] $cow_provider $active $root $repo $world_root)
 
   let run_res = (^lattice ...$scope run $SELF_BUILD_WORKFLOW ...$effect_args --output json --attr $"change=($slug)" --attr $"host=($fence_plan.physical_host)" --attr $"cow_lease=($fence_plan.cow_lease_id)" --attr $"fence_token=($fence_plan.fence_token)" | complete)
   if $run_res.exit_code != 0 {

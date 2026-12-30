@@ -756,14 +756,14 @@ fn molten_vcs_core_validates_github_commits_trees_and_refs() -> Result<(), Githu
         blob.size_bytes,
     )?;
     let tree = VcsTree::from_entries(vec![entry])?;
-    let commit = VcsCommit::new(
-        Vec::new(),
-        tree.digest.clone(),
-        "onix-bot".to_string(),
-        1_700_000_000,
-        "Wave 6 VCS core check".to_string(),
-        Some(TEST_SHA.to_string()),
-    )?;
+    let commit = VcsCommit::new(molten_vcs_core::VcsRevisionDraft {
+        parents: Vec::new(),
+        tree_digest: tree.digest.clone(),
+        author: "onix-bot".to_string(),
+        timestamp_epoch: 1_700_000_000,
+        message: "Wave 6 VCS core check".to_string(),
+        git_oid: Some(TEST_SHA.to_string()),
+    })?;
     assert_eq!(
         crate::validate_github_commit_metadata(
             "OnixResearch/kiln2",

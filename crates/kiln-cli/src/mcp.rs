@@ -110,6 +110,22 @@ fn apply_mutation(arg: ApplyCommandArgs, st: &mut McpServerState) -> RpcRes {
 def_fns! {
     fn epistemic_cockpit_tool(a: Value, st: &McpServerState) -> RpcRes { let (cl, finp) = map_match! { a => { Value::Null => (None, None), Value::Object(mut m) if m.keys().all(|k| matches!(k.as_str(), "cluster" | "factory")) => (m.remove("cluster").and_then(|v| v.as_str().map(str::to_owned)), m.remove("factory").map(parse_arg::<proj::FactoryEpistemicInput>).transpose()?), _ => return Err((-32602, "invalid tool arguments".into())) } }; let snap = map_match! { cl.as_deref() => { Some(c) if c != st.cid() => SdlcDataspaceActor::new(c, "kiln2-mcp", 1).map_err(|e| (-32000, e.to_string()))?.snapshot(), _ => st.actor.snapshot() } }; let inp = finp.unwrap_or_else(|| proj::default_factory_epistemic_input(&snap)); let ef = proj::project_epistemic_cockpit_frame(None, proj::StreamResumeMode::FullResync, &snap, &[], &[], &[], &inp).map_err(|e| (-32000, e.to_string()))?; proj::verify_epistemic_cockpit_frame(&ef, None).map_err(|e| (-32000, e.to_string()))?; to_json(Ok(ef)) }
     fn cockpit_steer_tool(a: Value, st: &McpServerState) -> RpcRes { chk(!st.shadow_readonly, -32001, "shadow_readonly forbids operator steering mutations")?; let req: crate::server::OperatorSteeringRequest = parse_arg(a)?; let dec = crate::server::evaluate_operator_steering(st.shadow_readonly, st.cid(), st.trust_domain, st.now_secs, &req).map_err(|e| (-32001, e.to_string()))?; to_json(Ok(dec)) }
+    fn claim_err_rpc((code, body): (u16, String)) -> (i32, String) { let rc = map_match! { code => { 403 => -32001, 404 => -32004, 409 => -32009, _ => -32002 } }; let msg = serde_json::from_str::<Value>(&body).ok().and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned)).unwrap_or(body); (rc, msg) }
+    fn claim_write_tool(op: &str, mut a: Value, st: &mut McpServerState) -> RpcRes {
+        chk(!st.shadow_readonly, -32001, "shadow_readonly forbids claim mutations")?;
+        if let Some(tok) = a.as_object_mut().and_then(|m| m.remove("capability_token")) { let raw = tok.as_str().ok_or((-32001, "invalid capability_token".into()))?; verify_cap_token(raw, st)?; }
+        let mut last_ms = st.actor.claims().active_claims().map(|c| c.created_at_ms).max().unwrap_or(0).max(st.now_secs.saturating_mul(1_000));
+        let res = map_match! { op => {
+            "acquire" => crate::server::apply_claim_acquire(&mut st.actor, &mut last_ms, parse_arg(a)?),
+            "touch" => crate::server::apply_claim_touch(&mut st.actor, parse_arg(a)?),
+            "renew" => crate::server::apply_claim_renew(&mut st.actor, &mut last_ms, &parse_arg(a)?),
+            "release" => crate::server::apply_claim_release(&mut st.actor, parse_arg(a)?),
+            "widen" => crate::server::apply_claim_resize(&mut st.actor, parse_arg(a)?, true),
+            _ => crate::server::apply_claim_resize(&mut st.actor, parse_arg(a)?, false),
+        } }.map_err(claim_err_rpc)?;
+        st.now_secs = st.now_secs.max(last_ms / 1_000);
+        to_json(Ok(res))
+    }
 }
 fn dispatch_tool(c: ToolCallParams, st: &mut McpServerState) -> RpcRes {
     let a = c.arguments;
@@ -128,6 +144,12 @@ fn dispatch_tool(c: ToolCallParams, st: &mut McpServerState) -> RpcRes {
         "kiln2_cairn_build_gate" => to_json(cmd::run_cairn_build_gate(parse_arg(a)?)),
         "kiln2_cockpit_steer" => cockpit_steer_tool(a, st),
         "kiln2_apply_command" => apply_mutation(parse_arg(a)?, st),
+        "kiln2_claim_acquire" => claim_write_tool("acquire", a, st),
+        "kiln2_claim_touch" => claim_write_tool("touch", a, st),
+        "kiln2_claim_renew" => claim_write_tool("renew", a, st),
+        "kiln2_claim_release" => claim_write_tool("release", a, st),
+        "kiln2_claim_widen" => claim_write_tool("widen", a, st),
+        "kiln2_claim_narrow" => claim_write_tool("narrow", a, st),
         _ => Err((-32601, "unknown MCP tool".into())),
     } }
 }
@@ -136,7 +158,21 @@ fn eval_mcp(req: McpRequest, st: &mut McpServerState) -> RpcRes {
     screen_secrets(&req.params)?;
     map_match! { req.method.as_str() => {
         "initialize" => Ok(json!({"protocolVersion":"2024-11-05","serverInfo":{"name":"kiln2","version":"0.1.0"},"capabilities":{"tools":{}}})),
-        "tools/list" => { let mut tools = cmd::describe_mcp_surface().tools; tools.push(mk! { McpToolDescriptor { name: "kiln2_cockpit_steer".into(), read_only: false, backed_by: crate::server::OPERATOR_STEERING_SCHEMA.into(), description: "Capability-verified TCB steering".into() } }); tools.push(mk! { McpToolDescriptor { name: "kiln2_apply_command".into(), read_only: false, backed_by: "aspen.sdlc_command.v1".into(), description: "Aspen SdlcCommand".into() } }); Ok(json!({ "tools": tools })) },
+        "tools/list" => {
+            let mut tools = cmd::describe_mcp_surface().tools;
+            let writes = cmd::mcp_rows! {
+                ("kiln2_cockpit_steer", crate::server::OPERATOR_STEERING_SCHEMA, "Capability-verified TCB steering"),
+                ("kiln2_apply_command", "aspen.sdlc_command.v1", "Aspen SdlcCommand"),
+                ("kiln2_claim_acquire", "aspen.claims.acquire.v1", "Acquire fenced claim lease"),
+                ("kiln2_claim_touch", "aspen.claims.touch.v1", "Record touched paths on claim"),
+                ("kiln2_claim_renew", "aspen.claims.renew.v1", "Renew active claim lease"),
+                ("kiln2_claim_release", "aspen.claims.release.v1", "Release claim with fence check"),
+                ("kiln2_claim_widen", "aspen.claims.widen.v1", "Idempotently widen claim scopes"),
+                ("kiln2_claim_narrow", "aspen.claims.narrow.v1", "Idempotently narrow claim scopes"),
+            };
+            tools.extend(writes.into_iter().map(|(n, b, d)| mk! { McpToolDescriptor { name: n.into(), read_only: false, backed_by: b.into(), description: d.into() } }));
+            Ok(json!({ "tools": tools }))
+        },
         "tools/call" => dispatch_tool(parse_arg(req.params)?, st),
         _ => Err((-32601, "unknown JSON-RPC method".into())),
     } }
@@ -258,16 +294,28 @@ mod tests {
             .ok_or("missing tools")?;
         let tools: Vec<McpToolDescriptor> = serde_json::from_value(tools_val.clone())?;
         let canonical = cmd::describe_mcp_surface().tools;
-        assert_eq!(tools.len(), canonical.len() + 2);
+        assert_eq!(canonical.len(), 15);
+        assert_eq!(tools.len(), canonical.len() + 8);
         for (i, expected) in canonical.iter().enumerate() {
             assert_eq!(tools.get(i), Some(expected));
         }
-        let steer_tool = tools.get(canonical.len()).ok_or("missing steering tool")?;
-        assert_eq!(steer_tool.name, "kiln2_cockpit_steer");
-        assert!(!steer_tool.read_only);
-        let mut_tool = tools.last().ok_or("missing mutation tool")?;
-        assert_eq!(mut_tool.name, "kiln2_apply_command");
-        assert!(!mut_tool.read_only);
+        let expected_writes = [
+            "kiln2_cockpit_steer",
+            "kiln2_apply_command",
+            "kiln2_claim_acquire",
+            "kiln2_claim_touch",
+            "kiln2_claim_renew",
+            "kiln2_claim_release",
+            "kiln2_claim_widen",
+            "kiln2_claim_narrow",
+        ];
+        for (offset, name) in expected_writes.iter().enumerate() {
+            let tool = tools
+                .get(canonical.len() + offset)
+                .ok_or("missing write tool")?;
+            assert_eq!(tool.name, *name);
+            assert!(!tool.read_only);
+        }
 
         let status = handle_mcp_jsonrpc_line(
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"kiln2_status","arguments":{}}}"#,

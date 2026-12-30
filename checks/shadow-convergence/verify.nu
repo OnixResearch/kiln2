@@ -1170,18 +1170,27 @@ def run-live-probe [
     let remote_stream_2 = (fetch-http-json "ssh" $remote_host $"($SHADOW_BASE)/v1/cockpit/stream" $b3sum_bin)
     let local_factory = (fetch-http-json "local" $local_host $"($SHADOW_BASE)/v1/cockpit/factory" $b3sum_bin)
     let remote_factory = (fetch-http-json "ssh" $remote_host $"($SHADOW_BASE)/v1/cockpit/factory" $b3sum_bin)
-    let stream_seqs = if ($local_probe.kiln2_http_probe.stream_ok and $local_stream_2.ok and $remote_probe.kiln2_http_probe.stream_ok and $remote_stream_2.ok) {
+    let local_stream_seqs = if ($local_probe.kiln2_http_probe.stream_ok and $local_stream_2.ok) {
         [
             ($local_probe.kiln2_http_probe.stream_sequence | default 0),
-            ($local_stream_2.json?.sequence? | default 0),
-            ($remote_probe.kiln2_http_probe.stream_sequence | default 0),
-            ($remote_stream_2.json?.sequence? | default 0)
+            ($local_stream_2.json?.sequence? | default 0)
         ]
     } else if $local_probe.kiln2_http_probe.stream_ok {
         [($local_probe.kiln2_http_probe.stream_sequence | default 0)]
     } else {
         []
     }
+    let remote_stream_seqs = if ($remote_probe.kiln2_http_probe.stream_ok and $remote_stream_2.ok) {
+        [
+            ($remote_probe.kiln2_http_probe.stream_sequence | default 0),
+            ($remote_stream_2.json?.sequence? | default 0)
+        ]
+    } else if $remote_probe.kiln2_http_probe.stream_ok {
+        [($remote_probe.kiln2_http_probe.stream_sequence | default 0)]
+    } else {
+        []
+    }
+    let stream_seqs = $local_stream_seqs
     let cockpit_cross_host_ok = (
         $both_hosts_ready
         and ($schema_file_b3 == $EXPECTED_SCHEMA_BLAKE3)
@@ -1195,9 +1204,10 @@ def run-live-probe [
         and (($local_factory.json?.schema_blake3? | default "") == $EXPECTED_SCHEMA_BLAKE3)
         and (($remote_factory.json?.schema_blake3? | default "") == $EXPECTED_SCHEMA_BLAKE3)
         and (($local_stream_2.json?.cursor?.state_digest? | default "") == ($remote_stream_2.json?.cursor?.state_digest? | default "X"))
-        and (($stream_seqs | length) == 4)
-        and (($stream_seqs | get 1) >= ($stream_seqs | get 0))
-        and (($stream_seqs | get 3) >= ($stream_seqs | get 2))
+        and (($local_stream_seqs | length) == 2)
+        and (($remote_stream_seqs | length) == 2)
+        and (($local_stream_seqs | get 1) >= ($local_stream_seqs | get 0))
+        and (($remote_stream_seqs | get 1) >= ($remote_stream_seqs | get 0))
     )
     let cockpit_evidence_b3 = (blake3-text $b3sum_bin $"($cockpit_cli_b3):($local_factory.body_blake3):($remote_factory.body_blake3):($local_stream_2.body_blake3):($remote_stream_2.body_blake3)")
 
@@ -1299,6 +1309,7 @@ def run-live-probe [
             remote_factory_http_ok: $remote_factory.ok
             stream_monotonicity_verified: $cockpit_passed
             stream_sequences: $stream_seqs
+            remote_stream_sequences: $remote_stream_seqs
             evidence_digest: $cockpit_evidence_b3
             blocker: (if $cockpit_passed { null } else { "cross-host CockpitStreamCursor/CockpitStreamFrame monotonicity or /v1/cockpit/factory failed" })
         }

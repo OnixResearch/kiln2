@@ -155,7 +155,7 @@ pub fn validate_partition_transport_frame(r: &Router, f: &PartitionTransportFram
 }
 
 dto! {
-    pub PartitionSummary { pub partition: Sp, pub group_label: String, pub profile_id: String, pub generation: u64, pub table_namespace: String, pub group_binding_ref: String, pub config_epoch: Option<u64>, pub config_ref: Option<String>, pub voting_count: Option<usize>, pub quorum_count: Option<usize> }
+    pub PartitionSummary { pub partition: Sp, pub group_label: String, pub profile_id: String, pub generation: u64, pub table_namespace: String, pub group_binding_ref: String, pub config_epoch: Option<u64>, pub config_ref: Option<String>, pub voting_count: Option<u32>, pub quorum_count: Option<u32> }
     // r[impl kiln2.triad_native.aspen_fastpath_claim_admission]
     pub FastPathClaimReceipt { pub partition: Sp, pub group_id: String, pub generation: u64, pub group_binding_ref: String, pub command_ref: String, pub session_ref: String, pub session_sequence: u64, pub fencing_epoch: u64, pub evidence_schema: String, pub receipt_digest: Blake3Hex64, pub non_claims: Vec<String> }
 }
@@ -229,7 +229,7 @@ impl SdlcPartitionRouter {
         v: impl IntoIterator<Item = Nid>,
         w: impl IntoIterator<Item = Nid>,
         l: impl IntoIterator<Item = Nid>,
-        min: usize,
+        min: u32,
     ) -> PRes<&Dms> {
         self.require_dynamic(p)?;
         let st = Dms::new(v, w, l, min)?;

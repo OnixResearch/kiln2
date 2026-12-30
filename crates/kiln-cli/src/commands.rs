@@ -80,80 +80,53 @@ def_fns! {
     pub(crate) fn b3(bytes: &[u8]) -> Blake3Hex64 { Blake3Hex64::hash_bytes(bytes) }
     pub(crate) fn parse_b3(raw: &str) -> Result<Blake3Hex64, dom::CapabilityError> { Blake3Hex64::parse_non_placeholder_wire(raw.trim()) }
     pub(crate) const fn map_tcb(t: TcbApprovalArg) -> dom::TcbApprovalAttestation { map_match! { t => { TcbApprovalArg::None => dom::TcbApprovalAttestation::None, TcbApprovalArg::HumanOnly => dom::TcbApprovalAttestation::HumanOnly, TcbApprovalArg::HumanWithBan5 => dom::TcbApprovalAttestation::HumanWithBan5NegativeDeny } } }
-}
-impl OuroborosGateCommon {
-    pub(crate) fn into_cand(
-        self,
-        fp: Blake3Hex64,
-        p: u32,
-        a: dom::TcbApprovalAttestation,
-    ) -> Result<dom::OuroborosCandidate, dom::CapabilityError> {
-        let c = mk! { dom::OuroborosCandidate { incident_fingerprint: fp, channel_name: self.channel, trusted_verifier_gen: parse_b3(&self.trusted_gen)?, candidate_gen: parse_b3(&self.candidate_gen)?, changed_files: self.changed, prior_attempts: p, differential_parity_passed: self.differential_parity_passed, rising_tide_promoted: self.rising_tide_promoted, tcb_approval: a } };
-        Ok(c)
+    impl OuroborosGateCommon {
+        pub(crate) fn into_cand(self, fp: Blake3Hex64, p: u32, a: dom::TcbApprovalAttestation) -> Result<dom::OuroborosCandidate, dom::CapabilityError> { Ok(mk! { dom::OuroborosCandidate { incident_fingerprint: fp, channel_name: self.channel, trusted_verifier_gen: parse_b3(&self.trusted_gen)?, candidate_gen: parse_b3(&self.candidate_gen)?, changed_files: self.changed, prior_attempts: p, differential_parity_passed: self.differential_parity_passed, rising_tide_promoted: self.rising_tide_promoted, tcb_approval: a } }) }
     }
-}
-pub fn run_drain_plan(a: DrainPlanArgs) -> Res<DrainPlanBundle> {
-    let budget = mk! { dom::FleetDisruptionBudget { total_hosts: a.total_hosts, currently_unavailable: 0, max_unavailable: 1, min_available: a.total_hosts.saturating_sub(1) } };
-    let req = mk! { dom::HostDrainRequest { host: a.host, destination_host: a.destination_host, reason: a.reason, budget, raft_voters_total: a.raft_voters_total, raft_voters_healthy_after_drain: a.raft_voters_total.saturating_sub(1), movable_guest_ids: a.movable_guest_ids, pinned_workload_ids: Vec::new(), allow_pinned_stop: false, now_ms: a.now_ms } };
-    let plan = dom::HostDrainPlan::plan(&req)?;
-    let opt = mk! { lat::HostDrainCompileOptions { platform: lat::DEFAULT_WORKFLOW_PLATFORM.into(), policy_digest: b3(b"kiln2.drain-policy.v1"), pipeline_revision_digest: b3(b"kiln2.drain-pipeline.v1"), attempt: 1 } };
-    let wf = lat::compile_host_drain_workflow(&plan, &opt)?;
-    let id = wf.request_identity.as_str().into();
-    let r = mk! { DrainPlanBundle { schema: "kiln2.drain-plan-bundle.v1".into(), plan, lattice_workflow_identity: id, lattice_workflow: wf } };
-    Ok(r)
-}
-pub fn run_train_compile(a: TrainCompileArgs) -> Res<MergeTrainCompileBundle> {
-    let entry = mk! { dom::MergeTrainEntry { change_id: a.change_id, repo: a.repo.clone(), head_digest: b3(a.revision.as_bytes()), priority: 1 } };
-    let mi = mk! { dom::MergeTrainInput { entry: entry.clone(), changed_files: Vec::new(), octet_seams_passed: true, drift_findings: Vec::new(), proof_receipts: Vec::new(), negative_deny_receipts: Vec::new() } };
-    let verdict = dom::evaluate_merge_gate(&mi)?;
-    let sp = mk! { lat::MergeTrainBatchSpec { batch_id: a.batch_id, repo: a.repo, base_revision: a.revision, source_provider: "pijul".into(), platform: lat::DEFAULT_WORKFLOW_PLATFORM.into(), policy_digest: b3(b"kiln2.merge-policy.v1"), pipeline_revision_digest: b3(b"kiln2.merge-pipeline.v1"), attempt: 1, entries: vec![entry], verdicts: vec![verdict] } };
-    let wf = lat::compile_merge_train_workflow(&sp)?;
-    let id = wf.request_identity.as_str().into();
-    let r = mk! { MergeTrainCompileBundle { schema: "kiln2.merge-train-compile-bundle.v1".into(), lattice_workflow_identity: id, lattice_workflow: wf } };
-    Ok(r)
-}
-pub fn run_rising_tide_check(a: RisingTideCheckArgs) -> Res<proj::RisingTideMandateProjection> {
-    use proj::{EvidenceProvenanceClass as P, RisingTidePromotionGate as G};
-    let min = lat::MIN_MULTI_HOST_PHYSICAL_HOSTS;
-    let gate = map_match! { a.profile => { RisingTideProfileArg::FleetMultiHost if a.min_hosts < min => return Err(CliError::InvalidRisingTideArg(format!("min-hosts < {min}"))), RisingTideProfileArg::FleetMultiHost => G::fresh_multi_host(a.min_hosts), RisingTideProfileArg::ChaosControlVm => G::chaos_control_vm(), RisingTideProfileArg::HermeticLocalVm => G::hermetic_local_vm() } };
-    let mut eps = Vec::with_capacity(a.hosts.len());
-    for raw in &a.hosts {
-        let e = |m| CliError::InvalidRisingTideArg(format!("host `{raw}` {m}"));
-        let (id, addr) = raw.split_once('=').ok_or_else(|| e("must be <ID=ADDR>"))?;
-        let (id, addr) = (id.trim(), addr.trim());
-        guard_all! { e; (!id.is_empty() && !addr.is_empty(), "empty ID or ADDR") };
-        eps.push(mk! { proj::HostEndpointObservation { physical_host_id: id.into(), routable_address: addr.into() } });
+    pub fn run_drain_plan(a: DrainPlanArgs) -> Res<DrainPlanBundle> {
+        let budget = mk! { dom::FleetDisruptionBudget { total_hosts: a.total_hosts, currently_unavailable: 0, max_unavailable: 1, min_available: a.total_hosts.saturating_sub(1) } };
+        let req = mk! { dom::HostDrainRequest { host: a.host, destination_host: a.destination_host, reason: a.reason, budget, raft_voters_total: a.raft_voters_total, raft_voters_healthy_after_drain: a.raft_voters_total.saturating_sub(1), movable_guest_ids: a.movable_guest_ids, pinned_workload_ids: Vec::new(), allow_pinned_stop: false, now_ms: a.now_ms } };
+        let plan = dom::HostDrainPlan::plan(&req)?;
+        let opt = mk! { lat::HostDrainCompileOptions { platform: lat::DEFAULT_WORKFLOW_PLATFORM.into(), policy_digest: b3(b"kiln2.drain-policy.v1"), pipeline_revision_digest: b3(b"kiln2.drain-pipeline.v1"), attempt: 1 } };
+        let wf = lat::compile_host_drain_workflow(&plan, &opt)?;
+        Ok(mk! { DrainPlanBundle { schema: "kiln2.drain-plan-bundle.v1".into(), plan, lattice_workflow_identity: wf.request_identity.as_str().into(), lattice_workflow: wf } })
     }
-    let provenance = map_match! { a.stage_provenance => { StageProvenanceArg::FreshPhysicalHost => P::FreshPhysicalHost, StageProvenanceArg::DeterministicChaosControlVm => P::DeterministicChaosControlVm, StageProvenanceArg::HermeticLocalVm => P::HermeticLocalVm, StageProvenanceArg::CassetteReplay => P::CassetteReplay } };
-    let mk_o = |(i, executable)| mk! { proj::StageEvidenceObservation { stage_id: format!("stage-{}", i + 1), status: proj::StageExecutionStatus::Passed, provenance, executable, host_endpoints: eps.clone(), non_claims: a.non_claims.clone() } };
-    let obs: Vec<_> = a.executables.into_iter().enumerate().map(mk_o).collect();
-    let res = proj::project_rising_tide_mandate(&a.subject_id, &gate, &obs, None)?;
-    Ok(res)
-}
-def_fns! {
+    pub fn run_train_compile(a: TrainCompileArgs) -> Res<MergeTrainCompileBundle> {
+        let entry = mk! { dom::MergeTrainEntry { change_id: a.change_id, repo: a.repo.clone(), head_digest: b3(a.revision.as_bytes()), priority: 1 } };
+        let verdict = dom::evaluate_merge_gate(&mk! { dom::MergeTrainInput { entry: entry.clone(), changed_files: Vec::new(), octet_seams_passed: true, drift_findings: Vec::new(), proof_receipts: Vec::new(), negative_deny_receipts: Vec::new() } })?;
+        let wf = lat::compile_merge_train_workflow(&mk! { lat::MergeTrainBatchSpec { batch_id: a.batch_id, repo: a.repo, base_revision: a.revision, source_provider: "pijul".into(), platform: lat::DEFAULT_WORKFLOW_PLATFORM.into(), policy_digest: b3(b"kiln2.merge-policy.v1"), pipeline_revision_digest: b3(b"kiln2.merge-pipeline.v1"), attempt: 1, entries: vec![entry], verdicts: vec![verdict] } })?;
+        Ok(mk! { MergeTrainCompileBundle { schema: "kiln2.merge-train-compile-bundle.v1".into(), lattice_workflow_identity: wf.request_identity.as_str().into(), lattice_workflow: wf } })
+    }
+    pub fn run_rising_tide_check(a: RisingTideCheckArgs) -> Res<proj::RisingTideMandateProjection> {
+        use proj::{EvidenceProvenanceClass as P, RisingTidePromotionGate as G};
+        let min = lat::MIN_MULTI_HOST_PHYSICAL_HOSTS;
+        let gate = map_match! { a.profile => { RisingTideProfileArg::FleetMultiHost if a.min_hosts < min => return Err(CliError::InvalidRisingTideArg(format!("min-hosts < {min}"))), RisingTideProfileArg::FleetMultiHost => G::fresh_multi_host(a.min_hosts), RisingTideProfileArg::ChaosControlVm => G::chaos_control_vm(), RisingTideProfileArg::HermeticLocalVm => G::hermetic_local_vm() } };
+        let mut eps = Vec::with_capacity(a.hosts.len());
+        for raw in &a.hosts {
+            let e = |m| CliError::InvalidRisingTideArg(format!("host `{raw}` {m}"));
+            let (id, addr) = raw.split_once('=').ok_or_else(|| e("must be <ID=ADDR>"))?;
+            let (id, addr) = (id.trim(), addr.trim());
+            guard_all! { e; (!id.is_empty() && !addr.is_empty(), "empty ID or ADDR") };
+            eps.push(mk! { proj::HostEndpointObservation { physical_host_id: id.into(), routable_address: addr.into() } });
+        }
+        let provenance = map_match! { a.stage_provenance => { StageProvenanceArg::FreshPhysicalHost => P::FreshPhysicalHost, StageProvenanceArg::DeterministicChaosControlVm => P::DeterministicChaosControlVm, StageProvenanceArg::HermeticLocalVm => P::HermeticLocalVm, StageProvenanceArg::CassetteReplay => P::CassetteReplay } };
+        let obs: Vec<_> = a.executables.into_iter().enumerate().map(|(i, executable)| mk! { proj::StageEvidenceObservation { stage_id: format!("stage-{}", i + 1), status: proj::StageExecutionStatus::Passed, provenance, executable, host_endpoints: eps.clone(), non_claims: a.non_claims.clone() } }).collect();
+        Ok(proj::project_rising_tide_mandate(&a.subject_id, &gate, &obs, None)?)
+    }
     pub fn run_ouroboros_check(a: OuroborosCheckArgs) -> Res<dom::OuroborosVerdict> { let me = |e: dom::CapabilityError| CliError::InvalidOuroborosArg(e.to_string()); let def = || Ok(b3(b"kiln2.ouroboros.no-incident")); let fp = a.incident_fingerprint.as_deref().map_or_else(def, |r| parse_b3(r).map_err(me))?; Ok(dom::evaluate_ouroboros_proposal(&a.common.into_cand(fp, a.prior_attempts, map_tcb(a.tcb_approval)).map_err(me)?)?) }
     pub fn run_cas_plan(a: CasPlanArgs) -> Res<dom::BaoCasPlan> { let p = a.store_path.map(|s| dom::StorePath::parse(&s)).transpose()?; let spec = mk! { dom::BaoCasObjectSpec { bao_root: parse_b3(&a.bao_root)?, total_bytes: a.total_bytes, mantle_store_path: p, aspen_lease_ttl_secs: a.ttl_secs, require_signed_pull: !a.allow_unsigned_pull } }; Ok(dom::plan_bao_cas_object(&spec, &a.pull_source)?) }
     pub fn run_cairn_build_gate(a: CairnBuildGateArgs) -> Res<dom::CairnSelfBuildVerdict> { let cand = a.common.into_cand(b3(a.change_id.as_bytes()), a.prior_attempts, dom::TcbApprovalAttestation::None)?; let auth = mk! { dom::CairnChangeAuthorization { change_id: a.change_id, cairn_receipt_hash: parse_b3(&a.cairn_receipt)?, declared_footprint: a.footprint, merge_safety_passed: a.merge_safety_passed, contracts_verified: a.contracts_verified } }; Ok(dom::evaluate_cairn_only_self_build(&cand, &auth)?) }
     pub fn triad_status_from_snap(s: &SdlcDataspaceSnapshot) -> TriadStatusReport { let (n, p, wfs) = (NativeLayerStatus::Native, "claims host-drains merge-train cairn-changes", "pre-commit ci-verify host-drain-evacuate ouroboros-bootstrap ouroboros-self-heal ouroboros-rollout mantle-cas-bao rsi-campaign cairn-self-build"); mk! { TriadStatusReport { schema: "kiln2.triad-native-status.v1".into(), cluster_id: s.cluster_id.clone(), mantle: n, lattice: n, aspen_molten: n, bao_cas: n, cairn: n, kamacite: n, mneme: n, bao_chunk_bytes: BAO_CHUNK_BYTES, store_prefix: "/mantle/store".into(), aspen_partitions: p.split_whitespace().map(str::to_owned).collect(), lattice_workflows: wfs.split_whitespace().map(|w| format!("workflows/{w}.ncl")).collect(), rising_tide_mandate_enforced: true, dataspace_state_digest: s.state_digest } } }
     pub fn run_epistemic_cockpit(s: &SdlcDataspaceSnapshot, a: &EpistemicCockpitArgs) -> Res<proj::EpistemicCockpitFrame> { let inp = map_match! { (a.factory_json.as_deref(), a.factory_path.as_deref()) => { (Some(j), _) => serde_json::from_str::<proj::FactoryEpistemicInput>(j)?, (_, Some(p)) => serde_json::from_str::<proj::FactoryEpistemicInput>(&fs::read_to_string(p).map_err(|e| CliError::Transport(e.to_string()))?)?, _ => proj::default_factory_epistemic_input(s) } }; let ef = proj::project_epistemic_cockpit_frame(None, proj::StreamResumeMode::FullResync, s, &[], &[], &[], &inp)?; proj::verify_epistemic_cockpit_frame(&ef, None)?; Ok(ef) }
     pub fn run_cockpit_steer(cluster: &str, a: &CockpitSteerArgs) -> Res<crate::server::OperatorSteeringDecision> { let raw = map_match! { (a.request_json.as_deref(), a.request_path.as_deref()) => { (Some(j), _) => j.to_owned(), (_, Some(p)) => fs::read_to_string(p).map_err(|e| CliError::Transport(e.to_string()))?, _ => return Err(CliError::Transport("--request-json or --request-path required".into())) } }; let req: crate::server::OperatorSteeringRequest = serde_json::from_str(&raw)?; let dom = map_match! { a.dev_domain => { true => crate::mcp::McpTrustDomain::DevEphemeral, false => crate::mcp::McpTrustDomain::Production } }; crate::server::evaluate_operator_steering(a.shadow_readonly, cluster, dom, a.now_secs, &req) }
-}
-pub fn run_rsi_gate(a: RsiGateArgs) -> Res<dom::RsiPromotionVerdict> {
-    let mv = |shipped_prod_loc, eval_p95_micros| mk! { dom::RsiMetricsVector { shipped_prod_loc, vein_duplicate_groups: 0, eval_p95_micros, preserves_wire_bytes: 512 } };
-    let (b, c) = (
-        mv(a.baseline_loc, a.baseline_p95),
-        mv(a.candidate_loc, a.candidate_p95),
-    );
-    let fp = b3(a.campaign_tag.as_bytes());
-    let ouroboros = a
-        .common
-        .into_cand(fp, 0, dom::TcbApprovalAttestation::None)?;
-    let evidence = mk! { dom::RsiVerificationEvidence { octet_no_weaker_drift: a.octet_no_weaker_drift, mutant_kill_rate_bps: a.mutant_kill_bps, sealed_holdout_bao_root: parse_b3(&a.holdout_bao_root)?, sealed_holdout_passed: a.sealed_holdout_passed, stage1_bao_root: parse_b3(&a.stage1_bao_root)?, stage2_bao_root: parse_b3(&a.stage2_bao_root)? } };
-    let pt = |s| mk! { dom::PairedTrialSample { seed: u64::from(s), baseline: b, candidate: c } };
-    let inp = mk! { dom::AntiGoodhartRsiInput { ouroboros, campaign_tag: a.campaign_tag, evidence, paired_trials: (1..=a.seeds).map(pt).collect() } };
-    Ok(dom::evaluate_anti_goodhart_rsi_gate(&inp)?)
-}
-def_fns! {
+    pub fn run_rsi_gate(a: RsiGateArgs) -> Res<dom::RsiPromotionVerdict> {
+        let mv = |shipped_prod_loc, eval_p95_micros| mk! { dom::RsiMetricsVector { shipped_prod_loc, vein_duplicate_groups: 0, eval_p95_micros, preserves_wire_bytes: 512 } };
+        let (b, c) = (mv(a.baseline_loc, a.baseline_p95), mv(a.candidate_loc, a.candidate_p95));
+        let ouroboros = a.common.into_cand(b3(a.campaign_tag.as_bytes()), 0, dom::TcbApprovalAttestation::None)?;
+        let evidence = mk! { dom::RsiVerificationEvidence { octet_no_weaker_drift: a.octet_no_weaker_drift, mutant_kill_rate_bps: a.mutant_kill_bps, sealed_holdout_bao_root: parse_b3(&a.holdout_bao_root)?, sealed_holdout_passed: a.sealed_holdout_passed, stage1_bao_root: parse_b3(&a.stage1_bao_root)?, stage2_bao_root: parse_b3(&a.stage2_bao_root)? } };
+        let inp = mk! { dom::AntiGoodhartRsiInput { ouroboros, campaign_tag: a.campaign_tag, evidence, paired_trials: (1..=a.seeds).map(|s| mk! { dom::PairedTrialSample { seed: u64::from(s), baseline: b, candidate: c } }).collect() } };
+        Ok(dom::evaluate_anti_goodhart_rsi_gate(&inp)?)
+    }
     fn verify_rev(au: &CutoverAuthorityArgs) -> (Option<vault::VerifiedRevocationReceipt>, Vec<&'static str>) {
         let fs = mcp_rows! { &au.revocation_receipt_json, &au.revocation_receipt_path, &au.vault_pubkey, &au.vault_endpoint };
         if fs.into_iter().flatten().any(|s| vault::screen_no_secret(s).is_err()) { return (None, vec!["secret_screen_violation", "revocation_receipt_unverified"]); }
@@ -166,75 +139,45 @@ def_fns! {
         let rcpt = match raw { Ok(r) => r, Err(errs) => return (None, errs) };
         map_match! { client.verify_receipt(&rcpt, au.legacy_epoch, 1) => { Ok(v) => (Some(v), Vec::new()), Err(e) => (None, vec![e.violation_code()]) } }
     }
-}
-// r[impl kiln2.rising_tide.single_writer_cutover_gate]
-// r[impl kiln2.rising_tide.onix_deploy_rollout_and_rollback_drill]
-// r[impl kiln2.triad_native.live_aspen_vault_secret_authority]
-pub fn run_cutover_gate(a: CutoverGateArgs) -> SingleWriterCutoverVerdict {
-    let (q, au, d, ar) = (&a.qual, &a.auth, &a.deploy, &a.archival);
-    let shadow = parse_b3(&q.shadow_parity_digest).ok();
-    let archive = ar
-        .archive_bao_root
-        .as_deref()
-        .and_then(|s| parse_b3(s).ok());
-    let steps = &a.rollback_drill_steps;
-    let drill = steps.len() == 4
-        && steps
-            .iter()
-            .zip(REQUIRED_ROLLBACK_DRILL_STEPS)
-            .all(|(g, w)| g == w);
-    let nc = !a.non_claims.is_empty()
-        && a.non_claims
-            .iter()
-            .all(|s| !s.trim().is_empty() && vault::screen_no_secret(s).is_ok());
-    let (ver, v_errs) = verify_rev(au);
-    let (w_ok, f_ok) = (
-        ver.as_ref()
-            .is_some_and(vault::VerifiedRevocationReceipt::covers_legacy_writer),
-        ver.as_ref()
-            .is_some_and(vault::VerifiedRevocationReceipt::covers_legacy_forge_tokens),
-    );
-    let req = ar.archival_requested;
-    let checks = mcp_rows! {
-        (shadow.is_some(), "shadow_parity_digest_invalid"), (q.shadow_parity_admitted, "shadow_parity_not_admitted"),
-        (q.fresh_physical_hosts >= 2, "fresh_physical_hosts_below_minimum"), (q.chaoscontrol_vm_passed, "chaoscontrol_vm_not_passed"),
-        (w_ok, "legacy_writer_not_revoked"), (f_ok, "legacy_forge_tokens_not_revoked"),
-        (au.kiln2_epoch > au.legacy_epoch, "kiln2_epoch_not_strictly_greater"), (drill, "rollback_drill_sequence_invalid"),
-        (d.deploy_tool == "onix-deploy", "deploy_tool_not_onix_deploy"), (d.deploy_branch == "main", "deploy_branch_not_main"),
-        ((1..=30).contains(&d.system_claim_minutes), "system_claim_minutes_out_of_range"), (d.prev_gen_rollback_enabled, "prev_gen_rollback_disabled"),
-        (!req || ar.soak_days >= 7, "archival_soak_days_below_minimum"), (!req || ar.rollback_triggers == 0, "archival_rollback_triggers_nonzero"),
-        (!req || archive.is_some(), "archival_bao_root_missing_or_invalid"), (nc, "non_claims_missing_or_blank"),
-    };
-    let mut violation_codes: Vec<String> = checks
-        .into_iter()
-        .filter(|(o, _)| !o)
-        .map(|(_, c)| c.into())
-        .collect();
-    for c in v_errs {
-        if !violation_codes.iter().any(|x| x == c) {
-            violation_codes.push(c.into());
-        }
+    // r[impl kiln2.rising_tide.single_writer_cutover_gate]
+    // r[impl kiln2.rising_tide.onix_deploy_rollout_and_rollback_drill]
+    // r[impl kiln2.triad_native.live_aspen_vault_secret_authority]
+    pub fn run_cutover_gate(a: CutoverGateArgs) -> SingleWriterCutoverVerdict {
+        let (q, au, d, ar) = (&a.qual, &a.auth, &a.deploy, &a.archival);
+        let (shadow, archive) = (parse_b3(&q.shadow_parity_digest).ok(), ar.archive_bao_root.as_deref().and_then(|s| parse_b3(s).ok()));
+        let drill = a.rollback_drill_steps.len() == 4 && a.rollback_drill_steps.iter().zip(REQUIRED_ROLLBACK_DRILL_STEPS).all(|(g, w)| g == w);
+        let nc = !a.non_claims.is_empty() && a.non_claims.iter().all(|s| !s.trim().is_empty() && vault::screen_no_secret(s).is_ok());
+        let (ver, v_errs) = verify_rev(au);
+        let (w_ok, f_ok) = (ver.as_ref().is_some_and(vault::VerifiedRevocationReceipt::covers_legacy_writer), ver.as_ref().is_some_and(vault::VerifiedRevocationReceipt::covers_legacy_forge_tokens));
+        let req = ar.archival_requested;
+        let checks = mcp_rows! {
+            (shadow.is_some(), "shadow_parity_digest_invalid"), (q.shadow_parity_admitted, "shadow_parity_not_admitted"),
+            (q.fresh_physical_hosts >= 2, "fresh_physical_hosts_below_minimum"), (q.chaoscontrol_vm_passed, "chaoscontrol_vm_not_passed"),
+            (w_ok, "legacy_writer_not_revoked"), (f_ok, "legacy_forge_tokens_not_revoked"),
+            (au.kiln2_epoch > au.legacy_epoch, "kiln2_epoch_not_strictly_greater"), (drill, "rollback_drill_sequence_invalid"),
+            (d.deploy_tool == "onix-deploy", "deploy_tool_not_onix_deploy"), (d.deploy_branch == "main", "deploy_branch_not_main"),
+            ((1..=30).contains(&d.system_claim_minutes), "system_claim_minutes_out_of_range"), (d.prev_gen_rollback_enabled, "prev_gen_rollback_disabled"),
+            (!req || ar.soak_days >= 7, "archival_soak_days_below_minimum"), (!req || ar.rollback_triggers == 0, "archival_rollback_triggers_nonzero"),
+            (!req || archive.is_some(), "archival_bao_root_missing_or_invalid"), (nc, "non_claims_missing_or_blank"),
+        };
+        let mut violation_codes: Vec<String> = checks.into_iter().filter(|(o, _)| !o).map(|(_, c)| c.into()).collect();
+        for c in v_errs { if !violation_codes.iter().any(|x| x == c) { violation_codes.push(c.into()); } }
+        let (phase, rev_dig) = (map_match! { req => { true => CutoverPhase::LegacyArchival, false => CutoverPhase::SingleWriterActivation } }, ver.as_ref().map(|r| r.receipt_digest));
+        let p = mcp_rows! { serde_json::json!([SINGLE_WRITER_CUTOVER_SCHEMA, phase, violation_codes.is_empty(), shadow, q.shadow_parity_admitted, q.fresh_physical_hosts, q.chaoscontrol_vm_passed, rev_dig, au.legacy_epoch, au.kiln2_epoch, &d.deploy_tool, &d.deploy_branch, d.system_claim_minutes, d.prev_gen_rollback_enabled, req, ar.soak_days, ar.rollback_triggers, archive, &a.rollback_drill_steps, &violation_codes, &a.non_claims]) };
+        mk! { SingleWriterCutoverVerdict { schema: SINGLE_WRITER_CUTOVER_SCHEMA.into(), phase, admitted: violation_codes.is_empty(), legacy_epoch: a.auth.legacy_epoch, kiln2_epoch: a.auth.kiln2_epoch, shadow_parity_digest: shadow, revocation_receipt_digest: rev_dig, archive_bao_root: archive, violation_codes, non_claims: a.non_claims, verdict_digest: b3(&serde_json::to_vec(&p).unwrap_or_default()) } }
     }
-    let phase = map_match! { req => { true => CutoverPhase::LegacyArchival, false => CutoverPhase::SingleWriterActivation } };
-    let rev_dig = ver.as_ref().map(|r| r.receipt_digest);
-    let p = mcp_rows! { serde_json::json!([SINGLE_WRITER_CUTOVER_SCHEMA, phase, violation_codes.is_empty(), shadow, q.shadow_parity_admitted, q.fresh_physical_hosts, q.chaoscontrol_vm_passed, rev_dig, au.legacy_epoch, au.kiln2_epoch, &d.deploy_tool, &d.deploy_branch, d.system_claim_minutes, d.prev_gen_rollback_enabled, req, ar.soak_days, ar.rollback_triggers, archive, &a.rollback_drill_steps, &violation_codes, &a.non_claims]) };
-    let verdict_digest = b3(&serde_json::to_vec(&p).unwrap_or_default());
-    mk! { SingleWriterCutoverVerdict { schema: SINGLE_WRITER_CUTOVER_SCHEMA.into(), phase, admitted: violation_codes.is_empty(), legacy_epoch: a.auth.legacy_epoch, kiln2_epoch: a.auth.kiln2_epoch, shadow_parity_digest: shadow, revocation_receipt_digest: rev_dig, archive_bao_root: archive, violation_codes, non_claims: a.non_claims, verdict_digest } }
-}
-pub fn describe_mcp_surface() -> McpSurfaceDescriptor {
-    let rows = mcp_rows! {
-        ("kiln2_status", "project_fleet_status", "Status"), ("kiln2_claims", "project_claims", "Claims"),
-        ("kiln2_drain_plan", "compile_host_drain", "Drain"), ("kiln2_train_compile", "compile_merge_train", "Train"),
-        ("kiln2_cockpit_envelope", proj::COCKPIT_DTO_CONTRACT_SCHEMA, "Cockpit DTO"), ("kiln2_epistemic_cockpit", proj::EPISTEMIC_COCKPIT_FRAME_SCHEMA, "Factory epistemic cockpit"), ("kiln2_rising_tide_check", proj::RISING_TIDE_MANDATE_VIEW_SCHEMA, "Rising-Tide"),
-        ("kiln2_triad_status", "triad-native-status", "7 pillars"), ("kiln2_ouroboros_check", dom::OUROBOROS_CONSTITUTION_SCHEMA, "Ouroboros"),
-        ("kiln2_cas_plan", dom::BAO_CAS_PLAN_SCHEMA, "16 KiB Bao CAS"), ("kiln2_rsi_gate", dom::RSI_PROMOTION_SCHEMA, "Anti-Goodhart RSI"),
-        ("kiln2_cairn_build_gate", dom::CAIRN_ONLY_SELF_BUILD_SCHEMA, "Cairn self-build"),
-        ("kiln2_ouroboros_daemon", crate::ouroboros_daemon::OUROBOROS_DAEMON_CYCLE_SCHEMA, "Ouroboros daemon"),
-        ("kiln2_review_inversion_gate", crate::ouroboros_daemon::REVIEW_INVERSION_SCHEMA, "Review inversion"),
-        ("kiln2_cutover_gate", SINGLE_WRITER_CUTOVER_SCHEMA, "Single-writer cutover"),
-    };
-    let t = |(n, b, d): (&str, &str, &str)| mk! { McpToolDescriptor { name: n.into(), read_only: true, backed_by: b.into(), description: d.into() } };
-    mk! { McpSurfaceDescriptor { schema: "kiln2.mcp-surface.v1".into(), tools: rows.into_iter().map(t).collect() } }
+    pub fn describe_mcp_surface() -> McpSurfaceDescriptor {
+        let rows = mcp_rows! {
+            ("kiln2_status", "project_fleet_status", "Status"), ("kiln2_claims", "project_claims", "Claims"),
+            ("kiln2_drain_plan", "compile_host_drain", "Drain"), ("kiln2_train_compile", "compile_merge_train", "Train"),
+            ("kiln2_cockpit_envelope", proj::COCKPIT_DTO_CONTRACT_SCHEMA, "Cockpit DTO"), ("kiln2_epistemic_cockpit", proj::EPISTEMIC_COCKPIT_FRAME_SCHEMA, "Factory epistemic cockpit"), ("kiln2_rising_tide_check", proj::RISING_TIDE_MANDATE_VIEW_SCHEMA, "Rising-Tide"),
+            ("kiln2_triad_status", "triad-native-status", "7 pillars"), ("kiln2_ouroboros_check", dom::OUROBOROS_CONSTITUTION_SCHEMA, "Ouroboros"),
+            ("kiln2_cas_plan", dom::BAO_CAS_PLAN_SCHEMA, "16 KiB Bao CAS"), ("kiln2_rsi_gate", dom::RSI_PROMOTION_SCHEMA, "Anti-Goodhart RSI"),
+            ("kiln2_cairn_build_gate", dom::CAIRN_ONLY_SELF_BUILD_SCHEMA, "Cairn self-build"), ("kiln2_ouroboros_daemon", crate::ouroboros_daemon::OUROBOROS_DAEMON_CYCLE_SCHEMA, "Ouroboros daemon"),
+            ("kiln2_review_inversion_gate", crate::ouroboros_daemon::REVIEW_INVERSION_SCHEMA, "Review inversion"), ("kiln2_cutover_gate", SINGLE_WRITER_CUTOVER_SCHEMA, "Single-writer cutover"),
+        };
+        mk! { McpSurfaceDescriptor { schema: "kiln2.mcp-surface.v1".into(), tools: rows.into_iter().map(|(n, b, d)| mk! { McpToolDescriptor { name: n.into(), read_only: true, backed_by: b.into(), description: d.into() } }).collect() } }
+    }
 }
 
 #[cfg(test)]

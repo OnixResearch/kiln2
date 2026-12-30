@@ -15,7 +15,7 @@
 
 const BAO_CHUNK_BYTES = 16384
 const EXPECTED_STORE_PREFIX = "/mantle/store/"
-const DEFAULT_LIVE_KILN2_BIN = "/mantle/store/1d2898b858aa8ba550b0e59c2cb4f6f9-kiln2/bin/kiln2"
+const DEFAULT_LIVE_KILN2_BIN = "/mantle/store/545e6c442cfc63383f1566c2ed3c12e8-kiln2/bin/kiln2"
 const DEFAULT_REMOTE_HOST = "aspen3"
 const DEFAULT_FABRIC_PEER = "iroh:81569c3d6e7c6d978b76864c69807b752826affd2452dea876fa8e068836dc76"
 const EXPECTED_TRANSPORT = "iroh-quic"
@@ -781,8 +781,8 @@ let host_name = ((sys host).hostname? | default "' + $remote_host + '" | str tri
 
 # Compute a real `kiln2 cas-plan` 16 KiB Bao plan and verify chunk-by-chunk BLAKE3 parity across BOTH physical hosts (zero scp/tar).
 def "main sync-verify" [
-    --artifact: string = "/mantle/store/1d2898b858aa8ba550b0e59c2cb4f6f9-kiln2/bin/kiln2"
-    --kiln2-bin: string = "/mantle/store/1d2898b858aa8ba550b0e59c2cb4f6f9-kiln2/bin/kiln2"
+    --artifact: string = $DEFAULT_LIVE_KILN2_BIN
+    --kiln2-bin: string = $DEFAULT_LIVE_KILN2_BIN
     --remote-host: string = "aspen3"
     --fabric-peer: string = "iroh:81569c3d6e7c6d978b76864c69807b752826affd2452dea876fa8e068836dc76"
     --lease-ttl-secs: int = 86400

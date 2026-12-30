@@ -38,76 +38,43 @@ def_fns! {
     fn parse_arg<T: for<'de> Deserialize<'de>>(a: Value) -> RpcRes<T> { serde_json::from_value(map_match! { a.is_null() => { true => json!({}), false => a } }).map_err(|_| (-32602, "invalid tool arguments".into())) }
     fn to_json<T: Serialize>(r: Result<T, CliError>) -> RpcRes { let v = serde_json::to_value(r.map_err(|e| (-32000, e.to_string()))?).map_err(|e| (-32603, e.to_string()))?; let n = serde_json::to_vec(&v).map_err(|e| (-32603, e.to_string()))?.len(); chk(n <= MAX_MCP_FRAME_BYTES, -32600, OVER_MSG)?; Ok(v) }
     fn e2<E: std::fmt::Display>(e: E) -> (i32, String) { (-32002, e.to_string()) }
-    pub(crate) fn verify_scoped_cap_token(raw: &str, trust_domain: McpTrustDomain, cluster_id: &str, now_secs: u64, expected_scope: &str) -> Result<(), CliError> { let (want, other) = map_match! { trust_domain => { McpTrustDomain::Production => (PROD_WIRE_PREFIX, DEV_WIRE_PREFIX), McpTrustDomain::DevEphemeral => (DEV_WIRE_PREFIX, PROD_WIRE_PREFIX) } }; let msg = map_match! { raw.starts_with(other) => { true => "cross-domain capability token rejected", false => "missing or invalid capability token" } }; let body = raw.strip_prefix(want).ok_or_else(|| CliError::Transport(msg.into()))?; let ps: Vec<_> = body.split('|').collect(); let [cl, exp_s, n, d, sc] = ps.as_slice() else { return Err(CliError::Transport("malformed scoped capability token".into())); }; let exp = exp_s.parse::<u64>().unwrap_or(0); let ok = *cl == cluster_id && exp >= now_secs && exp > 0 && !expected_scope.is_empty() && *sc == expected_scope && aspen_ref_to_blake3(n).is_ok_and(|b| !b.is_repeated_byte_placeholder()) && aspen_ref_to_blake3(d).is_ok_and(|b| !b.is_repeated_byte_placeholder()); if !ok { return Err(CliError::Transport("capability token scope, expiry, or digest denied".into())); } Ok(()) }
-}
-impl McpServerState {
-    pub fn new(c: &str, trust_domain: McpTrustDomain, now_secs: u64) -> Result<Self, CliError> {
-        Self::new_with_mode(c, trust_domain, now_secs, McpWriteMode::ReadWrite)
+    fn cap_body(raw: &str, td: McpTrustDomain) -> Result<&str, bool> { let (w, o) = map_match! { td => { McpTrustDomain::Production => (PROD_WIRE_PREFIX, DEV_WIRE_PREFIX), McpTrustDomain::DevEphemeral => (DEV_WIRE_PREFIX, PROD_WIRE_PREFIX) } }; raw.strip_prefix(w).ok_or_else(|| raw.starts_with(o)) }
+    fn cap_fields_ok(cl: &str, cid: &str, exp_s: &str, now: u64, n: &str, d: &str, no_ph: bool) -> bool { let exp = exp_s.parse::<u64>().unwrap_or(0); let ok_ref = |r| aspen_ref_to_blake3(r).is_ok_and(|b| !no_ph || !b.is_repeated_byte_placeholder()); cl == cid && exp >= now && exp > 0 && ok_ref(n) && ok_ref(d) }
+    pub(crate) fn verify_scoped_cap_token(raw: &str, trust_domain: McpTrustDomain, cluster_id: &str, now_secs: u64, expected_scope: &str) -> Result<(), CliError> {
+        let body = cap_body(raw, trust_domain).map_err(|cross| CliError::Transport(if cross { "cross-domain capability token rejected" } else { "missing or invalid capability token" }.into()))?;
+        let ps: Vec<_> = body.split('|').collect();
+        let [cl, exp_s, n, d, sc] = ps.as_slice() else { return Err(CliError::Transport("malformed scoped capability token".into())); };
+        if !cap_fields_ok(cl, cluster_id, exp_s, now_secs, n, d, true) || expected_scope.is_empty() || *sc != expected_scope { return Err(CliError::Transport("capability token scope, expiry, or digest denied".into())); }
+        Ok(())
     }
-    pub fn new_with_mode(
-        c: &str,
-        trust_domain: McpTrustDomain,
-        now_secs: u64,
-        mode: McpWriteMode,
-    ) -> Result<Self, CliError> {
-        let actor = SdlcDataspaceActor::new(c, "kiln2-mcp", 1)?;
-        let shadow_readonly = mode == McpWriteMode::ShadowReadOnly;
-        Ok(mk! { Self { actor, trust_domain, now_secs, shadow_readonly } })
-    }
-    getters! { fn cid(&self) -> &str { self.actor.partitions().cluster_id() } }
-    fn snap_for(&self, args: &Value) -> RpcRes<kiln_aspen_actors::SdlcDataspaceSnapshot> {
-        let cid = self.cid();
-        let t = map_match! { args => { Value::Null => cid, Value::Object(m) if m.keys().all(|k| k == "cluster") => m.get("cluster").and_then(Value::as_str).unwrap_or(cid), _ => return Err((-32602, "invalid tool arguments".into())) } };
-        if t == cid {
-            return Ok(self.actor.snapshot());
+    impl McpServerState {
+        pub fn new(c: &str, trust_domain: McpTrustDomain, now_secs: u64) -> Result<Self, CliError> { Self::new_with_mode(c, trust_domain, now_secs, McpWriteMode::ReadWrite) }
+        pub fn new_with_mode(c: &str, trust_domain: McpTrustDomain, now_secs: u64, mode: McpWriteMode) -> Result<Self, CliError> { Ok(mk! { Self { actor: SdlcDataspaceActor::new(c, "kiln2-mcp", 1)?, trust_domain, now_secs, shadow_readonly: mode == McpWriteMode::ShadowReadOnly } }) }
+        getters! { fn cid(&self) -> &str { self.actor.partitions().cluster_id() } }
+        fn snap_for(&self, args: &Value) -> RpcRes<kiln_aspen_actors::SdlcDataspaceSnapshot> {
+            let cid = self.cid();
+            let t = map_match! { args => { Value::Null => cid, Value::Object(m) if m.keys().all(|k| k == "cluster") => m.get("cluster").and_then(Value::as_str).unwrap_or(cid), _ => return Err((-32602, "invalid tool arguments".into())) } };
+            Ok(if t == cid { self.actor.snapshot() } else { SdlcDataspaceActor::new(t, "kiln2-mcp", 1).map_err(|e| (-32000, e.to_string()))?.snapshot() })
         }
-        let a = SdlcDataspaceActor::new(t, "kiln2-mcp", 1).map_err(|e| (-32000, e.to_string()))?;
-        Ok(a.snapshot())
     }
-}
-fn verify_cap_token(raw: &str, st: &McpServerState) -> RpcRes<()> {
-    let (want, other) = map_match! { st.trust_domain => { McpTrustDomain::Production => (PROD_WIRE_PREFIX, DEV_WIRE_PREFIX), McpTrustDomain::DevEphemeral => (DEV_WIRE_PREFIX, PROD_WIRE_PREFIX) } };
-    let msg = map_match! { raw.starts_with(other) => { true => "cross-domain token", false => "missing/invalid token" } };
-    let body = raw.strip_prefix(want).ok_or_else(|| (-32001, msg.into()))?;
-    let ps: Vec<_> = body.split('|').collect();
-    let [cl, exp_s, n, d] = ps.as_slice() else {
-        return Err((-32001, "malformed token".into()));
-    };
-    let exp = exp_s.parse::<u64>().unwrap_or(0);
-    let ok = *cl == st.cid()
-        && exp >= st.now_secs
-        && exp > 0
-        && aspen_ref_to_blake3(n).is_ok()
-        && aspen_ref_to_blake3(d).is_ok();
-    chk(ok, -32001, "capability token denied")
-}
-fn apply_mutation(arg: ApplyCommandArgs, st: &mut McpServerState) -> RpcRes {
-    chk(
-        !st.shadow_readonly,
-        -32001,
-        "shadow_readonly forbids mutations",
-    )?;
-    verify_cap_token(&arg.capability_token, st)?;
-    let part = arg.command.partition();
-    chk(
-        arg.group_id == part.group_id().as_label(),
-        -32002,
-        "group_id mismatch",
-    )?;
-    let key = part
-        .routing_key_from_profile_id(&arg.profile, arg.generation)
-        .map_err(e2)?;
-    let parts = st.actor.partitions();
-    parts
-        .validate_envelope(part, &key, &arg.group_binding_ref)
-        .map_err(e2)?;
-    let rcpt = st.actor.apply(arg.command).map_err(e2)?;
-    let frame = st.actor.encode_receipt_transport_frame(&rcpt).map_err(e2)?;
-    st.actor.validate_transport_frame(&frame).map_err(e2)?;
-    let val = json!({ "partition": part.as_str(), "group_id": frame.group_id.as_label(), "profile": frame.profile.as_str(), "generation": frame.generation, "group_binding_ref": frame.group_binding_ref, "frame_digest": frame.frame_digest, "state_digest": rcpt.state_digest, "sequence": rcpt.sequence, "preserves_bytes_len": frame.encode_preserves_bytes().len(), "outcome": rcpt.outcome });
-    Ok(val)
-}
-def_fns! {
+    fn verify_cap_token(raw: &str, st: &McpServerState) -> RpcRes<()> {
+        let body = cap_body(raw, st.trust_domain).map_err(|cross| (-32001, if cross { "cross-domain token" } else { "missing/invalid token" }.into()))?;
+        let ps: Vec<_> = body.split('|').collect();
+        let [cl, exp_s, n, d] = ps.as_slice() else { return Err((-32001, "malformed token".into())); };
+        chk(cap_fields_ok(cl, st.cid(), exp_s, st.now_secs, n, d, false), -32001, "capability token denied")
+    }
+    fn apply_mutation(arg: ApplyCommandArgs, st: &mut McpServerState) -> RpcRes {
+        chk(!st.shadow_readonly, -32001, "shadow_readonly forbids mutations")?;
+        verify_cap_token(&arg.capability_token, st)?;
+        let part = arg.command.partition();
+        chk(arg.group_id == part.group_id().as_label(), -32002, "group_id mismatch")?;
+        let key = part.routing_key_from_profile_id(&arg.profile, arg.generation).map_err(e2)?;
+        st.actor.partitions().validate_envelope(part, &key, &arg.group_binding_ref).map_err(e2)?;
+        let rcpt = st.actor.apply(arg.command).map_err(e2)?;
+        let frame = st.actor.encode_receipt_transport_frame(&rcpt).map_err(e2)?;
+        st.actor.validate_transport_frame(&frame).map_err(e2)?;
+        Ok(json!({ "partition": part.as_str(), "group_id": frame.group_id.as_label(), "profile": frame.profile.as_str(), "generation": frame.generation, "group_binding_ref": frame.group_binding_ref, "frame_digest": frame.frame_digest, "state_digest": rcpt.state_digest, "sequence": rcpt.sequence, "preserves_bytes_len": frame.encode_preserves_bytes().len(), "outcome": rcpt.outcome }))
+    }
     fn epistemic_cockpit_tool(a: Value, st: &McpServerState) -> RpcRes { let (cl, finp) = map_match! { a => { Value::Null => (None, None), Value::Object(mut m) if m.keys().all(|k| matches!(k.as_str(), "cluster" | "factory")) => (m.remove("cluster").and_then(|v| v.as_str().map(str::to_owned)), m.remove("factory").map(parse_arg::<proj::FactoryEpistemicInput>).transpose()?), _ => return Err((-32602, "invalid tool arguments".into())) } }; let snap = map_match! { cl.as_deref() => { Some(c) if c != st.cid() => SdlcDataspaceActor::new(c, "kiln2-mcp", 1).map_err(|e| (-32000, e.to_string()))?.snapshot(), _ => st.actor.snapshot() } }; let inp = finp.unwrap_or_else(|| proj::default_factory_epistemic_input(&snap)); let ef = proj::project_epistemic_cockpit_frame(None, proj::StreamResumeMode::FullResync, &snap, &[], &[], &[], &inp).map_err(|e| (-32000, e.to_string()))?; proj::verify_epistemic_cockpit_frame(&ef, None).map_err(|e| (-32000, e.to_string()))?; to_json(Ok(ef)) }
     fn cockpit_steer_tool(a: Value, st: &McpServerState) -> RpcRes { chk(!st.shadow_readonly, -32001, "shadow_readonly forbids operator steering mutations")?; let req: crate::server::OperatorSteeringRequest = parse_arg(a)?; let dec = crate::server::evaluate_operator_steering(st.shadow_readonly, st.cid(), st.trust_domain, st.now_secs, &req).map_err(|e| (-32001, e.to_string()))?; to_json(Ok(dec)) }
     fn claim_err_rpc((code, body): (u16, String)) -> (i32, String) { let rc = map_match! { code => { 403 => -32001, 404 => -32004, 409 => -32009, _ => -32002 } }; let msg = serde_json::from_str::<Value>(&body).ok().and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned)).unwrap_or(body); (rc, msg) }
@@ -126,92 +93,61 @@ def_fns! {
         st.now_secs = st.now_secs.max(last_ms / 1_000);
         to_json(Ok(res))
     }
-}
-fn dispatch_tool(c: ToolCallParams, st: &mut McpServerState) -> RpcRes {
-    let a = c.arguments;
-    map_match! { c.name.as_str() => {
-        "kiln2_status" => to_json(Ok(proj::project_fleet_status(&st.snap_for(&a)?, &[], &[]))),
-        "kiln2_claims" => to_json(Ok(proj::project_claims(&st.snap_for(&a)?))),
-        "kiln2_cockpit_envelope" => to_json(Ok(proj::project_cockpit_envelope(&st.snap_for(&a)?, &[], &[], &[]))),
-        "kiln2_epistemic_cockpit" => epistemic_cockpit_tool(a, st),
-        "kiln2_triad_status" => to_json(Ok(cmd::triad_status_from_snap(&st.snap_for(&a)?))),
-        "kiln2_drain_plan" => to_json(cmd::run_drain_plan(parse_arg(a)?)),
-        "kiln2_train_compile" => to_json(cmd::run_train_compile(parse_arg(a)?)),
-        "kiln2_rising_tide_check" => { let mut r: cmd::RisingTideCheckArgs = parse_arg(a)?; if r.subject_id.is_empty() { st.cid().clone_into(&mut r.subject_id); } to_json(cmd::run_rising_tide_check(r)) },
-        "kiln2_ouroboros_check" => to_json(cmd::run_ouroboros_check(parse_arg(a)?)),
-        "kiln2_cas_plan" => to_json(cmd::run_cas_plan(parse_arg(a)?)),
-        "kiln2_rsi_gate" => to_json(cmd::run_rsi_gate(parse_arg(a)?)),
-        "kiln2_cairn_build_gate" => to_json(cmd::run_cairn_build_gate(parse_arg(a)?)),
-        "kiln2_cockpit_steer" => cockpit_steer_tool(a, st),
-        "kiln2_apply_command" => apply_mutation(parse_arg(a)?, st),
-        "kiln2_claim_acquire" => claim_write_tool("acquire", a, st),
-        "kiln2_claim_touch" => claim_write_tool("touch", a, st),
-        "kiln2_claim_renew" => claim_write_tool("renew", a, st),
-        "kiln2_claim_release" => claim_write_tool("release", a, st),
-        "kiln2_claim_widen" => claim_write_tool("widen", a, st),
-        "kiln2_claim_narrow" => claim_write_tool("narrow", a, st),
-        _ => Err((-32601, "unknown MCP tool".into())),
-    } }
-}
-fn eval_mcp(req: McpRequest, st: &mut McpServerState) -> RpcRes {
-    chk(req.jsonrpc == "2.0", -32600, "jsonrpc version must be 2.0")?;
-    screen_secrets(&req.params)?;
-    map_match! { req.method.as_str() => {
-        "initialize" => Ok(json!({"protocolVersion":"2024-11-05","serverInfo":{"name":"kiln2","version":"0.1.0"},"capabilities":{"tools":{}}})),
-        "tools/list" => {
-            let mut tools = cmd::describe_mcp_surface().tools;
-            let writes = cmd::mcp_rows! {
-                ("kiln2_cockpit_steer", crate::server::OPERATOR_STEERING_SCHEMA, "Capability-verified TCB steering"),
-                ("kiln2_apply_command", "aspen.sdlc_command.v1", "Aspen SdlcCommand"),
-                ("kiln2_claim_acquire", "aspen.claims.acquire.v1", "Acquire fenced claim lease"),
-                ("kiln2_claim_touch", "aspen.claims.touch.v1", "Record touched paths on claim"),
-                ("kiln2_claim_renew", "aspen.claims.renew.v1", "Renew active claim lease"),
-                ("kiln2_claim_release", "aspen.claims.release.v1", "Release claim with fence check"),
-                ("kiln2_claim_widen", "aspen.claims.widen.v1", "Idempotently widen claim scopes"),
-                ("kiln2_claim_narrow", "aspen.claims.narrow.v1", "Idempotently narrow claim scopes"),
-            };
-            tools.extend(writes.into_iter().map(|(n, b, d)| mk! { McpToolDescriptor { name: n.into(), read_only: false, backed_by: b.into(), description: d.into() } }));
-            Ok(json!({ "tools": tools }))
-        },
-        "tools/call" => dispatch_tool(parse_arg(req.params)?, st),
-        _ => Err((-32601, "unknown JSON-RPC method".into())),
-    } }
-}
-pub fn handle_mcp_jsonrpc_line(line: &str, state: &mut McpServerState) -> McpResponse {
-    if line.len() > MAX_MCP_FRAME_BYTES {
-        return resp(Value::Null, Err((-32600, OVER_MSG.into())));
+    fn dispatch_tool(c: ToolCallParams, st: &mut McpServerState) -> RpcRes {
+        let a = c.arguments;
+        map_match! { c.name.as_str() => {
+            "kiln2_status" => to_json(Ok(proj::project_fleet_status(&st.snap_for(&a)?, &[], &[]))), "kiln2_claims" => to_json(Ok(proj::project_claims(&st.snap_for(&a)?))),
+            "kiln2_cockpit_envelope" => to_json(Ok(proj::project_cockpit_envelope(&st.snap_for(&a)?, &[], &[], &[]))), "kiln2_epistemic_cockpit" => epistemic_cockpit_tool(a, st),
+            "kiln2_triad_status" => to_json(Ok(cmd::triad_status_from_snap(&st.snap_for(&a)?))), "kiln2_drain_plan" => to_json(cmd::run_drain_plan(parse_arg(a)?)),
+            "kiln2_train_compile" => to_json(cmd::run_train_compile(parse_arg(a)?)),
+            "kiln2_rising_tide_check" => { let mut r: cmd::RisingTideCheckArgs = parse_arg(a)?; if r.subject_id.is_empty() { st.cid().clone_into(&mut r.subject_id); } to_json(cmd::run_rising_tide_check(r)) },
+            "kiln2_ouroboros_check" => to_json(cmd::run_ouroboros_check(parse_arg(a)?)), "kiln2_cas_plan" => to_json(cmd::run_cas_plan(parse_arg(a)?)),
+            "kiln2_rsi_gate" => to_json(cmd::run_rsi_gate(parse_arg(a)?)), "kiln2_cairn_build_gate" => to_json(cmd::run_cairn_build_gate(parse_arg(a)?)),
+            "kiln2_cockpit_steer" => cockpit_steer_tool(a, st), "kiln2_apply_command" => apply_mutation(parse_arg(a)?, st),
+            "kiln2_claim_acquire" => claim_write_tool("acquire", a, st), "kiln2_claim_touch" => claim_write_tool("touch", a, st),
+            "kiln2_claim_renew" => claim_write_tool("renew", a, st), "kiln2_claim_release" => claim_write_tool("release", a, st),
+            "kiln2_claim_widen" => claim_write_tool("widen", a, st), "kiln2_claim_narrow" => claim_write_tool("narrow", a, st),
+            _ => Err((-32601, "unknown MCP tool".into())),
+        } }
     }
-    map_match! { serde_json::from_str::<McpRequest>(line) => { Ok(req) => resp(req.id.clone(), eval_mcp(req, state)), Err(_) => resp(Value::Null, Err((-32700, "invalid JSON-RPC 2.0".into()))) } }
-}
-pub fn run_mcp_stdio_loop<R: BufRead, W: Write>(
-    mut r: R,
-    w: &mut W,
-    st: &mut McpServerState,
-) -> Result<usize, CliError> {
-    let (mut buf, mut n_ok) = (Vec::new(), 0usize);
-    let cap = MAX_MCP_FRAME_BYTES.saturating_add(2) as u64;
-    let me = |e: std::io::Error| CliError::Transport(e.to_string());
-    loop {
-        buf.clear();
-        if r.by_ref()
-            .take(cap)
-            .read_until(b'\n', &mut buf)
-            .map_err(me)?
-            == 0
-        {
-            break;
-        }
-        let line = std::str::from_utf8(&buf).map_or("", str::trim_end);
-        if !line.is_empty() {
-            let over = buf.len() > MAX_MCP_FRAME_BYTES && !buf.ends_with(b"\n");
-            let out = map_match! { over => { true => resp(Value::Null, Err((-32600, OVER_MSG.into()))), false => handle_mcp_jsonrpc_line(line, st) } };
-            serde_json::to_writer(&mut *w, &out)?;
-            w.write_all(b"\n").map_err(me)?;
-            n_ok = n_ok.saturating_add(1);
-        }
+    fn eval_mcp(req: McpRequest, st: &mut McpServerState) -> RpcRes {
+        chk(req.jsonrpc == "2.0", -32600, "jsonrpc version must be 2.0")?;
+        screen_secrets(&req.params)?;
+        map_match! { req.method.as_str() => {
+            "initialize" => Ok(json!({"protocolVersion":"2024-11-05","serverInfo":{"name":"kiln2","version":"0.1.0"},"capabilities":{"tools":{}}})),
+            "tools/list" => {
+                let mut tools = cmd::describe_mcp_surface().tools;
+                let writes = cmd::mcp_rows! {
+                    ("kiln2_cockpit_steer", crate::server::OPERATOR_STEERING_SCHEMA, "Capability-verified TCB steering"), ("kiln2_apply_command", "aspen.sdlc_command.v1", "Aspen SdlcCommand"),
+                    ("kiln2_claim_acquire", "aspen.claims.acquire.v1", "Acquire fenced claim lease"), ("kiln2_claim_touch", "aspen.claims.touch.v1", "Record touched paths on claim"),
+                    ("kiln2_claim_renew", "aspen.claims.renew.v1", "Renew active claim lease"), ("kiln2_claim_release", "aspen.claims.release.v1", "Release claim with fence check"),
+                    ("kiln2_claim_widen", "aspen.claims.widen.v1", "Idempotently widen claim scopes"), ("kiln2_claim_narrow", "aspen.claims.narrow.v1", "Idempotently narrow claim scopes"),
+                };
+                tools.extend(writes.into_iter().map(|(n, b, d)| mk! { McpToolDescriptor { name: n.into(), read_only: false, backed_by: b.into(), description: d.into() } }));
+                Ok(json!({ "tools": tools }))
+            },
+            "tools/call" => dispatch_tool(parse_arg(req.params)?, st),
+            _ => Err((-32601, "unknown JSON-RPC method".into())),
+        } }
     }
-    w.flush().map_err(me)?;
-    Ok(n_ok)
+    pub fn handle_mcp_jsonrpc_line(line: &str, state: &mut McpServerState) -> McpResponse {
+        if line.len() > MAX_MCP_FRAME_BYTES { return resp(Value::Null, Err((-32600, OVER_MSG.into()))); }
+        map_match! { serde_json::from_str::<McpRequest>(line) => { Ok(req) => resp(req.id.clone(), eval_mcp(req, state)), Err(_) => resp(Value::Null, Err((-32700, "invalid JSON-RPC 2.0".into()))) } }
+    }
+    pub fn run_mcp_stdio_loop<R: BufRead, W: Write>(mut r: R, w: &mut W, st: &mut McpServerState) -> Result<usize, CliError> {
+        let (mut buf, mut n_ok, cap, me) = (Vec::new(), 0usize, MAX_MCP_FRAME_BYTES.saturating_add(2) as u64, |e: std::io::Error| CliError::Transport(e.to_string()));
+        loop {
+            buf.clear();
+            if r.by_ref().take(cap).read_until(b'\n', &mut buf).map_err(me)? == 0 { break; }
+            let line = std::str::from_utf8(&buf).map_or("", str::trim_end);
+            if !line.is_empty() {
+                let over = buf.len() > MAX_MCP_FRAME_BYTES && !buf.ends_with(b"\n");
+                let out = map_match! { over => { true => resp(Value::Null, Err((-32600, OVER_MSG.into()))), false => handle_mcp_jsonrpc_line(line, st) } };
+                serde_json::to_writer(&mut *w, &out)?; w.write_all(b"\n").map_err(me)?; n_ok = n_ok.saturating_add(1);
+            }
+        }
+        w.flush().map_err(me)?; Ok(n_ok)
+    }
 }
 
 #[cfg(test)]

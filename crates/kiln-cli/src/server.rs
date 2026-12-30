@@ -1222,8 +1222,8 @@ def_fns! {
             let (code, ctype, extra_hdr, body) = dispatch_fleet_http(cfg, cl, &mut state, req);
             let cache = if ctype == "text/event-stream" { "Cache-Control: no-cache\r\n" } else { "" };
             let extra = extra_hdr.as_deref().unwrap_or("");
-            sock.write_all(format!("HTTP/1.1 {code} {}\r\nContent-Type: {ctype}\r\n{cache}{extra}Content-Length: {}\r\nConnection: close\r\n\r\n", status_reason(code), body.len()).as_bytes()).map_err(ioe)?;
-            sock.write_all(&body).map_err(ioe)?;
+            let _ = sock.write_all(format!("HTTP/1.1 {code} {}\r\nContent-Type: {ctype}\r\n{cache}{extra}Content-Length: {}\r\nConnection: close\r\n\r\n", status_reason(code), body.len()).as_bytes());
+            let _ = sock.write_all(&body);
             if !(log_probe && code == 200 && std::str::from_utf8(&body).is_ok_and(|s| s.contains("\"entries\":[]"))) { served = served.saturating_add(1); }
         }
         Ok(serde_json::json!({ "bound": bound, "cluster": cl, "served": cfg.max_requests, "role": state.role.as_str(), "current_term": state.env.hard_state.current_term, "redb_durable": state.db.is_some(), "replicated_peers_ok": state.replicated_peers_ok, "runtime_receipt": rcpt, "non_claims": rcpt.non_claims }))

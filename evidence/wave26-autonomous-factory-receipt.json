@@ -1,0 +1,243 @@
+{
+  "schema": "kiln2.wave26-autonomous-factory-receipt.v1",
+  "recorded_at_utc": "2026-12-30T20:57:00Z",
+  "author": "live-factory-w26",
+  "repo": "OnixResearch/kiln2",
+  "base_git_commit": "aa67365",
+  "cluster_id": "onix-prod",
+  "live_kiln2_activation": {
+    "endpoint": "http://127.0.0.1:8096",
+    "running_binary_store_path": "/mantle/store/050d9f5212257db7ad0e05d025303b84-kiln2/bin/kiln2",
+    "running_binary_generation": "wave22.1-pre-restart",
+    "status_before": {
+      "sequence": 162,
+      "current_fence": 71,
+      "commit_index": 159,
+      "state_digest": "b3:e6c871c533554d67f8843960473f449c8465b51298602a6605ac4e8f043eb7ef",
+      "cas_block_count": 324,
+      "compiled_workflow_count": 0,
+      "merge_verdict_count": 0,
+      "admitted_merge_count": 0,
+      "rejected_merge_count": 0
+    },
+    "status_after": {
+      "sequence": 175,
+      "current_fence": 91,
+      "commit_index": 169,
+      "state_digest": "b3:8220e29551d3735c9ab169ecc7f8b95423fe3cc6fe4b2ad97c9614179122b19a",
+      "cas_block_count": 496,
+      "compiled_workflow_count": 0,
+      "merge_verdict_count": 0,
+      "admitted_merge_count": 0,
+      "rejected_merge_count": 0
+    },
+    "architectural_root_cause_discovered": "The running Wave 22.1 kiln2 binary (050d9f52) and HEAD aa67365 server.rs exposed zero HTTP write endpoints for SdlcCommand::RecordMergeVerdict or CompiledWorkflow, omitted compiled_workflows from RedbRaftSnapshotEnvelope, and hardcoded &[] for workflows in validate_aspen_frame_and_project, run_fleet_serve_request, and build_cockpit_sse.",
+    "live_cas_admitted_compiled_workflows": [
+      {
+        "repo": "OnixResearch/vein",
+        "revision": "1e547958",
+        "batch_id": "wave26-vein-1e547958",
+        "change_id": "wave26-vein-verify",
+        "lattice_workflow_identity": "b3:5d6ad8a2df88c79d2d6bf0fd128cdf8beb95c0352ef692f7f793c0a51044d80a",
+        "graph_identity": "b3:071fcd1068f0b93f94014fad6000add5d10b55a3d4fb8cbeb8015aacf733a598",
+        "live_cas_put_digest": "b3:87db6cd2a4a7ca016f15f477518f6ab46f5d20744a10f1a1af7945401e764cf8",
+        "live_cas_bytes": 5055,
+        "live_cas_get_verified": true,
+        "factory_dispatch_verdict": "admitted",
+        "factory_dispatch_proof_receipt_digest": "b3:292cf4c502f7f13f13ed6dd03739e058a8d42a28d46f6954aa0e70f7a9975828",
+        "cairn_receipt_hash": "add6dae00d5f2284a0c325e3448335b5ee6c8f2d23f15829aa450911631a7e87"
+      },
+      {
+        "repo": "OnixResearch/kiln2",
+        "revision": "aa67365",
+        "batch_id": "wave26-kiln2-aa67365",
+        "change_id": "wave26-kiln2-verify",
+        "lattice_workflow_identity": "b3:d92fc82f585a5492f57c7916526bfb36d47e26dada831a662505fa0302a15da9",
+        "graph_identity": "b3:de6f3357acb89e74d5dbd0264031f37683a86465afe8195ec1412b494934f38a",
+        "live_cas_put_digest": "b3:45df5837cfab442c438e08ac4862ad974c2d85be76bd0dfb86adf71d5f40b13a",
+        "live_cas_bytes": 5055,
+        "live_cas_get_verified": true,
+        "factory_dispatch_verdict": "admitted",
+        "factory_dispatch_proof_receipt_digest": "b3:45049b5d6adc524ca2ac8f0ee3f58e05d145b73f090be9b193f54d78d4f83cb0",
+        "cairn_receipt_hash": "9ea2a8666442358044897c99859ceb464b59201d010aa2ba8ca23821fecedaca",
+        "mantle_eval_digest": "b3:83381b03f8c161a10aabc0530f3b553352b22cf327d3e8b9bb251f612d4f1801"
+      }
+    ],
+    "rising_tide_server_implementation": {
+      "file": "crates/kiln-cli/src/server.rs",
+      "file_blake3": "b3:6ab02cf17b6eb7f34454b3f44b001dfc316503d625c12a791183fee8b0881d29",
+      "routes_added": [
+        "POST /v1/workflows",
+        "GET /v1/workflows",
+        "POST /v1/merge-verdicts",
+        "GET /v1/merge-verdicts"
+      ],
+      "persistence_and_projection": [
+        "RedbRaftSnapshotEnvelope.compiled_workflows (serde default, backwards-compatible with pre-Wave26 snapshots)",
+        "SdlcCommand::RecordMergeVerdict wired to POST /v1/merge-verdicts after deterministic evaluate_merge_gate",
+        "validate_aspen_frame_and_project, run_fleet_serve_request, build_cockpit_sse, and build_health_json project live compiled_workflows instead of hardcoded &[]",
+        "flight-recorder replay_one_turn supports workflow_admit and merge_verdict turns deterministically"
+      ],
+      "verification": {
+        "loopback_http_redb_raft_test": "server::tests::workflows_and_merge_verdicts_persist_replicate_and_reject_invalid_payloads (PASS: 401 unauth, 400 malformed/placeholder/empty non_claims, 503 follower write deny, leader->follower Raft replication compiled_workflow_count=1 & merge_verdict_count=1, SSE & cockpit/contract propagation, flight-recorder replay ok=true, Redb restart reload exact state_digest match)",
+        "cargo_test_workspace": "322 passed, 0 failed, 0 ignored",
+        "repo_invariants": "37/37 passed (production_rust_loc_within_ceiling <= 12000 PASS)",
+        "cargo_clippy_lib_bins": "PASS (0 warnings)",
+        "rustfmt_edition_2024": "PASS",
+        "cargo_octet_guard_server_rs": "0 findings (9ms)",
+        "vein_guard_server_rs": "clean (0 findings, 28ms)",
+        "lattice_pre_commit_no_daemon": "PASS (completed=17, skipped=14, cache_hits=15)"
+      }
+    }
+  },
+  "aspen3_drift_audit": {
+    "command": "nu scripts/fleet_drift_sentinel.nu scan --json",
+    "transport": "iroh-quic",
+    "alpn": "/onix/kiln2-ctrl/1",
+    "ssh_invocations": 0,
+    "nix_invocations": 0,
+    "mutation_executed": false,
+    "scan_digest": "b3:586f43d6137040deb3831fc6383d860e5768a87bff6b71bd1a8952cbb58631f9",
+    "remediation_proposal_digest": "b3:148b5e807534ac411304396827c96fd6c10dd44f418aa3d32a8b3ef9e3532009",
+    "drift_count": 1,
+    "britton_desktop_clean_services": "5/5",
+    "aspen3_clean_services": "4/5",
+    "molten_fabric_resolved_clean": true,
+    "single_remaining_drift": {
+      "drift_id": "aspen3:aspen-vault.service:nix_store_unit_or_dropin_regression-a27cda71d609",
+      "code": "NIX_STORE_UNIT_OR_DROPIN_REGRESSION",
+      "severity": "high",
+      "host": "aspen3",
+      "service": "aspen-vault.service",
+      "observed": "FragmentPath=/etc/systemd/system/aspen-vault.service; DropInPaths=/nix/store/sjc3iz51z1d0kspsnmgkdnwz691djxzb-onixos-system-aspen3/etc/systemd/system/aspen-vault.service.d/20-roaming-bind.conf",
+      "expected": "Mantle-native unit under /usr/local/lib/systemd/system/ or /etc/systemd/system/ with zero /nix/store/ drop-ins"
+    },
+    "kiln2_parity": {
+      "parity_ok": true,
+      "state_digests_match": true,
+      "projects_digests_match": true,
+      "enrolled_projects": 88,
+      "projects_digest": "b3:3bac9de97dde7cefe2e16e3015948a89a22dd187dea7c800c2aebd8b082aadea"
+    },
+    "compute_offers": {
+      "all_fresh": true,
+      "britton_desktop_accelerators": 3,
+      "aspen3_accelerators": 2
+    },
+    "track_b_readiness_status": "partial_ready_pending_aspen_vault_cutover: britton-desktop 5/5 clean, aspen3 4/5 clean (molten-fabric NRestarts=0), Iroh QUIC parity + compute offers healthy; zero-drift convergence requires cutting over aspen3:aspen-vault.service via onix-core main + onix-deploy aspen3"
+  },
+  "fleet_strict_promotion": {
+    "manifest_path": "deploy/projects.ncl",
+    "manifest_blake3": "b3:5f5fcca4a9ade0a9db42149564f7fe4ff53200a3aae89113a73fca7cf92e43b2",
+    "promoted_batch_bc_repos": [
+      {
+        "repo": "OnixResearch/data-lab",
+        "batch": "B",
+        "local_main_commit": "b607216",
+        "cairn_receipt_hash": "16cb3cfe73161b26",
+        "cairn_strict_issues": 0
+      },
+      {
+        "repo": "OnixResearch/fabric-lab",
+        "batch": "B",
+        "local_main_commit": "8fc27d4",
+        "cairn_receipt_hash": "4bedde12b336cc8d",
+        "cairn_strict_issues": 0
+      },
+      {
+        "repo": "OnixResearch/inference-lab",
+        "batch": "B",
+        "local_main_commit": "a17340e",
+        "cairn_receipt_hash": "cf3a9c0e002c594b",
+        "cairn_strict_issues": 0
+      },
+      {
+        "repo": "OnixResearch/security-lab",
+        "batch": "B",
+        "local_main_commit": "ef5c1f0",
+        "cairn_receipt_hash": "1bbd6a700b8cc4fe",
+        "cairn_strict_issues": 0
+      },
+      {
+        "repo": "OnixResearch/systems-lab",
+        "batch": "B",
+        "local_main_commit": "994c046",
+        "cairn_receipt_hash": "8c65bb1364fd1053",
+        "cairn_strict_issues": 0
+      },
+      {
+        "repo": "OnixResearch/trace-lab",
+        "batch": "B",
+        "local_main_commit": "968169f",
+        "cairn_receipt_hash": "042e3d3a591e02fc",
+        "cairn_strict_issues": 0
+      },
+      {
+        "repo": "OnixResearch/research-lab",
+        "batch": "C",
+        "local_main_commit": "67b02ad",
+        "cairn_receipt_hash": "4d39d9d3aff19822",
+        "cairn_strict_issues": 0
+      },
+      {
+        "repo": "OnixResearch/onix-mesh",
+        "batch": "C",
+        "local_main_commit": "7a357d5",
+        "cairn_receipt_hash": "ecd4edb7154948cf",
+        "cairn_strict_issues": 0
+      },
+      {
+        "repo": "OnixResearch/compiler-lab",
+        "batch": "C",
+        "local_main_commit": "500d589",
+        "cairn_receipt_hash": "a97374ec1144b446",
+        "cairn_strict_issues": 0
+      }
+    ],
+    "sweep_before": {
+      "total_repos": 88,
+      "strict_repos": 75,
+      "strict_admitted": 73,
+      "strict_needs_attention": 2,
+      "observe_repos": 13,
+      "observe_with_issues": 13,
+      "digest": "b3:fe212489abf9fab933cda79ab0500cb5691f8ff49f71b0e4136809af8e157ed7"
+    },
+    "sweep_after": {
+      "total_repos": 88,
+      "strict_repos": 84,
+      "strict_admitted": 82,
+      "strict_needs_attention": 2,
+      "observe_repos": 4,
+      "observe_with_issues": 4,
+      "remaining_observe_repos": [
+        "OnixComputer/onix-core",
+        "OnixResearch/animus",
+        "OnixResearch/basalt",
+        "OnixResearch/trellis"
+      ],
+      "remaining_strict_needs_attention_repos": [
+        "OnixResearch/lattice",
+        "OnixResearch/onixos"
+      ],
+      "promoted_batch_bc_strict_admitted_count": "9/9 (verified admitted under both explicit CAIRN_POLICY and env -u CAIRN_POLICY on cairn 8045593f)",
+      "sweep_after_without_cairn_policy_env": {
+        "cairn_binary_commit": "8045593fef75349a09e9bebea9359f9f4a534013",
+        "cairn_binary_blake3": "b3:b43b8caaa5f770d78c967f4101709ce8dda07a8be52572f6ae801fca5f72a7f9",
+        "strict_admitted": 60,
+        "strict_repos": 84,
+        "observe_tracked": 4,
+        "needs_attention": 24,
+        "digest": "b3:f9b3370b1644095295ce23fe61960f361b5ff8d7c171fa019ba4cae8a16e4d9a",
+        "explanation": "All 9 promoted Batch B/C repos pass 0 issues under env -u CAIRN_POLICY; 22 previously-passing repos (bounded-cache, bounded-http, bounded-observability, bounded-tree, campaign, chaoscontrol, choregraph, component-lifecycle, differential-execution-harness, durable-authority-state, durable-file-publication, hardened-wasmtime-runtime, host-control, kamacite, nickel-eval, preserves-admission-core, schema-identity-core, schema-migration-core, site, transactional-reconciliation-core, ucan, wiki) now surface stale repo-local cairn-policy/generated/cairn-policy.json containing removed field generated_agent_workflow_policy when validated by Wave 26 cairn 8045593f without CAIRN_POLICY."
+      },
+      "cairn_policy_regression_caught_and_resolved": "Caught initial ~/.local/bin/cairn (wave24-lean-merge) failing on 58/88 repos lacking local cairn-policy/generated/cairn-policy.json when CAIRN_POLICY was unset; escalated to tools-fix-w26 who landed embedded default policy fallback in OnixResearch/cairn 8045593f and re-installed ~/.local/bin/cairn."
+    }
+  },
+  "non_claims": [
+    "Live production kiln2.service on britton-desktop and aspen3 was not restarted or mutated; live GET http://127.0.0.1:8096/v1/status continues to report compiled_workflow_count=0 and merge_verdict_count=0 until a rebuilt Wave 26 kiln2 binary is rolled out via onix-deploy.",
+    "New POST /v1/workflows and POST /v1/merge-verdicts Raft-replicated routes are verified by automated loopback HTTP, leader-to-follower replication, flight-recorder replay, and Redb restart reload tests in crates/kiln-cli/src/server.rs, which does not substitute for post-deploy Track B two-host physical verification.",
+    "onix-deploy was not invoked, no systemd units were mutated, no Pijul/Git commits were recorded or pushed, and no kiln2 claims were acquired or released by this worker.",
+    "Promoting 9 Batch B/C repositories to strict in deploy/projects.ncl reflects confirmed cairn validate --strict 0-issue local main commits; canonical checkouts of lattice and onixos remain needs_attention until fleet-core-w26 worktrees are merged."
+  ]
+}

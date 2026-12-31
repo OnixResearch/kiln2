@@ -16,10 +16,12 @@ use clap::{Args, ValueEnum};
 use kiln_aspen_actors as asp;
 use kiln_domain::{
     Blake3Hex64, ClaimError, ClaimId, ClaimLease, ClaimRequest, ClaimScope, DirectLanIrohUri,
-    HolderId, MAX_WHOLE_REPO_LEASE_MS, PinnedTrustRoot, claims::MAX_NARROW_LEASE_MS,
-    has_forbidden_control_byte,
+    HolderId, MAX_WHOLE_REPO_LEASE_MS, MergeGateVerdict, MergeTrainEntry, MergeTrainInput,
+    NegativeDenyReceipt, PinnedTrustRoot, ProofCertReceipt, VeinDriftFinding,
+    claims::MAX_NARROW_LEASE_MS, evaluate_merge_gate, has_forbidden_control_byte,
 };
 use kiln_forge_github::{validate_repo_name, verify_webhook_signature};
+use kiln_lattice_compiler as lat;
 use kiln_projections as proj;
 use redb::{
     Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition, TableError,
@@ -82,7 +84,8 @@ dto! {
     pub RedbHardState { pub term: u64, #[serde(default, skip_serializing_if = "Option::is_none")] pub voted_for: Option<String>, pub commit_index: u64, pub applied_index: u64, pub prevote_enabled: bool, pub transfer_leadership_supported: bool, pub storage_backend: RaftStorageBackend, pub quorum: QuorumStatus, #[serde(default = "default_term_one")] pub current_term: u64, #[serde(default, skip_serializing_if = "Option::is_none")] pub leader_id: Option<String>, #[serde(default)] pub leader_lease_until_ms: u64 }
     pub EnrolledProject { pub repo: String, pub vcs: String, pub default_branch: String, #[serde(default)] pub claim_units: Vec<String>, #[serde(default)] pub cairn_enabled: bool, #[serde(default)] pub vein_octet_enabled: bool, #[serde(default)] pub mneme_enabled: bool, #[serde(default)] pub mantle_native: bool, #[serde(default, skip_serializing_if = "Option::is_none")] pub tier: Option<String> }
     pub VerifiedForgeEvent { pub delivery_id: String, pub event: String, pub repo: String, #[serde(default, skip_serializing_if = "Option::is_none")] pub action: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] pub pr_number: Option<u64>, #[serde(default, skip_serializing_if = "Option::is_none")] pub head_sha: Option<String>, pub payload_blake3: Blake3Hex64 }
-    pub RedbRaftSnapshotEnvelope { pub schema: String, pub cluster_id: String, pub generation: u64, pub leader_node_id: String, pub hard_state: RedbHardState, pub log_digest: Blake3Hex64, pub snapshot_blake3: Blake3Hex64, pub snapshot: Snap, pub non_claims: Vec<String>, #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub projects: BTreeMap<String, EnrolledProject>, #[serde(default, skip_serializing_if = "Vec::is_empty")] pub forge_events: Vec<VerifiedForgeEvent>, #[serde(default)] pub ext_sequence: u64, #[serde(default)] pub max_claim_id_issued: u64, #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub state_roots: BTreeMap<String, String>, #[serde(default, skip_serializing_if = "Option::is_none")] pub last_trace_turn: Option<TraceTurnRecord> }
+    pub RedbRaftSnapshotEnvelope { pub schema: String, pub cluster_id: String, pub generation: u64, pub leader_node_id: String, pub hard_state: RedbHardState, pub log_digest: Blake3Hex64, pub snapshot_blake3: Blake3Hex64, pub snapshot: Snap, pub non_claims: Vec<String>, #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub projects: BTreeMap<String, EnrolledProject>, #[serde(default, skip_serializing_if = "Vec::is_empty")] pub forge_events: Vec<VerifiedForgeEvent>, #[serde(default, skip_serializing_if = "Vec::is_empty")] pub compiled_workflows: Vec<lat::CompiledWorkflow>, #[serde(default)] pub ext_sequence: u64, #[serde(default)] pub max_claim_id_issued: u64, #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub state_roots: BTreeMap<String, String>, #[serde(default, skip_serializing_if = "Option::is_none")] pub last_trace_turn: Option<TraceTurnRecord> }
+    pub MergeVerdictRequest { pub entry: MergeTrainEntry, #[serde(default)] pub changed_files: Vec<String>, pub octet_seams_passed: bool, #[serde(default)] pub drift_findings: Vec<VeinDriftFinding>, #[serde(default)] pub proof_receipts: Vec<ProofCertReceipt>, #[serde(default)] pub negative_deny_receipts: Vec<NegativeDenyReceipt>, pub non_claims: Vec<String> }
     pub TransferLeadershipReceipt { pub from_leader: String, pub to_leader: String, pub term: u64, pub commit_index: u64, pub generation: u64, pub non_claims: Vec<String> }
     pub MoltenFabricPeerConfig { pub protocol: PeerTransportProtocol, pub peer_uri: String, pub peer_trust_root_hex: String, pub local_node_id_hex: String }
     pub VerifiedRuntimeReceipt { pub schema: String, pub cluster_id: String, pub generation: u64, pub term: u64, pub commit_index: u64, pub leader_node_id: String, pub state_digest: Blake3Hex64, pub snapshot_blake3: Blake3Hex64, pub schema_blake3: String, pub non_claims: Vec<String> }
@@ -116,6 +119,7 @@ def_fns! {
     #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)] #[serde(untagged)] pub enum HolderInput { Structured(HolderId), Label(String) }
     #[derive(Clone, Debug, Deserialize)] #[serde(deny_unknown_fields)] struct EnrollBatch { #[serde(default)] schema_version: Option<String>, projects: Vec<EnrolledProject> }
     #[derive(Clone, Debug, Deserialize)] #[serde(untagged)] enum EnrollRequest { Batch(EnrollBatch), Single(EnrolledProject) }
+    #[derive(Clone, Debug, Deserialize)] #[serde(deny_unknown_fields)] struct CompiledWfReq { workflow: lat::CompiledWorkflow, non_claims: Vec<String> } #[derive(Clone, Debug, Deserialize)] #[serde(deny_unknown_fields)] struct CairnWfReq { cairn: lat::CairnVerificationSpec, non_claims: Vec<String> } #[derive(Clone, Debug, Deserialize)] #[serde(deny_unknown_fields)] struct MergeWfReq { merge_train: lat::MergeTrainBatchSpec, non_claims: Vec<String> } #[derive(Clone, Debug, Deserialize)] #[serde(untagged)] enum WorkflowSubmitRequest { Compiled(Box<CompiledWfReq>), Cairn(CairnWfReq), MergeTrain(MergeWfReq) }
     impl NodeRole { pub const fn as_str(self) -> &'static str { map_match! { self => { Self::Leader => "leader", Self::Follower => "follower", Self::Witness => "witness" } } } }
     const fn default_term_one() -> u64 { 1 }
     fn sync_hard_state(env: &mut Env) {
@@ -135,14 +139,14 @@ def_fns! {
     fn check_nc(nc: &[String]) -> Res<()> { guard_all! { te; (!nc.is_empty() && nc.iter().all(|s| !s.trim().is_empty() && !has_secret(s)), "non_claims missing or secret-bearing") }; Ok(()) }
     pub fn compute_redb_snapshot_blake3(snap: &Snap) -> Res<Blake3Hex64> { Ok(Blake3Hex64::hash_bytes(&serde_json::to_vec(snap)?)) }
     fn projects_digest(projects: &BTreeMap<String, EnrolledProject>) -> Res<Blake3Hex64> { Ok(Blake3Hex64::hash_bytes(&serde_json::to_vec(projects)?)) }
-    fn effective_digest_for(actor: &asp::SdlcDataspaceActor, projects: &BTreeMap<String, EnrolledProject>, forge_events: &[VerifiedForgeEvent]) -> Res<Blake3Hex64> {
+    fn effective_digest_for(actor: &asp::SdlcDataspaceActor, projects: &BTreeMap<String, EnrolledProject>, forge_events: &[VerifiedForgeEvent], workflows: &[lat::CompiledWorkflow]) -> Res<Blake3Hex64> {
         let base = actor.snapshot().state_digest;
-        if projects.is_empty() && forge_events.is_empty() { Ok(base) } else { Ok(Blake3Hex64::hash_bytes(&serde_json::to_vec(&(&base, projects, forge_events))?)) }
+        if projects.is_empty() && forge_events.is_empty() && workflows.is_empty() { Ok(base) } else if workflows.is_empty() { Ok(Blake3Hex64::hash_bytes(&serde_json::to_vec(&(&base, projects, forge_events))?)) } else { Ok(Blake3Hex64::hash_bytes(&serde_json::to_vec(&(&base, projects, forge_events, workflows))?)) }
     }
     fn effective_snap(actor: &asp::SdlcDataspaceActor, env: &Env) -> Res<Snap> {
         let mut s = actor.snapshot();
         s.sequence = s.sequence.saturating_add(env.ext_sequence);
-        s.state_digest = effective_digest_for(actor, &env.projects, &env.forge_events)?;
+        s.state_digest = effective_digest_for(actor, &env.projects, &env.forge_events, &env.compiled_workflows)?;
         Ok(s)
     }
     fn http_tok(h: &str) -> Option<&str> { h.lines().next()?.split_whitespace().nth(1) }
@@ -237,25 +241,25 @@ def_fns! {
             Err(te(&format!("live Iroh QUIC unavailable for `{cl}`; raw TCP/offline_snap forbidden")))
         }
     }
-    pub fn validate_aspen_frame_and_project(r: &Rtr, f: &PFrame, mg: u64, snap: &Snap, st: &mut Stream, md: proj::StreamResumeMode) -> Res<SFrame> {
+    pub fn validate_aspen_frame_and_project(r: &Rtr, f: &PFrame, mg: u64, snap: &Snap, wfs: &[lat::CompiledWorkflow], st: &mut Stream, md: proj::StreamResumeMode) -> Res<SFrame> {
         guard_all! { te; (f.generation >= mg.max(1), "stale Aspen generation") };
         asp::validate_partition_transport_frame(r, f)?;
-        let prev = st.cursor().cloned(); let out = st.advance(md, snap, &[], &[], &[])?;
+        let prev = st.cursor().cloned(); let out = st.advance(md, snap, wfs, &[], &[])?;
         proj::verify_cockpit_stream_frame(&out, prev.as_ref())?; Ok(out)
     }
-    pub fn run_fleet_serve_request(path: &str, r: &Rtr, f: &PFrame, mg: u64, snap: &Snap, st: &mut Stream) -> Res<(u16, String)> {
+    pub fn run_fleet_serve_request(path: &str, r: &Rtr, f: &PFrame, mg: u64, snap: &Snap, wfs: &[lat::CompiledWorkflow], st: &mut Stream) -> Res<(u16, String)> {
         let same = st.cursor().is_some_and(|c| c.sequence == snap.sequence && c.state_digest == snap.state_digest);
         let gap_ok = st.cursor().is_some_and(|c| snap.sequence > c.sequence && snap.sequence - c.sequence <= proj::MAX_WATCH_RING_EVENTS as u64);
         let mut fresh = Stream::new();
         let (stream, md) = map_match! { (path == "/v1/cockpit/stream", same, gap_ok) => { (false, _, _) | (true, true, _) => (&mut fresh, proj::StreamResumeMode::FullResync), (true, false, true) => (st, proj::StreamResumeMode::Incremental), (true, false, false) => (st, proj::StreamResumeMode::FullResync) } };
         let prev_cur = stream.cursor().cloned();
-        let pf = validate_aspen_frame_and_project(r, f, mg, snap, stream, md)?;
+        let pf = validate_aspen_frame_and_project(r, f, mg, snap, wfs, stream, md)?;
         let (sch, nc) = (proj::COCKPIT_DTO_SCHEMA_BLAKE3.to_owned(), vec![RUNTIME_NC.to_owned()]);
         let body = map_match! { path => {
-            "/v1/health" => serde_json::to_string(&serde_json::json!({ "status": "ok", "mode": "read_only_shadow", "runtime": MOLTEN_RAFT_RUNTIME_SCHEMA, "transport": MOLTEN_FABRIC_TRANSPORT_SCHEMA, "cluster": snap.cluster_id, "schema_blake3": sch, "sequence": snap.sequence, "current_fence": snap.current_fence, "active_claim_count": snap.active_claims.len(), "non_claims": nc }))?,
+            "/v1/health" => serde_json::to_string(&serde_json::json!({ "status": "ok", "mode": "read_only_shadow", "runtime": MOLTEN_RAFT_RUNTIME_SCHEMA, "transport": MOLTEN_FABRIC_TRANSPORT_SCHEMA, "cluster": snap.cluster_id, "schema_blake3": sch, "sequence": snap.sequence, "current_fence": snap.current_fence, "active_claim_count": snap.active_claims.len(), "merge_verdict_count": snap.merge_verdicts.len(), "compiled_workflow_count": wfs.len(), "non_claims": nc }))?,
             "/v1/snapshot" => serde_json::to_string(&mk! { LiveAuthorityResponse { generation: f.generation, schema_blake3: sch, snapshot: snap.clone(), frame: pf, non_claims: nc } })?,
             "/v1/status" => serde_json::to_string(&pf.envelope.fleet)?, "/v1/cockpit/stream" => serde_json::to_string(&pf)?, "/v1/cockpit/contract" => serde_json::to_string(&pf.envelope)?,
-            "/v1/cockpit/factory" => { let inp = proj::default_factory_epistemic_input(snap); let ef = proj::project_epistemic_cockpit_frame(prev_cur.as_ref(), md, snap, &[], &[], &[], &inp)?; proj::verify_epistemic_cockpit_frame(&ef, prev_cur.as_ref())?; serde_json::to_string(&ef)? },
+            "/v1/cockpit/factory" => { let inp = proj::default_factory_epistemic_input(snap); let ef = proj::project_epistemic_cockpit_frame(prev_cur.as_ref(), md, snap, wfs, &[], &[], &inp)?; proj::verify_epistemic_cockpit_frame(&ef, prev_cur.as_ref())?; serde_json::to_string(&ef)? },
             "/v1/claims" => serde_json::to_string(&proj::project_claims(snap))?,
             _ => return Err(te("unknown fleet-serve route"))
         } };
@@ -855,7 +859,8 @@ def_fns! {
         let cap = mk! { FlightRecorderCapsule { schema: FLIGHT_RECORDER_CAPSULE_SCHEMA.into(), cluster: snap.cluster_id, actor_id, base_envelope, turn_count, final_state_digest: snap.state_digest, capsule_digest, turns } };
         serde_json::to_string(&cap).map_or_else(|e| http_err(500, &e.to_string()), |b| (200, b))
     }
-    fn replay_one_turn(actor: &mut asp::SdlcDataspaceActor, projects: &mut BTreeMap<String, EnrolledProject>, forge_events: &mut Vec<VerifiedForgeEvent>, turn: &TraceTurnRecord) -> Result<(), ()> {
+    fn upsert_workflow(workflows: &mut Vec<lat::CompiledWorkflow>, wf: lat::CompiledWorkflow) { if let Some(slot) = workflows.iter_mut().find(|x| x.request_identity == wf.request_identity) { *slot = wf; } else { if workflows.len() >= 256 { workflows.remove(0); } workflows.push(wf); } }
+    fn replay_one_turn(actor: &mut asp::SdlcDataspaceActor, projects: &mut BTreeMap<String, EnrolledProject>, forge_events: &mut Vec<VerifiedForgeEvent>, workflows: &mut Vec<lat::CompiledWorkflow>, turn: &TraceTurnRecord) -> Result<(), ()> {
         let p = turn.payload_json.clone();
         match turn.kind.as_str() {
             "claim_acquire" => apply_claim_acquire_at(actor, turn.timestamp_ms, serde_json::from_value(p).map_err(|_| ())?).map(|_| ()).map_err(|_| ()),
@@ -864,16 +869,10 @@ def_fns! {
             "claim_release" => apply_claim_release(actor, serde_json::from_value(p).map_err(|_| ())?).map(|_| ()).map_err(|_| ()),
             "claim_widen" => apply_claim_resize(actor, serde_json::from_value(p).map_err(|_| ())?, true).map(|_| ()).map_err(|_| ()),
             "claim_narrow" => apply_claim_resize(actor, serde_json::from_value(p).map_err(|_| ())?, false).map(|_| ()).map_err(|_| ()),
-            "project_enroll" => {
-                let list: Vec<EnrolledProject> = serde_json::from_value(p).map_err(|_| ())?;
-                for raw in list { let v = validate_project(raw).map_err(|_| ())?; projects.insert(v.repo.clone(), v); }
-                Ok(())
-            }
-            "github_webhook" => {
-                let ev: VerifiedForgeEvent = serde_json::from_value(p).map_err(|_| ())?;
-                if forge_events.len() >= 256 { forge_events.remove(0); }
-                forge_events.push(ev); Ok(())
-            }
+            "project_enroll" => { for raw in serde_json::from_value::<Vec<EnrolledProject>>(p).map_err(|_| ())? { let v = validate_project(raw).map_err(|_| ())?; projects.insert(v.repo.clone(), v); } Ok(()) }
+            "github_webhook" => { let ev: VerifiedForgeEvent = serde_json::from_value(p).map_err(|_| ())?; if forge_events.len() >= 256 { forge_events.remove(0); } forge_events.push(ev); Ok(()) }
+            "merge_verdict" => actor.apply(asp::SdlcCommand::RecordMergeVerdict(serde_json::from_value::<MergeGateVerdict>(p).map_err(|_| ())?)).map(|_| ()).map_err(|_| ()),
+            "workflow_admit" => { upsert_workflow(workflows, serde_json::from_value::<lat::CompiledWorkflow>(p).map_err(|_| ())?); Ok(()) }
             _ => Err(()),
         }
     }
@@ -942,9 +941,9 @@ def_fns! {
         let cap: FlightRecorderCapsule = match serde_json::from_slice(&req.body) { Ok(v) => v, Err(e) => return http_err(400, &format!("invalid flight-recorder capsule: {e}")) };
         if cap.schema != FLIGHT_RECORDER_CAPSULE_SCHEMA { return http_err(400, "invalid flight-recorder capsule schema"); }
         let aid = cap.actor_id.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("kiln2-fleet-serve");
-        let (mut actor, mut projects, mut forge_events) = match cap.base_envelope.as_ref() {
-            Some(base) => match hydrate_actor_from_envelope(base) { Ok(a) => (a, base.projects.clone(), base.forge_events.clone()), Err(e) => return http_err(400, &e.to_string()) },
-            None => match asp::SdlcDataspaceActor::new(&cap.cluster, aid, 1) { Ok(a) => (a, BTreeMap::new(), Vec::new()), Err(e) => return http_err(400, &e.to_string()) },
+        let (mut actor, mut projects, mut forge_events, mut workflows) = match cap.base_envelope.as_ref() {
+            Some(base) => match hydrate_actor_from_envelope(base) { Ok(a) => (a, base.projects.clone(), base.forge_events.clone(), base.compiled_workflows.clone()), Err(e) => return http_err(400, &e.to_string()) },
+            None => match asp::SdlcDataspaceActor::new(&cap.cluster, aid, 1) { Ok(a) => (a, BTreeMap::new(), Vec::new(), Vec::new()), Err(e) => return http_err(400, &e.to_string()) },
         };
         let (mut replayed, mut first_div, mut merkle_ok, mut prev_hash, mut saw_hashed): (u64, Option<u64>, bool, Option<&str>, bool) = (0, None, true, None, false);
         for (idx, turn) in cap.turns.iter().enumerate() {
@@ -959,13 +958,13 @@ def_fns! {
             };
             if !chain_ok { merkle_ok = false; first_div = Some(turn.turn_index); break; }
             if !turn.turn_hash.is_empty() { prev_hash = Some(turn.turn_hash.as_str()); }
-            let pre_ok = effective_digest_for(&actor, &projects, &forge_events).is_ok_and(|d| d == turn.pre_state_digest);
-            let step_ok = pre_ok && replay_one_turn(&mut actor, &mut projects, &mut forge_events, turn).is_ok();
-            let post_ok = step_ok && effective_digest_for(&actor, &projects, &forge_events).is_ok_and(|d| d == turn.post_state_digest);
+            let pre_ok = effective_digest_for(&actor, &projects, &forge_events, &workflows).is_ok_and(|d| d == turn.pre_state_digest);
+            let step_ok = pre_ok && replay_one_turn(&mut actor, &mut projects, &mut forge_events, &mut workflows, turn).is_ok();
+            let post_ok = step_ok && effective_digest_for(&actor, &projects, &forge_events, &workflows).is_ok_and(|d| d == turn.post_state_digest);
             if !post_ok { first_div = Some(turn.turn_index); break; }
             replayed = replayed.saturating_add(1);
         }
-        let final_digest = match effective_digest_for(&actor, &projects, &forge_events) { Ok(d) => d, Err(e) => return http_err(500, &e.to_string()) };
+        let final_digest = match effective_digest_for(&actor, &projects, &forge_events, &workflows) { Ok(d) => d, Err(e) => return http_err(500, &e.to_string()) };
         let ok = merkle_ok && first_div.is_none() && final_digest == cap.final_state_digest && replayed == u64::try_from(cap.turns.len()).unwrap_or(u64::MAX);
         (200, serde_json::json!({ "schema": FLIGHT_RECORDER_REPLAY_SCHEMA, "ok": ok, "deterministic": ok, "merkle_chain_valid": merkle_ok, "replayed_turns": replayed, "first_divergence_turn": first_div, "final_state_digest": final_digest, "expected_final_state_digest": cap.final_state_digest }).to_string())
     }
@@ -1056,9 +1055,45 @@ def_fns! {
         let pd = match projects_digest(&st.env.projects) { Ok(d) => d, Err(e) => return http_err(500, &e.to_string()) };
         (200, serde_json::json!({ "ok": true, "enrolled_count": enrolled_count, "total_projects": st.env.projects.len(), "projects_digest": pd, "sequence": snap.sequence, "commit_index": st.env.hard_state.commit_index, "state_digest": snap.state_digest, "replicated_peers_ok": st.replicated_peers_ok }).to_string())
     }
+    fn check_leader_post(cfg: &Cfg, req: &ParsedReq, st: &ServeState, label: &str) -> Result<(), (u16, String)> { if req.method != "POST" { Err(http_err(405, &format!("GET or POST required for {label}"))) } else if cfg.shadow_readonly { Err(http_err(403, &format!("shadow_readonly forbids {label} mutations"))) } else if st.role != NodeRole::Leader { Err(not_leader_err(st)) } else { Ok(()) } }
+    fn handle_merge_verdicts(cfg: &Cfg, req: &ParsedReq, st: &mut ServeState) -> (u16, String) {
+        if req.method == "GET" { return effective_snap(&st.actor, &st.env).and_then(|s| Ok(serde_json::to_string(&proj::project_merge_train(&s))?)).map_or_else(|e| http_err(500, &e.to_string()), |b| (200, b)); }
+        if let Err(e) = check_leader_post(cfg, req, st, "merge verdicts") { return e; }
+        let mut mr: MergeVerdictRequest = match serde_json::from_slice(&req.body) { Ok(v) => v, Err(e) => return http_err(400, &format!("invalid merge verdict request: {e}")) };
+        if let Err(e) = check_nc(&mr.non_claims) { return http_err(400, &e.to_string()); }
+        mr.entry.repo = match validate_repo_slug(&mr.entry.repo) { Ok(v) => v, Err(e) => return e }; mr.entry.change_id = match check_clean(&mr.entry.change_id, "invalid change_id") { Ok(v) => v, Err(e) => return e };
+        if mr.entry.head_digest.is_repeated_byte_placeholder() { return http_err(400, "placeholder head_digest forbidden"); }
+        for f in &mut mr.changed_files { *f = match check_clean(f, "invalid changed_file") { Ok(v) => v, Err(e) => return e }; }
+        let verdict = match evaluate_merge_gate(&mk! { MergeTrainInput { entry: mr.entry, changed_files: mr.changed_files, octet_seams_passed: mr.octet_seams_passed, drift_findings: mr.drift_findings, proof_receipts: mr.proof_receipts, negative_deny_receipts: mr.negative_deny_receipts } }) { Ok(v) => v, Err(e) => return http_err(400, &e.to_string()) };
+        let (pre_digest, payload_val) = match (effective_snap(&st.actor, &st.env), serde_json::to_value(&verdict)) { (Ok(s), Ok(v)) => (s.state_digest, v), (Err(e), _) => return http_err(500, &e.to_string()), (_, Err(e)) => return http_err(500, &e.to_string()) };
+        if let Err(e) = st.actor.apply(asp::SdlcCommand::RecordMergeVerdict(verdict.clone())) { return map_actor_err(&st.actor, None, e); }
+        let ts = wall_now_ms(&mut st.last_now_ms, None);
+        let snap = match commit_with_trace(cfg, st, "merge_verdict", pre_digest, ts, payload_val) { Ok(s) => s, Err(e) => return e };
+        let admitted = snap.merge_verdicts.values().filter(|v| v.admitted).count();
+        (200, serde_json::json!({ "ok": true, "verdict": verdict, "merge_verdict_count": snap.merge_verdicts.len(), "admitted_merge_count": admitted, "rejected_merge_count": snap.merge_verdicts.len().saturating_sub(admitted), "sequence": snap.sequence, "commit_index": st.env.hard_state.commit_index, "state_digest": snap.state_digest, "redb_durable": st.db.is_some(), "replicated_peers_ok": st.replicated_peers_ok, "replication_peer_count": total_replication_peers(cfg, st), "non_claims": mr.non_claims }).to_string())
+    }
+    fn handle_workflows(cfg: &Cfg, req: &ParsedReq, st: &mut ServeState) -> (u16, String) {
+        if req.method == "GET" { let snap = match effective_snap(&st.actor, &st.env) { Ok(s) => s, Err(e) => return http_err(500, &e.to_string()) }; let ids: Vec<&str> = st.env.compiled_workflows.iter().map(|w| w.request_identity.as_str()).collect(); return (200, serde_json::json!({ "count": ids.len(), "compiled_workflow_count": ids.len(), "workflow_identities": ids, "workflows": st.env.compiled_workflows, "commit_index": st.env.hard_state.commit_index, "sequence": snap.sequence, "state_digest": snap.state_digest }).to_string()); }
+        if let Err(e) = check_leader_post(cfg, req, st, "workflows") { return e; }
+        let (wf, non_claims) = match serde_json::from_slice::<WorkflowSubmitRequest>(&req.body) {
+            Ok(WorkflowSubmitRequest::Compiled(r)) => { let r = *r; (r.workflow, r.non_claims) }
+            Ok(WorkflowSubmitRequest::Cairn(r)) => match lat::compile_cairn_verification_workflow(&r.cairn) { Ok(w) => (w, r.non_claims), Err(e) => return http_err(400, &e.to_string()) },
+            Ok(WorkflowSubmitRequest::MergeTrain(r)) => match lat::compile_merge_train_workflow(&r.merge_train) { Ok(w) => (w, r.non_claims), Err(e) => return http_err(400, &e.to_string()) },
+            Err(e) => return http_err(400, &format!("invalid workflow request: {e}")),
+        };
+        if let Err(e) = check_nc(&non_claims) { return http_err(400, &e.to_string()); }
+        if wf.request_identity != wf.request.identity || parse_b3(wf.request_identity.as_str()).is_err() || wf.request.consumer_ref.as_ref().is_some_and(|c| has_secret(c.as_str())) { return http_err(400, "invalid or placeholder workflow identity"); }
+        let dag = match lat::compile_workflow_execution_dag(&wf) { Ok(d) => d, Err(e) => return http_err(400, &e.to_string()) };
+        let (pre_digest, payload_val) = match (effective_snap(&st.actor, &st.env), serde_json::to_value(&wf)) { (Ok(s), Ok(v)) => (s.state_digest, v), (Err(e), _) => return http_err(500, &e.to_string()), (_, Err(e)) => return http_err(500, &e.to_string()) };
+        let (req_id, kind) = (wf.request_identity.as_str().to_owned(), wf.kind);
+        upsert_workflow(&mut st.env.compiled_workflows, wf); st.env.ext_sequence = st.env.ext_sequence.saturating_add(1);
+        let ts = wall_now_ms(&mut st.last_now_ms, None);
+        let snap = match commit_with_trace(cfg, st, "workflow_admit", pre_digest, ts, payload_val) { Ok(s) => s, Err(e) => return e };
+        (200, serde_json::json!({ "ok": true, "request_identity": req_id, "kind": kind, "dag_digest": dag.summary.dag_digest, "compiled_workflow_count": st.env.compiled_workflows.len(), "sequence": snap.sequence, "commit_index": st.env.hard_state.commit_index, "state_digest": snap.state_digest, "redb_durable": st.db.is_some(), "replicated_peers_ok": st.replicated_peers_ok, "replication_peer_count": total_replication_peers(cfg, st), "non_claims": non_claims }).to_string())
+    }
     fn build_cockpit_sse(st: &ServeState) -> Result<String, (u16, String)> {
         let snap = effective_snap(&st.actor, &st.env).map_err(|e| http_err(500, &e.to_string()))?;
-        let ef = proj::project_epistemic_cockpit_frame(None, proj::StreamResumeMode::FullResync, &snap, &[], &[], &[], &proj::default_factory_epistemic_input(&snap)).map_err(|e| http_err(400, &e.to_string()))?;
+        let ef = proj::project_epistemic_cockpit_frame(None, proj::StreamResumeMode::FullResync, &snap, &st.env.compiled_workflows, &[], &[], &proj::default_factory_epistemic_input(&snap)).map_err(|e| http_err(400, &e.to_string()))?;
         proj::verify_epistemic_cockpit_frame(&ef, None).map_err(|e| http_err(400, &e.to_string()))?;
         let ef_json = serde_json::to_string(&ef).map_err(|e| http_err(500, &e.to_string()))?;
         let pa_json = serde_json::json!({ "schema": PRESERVES_ASSERTION_EVENT_SCHEMA, "cluster": snap.cluster_id, "sequence": snap.sequence, "current_fence": snap.current_fence, "dataspace_snapshot_ref": snap.dataspace_snapshot_ref, "state_digest": snap.state_digest, "redb_durable": st.db.is_some(), "replicated_peers_ok": st.replicated_peers_ok }).to_string();
@@ -1094,7 +1129,7 @@ def_fns! {
     fn dispatch_fleet_http(cfg: &Cfg, cl: &str, st: &mut ServeState, req: HttpReq) -> (u16, &'static str, Option<String>, Vec<u8>) {
         let jr = |(c, b): (u16, String)| (c, "application/json", None, b.into_bytes());
         let req = match req { Ok(v) => v, Err(e) => return jr(e) };
-        if (is_claim_write_route(&req.path) || matches!(req.path.as_str(), "/v1/projects/enroll" | "/v1/cas/put" | "/v1/raft/elect" | "/v1/cockpit/steer")) && let Err(e) = require_local_write_auth(cfg, &req) { return jr(e); }
+        if (is_claim_write_route(&req.path) || matches!(req.path.as_str(), "/v1/projects/enroll" | "/v1/cas/put" | "/v1/raft/elect" | "/v1/cockpit/steer") || (req.method == "POST" && matches!(req.path.as_str(), "/v1/merge-verdicts" | "/v1/workflows"))) && let Err(e) = require_local_write_auth(cfg, &req) { return jr(e); }
         match req.path.as_str() {
             "/v1/raft/replicate" => return jr(handle_raft_replicate(cfg, cl, &req, st)), "/v1/raft/log" => return jr(handle_raft_log(cfg, &req, st)),
             "/v1/raft/catchup" => return jr(handle_raft_catchup(cfg, cl, &req, st)), "/v1/raft/vote" => return jr(handle_raft_vote(cfg, &req, st)),
@@ -1110,6 +1145,7 @@ def_fns! {
             "/v1/iroh/status" => return if req.method == "GET" { jr((200, st.iroh.as_ref().map_or_else(iroh_tx::disabled_iroh_status_json, IrohRuntimeHandle::status_json).to_string())) } else { jr(http_err(405, "GET required for iroh status")) },
             "/v1/iroh/offers" => return if req.method == "GET" { jr((200, serde_json::json!({ "schema": iroh_tx::IROH_OFFERS_SCHEMA, "transport": iroh_tx::IROH_TRANSPORT_TAG, "ssh_invocations": 0, "local": iroh_tx::read_local_compute_offer(iroh_tx::DEFAULT_COMPUTE_OFFER_PATH), "peers": st.iroh.as_ref().map_or_else(Vec::new, IrohRuntimeHandle::fetch_peer_offers) }).to_string())) } else { jr(http_err(405, "GET required for iroh offers")) },
             "/v1/projects" => return jr(handle_projects_list(&req, st)), "/v1/projects/enroll" => return jr(handle_projects_enroll(cfg, &req, st)),
+            "/v1/merge-verdicts" => return jr(handle_merge_verdicts(cfg, &req, st)), "/v1/workflows" => return jr(handle_workflows(cfg, &req, st)),
             "/v1/cockpit/events" => return if req.method == "GET" { build_cockpit_sse(st).map_or_else(jr, |b| (200, "text/event-stream", None, b.into_bytes())) } else { jr(http_err(405, "GET required for cockpit events")) },
             "/v1/cockpit/steer" => return jr(run_fleet_steering_request(cfg.shadow_readonly, cl, McpTrustDomain::Production, cfg.generation, &req.body).unwrap_or_else(|e| http_err(403, &e.to_string()))),
             p if is_claim_write_route(p) => {
@@ -1130,13 +1166,13 @@ def_fns! {
         }
         let snap = match effective_snap(&st.actor, &st.env) { Ok(s) => s, Err(e) => return jr(http_err(500, &e.to_string())) };
         let rt = st.actor.partitions();
-        jr(asp::encode_partition_transport_frame(rt, asp::SdlcPartition::Claims, snap.state_digest.as_bytes()).map_err(CliError::from).and_then(|f| run_fleet_serve_request(&req.path, rt, &f, cfg.generation, &snap, &mut st.stream)).unwrap_or_else(|e| http_err(400, &e.to_string())))
+        jr(asp::encode_partition_transport_frame(rt, asp::SdlcPartition::Claims, snap.state_digest.as_bytes()).map_err(CliError::from).and_then(|f| run_fleet_serve_request(&req.path, rt, &f, cfg.generation, &snap, &st.env.compiled_workflows, &mut st.stream)).unwrap_or_else(|e| http_err(400, &e.to_string())))
     }
     fn build_health_json(cfg: &Cfg, st: &ServeState) -> (u16, String) {
         let snap = match effective_snap(&st.actor, &st.env) { Ok(s) => s, Err(e) => return http_err(500, &e.to_string()) };
         let lid = st.env.hard_state.leader_id.as_deref().unwrap_or(st.env.leader_node_id.as_str());
         let sr = st.env.state_roots.get("state_root").cloned().unwrap_or_default();
-        (200, serde_json::json!({ "status": "ok", "mode": if cfg.shadow_readonly { "read_only_shadow" } else { "live_read_write" }, "role": st.role.as_str(), "current_term": st.env.hard_state.current_term, "leader_id": lid, "trace_turn_count": st.trace_turns.len(), "state_root": sr, "cas_block_count": cas_block_count(st), "runtime": MOLTEN_RAFT_RUNTIME_SCHEMA, "transport": MOLTEN_FABRIC_TRANSPORT_SCHEMA, "cluster": snap.cluster_id, "schema_blake3": proj::COCKPIT_DTO_SCHEMA_BLAKE3, "sequence": snap.sequence, "current_fence": snap.current_fence, "commit_index": st.env.hard_state.commit_index, "active_claim_count": snap.active_claims.len(), "enrolled_project_count": st.env.projects.len(), "state_digest": snap.state_digest, "redb_durable": st.db.is_some(), "redb_log_entries": redb_log_entries(st.db.as_ref()), "replicated_peers_ok": st.replicated_peers_ok, "replication_peer_count": total_replication_peers(cfg, st), "iroh_enabled": st.iroh.is_some(), "iroh_endpoint_id": st.iroh.as_ref().map(IrohRuntimeHandle::endpoint_id_hex), "non_claims": [RUNTIME_NC] }).to_string())
+        (200, serde_json::json!({ "status": "ok", "mode": if cfg.shadow_readonly { "read_only_shadow" } else { "live_read_write" }, "role": st.role.as_str(), "current_term": st.env.hard_state.current_term, "leader_id": lid, "trace_turn_count": st.trace_turns.len(), "state_root": sr, "cas_block_count": cas_block_count(st), "runtime": MOLTEN_RAFT_RUNTIME_SCHEMA, "transport": MOLTEN_FABRIC_TRANSPORT_SCHEMA, "cluster": snap.cluster_id, "schema_blake3": proj::COCKPIT_DTO_SCHEMA_BLAKE3, "sequence": snap.sequence, "current_fence": snap.current_fence, "commit_index": st.env.hard_state.commit_index, "active_claim_count": snap.active_claims.len(), "merge_verdict_count": snap.merge_verdicts.len(), "compiled_workflow_count": st.env.compiled_workflows.len(), "enrolled_project_count": st.env.projects.len(), "state_digest": snap.state_digest, "redb_durable": st.db.is_some(), "redb_log_entries": redb_log_entries(st.db.as_ref()), "replicated_peers_ok": st.replicated_peers_ok, "replication_peer_count": total_replication_peers(cfg, st), "iroh_enabled": st.iroh.is_some(), "iroh_endpoint_id": st.iroh.as_ref().map(IrohRuntimeHandle::endpoint_id_hex), "non_claims": [RUNTIME_NC] }).to_string())
     }
     fn handle_inbound_iroh_call(cfg: &Cfg, cl: &str, st: &mut ServeState, call: InboundIrohCall) {
         let resp_bytes = match call.alpn {
@@ -1307,6 +1343,7 @@ mod tests {
             ],
             projects: BTreeMap::new(),
             forge_events: Vec::new(),
+            compiled_workflows: Vec::new(),
             ext_sequence: 0,
             max_claim_id_issued: 0,
             state_roots: BTreeMap::new(),
@@ -1496,6 +1533,7 @@ mod tests {
             &frame,
             1,
             &snap,
+            &[],
             &mut stream,
         )?;
         assert_eq!(code, 200);
@@ -1694,6 +1732,7 @@ mod tests {
             &frame,
             1,
             &snap,
+            &[],
             &mut stream,
         )?;
         assert_eq!(code, 200);
@@ -1927,6 +1966,402 @@ mod tests {
         assert!(lg.get(8)?.is_some());
         drop(rtx);
         drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    fn loopback_http_req(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        auth_bearer: Option<&str>,
+        body: Option<&[u8]>,
+    ) -> Result<(u16, String), Box<dyn Error>> {
+        let mut last_err = None;
+        let mut sock = None;
+        for _ in 0..200 {
+            match TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
+                Ok(stream) => {
+                    sock = Some(stream);
+                    break;
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+        let mut sock = sock.ok_or_else(|| {
+            te(&format!(
+                "connect {addr} failed: {}",
+                last_err.map_or_else(|| "timeout".to_owned(), |e| e.to_string())
+            ))
+        })?;
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+        let auth = auth_bearer
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+        let cl = body
+            .map(|b| {
+                format!(
+                    "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                    b.len()
+                )
+            })
+            .unwrap_or_default();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}{cl}Connection: close\r\n\r\n"
+        );
+        sock.write_all(req.as_bytes())?;
+        if let Some(b) = body {
+            sock.write_all(b)?;
+        }
+        let mut raw = Vec::new();
+        sock.read_to_end(&mut raw)?;
+        let text = String::from_utf8(raw)?;
+        let (head, rbody) = text
+            .split_once("\r\n\r\n")
+            .ok_or_else(|| te("malformed HTTP response"))?;
+        let code = http_tok(head)
+            .ok_or_else(|| te("missing HTTP status code"))?
+            .parse::<u16>()?;
+        Ok((code, rbody.to_owned()))
+    }
+
+    #[test]
+    fn workflows_and_merge_verdicts_persist_replicate_and_reject_invalid_payloads() -> TestResult {
+        let dir = std::env::temp_dir().join(format!("kiln2-wf-verdict-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        let snap_path = dir.join("leader-snap.json");
+        let db_path = dir.join("leader.redb");
+        let follower_snap = dir.join("follower-snap.json");
+        let follower_db = dir.join("follower.redb");
+        let token_path = dir.join("write.token");
+        let tok = "wave26-local-write-capability";
+        fs::write(&token_path, tok)?;
+
+        let seed = valid_redb_envelope("onix-prod", 1, 2, 7, "britton-desktop")?;
+        let seed_bytes = serde_json::to_vec(&seed)?;
+        fs::write(&snap_path, &seed_bytes)?;
+        fs::write(&follower_snap, &seed_bytes)?;
+
+        let p_leader = TcpListener::bind("127.0.0.1:0")?;
+        let leader_addr = p_leader.local_addr()?;
+        drop(p_leader);
+        let p_follower = TcpListener::bind("127.0.0.1:0")?;
+        let follower_addr = p_follower.local_addr()?;
+        drop(p_follower);
+
+        let peer_cfg = valid_fabric_peer_cfg();
+        let follower_cfg = FleetServerConfig {
+            bind: follower_addr.to_string(),
+            generation: 1,
+            max_requests: 7,
+            shadow_readonly: false,
+            redb_snapshot_path: Some(follower_snap.to_string_lossy().into_owned()),
+            redb_db_path: Some(follower_db.to_string_lossy().into_owned()),
+            peer_trust_root: Some(peer_cfg.local_node_id_hex.clone()),
+            local_node_id: Some(peer_cfg.peer_trust_root_hex.clone()),
+            role: NodeRole::Follower,
+            ..FleetServerConfig::default()
+        };
+        let follower_eps = LiveEndpoints {
+            fabric_peer: Some(peer_cfg.peer_uri.clone()),
+            ..LiveEndpoints::default()
+        };
+        let f_handle =
+            std::thread::spawn(move || serve_fleet_http(&follower_cfg, &follower_eps, "onix-prod"));
+        // Wait until follower is listening so leader boot catchup is deterministic.
+        assert_eq!(
+            loopback_http_req(follower_addr, "GET", "/v1/health", None, None)?.0,
+            200
+        );
+
+        let leader_cfg = FleetServerConfig {
+            bind: leader_addr.to_string(),
+            generation: 1,
+            max_requests: 13,
+            shadow_readonly: false,
+            redb_snapshot_path: Some(snap_path.to_string_lossy().into_owned()),
+            redb_db_path: Some(db_path.to_string_lossy().into_owned()),
+            peer_trust_root: Some(peer_cfg.peer_trust_root_hex.clone()),
+            local_node_id: Some(peer_cfg.local_node_id_hex.clone()),
+            replication_peers: vec![format!("http://{follower_addr}")],
+            role: NodeRole::Leader,
+            local_write_token_file: Some(token_path.to_string_lossy().into_owned()),
+            ..FleetServerConfig::default()
+        };
+        let leader_eps = LiveEndpoints {
+            fabric_peer: Some(peer_cfg.peer_uri.clone()),
+            ..LiveEndpoints::default()
+        };
+        let l_handle =
+            std::thread::spawn(move || serve_fleet_http(&leader_cfg, &leader_eps, "onix-prod"));
+
+        let compiled = crate::commands::run_train_compile(crate::commands::TrainCompileArgs {
+            batch_id: "wave26-kiln2-aa67365".to_owned(),
+            repo: "OnixResearch/kiln2".to_owned(),
+            change_id: "wave26-live-wf".to_owned(),
+            revision: "aa67365".to_owned(),
+        })?;
+        let wf_req = serde_json::to_vec(&serde_json::json!({
+            "workflow": compiled.lattice_workflow,
+            "non_claims": ["compiled workflow admission verifies DAG and identity only"]
+        }))?;
+        let head_digest = Blake3Hex64::hash_bytes(b"aa67365-real-commit").to_wire();
+        let verdict_req = serde_json::to_vec(&serde_json::json!({
+            "entry": {
+                "change_id": "wave26-live-wf",
+                "repo": "OnixResearch/kiln2",
+                "head_digest": head_digest,
+                "priority": 1
+            },
+            "changed_files": ["deploy/projects.ncl"],
+            "octet_seams_passed": true,
+            "non_claims": ["merge verdict reflects deterministic gate evaluation only"]
+        }))?;
+
+        // 1-2: Unauthenticated POSTs fail closed with 401.
+        assert_eq!(
+            loopback_http_req(leader_addr, "POST", "/v1/workflows", None, Some(&wf_req))?.0,
+            401
+        );
+        assert_eq!(
+            loopback_http_req(
+                leader_addr,
+                "POST",
+                "/v1/merge-verdicts",
+                None,
+                Some(&verdict_req)
+            )?
+            .0,
+            401
+        );
+
+        // 3-5: Malformed / placeholder / missing non_claims payloads fail closed with 400.
+        assert_eq!(
+            loopback_http_req(
+                leader_addr,
+                "POST",
+                "/v1/workflows",
+                Some(tok),
+                Some(b"{bad")
+            )?
+            .0,
+            400
+        );
+        let bad_placeholder = serde_json::to_vec(&serde_json::json!({
+            "entry": { "change_id": "bad-ph", "repo": "OnixResearch/kiln2", "head_digest": format!("b3:{}", "a".repeat(64)), "priority": 1 },
+            "octet_seams_passed": true,
+            "non_claims": ["placeholder must be rejected"]
+        }))?;
+        assert_eq!(
+            loopback_http_req(
+                leader_addr,
+                "POST",
+                "/v1/merge-verdicts",
+                Some(tok),
+                Some(&bad_placeholder)
+            )?
+            .0,
+            400
+        );
+        let bad_nc = serde_json::to_vec(&serde_json::json!({
+            "entry": { "change_id": "no-nc", "repo": "OnixResearch/kiln2", "head_digest": head_digest, "priority": 1 },
+            "octet_seams_passed": true,
+            "non_claims": []
+        }))?;
+        assert_eq!(
+            loopback_http_req(
+                leader_addr,
+                "POST",
+                "/v1/merge-verdicts",
+                Some(tok),
+                Some(&bad_nc)
+            )?
+            .0,
+            400
+        );
+
+        // 6-7: Valid POST /v1/workflows + POST /v1/merge-verdicts succeed & replicate to follower.
+        let (wf_code, wf_body) = loopback_http_req(
+            leader_addr,
+            "POST",
+            "/v1/workflows",
+            Some(tok),
+            Some(&wf_req),
+        )?;
+        assert_eq!(wf_code, 200, "workflow admit failed: {wf_body}");
+        let wf_json: serde_json::Value = serde_json::from_str(&wf_body)?;
+        assert_eq!(
+            wf_json
+                .get("compiled_workflow_count")
+                .and_then(serde_json::Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            wf_json
+                .get("replicated_peers_ok")
+                .and_then(serde_json::Value::as_u64),
+            Some(1)
+        );
+
+        let (mv_code, mv_body) = loopback_http_req(
+            leader_addr,
+            "POST",
+            "/v1/merge-verdicts",
+            Some(tok),
+            Some(&verdict_req),
+        )?;
+        assert_eq!(mv_code, 200, "merge verdict failed: {mv_body}");
+        let mv_json: serde_json::Value = serde_json::from_str(&mv_body)?;
+        assert_eq!(
+            mv_json
+                .get("merge_verdict_count")
+                .and_then(serde_json::Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            mv_json
+                .get("admitted_merge_count")
+                .and_then(serde_json::Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            mv_json
+                .get("replicated_peers_ok")
+                .and_then(serde_json::Value::as_u64),
+            Some(1)
+        );
+
+        // 8-11: Verify GET /v1/status, /v1/cockpit/contract, /v1/cockpit/events, /v1/workflows, /v1/merge-verdicts.
+        let (st_code, st_body) = loopback_http_req(leader_addr, "GET", "/v1/status", None, None)?;
+        assert_eq!(st_code, 200);
+        let fleet: proj::FleetStatusView = serde_json::from_str(&st_body)?;
+        assert_eq!(fleet.compiled_workflow_count, 1);
+        assert_eq!(fleet.merge_verdict_count, 1);
+        assert_eq!(fleet.admitted_merge_count, 1);
+        assert_eq!(fleet.rejected_merge_count, 0);
+
+        let (cc_code, cc_body) =
+            loopback_http_req(leader_addr, "GET", "/v1/cockpit/contract", None, None)?;
+        assert_eq!(cc_code, 200);
+        let contract: proj::CockpitSnapshotEnvelope = serde_json::from_str(&cc_body)?;
+        assert_eq!(
+            contract.workflow_identities,
+            vec![compiled.lattice_workflow_identity.clone()]
+        );
+
+        let (sse_code, sse_body) =
+            loopback_http_req(leader_addr, "GET", "/v1/cockpit/events", None, None)?;
+        assert_eq!(sse_code, 200);
+        assert!(sse_body.contains("\"compiled_workflow_count\":1"));
+        assert!(sse_body.contains("\"merge_verdict_count\":1"));
+
+        let (lw_code, lw_body) =
+            loopback_http_req(leader_addr, "GET", "/v1/workflows", None, None)?;
+        assert_eq!(lw_code, 200);
+        assert!(lw_body.contains(&compiled.lattice_workflow_identity));
+
+        // 12-13: Flight-recorder export + deterministic replay verifies workflow_admit + merge_verdict turns.
+        let (ex_code, ex_body) =
+            loopback_http_req(leader_addr, "GET", "/v1/trace/export", None, None)?;
+        assert_eq!(ex_code, 200);
+        let (rp_code, rp_body) = loopback_http_req(
+            leader_addr,
+            "POST",
+            "/v1/trace/replay",
+            None,
+            Some(ex_body.as_bytes()),
+        )?;
+        assert_eq!(rp_code, 200);
+        let rp_json: serde_json::Value = serde_json::from_str(&rp_body)?;
+        assert_eq!(
+            rp_json.get("ok").and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            rp_json
+                .get("deterministic")
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            rp_json
+                .get("replayed_turns")
+                .and_then(serde_json::Value::as_u64),
+            Some(2)
+        );
+
+        // Follower received replicated state + rejects direct follower writes with 503 not_leader.
+        let (fs_code, fs_body) = loopback_http_req(follower_addr, "GET", "/v1/status", None, None)?;
+        assert_eq!(fs_code, 200);
+        let follower_fleet: proj::FleetStatusView = serde_json::from_str(&fs_body)?;
+        assert_eq!(follower_fleet.compiled_workflow_count, 1);
+        assert_eq!(follower_fleet.merge_verdict_count, 1);
+        assert_eq!(follower_fleet.state_digest, fleet.state_digest);
+        assert_eq!(
+            loopback_http_req(follower_addr, "POST", "/v1/workflows", None, Some(&wf_req))?.0,
+            503
+        );
+        assert_eq!(
+            loopback_http_req(
+                follower_addr,
+                "POST",
+                "/v1/merge-verdicts",
+                None,
+                Some(&verdict_req)
+            )?
+            .0,
+            503
+        );
+
+        l_handle
+            .join()
+            .map_err(|_| te("leader thread panicked"))??;
+        f_handle
+            .join()
+            .map_err(|_| te("follower thread panicked"))??;
+
+        // Fresh Redb reload survives restart with identical counts and state_digest.
+        let p_reload = TcpListener::bind("127.0.0.1:0")?;
+        let reload_addr = p_reload.local_addr()?;
+        drop(p_reload);
+        let reload_cfg = FleetServerConfig {
+            bind: reload_addr.to_string(),
+            generation: 1,
+            max_requests: 2,
+            shadow_readonly: false,
+            redb_snapshot_path: Some(snap_path.to_string_lossy().into_owned()),
+            redb_db_path: Some(db_path.to_string_lossy().into_owned()),
+            peer_trust_root: Some(peer_cfg.peer_trust_root_hex),
+            local_node_id: Some(peer_cfg.local_node_id_hex),
+            role: NodeRole::Leader,
+            ..FleetServerConfig::default()
+        };
+        let reload_eps = LiveEndpoints {
+            fabric_peer: Some(peer_cfg.peer_uri),
+            ..LiveEndpoints::default()
+        };
+        let r_handle =
+            std::thread::spawn(move || serve_fleet_http(&reload_cfg, &reload_eps, "onix-prod"));
+        let (rs_code, rs_body) = loopback_http_req(reload_addr, "GET", "/v1/status", None, None)?;
+        assert_eq!(rs_code, 200);
+        let reloaded_fleet: proj::FleetStatusView = serde_json::from_str(&rs_body)?;
+        assert_eq!(reloaded_fleet.compiled_workflow_count, 1);
+        assert_eq!(reloaded_fleet.merge_verdict_count, 1);
+        assert_eq!(reloaded_fleet.admitted_merge_count, 1);
+        assert_eq!(reloaded_fleet.state_digest, fleet.state_digest);
+
+        let (rm_code, rm_body) =
+            loopback_http_req(reload_addr, "GET", "/v1/merge-verdicts", None, None)?;
+        assert_eq!(rm_code, 200);
+        assert!(rm_body.contains("wave26-live-wf"));
+        r_handle
+            .join()
+            .map_err(|_| te("reload thread panicked"))??;
+
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

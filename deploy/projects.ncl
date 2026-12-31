@@ -685,7 +685,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "lab-app",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/component-lifecycle",
@@ -754,7 +754,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "lab-app",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/differential-execution-harness",
@@ -922,7 +922,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "lab-app",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/geo-lab",
@@ -1010,7 +1010,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "lab-app",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/kamacite",
@@ -1272,7 +1272,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "core-infra",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/onixpkgs",
@@ -1405,7 +1405,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "lab-app",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/rex-android",
@@ -1541,7 +1541,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "lab-app",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/site",
@@ -1604,7 +1604,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "lab-app",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/tile",
@@ -1640,7 +1640,7 @@ in
       mneme_enabled = false,
       mantle_native = false,
       tier = "lab-app",
-      gate_mode = "observe",
+      gate_mode = "strict",
     },
     {
       repo = "OnixResearch/transactional-reconciliation-core",

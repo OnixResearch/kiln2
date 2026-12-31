@@ -7,23 +7,30 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use kiln_conformance::{
-    ConformanceError, INCIDENT_GUARD_EXPORT_SCHEMA, IncidentGuardExport,
+    CohortPinsManifest, ConformanceError, INCIDENT_GUARD_EXPORT_SCHEMA, IncidentGuardExport,
     LatticeSimRegressionFixture, MAX_PROD_RUST_LOC, MAX_WORKSPACE_CRATES, MnemeStrictCheckResult,
     audit_workspace, check_architecture_mneme_rsi_and_incident_guards, check_aspen_ncl_invariants,
-    check_deny_toml_crypto_bans, check_deny_toml_zero_ignores, check_mantle_ncl_invariants,
-    collect_production_rust_files, count_workspace_production_loc, discover_workspace_root,
-    expected_incident_mneme_guard_id, find_forbidden_crates_in_lockfile,
-    find_forbidden_crates_in_manifest, find_forbidden_nix_files, find_forbidden_script_files,
-    find_forbidden_shell_glue_in_workflow, find_lean_proof_holes,
+    check_cohort_pins_parity, check_deny_toml_crypto_bans, check_deny_toml_zero_ignores,
+    check_mantle_ncl_invariants, check_pqc_signature_manifest_invariants,
+    check_pqc_transport_manifest_invariants, collect_production_rust_files,
+    count_workspace_production_loc, discover_workspace_root, expected_incident_mneme_guard_id,
+    find_forbidden_crates_in_lockfile, find_forbidden_crates_in_manifest, find_forbidden_nix_files,
+    find_forbidden_script_files, find_forbidden_shell_glue_in_workflow, find_lean_proof_holes,
     find_placeholder_digests_in_workflow, find_ssh_urls_in_lockfile, parse_workspace_members,
     scan_production_rust_hygiene, verify_aspen_native_manifest, verify_bao_cas_and_cairn_native,
-    verify_cairn_only_self_build, verify_cockpit_gui_dto_contract, verify_deny_toml_crypto_bans,
-    verify_dylint_and_clippy_configs, verify_incident_guard_ingestion,
-    verify_kamacite_mneme_and_rsi_native, verify_lattice_native_workflows,
-    verify_mantle_native_manifest, verify_ouroboros_workflows, verify_repo_scaffolding,
+    verify_cairn_only_self_build, verify_cockpit_gui_dto_contract, verify_cohort_pins_parity,
+    verify_deny_toml_crypto_bans, verify_dylint_and_clippy_configs,
+    verify_incident_guard_ingestion, verify_kamacite_mneme_and_rsi_native,
+    verify_lattice_native_workflows, verify_mantle_native_manifest, verify_ouroboros_workflows,
+    verify_pqc_crypto_agility_invariants, verify_repo_scaffolding,
     verify_tcb_conformance_mutation_gate, verify_vermilion_lean_proofs,
 };
-use kiln_domain::{Blake3Hex64, OuroborosCandidate, TcbApprovalAttestation};
+use kiln_domain::{
+    Blake3Hex64, ED25519_SIGNATURE_BYTES, HYBRID_ED25519_ML_DSA_87_PUBLIC_KEY_BYTES,
+    HYBRID_ED25519_ML_DSA_87_SIGNATURE_BYTES, OuroborosCandidate, PQC_SIGNATURE_RECEIPT_SCHEMA,
+    PqcPolicyError, SignatureAlgorithm, TcbApprovalAttestation, ml_dsa_87_key_identity,
+    verify_hybrid_ed25519_ml_dsa_87, verify_ml_dsa_87,
+};
 
 fn workspace_root() -> Result<PathBuf, ConformanceError> {
     discover_workspace_root(Path::new(env!("CARGO_MANIFEST_DIR")))
@@ -655,4 +662,192 @@ fn negative_deny_tcb_conformance_mutation_without_human_ban5_fails_closed() {
         sample_tcb_conformance_candidate(TcbApprovalAttestation::HumanWithBan5NegativeDeny);
     self_attest.candidate_gen = self_attest.trusted_verifier_gen;
     assert!(verify_tcb_conformance_mutation_gate(&self_attest, &ban5_proofs, &non_claims).is_err());
+}
+
+#[test]
+fn cohort_pins_and_pqc_crypto_agility_invariants_hold() -> Result<(), ConformanceError> {
+    let root = workspace_root()?;
+    let pinned_count = verify_cohort_pins_parity(&root)?;
+    assert!(
+        pinned_count >= 25,
+        "expected >= 25 pinned sibling crates, got {pinned_count}"
+    );
+    verify_pqc_crypto_agility_invariants(&root)
+}
+
+#[test]
+fn negative_deny_cohort_pins_parity_and_pqc_manifest_reject_drift() -> Result<(), ConformanceError>
+{
+    let cargo_toml = read_repo_file("Cargo.toml")?;
+    let cohort_pins = read_repo_file("cohort-pins.json")?;
+    assert!(check_cohort_pins_parity(&cargo_toml, &cohort_pins).is_ok());
+
+    // Dropping a pinned Aspen sibling crate MUST fail closed.
+    let missing_crate = cohort_pins.replace(",\n        \"molten-vcs-core\"", "");
+    assert!(check_cohort_pins_parity(&cargo_toml, &missing_crate).is_err());
+
+    // Placeholder repeated-byte git head MUST fail closed.
+    let parsed_pins: CohortPinsManifest =
+        serde_json::from_str(&cohort_pins).map_err(|err| ConformanceError::Parse {
+            path: PathBuf::from("cohort-pins.json"),
+            message: err.to_string(),
+        })?;
+    let aspen_head = parsed_pins
+        .siblings
+        .get("aspen")
+        .map(|pin| pin.head.as_str())
+        .ok_or_else(|| {
+            ConformanceError::InvariantViolation("missing aspen entry in cohort-pins.json".into())
+        })?;
+    let placeholder_head = cohort_pins.replace(aspen_head, &"0".repeat(40));
+    assert!(check_cohort_pins_parity(&cargo_toml, &placeholder_head).is_err());
+
+    // /nix/store regression in cohort-pins.json MUST fail closed.
+    let nix_store = cohort_pins.replace("/mantle/store", "/nix/store");
+    assert!(check_cohort_pins_parity(&cargo_toml, &nix_store).is_err());
+
+    // Absolute host path in Cargo.toml sibling dependency MUST fail closed.
+    let abs_path_toml = cargo_toml.replace(
+        "../aspen/crates/molten-vcs-core",
+        &format!(
+            "{}dev/aspen/crates/molten-vcs-core",
+            concat!("/", "home", "/")
+        ),
+    );
+    assert!(check_cohort_pins_parity(&abs_path_toml, &cohort_pins).is_err());
+
+    // Classical-only ring rustls/noq regression MUST fail closed.
+    let ring_rustls = "\
+[workspace.dependencies]
+noq = { version = \"1.5.0\", default-features = false, features = [\"runtime-tokio\", \"rustls\", \"ring\"] }
+rustls = { version = \"0.23.46\", default-features = false, features = [\"ring\", \"std\"] }
+";
+    assert!(check_pqc_transport_manifest_invariants(ring_rustls).is_err());
+
+    let missing_pq = "\
+[workspace.dependencies]
+noq = { version = \"1.5.0\", default-features = false, features = [\"runtime-tokio\", \"rustls\", \"aws-lc-rs\"] }
+rustls = { version = \"0.23.46\", default-features = false, features = [\"aws_lc_rs\", \"std\"] }
+";
+    assert!(check_pqc_transport_manifest_invariants(missing_pq).is_err());
+
+    // Missing or ambient-RNG fips204 manifest regressions MUST fail closed.
+    assert!(check_pqc_signature_manifest_invariants(missing_pq).is_err());
+    let bad_fips204_rng = "\
+[workspace.dependencies]
+fips204 = { version = \"0.5.2\", default-features = false, features = [\"ml-dsa-87\", \"default-rng\"] }
+";
+    assert!(check_pqc_signature_manifest_invariants(bad_fips204_rng).is_err());
+    Ok(())
+}
+
+#[test]
+fn pqc_ml_dsa_87_and_hybrid_signature_conformance_fails_closed() -> Result<(), ConformanceError> {
+    use ed25519_dalek::{Signer as EdSigner, SigningKey as EdSigningKey};
+    use fips204::ml_dsa_87::KG;
+    use fips204::traits::{KeyGen, SerDes, Signer as MlDsaSigner};
+
+    let (mldsa_key, mldsa_secret) = KG::keygen_from_seed(&[31_u8; 32]);
+    let (other_mldsa_key, _other_mldsa_secret) = KG::keygen_from_seed(&[37_u8; 32]);
+    let mldsa_verifying = mldsa_key.into_bytes();
+    let other_mldsa_verifying = other_mldsa_key.into_bytes();
+
+    let message = b"kiln2.conformance.pqc-receipt.v1\0fips204-ml-dsa-87";
+    let mldsa_sig = mldsa_secret
+        .try_sign_with_seed(&[0_u8; 32], message, &[])
+        .map_err(|_| ConformanceError::InvariantViolation("ML-DSA-87 sign failed".into()))?;
+
+    // Valid FIPS 204 ML-DSA-87 receipt verification + BLAKE3 key identity parity.
+    let receipt = verify_ml_dsa_87(message, &mldsa_verifying, &mldsa_sig)
+        .map_err(|e| ConformanceError::InvariantViolation(e.to_string()))?;
+    assert_eq!(receipt.schema, PQC_SIGNATURE_RECEIPT_SCHEMA);
+    assert_eq!(receipt.algorithm, SignatureAlgorithm::MlDsa87);
+    assert_eq!(
+        receipt.key_identity,
+        ml_dsa_87_key_identity(&mldsa_verifying)
+    );
+    assert_eq!(receipt.message_digest, Blake3Hex64::hash_bytes(message));
+
+    // Negative ML-DSA-87 cases: tampered message, tampered sig, wrong key.
+    assert!(verify_ml_dsa_87(b"tampered", &mldsa_verifying, &mldsa_sig).is_err());
+    assert!(verify_ml_dsa_87(message, &other_mldsa_verifying, &mldsa_sig).is_err());
+    let mut bad_mldsa_sig = mldsa_sig;
+    if let Some(byte) = bad_mldsa_sig.get_mut(42) {
+        *byte ^= 0x40;
+    }
+    assert_eq!(
+        verify_ml_dsa_87(message, &mldsa_verifying, &bad_mldsa_sig),
+        Err(PqcPolicyError::SignatureVerificationFailed {
+            algorithm: "ml-dsa-87"
+        })
+    );
+
+    // Valid Hybrid Ed25519 + ML-DSA-87 receipt verification.
+    let ed_signing = EdSigningKey::from_bytes(&[41_u8; 32]);
+    let ed_verifying = ed_signing.verifying_key().to_bytes();
+    let other_ed_signing = EdSigningKey::from_bytes(&[43_u8; 32]);
+    let other_ed_verifying = other_ed_signing.verifying_key().to_bytes();
+    let ed_sig = ed_signing.sign(message).to_bytes();
+
+    let mut hybrid_pk = Vec::with_capacity(HYBRID_ED25519_ML_DSA_87_PUBLIC_KEY_BYTES);
+    hybrid_pk.extend_from_slice(&ed_verifying);
+    hybrid_pk.extend_from_slice(&mldsa_verifying);
+    let mut hybrid_sig = Vec::with_capacity(HYBRID_ED25519_ML_DSA_87_SIGNATURE_BYTES);
+    hybrid_sig.extend_from_slice(&ed_sig);
+    hybrid_sig.extend_from_slice(&mldsa_sig);
+
+    let hyb_receipt = verify_hybrid_ed25519_ml_dsa_87(message, &hybrid_pk, &hybrid_sig)
+        .map_err(|e| ConformanceError::InvariantViolation(e.to_string()))?;
+    assert_eq!(
+        hyb_receipt.algorithm,
+        SignatureAlgorithm::HybridEd25519MlDsa87
+    );
+    assert_eq!(
+        hyb_receipt.key_identity,
+        Blake3Hex64::hash_bytes(&hybrid_pk)
+    );
+
+    // Hybrid MUST fail closed if Ed25519 half fails while ML-DSA-87 half is valid.
+    let mut bad_ed_half_sig = hybrid_sig.clone();
+    if let Some(byte) = bad_ed_half_sig.get_mut(7) {
+        *byte ^= 0x01;
+    }
+    assert_eq!(
+        verify_hybrid_ed25519_ml_dsa_87(message, &hybrid_pk, &bad_ed_half_sig),
+        Err(PqcPolicyError::SignatureVerificationFailed {
+            algorithm: "ed25519"
+        })
+    );
+    let mut wrong_ed_half_pk = Vec::from(other_ed_verifying);
+    wrong_ed_half_pk.extend_from_slice(&mldsa_verifying);
+    assert_eq!(
+        verify_hybrid_ed25519_ml_dsa_87(message, &wrong_ed_half_pk, &hybrid_sig),
+        Err(PqcPolicyError::SignatureVerificationFailed {
+            algorithm: "ed25519"
+        })
+    );
+
+    // Hybrid MUST fail closed if ML-DSA-87 half fails while Ed25519 half is valid.
+    let mut bad_mldsa_half_sig = hybrid_sig.clone();
+    if let Some(byte) = bad_mldsa_half_sig.get_mut(ED25519_SIGNATURE_BYTES + 123) {
+        *byte ^= 0x01;
+    }
+    assert_eq!(
+        verify_hybrid_ed25519_ml_dsa_87(message, &hybrid_pk, &bad_mldsa_half_sig),
+        Err(PqcPolicyError::SignatureVerificationFailed {
+            algorithm: "ml-dsa-87"
+        })
+    );
+    let mut wrong_mldsa_half_pk = Vec::from(ed_verifying);
+    wrong_mldsa_half_pk.extend_from_slice(&other_mldsa_verifying);
+    assert_eq!(
+        verify_hybrid_ed25519_ml_dsa_87(message, &wrong_mldsa_half_pk, &hybrid_sig),
+        Err(PqcPolicyError::SignatureVerificationFailed {
+            algorithm: "ml-dsa-87"
+        })
+    );
+
+    // Hybrid MUST fail closed on tampered message.
+    assert!(verify_hybrid_ed25519_ml_dsa_87(b"tampered", &hybrid_pk, &hybrid_sig).is_err());
+    Ok(())
 }

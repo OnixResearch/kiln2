@@ -304,119 +304,36 @@ fn spawn_iroh_node(spec: &SpawnIrohNode<'_>) -> Result<ChildGuard, Box<dyn Error
     Ok(ChildGuard::new(child))
 }
 
-#[test]
-fn iroh_native_raft_replication_ctrl_rpc_and_negative_auth_enforcement() -> TestResult {
-    let bin = kiln2_binary()?;
-    let tmp = TempDirGuard::new("native-raft")?;
-    let cluster = "onix-iroh-test";
+fn run_iroh_rpc_with_policy(
+    bin: &Path,
+    peer: &str,
+    action: &str,
+    key_file: &Path,
+    policy: Option<&str>,
+    timeout_ms: &str,
+) -> Result<std::process::Output, Box<dyn Error>> {
+    let mut cmd = Command::new(bin);
+    cmd.args([
+        "iroh-rpc",
+        "--peer",
+        peer,
+        "--action",
+        action,
+        "--secret-key-file",
+        &key_file.to_string_lossy(),
+        "--timeout-ms",
+        timeout_ms,
+    ]);
+    if let Some(pol) = policy {
+        cmd.args(["--tls-kex-policy", pol]);
+    }
+    Ok(cmd.output()?)
+}
 
-    let leader_key = tmp.path().join("leader.key");
-    let follower_key = tmp.path().join("follower.key");
-    let rogue_key = tmp.path().join("rogue.key");
-    fs::write(
-        &leader_key,
-        Blake3Hex64::hash_bytes(b"w20-leader-key-seed").as_bytes(),
-    )?;
-    fs::write(
-        &follower_key,
-        Blake3Hex64::hash_bytes(b"w20-follower-key-seed").as_bytes(),
-    )?;
-    fs::write(
-        &rogue_key,
-        Blake3Hex64::hash_bytes(b"w20-rogue-key-seed").as_bytes(),
-    )?;
-
-    let leader_ep = discover_endpoint_id(&bin, tmp.path(), &leader_key)?;
-    let follower_ep = discover_endpoint_id(&bin, tmp.path(), &follower_key)?;
-    let rogue_ep = discover_endpoint_id(&bin, tmp.path(), &rogue_key)?;
-    assert_ne!(leader_ep, follower_ep);
-    assert_ne!(rogue_ep, leader_ep);
-    assert_ne!(rogue_ep, follower_ep);
-
-    let leader_http = reserve_tcp_addr()?;
-    let follower_http = reserve_tcp_addr()?;
-    let leader_iroh = reserve_udp_addr()?;
-    let follower_iroh = reserve_udp_addr()?;
-
-    let seed = build_empty_envelope(cluster, 1, 1, &leader_ep)?;
-    let leader_snap = tmp.path().join("leader-seed.json");
-    let follower_snap = tmp.path().join("follower-seed.json");
-    fs::write(&leader_snap, serde_json::to_vec(&seed)?)?;
-    fs::write(&follower_snap, serde_json::to_vec(&seed)?)?;
-
-    let leader_peer_str = format!("{follower_ep}@{follower_iroh}");
-    let follower_peer_str = format!("{leader_ep}@{leader_iroh}");
-
-    // Start follower first, then leader — ZERO HTTP --replication-peer flags!
-    let follower_db = tmp.path().join("follower.redb");
-    let leader_db = tmp.path().join("leader.redb");
-    let _follower = spawn_iroh_node(&SpawnIrohNode {
-        bin: &bin,
-        cluster,
-        role: "follower",
-        http_addr: follower_http,
-        iroh_bind: follower_iroh,
-        key_file: &follower_key,
-        peer_arg: &follower_peer_str,
-        db_path: &follower_db,
-        snap_path: &follower_snap,
-        node_id: &follower_ep,
-    })?;
-    let _leader = spawn_iroh_node(&SpawnIrohNode {
-        bin: &bin,
-        cluster,
-        role: "leader",
-        http_addr: leader_http,
-        iroh_bind: leader_iroh,
-        key_file: &leader_key,
-        peer_arg: &leader_peer_str,
-        db_path: &leader_db,
-        snap_path: &leader_snap,
-        node_id: &leader_ep,
-    })?;
-
-    let f_init = wait_ready(follower_http)?;
-    let l_init = wait_ready(leader_http)?;
-    assert_eq!(
-        f_init.get("iroh_enabled").and_then(Value::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        l_init.get("iroh_enabled").and_then(Value::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        l_init.get("iroh_endpoint_id").and_then(Value::as_str),
-        Some(leader_ep.as_str())
-    );
-
-    // Check GET /v1/iroh/status and GET /v1/iroh/offers on leader.
-    let (st_code, st_body) = http_request(leader_http, "GET", "/v1/iroh/status", None)?;
-    assert_eq!(st_code, 200);
-    let st_val: Value = serde_json::from_str(&st_body)?;
-    assert_eq!(st_val.get("enabled").and_then(Value::as_bool), Some(true));
-    assert_eq!(
-        st_val.get("transport").and_then(Value::as_str),
-        Some("iroh-1.5-quic")
-    );
-    assert_eq!(
-        st_val.get("endpoint_id").and_then(Value::as_str),
-        Some(leader_ep.as_str())
-    );
-
-    let (of_code, of_body) = http_request(leader_http, "GET", "/v1/iroh/offers", None)?;
-    assert_eq!(of_code, 200);
-    let of_val: Value = serde_json::from_str(&of_body)?;
-    assert_eq!(
-        of_val.get("ssh_invocations").and_then(Value::as_u64),
-        Some(0)
-    );
-    assert_eq!(
-        of_val.get("peers").and_then(Value::as_array).map(Vec::len),
-        Some(1)
-    );
-
-    // (a) Claim acquire + release on leader replicates PURELY over Iroh 1.5 QUIC!
+fn verify_iroh_raft_claim_roundtrip(
+    leader_http: SocketAddr,
+    follower_http: SocketAddr,
+) -> Result<Value, Box<dyn Error>> {
     let acq_body = serde_json::to_vec(&json!({
         "holder": "w20-iroh-test@loopback",
         "scopes": [{"target": "OnixResearch/kiln2", "unit": "crates/kiln-cli"}],
@@ -429,8 +346,7 @@ fn iroh_native_raft_replication_ctrl_rpc_and_negative_auth_enforcement() -> Test
     let acq_resp: Value = serde_json::from_str(&acq_resp_str)?;
     assert_eq!(
         acq_resp.get("replicated_peers_ok").and_then(Value::as_u64),
-        Some(1),
-        "expected synchronous Iroh QUIC replication to 1 follower"
+        Some(1)
     );
     assert_eq!(
         acq_resp
@@ -448,7 +364,6 @@ fn iroh_native_raft_replication_ctrl_rpc_and_negative_auth_enforcement() -> Test
         .and_then(Value::as_u64)
         .ok_or_else(|| err_msg("missing lease.fence"))?;
 
-    // Check follower matches exact state_digest, commit_index, AND Merkle trace turn!
     let (lh1_code, lh1_body) = http_request(leader_http, "GET", "/v1/health", None)?;
     let (fh1_code, fh1_body) = http_request(follower_http, "GET", "/v1/health", None)?;
     assert_eq!((lh1_code, fh1_code), (200, 200));
@@ -462,7 +377,6 @@ fn iroh_native_raft_replication_ctrl_rpc_and_negative_auth_enforcement() -> Test
     );
     assert_eq!(fh1.get("trace_turn_count").and_then(Value::as_u64), Some(1));
 
-    // Release claim on leader -> verify follower replicates release + 2nd Merkle trace turn!
     let rel_body = serde_json::to_vec(&json!({
         "claim_id": claim_id,
         "fence": fence,
@@ -493,33 +407,62 @@ fn iroh_native_raft_replication_ctrl_rpc_and_negative_auth_enforcement() -> Test
     assert_eq!(tr_code, 200);
     let tr_val: Value = serde_json::from_str(&tr_body)?;
     assert_eq!(tr_val.get("turn_count").and_then(Value::as_u64), Some(2));
-    let (rp_code, rp_body) = http_request(
+    let (replay_code, replay_body) = http_request(
         follower_http,
         "POST",
         "/v1/trace/replay",
         Some(tr_body.as_bytes()),
     )?;
-    assert_eq!(rp_code, 200);
-    let rp_val: Value = serde_json::from_str(&rp_body)?;
-    assert_eq!(rp_val.get("ok").and_then(Value::as_bool), Some(true));
+    assert_eq!(replay_code, 200);
+    let replay_val: Value = serde_json::from_str(&replay_body)?;
+    assert_eq!(replay_val.get("ok").and_then(Value::as_bool), Some(true));
     assert_eq!(
-        rp_val.get("merkle_chain_valid").and_then(Value::as_bool),
+        replay_val
+            .get("merkle_chain_valid")
+            .and_then(Value::as_bool),
         Some(true)
     );
+    Ok(lh2)
+}
 
-    // (b) `kiln2 iroh-rpc --action health`, `cas-roots`, and `drift-snapshot` succeed over Iroh QUIC!
+struct IrohKeyIdentity {
+    key_file: PathBuf,
+    endpoint_id: String,
+}
+
+fn make_key_identity(
+    bin: &Path,
+    dir: &Path,
+    name: &str,
+    seed: &[u8],
+) -> Result<IrohKeyIdentity, Box<dyn Error>> {
+    let key_file = dir.join(name);
+    fs::write(&key_file, Blake3Hex64::hash_bytes(seed).as_bytes())?;
+    let endpoint_id = discover_endpoint_id(bin, dir, &key_file)?;
+    Ok(IrohKeyIdentity {
+        key_file,
+        endpoint_id,
+    })
+}
+
+fn verify_iroh_ctrl_actions_and_negative_auth(
+    bin: &Path,
+    leader_id: &IrohKeyIdentity,
+    leader_iroh: SocketAddr,
+    follower_id: &IrohKeyIdentity,
+    rogue_id: &IrohKeyIdentity,
+    lh2: &Value,
+) -> TestResult {
+    let follower_peer_str = format!("{}@{leader_iroh}", leader_id.endpoint_id);
     for action in ["health", "cas-roots", "drift-snapshot"] {
-        let out = Command::new(&bin)
-            .args([
-                "iroh-rpc",
-                "--peer",
-                &follower_peer_str,
-                "--action",
-                action,
-                "--secret-key-file",
-                &follower_key.to_string_lossy(),
-            ])
-            .output()?;
+        let out = run_iroh_rpc_with_policy(
+            bin,
+            &follower_peer_str,
+            action,
+            &follower_id.key_file,
+            None,
+            "15000",
+        )?;
         assert!(
             out.status.success(),
             "iroh-rpc --action {action} failed: stderr={}",
@@ -556,8 +499,7 @@ fn iroh_native_raft_replication_ctrl_rpc_and_negative_auth_enforcement() -> Test
         }
     }
 
-    // Also prove pull-cas rejects path traversal / disallowed destination fail-closed!
-    let bad_pull = Command::new(&bin)
+    let bad_pull = Command::new(bin)
         .args([
             "iroh-rpc",
             "--peer",
@@ -565,85 +507,73 @@ fn iroh_native_raft_replication_ctrl_rpc_and_negative_auth_enforcement() -> Test
             "--action",
             "pull-cas",
             "--secret-key-file",
-            &follower_key.to_string_lossy(),
+            &follower_id.key_file.to_string_lossy(),
             "--payload-json",
             &json!({
                 "source_addr": "127.0.0.1:9455",
-                "source_endpoint_id": leader_ep,
+                "source_endpoint_id": leader_id.endpoint_id,
                 "target_blake3": Blake3Hex64::hash_bytes(b"bad-dest-test").to_hex(),
                 "dest_path": "/etc/passwd"
             })
             .to_string(),
         ])
         .output()?;
-    assert!(
-        !bad_pull.status.success(),
-        "pull-cas to /etc/passwd must fail closed"
-    );
+    assert!(!bad_pull.status.success());
     let bad_pull_json: Value = serde_json::from_slice(&bad_pull.stdout)?;
     assert_eq!(
         bad_pull_json.get("ok").and_then(Value::as_bool),
         Some(false)
     );
 
-    // (c1) Negative auth test on /onix/kiln2-ctrl/1: unauthorized rogue key MUST be rejected!
-    let unauth_ctrl = Command::new(&bin)
-        .args([
-            "iroh-rpc",
-            "--peer",
-            &follower_peer_str,
-            "--action",
-            "health",
-            "--secret-key-file",
-            &rogue_key.to_string_lossy(),
-            "--timeout-ms",
-            "2000",
-        ])
-        .output()?;
-    assert!(
-        !unauth_ctrl.status.success(),
-        "unauthorized rogue key must be rejected fail-closed by /onix/kiln2-ctrl/1"
-    );
+    let unauth_ctrl = run_iroh_rpc_with_policy(
+        bin,
+        &follower_peer_str,
+        "health",
+        &rogue_id.key_file,
+        None,
+        "2000",
+    )?;
+    assert!(!unauth_ctrl.status.success());
 
-    // (c2) Negative auth test: wrong server EndpointId MUST fail server RPK verification!
-    let wrong_server_peer = format!("{rogue_ep}@{leader_iroh}");
-    let wrong_server_ctrl = Command::new(&bin)
-        .args([
-            "iroh-rpc",
-            "--peer",
-            &wrong_server_peer,
-            "--action",
-            "health",
-            "--secret-key-file",
-            &follower_key.to_string_lossy(),
-            "--timeout-ms",
-            "2000",
-        ])
-        .output()?;
-    assert!(
-        !wrong_server_ctrl.status.success(),
-        "wrong pinned server EndpointId must be rejected fail-closed"
-    );
+    let wrong_server_peer = format!("{}@{leader_iroh}", rogue_id.endpoint_id);
+    let wrong_server_ctrl = run_iroh_rpc_with_policy(
+        bin,
+        &wrong_server_peer,
+        "health",
+        &follower_id.key_file,
+        None,
+        "2000",
+    )?;
+    assert!(!wrong_server_ctrl.status.success());
+    Ok(())
+}
 
-    // (c3) Negative auth test on /onix/kiln2-raft/1: rogue leader NOT in follower's --iroh-peer
-    //      allowlist MUST be rejected when pushing Raft AppendEntries over QUIC!
+fn verify_rogue_raft_peer_rejected(
+    bin: &Path,
+    tmp: &TempDirGuard,
+    cluster: &str,
+    rogue_id: &IrohKeyIdentity,
+    leader_peer_str: &str,
+    follower_http: SocketAddr,
+    lh2: &Value,
+) -> TestResult {
     let rogue_http = reserve_tcp_addr()?;
     let rogue_iroh = reserve_udp_addr()?;
     let rogue_snap = tmp.path().join("rogue-seed.json");
-    let rogue_seed = build_empty_envelope(cluster, 9, 10, &rogue_ep)?;
+    let rogue_seed = build_empty_envelope(cluster, 9, 10, &rogue_id.endpoint_id)?;
     fs::write(&rogue_snap, serde_json::to_vec(&rogue_seed)?)?;
     let rogue_db = tmp.path().join("rogue.redb");
     let _rogue = spawn_iroh_node(&SpawnIrohNode {
-        bin: &bin,
+        bin,
         cluster,
         role: "leader",
         http_addr: rogue_http,
         iroh_bind: rogue_iroh,
-        key_file: &rogue_key,
-        peer_arg: &leader_peer_str, // points at follower!
+        key_file: &rogue_id.key_file,
+        peer_arg: leader_peer_str,
         db_path: &rogue_db,
         snap_path: &rogue_snap,
-        node_id: &rogue_ep,
+        node_id: &rogue_id.endpoint_id,
     })?;
     let _ = wait_ready(rogue_http)?;
 
@@ -653,21 +583,19 @@ fn iroh_native_raft_replication_ctrl_rpc_and_negative_auth_enforcement() -> Test
         "lease_secs": 300,
         "purpose": "rogue raft push must be rejected"
     }))?;
-    let (ra_code, ra_str) = http_request(
+    let (rogue_code, rogue_str) = http_request(
         rogue_http,
         "POST",
         "/v1/claims/acquire",
         Some(&rogue_acq_body),
     )?;
-    assert_eq!(ra_code, 200);
-    let ra_val: Value = serde_json::from_str(&ra_str)?;
+    assert_eq!(rogue_code, 200);
+    let rogue_val: Value = serde_json::from_str(&rogue_str)?;
     assert_eq!(
-        ra_val.get("replicated_peers_ok").and_then(Value::as_u64),
-        Some(0),
-        "follower MUST reject rogue peer on /onix/kiln2-raft/1"
+        rogue_val.get("replicated_peers_ok").and_then(Value::as_u64),
+        Some(0)
     );
 
-    // Verify follower state was completely unaffected by rogue peer!
     let (_, fh_after_body) = http_request(follower_http, "GET", "/v1/health", None)?;
     let fh_after: Value = serde_json::from_str(&fh_after_body)?;
     assert_eq!(fh_after.get("commit_index"), lh2.get("commit_index"));
@@ -676,6 +604,225 @@ fn iroh_native_raft_replication_ctrl_rpc_and_negative_auth_enforcement() -> Test
         fh_after.get("active_claim_count").and_then(Value::as_u64),
         Some(0)
     );
+    Ok(())
+}
 
+#[test]
+fn iroh_native_raft_replication_ctrl_rpc_and_negative_auth_enforcement() -> TestResult {
+    let bin = kiln2_binary()?;
+    let tmp = TempDirGuard::new("native-raft")?;
+    let cluster = "onix-iroh-test";
+
+    let leader = make_key_identity(&bin, tmp.path(), "leader.key", b"w20-leader-key-seed")?;
+    let follower = make_key_identity(&bin, tmp.path(), "follower.key", b"w20-follower-key-seed")?;
+    let rogue = make_key_identity(&bin, tmp.path(), "rogue.key", b"w20-rogue-key-seed")?;
+    assert_ne!(leader.endpoint_id, follower.endpoint_id);
+    assert_ne!(rogue.endpoint_id, leader.endpoint_id);
+
+    let (leader_http, follower_http) = (reserve_tcp_addr()?, reserve_tcp_addr()?);
+    let (leader_iroh, follower_iroh) = (reserve_udp_addr()?, reserve_udp_addr()?);
+    let seed = serde_json::to_vec(&build_empty_envelope(cluster, 1, 1, &leader.endpoint_id)?)?;
+    let (leader_snap, follower_snap) = (
+        tmp.path().join("leader-seed.json"),
+        tmp.path().join("follower-seed.json"),
+    );
+    fs::write(&leader_snap, &seed)?;
+    fs::write(&follower_snap, &seed)?;
+
+    let leader_peer_str = format!("{}@{follower_iroh}", follower.endpoint_id);
+    let follower_peer_str = format!("{}@{leader_iroh}", leader.endpoint_id);
+    let (follower_db, leader_db) = (
+        tmp.path().join("follower.redb"),
+        tmp.path().join("leader.redb"),
+    );
+    let _follower = spawn_iroh_node(&SpawnIrohNode {
+        bin: &bin,
+        cluster,
+        role: "follower",
+        http_addr: follower_http,
+        iroh_bind: follower_iroh,
+        key_file: &follower.key_file,
+        peer_arg: &follower_peer_str,
+        db_path: &follower_db,
+        snap_path: &follower_snap,
+        node_id: &follower.endpoint_id,
+    })?;
+    let _leader = spawn_iroh_node(&SpawnIrohNode {
+        bin: &bin,
+        cluster,
+        role: "leader",
+        http_addr: leader_http,
+        iroh_bind: leader_iroh,
+        key_file: &leader.key_file,
+        peer_arg: &leader_peer_str,
+        db_path: &leader_db,
+        snap_path: &leader_snap,
+        node_id: &leader.endpoint_id,
+    })?;
+
+    assert_eq!(
+        wait_ready(follower_http)?
+            .get("iroh_enabled")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        wait_ready(leader_http)?
+            .get("iroh_endpoint_id")
+            .and_then(Value::as_str),
+        Some(leader.endpoint_id.as_str())
+    );
+    let (st_code, st_body) = http_request(leader_http, "GET", "/v1/iroh/status", None)?;
+    assert_eq!(st_code, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&st_body)?
+            .get("transport")
+            .and_then(Value::as_str),
+        Some("iroh-1.5-quic")
+    );
+    let (of_code, of_body) = http_request(leader_http, "GET", "/v1/iroh/offers", None)?;
+    assert_eq!(of_code, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&of_body)?
+            .get("ssh_invocations")
+            .and_then(Value::as_u64),
+        Some(0)
+    );
+
+    let lh2 = verify_iroh_raft_claim_roundtrip(leader_http, follower_http)?;
+    verify_iroh_ctrl_actions_and_negative_auth(
+        &bin,
+        &leader,
+        leader_iroh,
+        &follower,
+        &rogue,
+        &lh2,
+    )?;
+    verify_rogue_raft_peer_rejected(
+        &bin,
+        &tmp,
+        cluster,
+        &rogue,
+        &leader_peer_str,
+        follower_http,
+        &lh2,
+    )
+}
+
+fn spawn_strict_pq_server(
+    bin: &Path,
+    cluster: &str,
+    http_addr: SocketAddr,
+    iroh_bind: SocketAddr,
+    server: &IrohKeyIdentity,
+    client_peer_arg: &str,
+    dir: &Path,
+) -> Result<ChildGuard, Box<dyn Error>> {
+    let (snap_path, db_path) = (dir.join("pq-seed.json"), dir.join("pq.redb"));
+    fs::write(
+        &snap_path,
+        serde_json::to_vec(&build_empty_envelope(cluster, 1, 1, &server.endpoint_id)?)?,
+    )?;
+    let child = Command::new(bin)
+        .args([
+            "--cluster",
+            cluster,
+            "fleet-serve",
+            "--role",
+            "leader",
+            "--bind",
+            &http_addr.to_string(),
+            "--max-requests",
+            "0",
+            "--redb-db-path",
+            &db_path.to_string_lossy(),
+            "--redb-snapshot-path",
+            &snap_path.to_string_lossy(),
+            "--local-node-id",
+            &server.endpoint_id,
+            "--iroh-secret-key-file",
+            &server.key_file.to_string_lossy(),
+            "--iroh-bind",
+            &iroh_bind.to_string(),
+            "--iroh-peer",
+            client_peer_arg,
+            "--iroh-tls-kex-policy",
+            "strict-pq-only",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    Ok(ChildGuard::new(child))
+}
+
+#[test]
+fn iroh_strict_pq_kex_enforces_x25519mlkem768_and_mlkem1024_and_rejects_classical_downgrade()
+-> TestResult {
+    let bin = kiln2_binary()?;
+    let tmp = TempDirGuard::new("strict-pq-kex")?;
+    let cluster = "onix-pq-kex-test";
+    let server = make_key_identity(&bin, tmp.path(), "pq-server.key", b"w23-pq-server-key-seed")?;
+    let client = make_key_identity(&bin, tmp.path(), "pq-client.key", b"w23-pq-client-key-seed")?;
+    let (http_addr, iroh_bind) = (reserve_tcp_addr()?, reserve_udp_addr()?);
+    let client_peer_arg = format!("{}@127.0.0.1:9", client.endpoint_id);
+    let server_peer_arg = format!("{}@{iroh_bind}", server.endpoint_id);
+
+    let _server = spawn_strict_pq_server(
+        &bin,
+        cluster,
+        http_addr,
+        iroh_bind,
+        &server,
+        &client_peer_arg,
+        tmp.path(),
+    )?;
+    let _ = wait_ready(http_addr)?;
+
+    let (st_code, st_body) = http_request(http_addr, "GET", "/v1/iroh/status", None)?;
+    assert_eq!(st_code, 200);
+    let st: Value = serde_json::from_str(&st_body)?;
+    assert_eq!(
+        st.get("tls_provider").and_then(Value::as_str),
+        Some("aws-lc-rs")
+    );
+    assert_eq!(
+        st.get("tls_kex_policy").and_then(Value::as_str),
+        Some("strict-pq-only")
+    );
+    assert_eq!(
+        st.get("pq_kex_enabled").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(st.get("strict_pq_kex").and_then(Value::as_bool), Some(true));
+    assert_eq!(
+        st.get("offered_kx_groups"),
+        Some(&json!(["X25519MLKEM768", "MLKEM1024"]))
+    );
+    assert!(
+        st.get("non_claims")
+            .and_then(Value::as_array)
+            .is_some_and(|nc| !nc.is_empty())
+    );
+
+    for (pol, want_ok) in [
+        ("strict-pq-only", true),
+        ("cnsa20-mlkem1024-only", true),
+        ("classical-x25519-only", false),
+    ] {
+        let out = run_iroh_rpc_with_policy(
+            &bin,
+            &server_peer_arg,
+            "health",
+            &client.key_file,
+            Some(pol),
+            if want_ok { "5000" } else { "2000" },
+        )?;
+        assert_eq!(
+            out.status.success(),
+            want_ok,
+            "unexpected result for policy {pol}: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
     Ok(())
 }

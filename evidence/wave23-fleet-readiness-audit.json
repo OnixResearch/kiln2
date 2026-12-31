@@ -1,0 +1,162 @@
+{
+  "schema": "kiln2.wave23-fleet-readiness-audit.v1",
+  "audited_at_utc": "2026-12-30T23:22:45Z",
+  "auditor": "kiln2-pqc-fleet",
+  "cluster": "onix-prod",
+  "read_only_audit": true,
+  "mutation_executed": false,
+  "onix_deploy_invocations": 0,
+  "nix_invocations": 0,
+  "fleet_drift_sentinel": {
+    "transport": "iroh-quic",
+    "alpn": "/onix/kiln2-ctrl/1",
+    "ssh_invocations": 0,
+    "scan_digest": "b3:5d053fdabacf0952461613910183e3f10554c2efcbf83c813b27fdcb6c88de54",
+    "remediation_proposal_digest": "b3:534a557b85d1fa1c9131b501d14626a1158da187615db2f37f37042f99da05cb",
+    "drift_detected": true,
+    "drift_count": 2,
+    "britton_desktop_clean_services": "5/5",
+    "aspen3_clean_services": "3/5",
+    "kiln2_parity_ok": true,
+    "state_digest": "b3:cef951f8d40f899b3cf058d7db4f137cca7b9cb4cfb7f0c66f89836d2de264f1",
+    "projects_digest": "b3:3bac9de97dde7cefe2e16e3015948a89a22dd187dea7c800c2aebd8b082aadea",
+    "enrolled_project_count": 88,
+    "commit_index": 111,
+    "sequence": 114,
+    "compute_offers_all_fresh": true
+  },
+  "live_aspen3_drifts": [
+    {
+      "drift_id": "aspen3:molten-fabric.service:service_restarts_nonzero-cabc51a3a1ed",
+      "code": "SERVICE_RESTARTS_NONZERO",
+      "host": "aspen3",
+      "service": "molten-fabric.service",
+      "observed": {
+        "active_state": "active",
+        "sub_state": "running",
+        "result": "success",
+        "n_restarts": 1,
+        "fragment_path": "/etc/systemd/system/molten-fabric.service",
+        "dropin_paths": "/etc/systemd/system.control/molten-fabric.service.d/20-roaming-bind.conf",
+        "exec_main_start_timestamp": "2026-12-30 14:46:34 EST",
+        "root_cause_journal_line": "Dec 30 14:46:28 aspen3 nu[3480208]: error: invalid harness artifact: live Iroh endpoint bind failed: Failed to bind sockets"
+      },
+      "root_cause_summary": "During the 2026-12-30 14:46 EST aspen3 generation switch (/etc/systemd/system -> /etc/static/systemd/system), molten-fabric.service was stopped at 14:46:16 and restarted at 14:46:27. On the first launch attempt at 14:46:28, the live Iroh UDP socket bind raced the network/activation transition and exited status=1/FAILURE. Systemd auto-restarted it 5s later at 14:46:33 (incrementing NRestarts=1); since 14:46:34 it has remained active/running with zero further errors and live Iroh endpoint iroh:81569c3d6e7c6d978b76864c69807b752826affd2452dea876fa8e068836dc76.",
+      "remediation_steps": [
+        "Under a TCB-approved operator window (after claim-000030 clears), perform a clean `systemctl restart molten-fabric.service` on aspen3 to reset NRestarts=0 while preserving the active Iroh endpoint.",
+        "Harden roaming-bind-launch.nu / unit ordering (e.g., After=tailscaled.service network-online.target plus bounded UDP bind retry) in onix-core main so activation switches do not race UDP bind.",
+        "Re-verify with `nu scripts/fleet_drift_sentinel.nu scan --json` confirming NRestarts=0."
+      ]
+    },
+    {
+      "drift_id": "aspen3:aspen-vault.service:nix_store_unit_or_dropin_regression-3bb7f2e62b28",
+      "code": "NIX_STORE_UNIT_OR_DROPIN_REGRESSION",
+      "host": "aspen3",
+      "service": "aspen-vault.service",
+      "observed": {
+        "active_state": "active",
+        "sub_state": "running",
+        "n_restarts": 0,
+        "fragment_path": "/etc/systemd/system/aspen-vault.service",
+        "fragment_symlink_target": "/nix/store/d0pympjfifxn9ka5vm815xnrq1b49c3p-onixos-system-aspen3/etc/systemd/system/aspen-vault.service",
+        "dropin_paths": "/nix/store/d0pympjfifxn9ka5vm815xnrq1b49c3p-onixos-system-aspen3/etc/systemd/system/aspen-vault.service.d/20-roaming-bind.conf",
+        "dropin_exec_start": "/mantle/store/6b4d726srsg3qf769lvs5dls80ll4fa7-nushell-0.116.1/bin/nu --no-config-file /etc/onix/bin/roaming-bind-launch.nu --write-transport-json /run/aspen-vault/iroh-transport.json --iroh-listen - /run/current-system/sw/bin/aspen-vault serve --listen 127.0.0.1:8443 --kek-file %d/kek --state-dir /var/lib/aspen-vault --iroh-key-file %d/iroh-key --peer-map /etc/aspen-vault/peer-map.json --iroh-listen 192.168.1.132:8444",
+        "usr_local_override_present": false
+      },
+      "root_cause_summary": "On aspen3, /etc/systemd/system symlinks to /etc/static/systemd/system backed by the active OnixOS generation /nix/store/d0pympjfifxn9ka5vm815xnrq1b49c3p-onixos-system-aspen3. Unlike britton-desktop (which runs /usr/local/lib/systemd/system/aspen-vault.service with zero /nix/store/ drop-ins) and unlike aspen3's own molten.service and kiln2.service (under /usr/local/lib/systemd/system/), aspen3 has no /usr/local/lib/systemd/system/aspen-vault.service override. Consequently systemd loads both the unit and 20-roaming-bind.conf from /nix/store/... and executes /run/current-system/sw/bin/aspen-vault instead of a pinned /mantle/store/ binary.",
+      "remediation_steps": [
+        "Wait for active claim-000030 (antigravity-aspen3-zero-nix covering OnixResearch/mantle src, onixcomputer/onix-core modules/onix-home, onixcomputer/onix-core onixos) to finish and release.",
+        "Cut over aspen-vault.service on aspen3 via onix-core main + `onix-deploy aspen3` (<=30m `aspen3 system` claim) so the active unit is Mantle-native under /usr/local/lib/systemd/system/aspen-vault.service (or a zero-Nix /etc/static/systemd/system tree backed by /mantle/store) executing a pinned /mantle/store/.../bin/aspen-vault with zero /nix/store/ drop-ins.",
+        "Re-verify with `nu scripts/fleet_drift_sentinel.nu scan --json` confirming drift_count == 0."
+      ]
+    }
+  ],
+  "mantle_store_rollout_readiness": {
+    "target_artifacts": {
+      "mantle": {
+        "repo": "OnixResearch/mantle",
+        "target_branch": "main",
+        "target_commit": "6928df22e",
+        "observed_local_bin": "~/.local/bin/mantle (standalone binary, not symlinked to /mantle/store)",
+        "observed_local_blake3": "b3:79760d163d99e7304f4d07eee173639a250dd16d09a49b7bb19902900d1c1012",
+        "observed_aspen3_store_path": "/mantle/store/4ghgd3r7nj6isjmlr8c6dpisrww77m8s-mantle-7ea162906-x86_64/bin/mantle",
+        "observed_aspen3_blake3": "b3:38e2d04c510c8d6553d73cacda5a1240508c21ca9b9c3598b1ca33369347209f",
+        "aspen3_stale_behind_target": true
+      },
+      "lattice": {
+        "repo": "OnixResearch/lattice",
+        "target_branch": "main",
+        "target_commit": "298211a1 + Wave 23 (wave23-executor-wire)",
+        "canonical_checkout_note": "canonical OnixResearch/lattice HEAD is detached at ea909507 while branch main is 298211a10608b7f66ba366170f37221acbe0800c; Wave 23 executor wiring must be fast-forward merged onto main before building the release /mantle/store artifact",
+        "observed_local_bin": "~/.local/bin/lattice (standalone binary, not symlinked to /mantle/store)",
+        "observed_local_blake3": "b3:c571abf3fa59d606811fbedd080ec6078e884d8e3a124259b21985a3a8272133",
+        "observed_aspen3_store_path": "/mantle/store/mwqnyq525wpxn0jw6w7c06fq41l98z9m-lattice-0.1.0/bin/lattice",
+        "observed_aspen3_blake3": "b3:194c77f68603fc0da84623ba8dafcfc9506d7fd8f2e0e4d9bbe9dec5194e357a",
+        "aspen3_stale_behind_target": true
+      },
+      "kiln2_baseline": {
+        "deployed_store_path": "/mantle/store/050d9f5212257db7ad0e05d025303b84-kiln2/bin/kiln2",
+        "observed_blake3_both_hosts": "b3:050d9f5212257db7ad0e05d025303b8409509af8ba5d85d32a6d8d109883d8da",
+        "parity_across_hosts": true
+      }
+    },
+    "blocking_claims": [
+      {
+        "claim_id": "claim-000030",
+        "session_id": "antigravity-aspen3-zero-nix",
+        "fence": 45,
+        "scopes": [
+          "OnixResearch/mantle src",
+          "onixcomputer/onix-core modules/onix-home",
+          "onixcomputer/onix-core onixos"
+        ],
+        "blocks": "mantle release build + onix-core aspen3 cutover/deploy"
+      },
+      {
+        "claim_id": "claim-000032",
+        "session_id": "antigravity-e2bd450e",
+        "fence": 47,
+        "blocks": "Wave 23 lattice/aspen/artifact/kiln2 branch review & integration before building release binaries"
+      }
+    ],
+    "exact_rollout_steps_after_claim_000030_clears": [
+      "1. Confirm claim-000030 and Wave 23 claim-000032 integration are complete (`curl -sS http://127.0.0.1:8096/v1/claims`).",
+      "2. Merge Wave 23 lattice (wave23-executor-wire) onto OnixResearch/lattice main (>= 298211a1) and verify OnixResearch/mantle main (>= 6928df22e) is clean and passes `cargo test --workspace`.",
+      "3. Build release binaries for mantle and lattice using `CARGO_TARGET_DIR=/tmp/w23-release CARGO_INCREMENTAL=0 TMPDIR=/tmp`, compute exact BLAKE3 digests (`b3sum`), and install immutable content-addressed entries under `/mantle/store/<b3_32>-mantle/bin/mantle` and `/mantle/store/<b3_32>-lattice/bin/lattice` (chmod 0555).",
+      "4. Symlink `~/.local/bin/{mantle,lattice}` on britton-desktop to their `/mantle/store/<b3_32>-*/bin/*` paths so both hosts run identical content-addressed store binaries.",
+      "5. Replicate both `/mantle/store` artifacts to aspen3 over zero-SSH Iroh QUIC (`kiln2 iroh-rpc --peer 20193240b0f3f753edb7414c24b6419b74dcdfe89c8ecb47962e29bae32ff7bc@100.108.13.4:9456 --action pull-cas --payload-json ...`) with verified BLAKE3 parity.",
+      "6. Pin the new `/mantle/store` paths and remove the aspen-vault.service `/nix/store/.../20-roaming-bind.conf` regression in onix-core `main`, then deploy via single-trunk `onix-deploy aspen3` (auto-acquiring `aspen3 system` <=30m claim with prev-gen rollback).",
+      "7. Restart `molten-fabric.service` cleanly if NRestarts != 0 and run `nu scripts/fleet_drift_sentinel.nu scan --json` verifying `drift_count == 0`, `parity_ok == true`, and `compute_offers.all_fresh == true`."
+    ]
+  },
+  "upstream_build_compatibility_finding": {
+    "crate": "aspen/crates/molten-core",
+    "commit": "566c03010957b2b5b12bcc3d00df66ac89579c31",
+    "issue": "molten-core/src/lib.rs:9 unconditionally enables `#![feature(register_tool)]` (nightly-only) after dropping build.rs probes, whereas kiln2 pins stable Rust 1.97.1 in rust-toolchain.toml.",
+    "impact": "Building kiln2 workspace against current canonical ../aspen HEAD requires `RUSTC_BOOTSTRAP=molten_core` until aspen re-gates `#![feature(register_tool)]` behind a cfg/feature flag or removes unused register_tool from pure core crates consumed by stable workspaces.",
+    "recommended_upstream_fix": "Gate `#![cfg_attr(feature = \"nightly-tigerstyle\", feature(register_tool))]` in OnixResearch/aspen crates/molten-core/src/lib.rs so stable downstream workspaces (kiln2) compile without RUSTC_BOOTSTRAP."
+  },
+  "pqc_transport_assessment": {
+    "tls_provider": "aws-lc-rs",
+    "rustls_version": "0.23.46",
+    "noq_version": "1.5.0",
+    "aws_lc_rs_builds_cleanly_zero_nix_zero_cmake": true,
+    "cargo_deny_advisories_bans_clean_zero_ignores": true,
+    "enabled_pq_kx_groups": [
+      "X25519MLKEM768",
+      "MLKEM1024"
+    ],
+    "default_policy": "hybrid-x25519-mlkem768-preferred",
+    "strict_policies": [
+      "strict-pq-only",
+      "strict-cnsa20-mlkem1024-only"
+    ],
+    "remaining_cnsa_2_0_gap": "Iroh RFC 7250 RPK endpoint authentication and Bao/Vault attestation signatures remain Ed25519 (classical); typed SignatureAlgorithm metadata (Ed25519, MlDsa87, SlhDsaShake256f, HybridEd25519MlDsa87) and fail-closed CryptoAgilityPolicy are landed in kiln-domain pending upstream artifact-auth-mldsa FIPS-204 integration."
+  },
+  "non_claims": [
+    "This readiness audit was strictly read-only; no live host files, systemd units, /mantle/store paths, or NixOS generations were mutated and onix-deploy was not invoked.",
+    "Targeted read-only SSH inspection (`journalctl`/`systemctl cat`/`b3sum`) was used alongside zero-SSH `fleet_drift_sentinel.nu` (`ssh_invocations: 0`) solely to diagnose the two pre-existing aspen3 drifts without modifying remote state.",
+    "Enabling X25519MLKEM768 and MLKEM1024 TLS 1.3 key exchange via rustls aws-lc-rs protects transport confidentiality against harvest-now-decrypt-later attacks, but does not upgrade classical Ed25519 RPK endpoint authentication or Ed25519 attestation signatures to CNSA 2.0 ML-DSA-87.",
+    "Live hosts remain on kiln2 Wave 22.1 (/mantle/store/050d9f5212257db7ad0e05d025303b84-kiln2/bin/kiln2) until Wave 23 changes are reviewed, recorded in canonical Pijul, mirrored to Git, and deployed via onix-deploy."
+  ]
+}

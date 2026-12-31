@@ -10,13 +10,20 @@
   "siblings": {
     "aspen": {
       "path": "../aspen",
-      "head": "19bf537232fc89cff4de3a23c7a74004fe046985",
+      "head": "2809b271204205584343758932031149af5c1fad",
       "crates": [
         "molten-preserves-core",
         "molten-dataspace-core",
         "molten-raft-core",
         "molten-capability-authority-core",
-        "molten-wasm-policy-core"
+        "molten-wasm-policy-core",
+        "molten-retention-core",
+        "molten-coordination-core",
+        "molten-vault-core",
+        "molten-fastpath-core",
+        "molten-service-fsm-core",
+        "molten-job-dag-core",
+        "molten-vcs-core"
       ]
     },
     "lattice": {

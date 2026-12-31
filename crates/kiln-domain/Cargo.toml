@@ -17,6 +17,7 @@ blake3 = { workspace = true }
 campaign-core = { workspace = true }
 content-identity-core = { workspace = true }
 ed25519-dalek = { workspace = true }
+fips204 = { workspace = true }
 host-control-core = { workspace = true }
 molten-coordination-core = { workspace = true }
 molten-preserves-core = { workspace = true }

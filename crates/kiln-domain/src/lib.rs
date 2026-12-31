@@ -12,6 +12,7 @@ pub mod claims;
 pub mod drain;
 pub mod merge_train;
 pub mod ouroboros;
+pub mod pqc;
 pub mod preserves;
 pub mod rsi;
 
@@ -87,6 +88,18 @@ pub use ouroboros::{
     OUROBOROS_CONSTITUTION_SCHEMA, OuroborosCandidate, OuroborosDecision, OuroborosError,
     OuroborosVerdict, TcbApprovalAttestation, evaluate_cairn_only_self_build,
     evaluate_ouroboros_proposal, is_constitutional_tcb_path, path_within_cairn_footprint,
+};
+pub use pqc::{
+    CNSA_2_0_POLICY_REF, CRYPTO_AGILITY_POSTURE_SCHEMA, CRYPTO_AGILITY_VERDICT_SCHEMA,
+    CryptoAgilityComplianceProfile, CryptoAgilityDescriptor, CryptoAgilityVerdict,
+    CryptoAgilityViolation, ED25519_PUBLIC_KEY_BYTES, ED25519_SIGNATURE_BYTES,
+    HYBRID_ED25519_ML_DSA_87_PUBLIC_KEY_BYTES, HYBRID_ED25519_ML_DSA_87_SIGNATURE_BYTES,
+    ML_DSA_87_PUBLIC_KEY_BYTES, ML_DSA_87_SIGNATURE_BYTES, PQC_SIGNATURE_RECEIPT_SCHEMA,
+    PqcPolicyError, PqcSignatureReceipt, SLH_DSA_SHAKE_256F_PUBLIC_KEY_BYTES,
+    SLH_DSA_SHAKE_256F_SIGNATURE_BYTES, SignatureAlgorithm, SignatureAlgorithmMetadata,
+    TlsKexGroup, TlsKexPolicy, evaluate_crypto_agility_policy, ml_dsa_87_key_identity,
+    validate_signature_algorithm_metadata, verify_hybrid_ed25519_ml_dsa_87, verify_ml_dsa_87,
+    verify_negotiated_kex_group,
 };
 pub use preserves::{DomainIdentity, encode_claim_preserves, encode_merge_verdict_preserves};
 pub use revocation_view_core::RevocationSnapshot;

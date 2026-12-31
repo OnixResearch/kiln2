@@ -10,6 +10,7 @@
 pub mod anti_theater;
 mod hygiene;
 mod manifests;
+mod pqc_and_cohort;
 pub mod qualification;
 mod rust_lexer;
 mod supply_chain;
@@ -32,6 +33,12 @@ pub use manifests::{
     check_kamacite_mneme_rsi_mantle_invariants, check_mantle_ncl_invariants, find_lean_proof_holes,
     verify_aspen_native_manifest, verify_cockpit_gui_dto_contract, verify_deny_toml_crypto_bans,
     verify_mantle_native_manifest, verify_repo_scaffolding, verify_vermilion_lean_proofs,
+};
+pub use pqc_and_cohort::{
+    COHORT_PINS_SCHEMA, CohortPinsManifest, CohortSiblingPin, CohortVcsPins,
+    check_cohort_pins_parity, check_pqc_signature_manifest_invariants,
+    check_pqc_transport_manifest_invariants, parse_workspace_sibling_crates,
+    verify_cohort_pins_parity, verify_pqc_crypto_agility_invariants,
 };
 pub use qualification::*;
 pub use rust_lexer::{
@@ -157,6 +164,8 @@ fn audit_production_rust(root: &Path) -> Result<(usize, usize), ConformanceError
 fn audit_manifests_and_workflows(root: &Path) -> Result<(), ConformanceError> {
     verify_dylint_and_clippy_configs(root)?;
     verify_deny_toml_crypto_bans(root)?;
+    verify_cohort_pins_parity(root)?;
+    verify_pqc_crypto_agility_invariants(root)?;
     verify_cockpit_gui_dto_contract(root)?;
     verify_vermilion_lean_proofs(root)?;
     verify_mantle_native_manifest(root)?;

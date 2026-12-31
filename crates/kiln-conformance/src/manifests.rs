@@ -604,10 +604,31 @@ pub fn verify_deny_toml_crypto_bans(root: &Path) -> Result<(), ConformanceError>
     check_deny_toml_crypto_bans(&text)
 }
 
+fn resolve_vcs_root_for_scaffolding(root: &Path) -> Result<std::path::PathBuf, ConformanceError> {
+    let git_path = root.join(".git");
+    if git_path.is_file() {
+        let raw = read_text(&git_path)?;
+        if let Some(gitdir) = raw.trim().strip_prefix("gitdir:").map(str::trim) {
+            let gitdir_path = Path::new(gitdir);
+            if gitdir_path.is_dir()
+                && let Some(worktrees_dir) = gitdir_path.parent()
+                && worktrees_dir.file_name().and_then(|n| n.to_str()) == Some("worktrees")
+                && let Some(canonical_git) = worktrees_dir.parent()
+                && canonical_git.file_name().and_then(|n| n.to_str()) == Some(".git")
+                && let Some(canonical_root) = canonical_git.parent()
+            {
+                return Ok(canonical_root.to_path_buf());
+            }
+        }
+    }
+    Ok(root.to_path_buf())
+}
+
 /// Verify Mantle, Pijul, 1-way Git mirror, Lattice pre-commit, and agent-doc scaffolding.
 pub fn verify_repo_scaffolding(root: &Path) -> Result<(), ConformanceError> {
+    let vcs_root = resolve_vcs_root_for_scaffolding(root)?;
     for &rel_dir in &REQUIRED_REPO_DIRS {
-        if !root.join(rel_dir).is_dir() {
+        if !vcs_root.join(rel_dir).is_dir() {
             return Err(ConformanceError::InvariantViolation(format!(
                 "missing required repository directory: {rel_dir}/"
             )));

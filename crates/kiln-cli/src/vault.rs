@@ -40,7 +40,10 @@ impl VaultError {
         map_match! { self => { Self::VaultUnavailable(_) => "vault_unavailable", Self::ReceiptUnverified(_) => "revocation_receipt_unverified", Self::EpochMismatch { .. } => "revocation_epoch_mismatch", Self::LeaseExpired { .. } => "lease_expired", Self::SecretScreenViolation => "secret_screen_violation", Self::WebhookHmacInvalid(_) => "webhook_hmac_invalid", Self::InvalidEndpoint(_) => "vault_endpoint_invalid" } }
     }
 }
-cli_args! { VaultVerifyArgs { #[arg(long)] lease_json: Option<String>, #[arg(long, default_value_t = 1)] now_secs: u64, #[arg(long, default_value_t = 1)] min_revocation_gen: u64, #[arg(long)] webhook_delivery_id: Option<String>, #[arg(long)] webhook_body: Option<String>, #[arg(long)] webhook_signature: Option<String>, #[arg(long)] webhook_secret_path: Option<String>, #[arg(long, default_value_t = 1)] vault_generation: u64 } }
+cli_args! {
+    VaultVerifyArgs { #[arg(long)] lease_json: Option<String>, #[arg(long, default_value_t = 1)] now_secs: u64, #[arg(long, default_value_t = 1)] min_revocation_gen: u64, #[arg(long)] webhook_delivery_id: Option<String>, #[arg(long)] webhook_body: Option<String>, #[arg(long)] webhook_signature: Option<String>, #[arg(long)] webhook_secret_path: Option<String>, #[arg(long, default_value_t = 1)] vault_generation: u64 }
+    PqcVerifyArgs { #[arg(long, default_value = "ml-dsa-87")] algorithm: String, #[arg(long)] public_key_file: String, #[arg(long)] signature_file: String, #[arg(long)] message_file: Option<String>, #[arg(long)] message: Option<String> }
+}
 dto! {
     pub VaultRevocationReceipt { pub schema: String, pub legacy_epoch: u64, pub revoked_principals: Vec<String>, pub vault_generation: u64, pub issued_at_utc: String, pub signer_key_id: String, pub receipt_digest: Blake3Hex64, pub signature_hex: String, pub non_claims: Vec<String> }
     pub VerifiedRevocationReceipt { pub receipt_digest: Blake3Hex64, pub attestation_digest: Blake3Hex64, pub legacy_epoch: u64, pub vault_generation: u64, pub revoked_principals: Vec<String>, pub non_claims: Vec<String> }
@@ -129,6 +132,22 @@ def_fns! {
     pub fn verify_github_webhook_hmac(sec: &dom::SecretPlaintext, id: &str, body: &[u8], sig: &str, vg: u64, nc: Vec<String>) -> VRes<WebhookHmacReceipt> { screen_all(&[id, sig])?; check_nc(&nc)?; let hm = |m: &str| VaultError::WebhookHmacInvalid(m.into()); guard_all! { hm; (!id.trim().is_empty() && vg >= 1, "metadata invalid") }; verify_webhook_signature(sec.as_bytes(), body, sig).map_err(|_| hm("HMAC mismatch"))?; Ok(mk! { WebhookHmacReceipt { schema: VAULT_WEBHOOK_HMAC_SCHEMA.into(), delivery_id: id.into(), verified: true, payload_digest: Blake3Hex64::hash_bytes(body), vault_generation: vg, non_claims: nc } }) }
     pub fn fetch_revocation_receipt_from_vault(endpoint: &str, ep_id: u64) -> VRes<Rcpt> { let ep = VaultEndpoint::parse(endpoint)?; let un = |e: std::io::Error| VaultError::VaultUnavailable(e.to_string()); let ua = |m: &str| VaultError::VaultUnavailable(m.into()); let a = ep.addr(); let mut s = TcpStream::connect_timeout(&a, Duration::from_secs(2)).map_err(un)?; let _ = s.set_read_timeout(Some(Duration::from_secs(2))); let req = format!("GET /v1/revocations/epoch/{ep_id} HTTP/1.1\r\nHost: {a}\r\nConnection: close\r\n\r\n"); s.write_all(req.as_bytes()).map_err(un)?; let mut raw = Vec::new(); s.take(MAX_VAULT_RESP_BYTES).read_to_end(&mut raw).map_err(un)?; let (_, body) = std::str::from_utf8(&raw).map_err(|_| ua("UTF8"))?.split_once("\r\n\r\n").ok_or_else(|| ua("HTTP"))?; screen_no_secret(body)?; serde_json::from_str(body).map_err(|_| ru("invalid receipt JSON")) }
     pub fn run_vault_verify(a: &VaultVerifyArgs) -> VRes<serde_json::Value> { if let Some(j) = a.lease_json.as_deref() { let l: Ed25519SigningLease = serde_json::from_str(j).map_err(|_| ru("lease JSON"))?; let pk = verify_signing_lease(&l, a.now_secs, a.min_revocation_gen)?; return Ok(json!({ "schema": VAULT_SIGNING_LEASE_SCHEMA, "lease_id": l.lease_id, "verifying_key_hex": pk.to_hex(), "verified": true, "non_claims": l.non_claims })); } let (Some(id), Some(body), Some(sig), Some(sp)) = (a.webhook_delivery_id.as_deref(), a.webhook_body.as_deref(), a.webhook_signature.as_deref(), a.webhook_secret_path.as_deref()) else { return Err(ru("specify --lease-json or webhook flags")); }; let sec = dom::SecretPlaintext::new(fs::read(sp).map_err(|e| VaultError::VaultUnavailable(e.to_string()))?); let nc = vec!["HMAC proves payload integrity under vault key, not sender host".into()]; serde_json::to_value(verify_github_webhook_hmac(&sec, id, body.as_bytes(), sig, a.vault_generation, nc)?).map_err(|_| ru("webhook JSON")) }
+    pub fn run_pqc_verify(a: &PqcVerifyArgs) -> VRes<dom::PqcSignatureReceipt> {
+        screen_all(&[&a.algorithm, &a.public_key_file, &a.signature_file])?;
+        let alg = dom::SignatureAlgorithm::parse_wire_id(&a.algorithm).map_err(|e| ru(&e.to_string()))?;
+        let msg_bytes = match (a.message_file.as_deref(), a.message.as_deref()) {
+            (Some(path), None) => { screen_no_secret(path)?; fs::read(path).map_err(|e| VaultError::VaultUnavailable(e.to_string()))? }
+            (None, Some(text)) => { screen_no_secret(text)?; text.as_bytes().to_vec() }
+            _ => return Err(ru("specify exactly one of --message-file or --message")),
+        };
+        let pk_bytes = fs::read(&a.public_key_file).map_err(|e| VaultError::VaultUnavailable(e.to_string()))?;
+        let sig_bytes = fs::read(&a.signature_file).map_err(|e| VaultError::VaultUnavailable(e.to_string()))?;
+        match alg {
+            dom::SignatureAlgorithm::MlDsa87 => dom::verify_ml_dsa_87(&msg_bytes, &pk_bytes, &sig_bytes).map_err(|e| ru(&e.to_string())),
+            dom::SignatureAlgorithm::HybridEd25519MlDsa87 => dom::verify_hybrid_ed25519_ml_dsa_87(&msg_bytes, &pk_bytes, &sig_bytes).map_err(|e| ru(&e.to_string())),
+            dom::SignatureAlgorithm::Ed25519 | dom::SignatureAlgorithm::SlhDsaShake256f => Err(ru("pqc-verify supports ml-dsa-87 and hybrid-ed25519-ml-dsa-87 only")),
+        }
+    }
 }
 
 #[cfg(test)]

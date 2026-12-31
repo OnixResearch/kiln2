@@ -31,5 +31,9 @@ serde_json = { workspace = true }
 thiserror = { workspace = true, features = ["std"] }
 tokio = { workspace = true }
 
+[dev-dependencies]
+ed25519-dalek = { workspace = true }
+fips204 = { workspace = true }
+
 [lints]
 workspace = true

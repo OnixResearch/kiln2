@@ -34,7 +34,7 @@ subcmd! {
         RisingTideCheck(cmd::RisingTideCheckArgs), OuroborosCheck(cmd::OuroborosCheckArgs), CasPlan(cmd::CasPlanArgs),
         RsiGate(cmd::RsiGateArgs), CairnBuildGate(cmd::CairnBuildGateArgs), OuroborosDaemon(ouroboros_daemon::OuroborosDaemonArgs),
         ReviewInversionGate(ouroboros_daemon::ReviewInversionGateArgs),
-        CutoverGate(cmd::CutoverGateArgs), EpistemicCockpit(cmd::EpistemicCockpitArgs), CockpitSteer(cmd::CockpitSteerArgs), TriadStatus, McpDescribe, McpServe { #[arg(long)] dev_domain: bool, #[arg(long)] shadow_readonly: bool }, FleetServe(server::FleetServerConfig), VaultVerify(vault::VaultVerifyArgs), IrohRpc(iroh_transport::IrohRpcArgs),
+        CutoverGate(cmd::CutoverGateArgs), EpistemicCockpit(cmd::EpistemicCockpitArgs), CockpitSteer(cmd::CockpitSteerArgs), TriadStatus, McpDescribe, McpServe { #[arg(long)] dev_domain: bool, #[arg(long)] shadow_readonly: bool }, FleetServe(server::FleetServerConfig), VaultVerify(vault::VaultVerifyArgs), PqcVerify(vault::PqcVerifyArgs), IrohRpc(iroh_transport::IrohRpcArgs),
     }
 }
 cmd::plain_struct! { DispatchOutput { stdout: String, exit_code: ExitCode } }
@@ -60,7 +60,7 @@ cmd::def_fns! {
             Command::CockpitSteer(a) => { let dec = cmd::run_cockpit_steer(&c, &a)?; out(&dec, dec.admitted) },
             Command::McpDescribe => out(&cmd::describe_mcp_surface(), true),
             Command::McpServe { dev_domain, shadow_readonly } => { if l.is_live() { server::FleetTransportClient::new(l, 1)?.fetch_snapshot(&c)?; } let dom = if dev_domain { DevEphemeral } else { Production }; let mut st = if shadow_readonly { mcp::McpServerState::new_with_mode(&c, dom, 1, mcp::McpWriteMode::ShadowReadOnly)? } else { mcp::McpServerState::new(&c, dom, 1)? }; st.live_endpoint = std::env::var("KILN2_ENDPOINT").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()); let handled = mcp::run_mcp_stdio_loop(io::stdin().lock(), &mut io::stdout().lock(), &mut st)?; if st.live_endpoint.is_some() { Ok(cmd::mk! { DispatchOutput { stdout: String::new(), exit_code: ExitCode::SUCCESS } }) } else { out(&serde_json::json!({ "handled": handled }), true) } },
-            Command::FleetServe(cfg) => out(&server::serve_fleet_http(&cfg, &l, &c)?, true), Command::VaultVerify(a) => out(&vault::run_vault_verify(&a)?, true),
+            Command::FleetServe(cfg) => out(&server::serve_fleet_http(&cfg, &l, &c)?, true), Command::VaultVerify(a) => out(&vault::run_vault_verify(&a)?, true), Command::PqcVerify(a) => out(&vault::run_pqc_verify(&a)?, true),
             Command::IrohRpc(a) => { let (v, ok) = iroh_transport::run_iroh_rpc_cli(&a)?; out(&v, ok) },
         } }
     }
@@ -651,6 +651,102 @@ mod tests {
             &req_json,
         ])?);
         assert!(denied_shadow.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cli_pqc_verify_checks_real_ml_dsa_87_and_hybrid_signatures() -> TestResult {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use ed25519_dalek::{Signer as EdSigner, SigningKey as EdSigningKey};
+        use fips204::ml_dsa_87::KG;
+        use fips204::traits::{KeyGen, SerDes, Signer as MlDsaSigner};
+        use kiln_domain::{PqcSignatureReceipt, SignatureAlgorithm, ml_dsa_87_key_identity};
+
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let dir = std::env::temp_dir().join(format!("kiln2-pqc-cli-test-{nanos}"));
+        fs::create_dir_all(&dir)?;
+        let run_cli = |alg: &str,
+                       pk: &std::path::Path,
+                       sig: &std::path::Path,
+                       msg: &str|
+         -> Result<DispatchOutput, Box<dyn Error>> {
+            let pk_s = pk.to_str().ok_or("non-utf8 pk path")?;
+            let sig_s = sig.to_str().ok_or("non-utf8 sig path")?;
+            Ok(dispatch(Cli::try_parse_from([
+                "kiln2",
+                "pqc-verify",
+                "--algorithm",
+                alg,
+                "--public-key-file",
+                pk_s,
+                "--signature-file",
+                sig_s,
+                "--message",
+                msg,
+            ])?)?)
+        };
+
+        let message = "kiln2.cli.pqc-verify.v1:wave24-release";
+        let (mldsa_key, mldsa_secret) = KG::keygen_from_seed(&[21_u8; 32]);
+        let mldsa_verifying = mldsa_key.into_bytes();
+        let mldsa_sig = mldsa_secret
+            .try_sign_with_seed(&[0_u8; 32], message.as_bytes(), &[])
+            .map_err(|_| "ml-dsa-87 sign failed")?;
+        let (pk_path, sig_path) = (dir.join("mldsa.pk"), dir.join("mldsa.sig"));
+        fs::write(&pk_path, mldsa_verifying)?;
+        fs::write(&sig_path, mldsa_sig)?;
+
+        let ok = run_cli("ml-dsa-87", &pk_path, &sig_path, message)?;
+        assert_eq!(ok.exit_code, ExitCode::SUCCESS);
+        let parsed: PqcSignatureReceipt = serde_json::from_str(&ok.stdout)?;
+        assert_eq!(parsed.algorithm, SignatureAlgorithm::MlDsa87);
+        assert_eq!(
+            parsed.key_identity,
+            ml_dsa_87_key_identity(&mldsa_verifying)
+        );
+        assert!(run_cli("ml-dsa-87", &pk_path, &sig_path, "tampered-payload").is_err());
+
+        let ed_signing = EdSigningKey::from_bytes(&[23_u8; 32]);
+        let mut hyb_pk = Vec::from(ed_signing.verifying_key().to_bytes());
+        hyb_pk.extend_from_slice(&mldsa_verifying);
+        let mut hyb_sig = Vec::from(ed_signing.sign(message.as_bytes()).to_bytes());
+        hyb_sig.extend_from_slice(&mldsa_sig);
+        let (hyb_pk_path, hyb_sig_path) = (dir.join("hybrid.pk"), dir.join("hybrid.sig"));
+        fs::write(&hyb_pk_path, &hyb_pk)?;
+        fs::write(&hyb_sig_path, &hyb_sig)?;
+
+        let hybrid_pass = run_cli(
+            "hybrid-ed25519-ml-dsa-87",
+            &hyb_pk_path,
+            &hyb_sig_path,
+            message,
+        )?;
+        assert_eq!(hybrid_pass.exit_code, ExitCode::SUCCESS);
+        let hyb_parsed: PqcSignatureReceipt = serde_json::from_str(&hybrid_pass.stdout)?;
+        assert_eq!(
+            hyb_parsed.algorithm,
+            SignatureAlgorithm::HybridEd25519MlDsa87
+        );
+
+        let mut bad_hyb_sig = hyb_sig;
+        if let Some(b) = bad_hyb_sig.get_mut(100) {
+            *b ^= 0xff;
+        }
+        let bad_hyb_sig_path = dir.join("hybrid-bad.sig");
+        fs::write(&bad_hyb_sig_path, &bad_hyb_sig)?;
+        assert!(
+            run_cli(
+                "hybrid-ed25519-ml-dsa-87",
+                &hyb_pk_path,
+                &bad_hyb_sig_path,
+                message,
+            )
+            .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

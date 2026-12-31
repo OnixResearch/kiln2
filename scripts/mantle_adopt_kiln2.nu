@@ -118,6 +118,7 @@ def "main adopt" [
     --sbom-out: string = ""
     --target-dir: string = "/tmp/kiln2-mantle-adopt"
     --rust-target: string = "x86_64-unknown-linux-musl"
+    --signing-key-file: string = ""
     --trusted-pubkey: string = ""
     --keep-target
     --json
@@ -150,7 +151,13 @@ def "main adopt" [
         }
 
         # 2. Adopt into Mantle content-addressed store (pure Rust $ORIGIN relocation + MANTLEPROV01).
-        let adopt_out = (^$mantle_bin adopt --kind cargo-target-binary --name $BINARY_NAME --dest-store $dest_store --json $built_bin | complete)
+        let sk_file = ($signing_key_file | str trim)
+        let adopt_args = if ($sk_file | is-empty) {
+            ["adopt", "--kind", "cargo-target-binary", "--name", $BINARY_NAME, "--dest-store", $dest_store, "--json", $built_bin]
+        } else {
+            ["adopt", "--kind", "cargo-target-binary", "--name", $BINARY_NAME, "--dest-store", $dest_store, "--signing-key-file", $sk_file, "--json", $built_bin]
+        }
+        let adopt_out = (^$mantle_bin ...$adopt_args | complete)
         if $adopt_out.exit_code != 0 {
             error make { msg: $"mantle adopt failed: ($adopt_out.stderr | str trim)" }
         }

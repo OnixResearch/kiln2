@@ -12,9 +12,11 @@ default = []
 std = ["kiln-domain/std", "serde/std", "thiserror/std"]
 
 [dependencies]
+aspen-sdk = { workspace = true }
 blake3 = { workspace = true }
 kiln-domain = { workspace = true }
 molten-capability-authority-core = { workspace = true }
+molten-core = { workspace = true }
 molten-dataspace-core = { workspace = true }
 molten-fastpath-core = { workspace = true }
 molten-preserves-core = { workspace = true }

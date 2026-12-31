@@ -64,9 +64,12 @@ in
   inline_payloads_allowed = false,
   wasm_policy_wasi_forbidden = true,
   required_molten_crates = [
+    "aspen-sdk",
+    "molten-core",
     "molten-preserves-core",
     "molten-dataspace-core",
     "molten-raft-core",
+    "molten-raft-runtime",
     "molten-capability-authority-core",
     "molten-wasm-policy-core",
   ],

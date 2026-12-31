@@ -132,6 +132,32 @@ def_fns! {
     pub fn verify_github_webhook_hmac(sec: &dom::SecretPlaintext, id: &str, body: &[u8], sig: &str, vg: u64, nc: Vec<String>) -> VRes<WebhookHmacReceipt> { screen_all(&[id, sig])?; check_nc(&nc)?; let hm = |m: &str| VaultError::WebhookHmacInvalid(m.into()); guard_all! { hm; (!id.trim().is_empty() && vg >= 1, "metadata invalid") }; verify_webhook_signature(sec.as_bytes(), body, sig).map_err(|_| hm("HMAC mismatch"))?; Ok(mk! { WebhookHmacReceipt { schema: VAULT_WEBHOOK_HMAC_SCHEMA.into(), delivery_id: id.into(), verified: true, payload_digest: Blake3Hex64::hash_bytes(body), vault_generation: vg, non_claims: nc } }) }
     pub fn fetch_revocation_receipt_from_vault(endpoint: &str, ep_id: u64) -> VRes<Rcpt> { let ep = VaultEndpoint::parse(endpoint)?; let un = |e: std::io::Error| VaultError::VaultUnavailable(e.to_string()); let ua = |m: &str| VaultError::VaultUnavailable(m.into()); let a = ep.addr(); let mut s = TcpStream::connect_timeout(&a, Duration::from_secs(2)).map_err(un)?; let _ = s.set_read_timeout(Some(Duration::from_secs(2))); let req = format!("GET /v1/revocations/epoch/{ep_id} HTTP/1.1\r\nHost: {a}\r\nConnection: close\r\n\r\n"); s.write_all(req.as_bytes()).map_err(un)?; let mut raw = Vec::new(); s.take(MAX_VAULT_RESP_BYTES).read_to_end(&mut raw).map_err(un)?; let (_, body) = std::str::from_utf8(&raw).map_err(|_| ua("UTF8"))?.split_once("\r\n\r\n").ok_or_else(|| ua("HTTP"))?; screen_no_secret(body)?; serde_json::from_str(body).map_err(|_| ru("invalid receipt JSON")) }
     pub fn run_vault_verify(a: &VaultVerifyArgs) -> VRes<serde_json::Value> { if let Some(j) = a.lease_json.as_deref() { let l: Ed25519SigningLease = serde_json::from_str(j).map_err(|_| ru("lease JSON"))?; let pk = verify_signing_lease(&l, a.now_secs, a.min_revocation_gen)?; return Ok(json!({ "schema": VAULT_SIGNING_LEASE_SCHEMA, "lease_id": l.lease_id, "verifying_key_hex": pk.to_hex(), "verified": true, "non_claims": l.non_claims })); } let (Some(id), Some(body), Some(sig), Some(sp)) = (a.webhook_delivery_id.as_deref(), a.webhook_body.as_deref(), a.webhook_signature.as_deref(), a.webhook_secret_path.as_deref()) else { return Err(ru("specify --lease-json or webhook flags")); }; let sec = dom::SecretPlaintext::new(fs::read(sp).map_err(|e| VaultError::VaultUnavailable(e.to_string()))?); let nc = vec!["HMAC proves payload integrity under vault key, not sender host".into()]; serde_json::to_value(verify_github_webhook_hmac(&sec, id, body.as_bytes(), sig, a.vault_generation, nc)?).map_err(|_| ru("webhook JSON")) }
+    pub fn probe_live_vault_health(raw_url: &str) -> VRes<serde_json::Value> {
+        let trimmed = raw_url.trim().trim_end_matches('/'); screen_no_secret(trimmed)?;
+        let hp = trimmed.strip_prefix("http://").or_else(|| trimmed.strip_prefix("https://")).unwrap_or(trimmed);
+        let ip: IpAddr = hp.rsplit_once(':').map_or(hp, |(h, _)| h).trim_matches(['[', ']']).parse().map_err(|_| VaultError::InvalidEndpoint("loopback IP required".into()))?;
+        guard_all! { |m: &str| VaultError::InvalidEndpoint(m.into()); (ip.is_loopback(), "non-loopback aspen-vault host forbidden") };
+        let addr = SocketAddr::new(ip, hp.rsplit_once(':').and_then(|(_, p)| p.parse().ok()).unwrap_or(8443));
+        let (un, ua) = (|e: std::io::Error| VaultError::VaultUnavailable(e.to_string()), |m: &str| VaultError::VaultUnavailable(m.into()));
+        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(un)?; let _ = (s.set_read_timeout(Some(Duration::from_secs(2))), s.set_write_timeout(Some(Duration::from_secs(2))));
+        s.write_all(format!("GET /v1/secrets/health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes()).map_err(un)?;
+        let mut raw = Vec::new(); s.take(MAX_VAULT_RESP_BYTES).read_to_end(&mut raw).map_err(un)?;
+        let (_, body) = std::str::from_utf8(&raw).map_err(|_| ua("UTF8"))?.split_once("\r\n\r\n").ok_or_else(|| ua("HTTP"))?;
+        screen_no_secret(body)?; serde_json::from_str(body).map_err(|_| ru("invalid vault health JSON"))
+    }
+    pub async fn fetch_secret_from_vault_uds(sock_path: &str, secret_id: &str, unit: &str, machine: &str) -> VRes<String> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        screen_all(&[sock_path, secret_id, unit, machine])?;
+        let (body, ua) = (serde_json::to_vec(&json!({ "id": secret_id, "unit": unit, "machine": machine })).map_err(|_| ru("vault req JSON"))?, |m: &str| VaultError::VaultUnavailable(m.into()));
+        let req = format!("POST /v1/secrets/fetch HTTP/1.1\r\nHost: aspen-vault\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+        let mut stream = tokio::time::timeout(Duration::from_secs(2), tokio::net::UnixStream::connect(sock_path)).await.map_err(|_| ua("vault UDS timeout"))?.map_err(|e| ua(&e.to_string()))?;
+        stream.write_all(req.as_bytes()).await.map_err(|e| ua(&e.to_string()))?; stream.write_all(&body).await.map_err(|e| ua(&e.to_string()))?;
+        let mut raw = Vec::new(); tokio::time::timeout(Duration::from_secs(2), stream.take(MAX_VAULT_RESP_BYTES).read_to_end(&mut raw)).await.map_err(|_| ua("vault UDS read timeout"))?.map_err(|e| ua(&e.to_string()))?;
+        let (head, rbody) = std::str::from_utf8(&raw).map_err(|_| ua("UTF8"))?.split_once("\r\n\r\n").ok_or_else(|| ua("HTTP"))?;
+        if head.lines().next().and_then(|l| l.split_whitespace().nth(1)).is_none_or(|c| c != "200") { return Err(ua("aspen-vault fetch denied")); }
+        let val: serde_json::Value = serde_json::from_str(rbody).map_err(|_| ru("invalid vault fetch JSON"))?;
+        val.get("value").or_else(|| val.get("plaintext")).and_then(serde_json::Value::as_str).map(str::to_owned).ok_or_else(|| ua("vault response missing secret value"))
+    }
     pub fn run_pqc_verify(a: &PqcVerifyArgs) -> VRes<dom::PqcSignatureReceipt> {
         screen_all(&[&a.algorithm, &a.public_key_file, &a.signature_file])?;
         let alg = dom::SignatureAlgorithm::parse_wire_id(&a.algorithm).map_err(|e| ru(&e.to_string()))?;

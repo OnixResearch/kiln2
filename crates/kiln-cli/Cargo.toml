@@ -12,6 +12,7 @@ name = "kiln2"
 path = "src/main.rs"
 
 [dependencies]
+aspen-sdk = { workspace = true }
 bounded-http-core = { workspace = true }
 clap = { workspace = true }
 iroh-base = { workspace = true }
@@ -21,6 +22,10 @@ kiln-forge-github = { workspace = true }
 kiln-forge-radicle = { workspace = true }
 kiln-lattice-compiler = { workspace = true }
 kiln-projections = { workspace = true }
+molten-core = { workspace = true }
+molten-preserves-core = { workspace = true }
+molten-raft-core = { workspace = true }
+molten-raft-runtime = { workspace = true }
 noq = { workspace = true }
 redb = { workspace = true }
 rustls = { workspace = true }

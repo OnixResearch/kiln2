@@ -67,9 +67,11 @@ macro_rules! copy_enum {
 macro_rules! map_match {
     ($val:expr => { $($p:pat $(if $g:expr)? => $r:expr),* $(,)? }) => { match $val { $($p $(if $g)? => $r,)* } };
 }
+macro_rules! def_fns { ($($it:item)*) => { $($it)* }; }
 
 pub mod actor;
 pub mod authority;
+pub mod fabric;
 pub mod partitions;
 
 pub use actor::{
@@ -84,6 +86,11 @@ pub use authority::{
     admit_cairn_operation_pack, admit_cairn_profile_export, aspen_ref_to_blake3,
     blake3_to_aspen_ref, issue_cluster_join_token, reviewed_cairn_component_profile,
     reviewed_cairn_effects_profile,
+};
+pub use fabric::{
+    ASPEN_EVIDENCE_SCHEMA, KILN_FABRIC_COMPONENT_NAME, KilnFabricComponent, KilnFabricReply,
+    KilnFabricRequest, PROLLY_PRESERVES_ENCODING, ProllyPreservesSnapshot,
+    build_prolly_preserves_snapshot, encode_flight_recorder_preserves_evidence,
 };
 pub use partitions::{
     CAIRN_CHANGES_GROUP_ID, CLAIMS_FASTPATH_APP_SCHEMA, CLAIMS_FASTPATH_CMD_SCHEMA,
@@ -1381,6 +1388,67 @@ mod tests {
             }),
             Err(ActorError::Drain(DrainError::DrainHalted))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn aspen_sdk_fabric_component_and_prolly_preserves_roundtrip()
+    -> Result<(), alloc::boxed::Box<dyn core::error::Error>> {
+        use aspen_sdk::{
+            ActorContext, PreservesCodec, ServiceHandler, dispatch_invoke, mock::InMemoryFabricHost,
+        };
+
+        let actor = SdlcDataspaceActor::new("onix-prod", "kiln2-fabric-test", 1)?;
+        let mut component = KilnFabricComponent::new(actor);
+        assert_eq!(
+            component.service_descriptor().wit_package,
+            "aspen:fabric@1.0.0"
+        );
+        assert_eq!(component.service_descriptor().required_interfaces.len(), 6);
+
+        let mut host = InMemoryFabricHost::new("kiln2-fabric-test", 5_000);
+        let mut ctx = ActorContext::new(&mut host);
+
+        let acq_req = KilnFabricRequest::AcquireClaim {
+            session_id: "sess-fabric-1".to_string(),
+            host: "britton-desktop".to_string(),
+            target: "OnixResearch/kiln2".to_string(),
+            unit: "crates/kiln-aspen-actors".to_string(),
+            purpose: "verify aspen-sdk fabric component".to_string(),
+            lease_ms: 60_000,
+        };
+        let acq_raw = dispatch_invoke(&mut component, &mut ctx, &acq_req.to_canonical_bytes())?;
+        let acq_reply = KilnFabricReply::from_canonical_bytes(&acq_raw)?;
+        assert_eq!(acq_reply.kind, "acquire_claim");
+        assert_eq!(acq_reply.active_claims, 1);
+        assert_eq!(acq_reply.logical_now_ms, 5_000);
+        assert!(acq_reply.prolly_root.starts_with("blake3:"));
+        assert!(acq_reply.blob_ref.starts_with("blake3:"));
+
+        let snap = component.actor().snapshot();
+        let prolly = build_prolly_preserves_snapshot(&snap, &[("projects/count", b"88")])?;
+        assert!(!prolly.blocks.is_empty());
+        assert!(!prolly.canonical_preserves.is_empty());
+        assert!(prolly.entry_count >= 5);
+
+        let (ev_digest, ev_bytes) = encode_flight_recorder_preserves_evidence(
+            "onix-prod",
+            &snap.state_digest.to_wire(),
+            1,
+            &["b3:0000000000000000000000000000000000000000000000000000000000000001"],
+        );
+        assert!(ev_digest.starts_with("b3:"));
+        assert!(!ev_bytes.is_empty());
+
+        let rel_req = KilnFabricRequest::ReleaseClaim {
+            claim_id: "claim-000001".to_string(),
+            fence: acq_reply.current_fence,
+        };
+        let rel_raw = dispatch_invoke(&mut component, &mut ctx, &rel_req.to_canonical_bytes())?;
+        let rel_reply = KilnFabricReply::from_canonical_bytes(&rel_raw)?;
+        assert_eq!(rel_reply.kind, "release_claim");
+        assert_eq!(rel_reply.active_claims, 0);
+        assert_ne!(rel_reply.prolly_root, acq_reply.prolly_root);
         Ok(())
     }
 }

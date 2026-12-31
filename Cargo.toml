@@ -28,9 +28,12 @@ kiln-forge-github = { path = "crates/kiln-forge-github" }
 kiln-forge-radicle = { path = "crates/kiln-forge-radicle" }
 
 # Aspen pure #![no_std] runtime spine (pinned in cohort-pins.json)
+aspen-sdk = { path = "../aspen/crates/aspen-sdk" }
+molten-core = { path = "../aspen/crates/molten-core", default-features = false }
 molten-preserves-core = { path = "../aspen/crates/molten-preserves-core" }
 molten-dataspace-core = { path = "../aspen/crates/molten-dataspace-core" }
 molten-raft-core = { path = "../aspen/crates/molten-raft-core" }
+molten-raft-runtime = { path = "../aspen/crates/molten-raft-runtime", default-features = false, features = ["no-reqwest", "pq-kex"] }
 molten-capability-authority-core = { path = "../aspen/crates/molten-capability-authority-core" }
 molten-wasm-policy-core = { path = "../aspen/crates/molten-wasm-policy-core" }
 molten-retention-core = { path = "../aspen/crates/molten-retention-core" }

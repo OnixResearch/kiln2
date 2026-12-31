@@ -20,7 +20,7 @@ cli_err! {
     Ouroboros(#[from] dom::OuroborosError) => "Ouroboros constitutional error: {0}", InvalidOuroborosArg(String) => "invalid ouroboros-check argument: {0}",
     BaoCas(#[from] dom::BaoCasError) => "Bao/CAS planning error: {0}", Rsi(#[from] dom::RsiError) => "Anti-Goodhart RSI error: {0}",
     Capability(#[from] dom::CapabilityError) => "capability validation error: {0}", Json(#[from] serde_json::Error) => "JSON serialization error: {0}",
-    Transport(String) => "live fleet transport error: {0}", Vault(#[from] vault::VaultError) => "aspen-vault error: {0}",
+    Transport(String) => "live fleet transport error: {0}", Vault(#[from] vault::VaultError) => "aspen-vault error: {0}", Hotpath(#[from] dom::HotpathError) => "hotpath error: {0}",
 }
 macro_rules! mk { ($($t:ident)::+ { $($k:ident $(: $v:expr)?),* $(,)? }) => { $($t)::+ { $($k $(: $v)?),* } }; }
 macro_rules! dto { ($($vis:vis $name:ident { $($(#[$m:meta])* $fv:vis $f:ident : $t:ty),* $(,)? })*) => {$( #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)] #[serde(deny_unknown_fields)] $vis struct $name { $($(#[$m])* $fv $f: $t,)* } )*}; }

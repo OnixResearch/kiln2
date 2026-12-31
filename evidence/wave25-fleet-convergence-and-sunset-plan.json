@@ -1,0 +1,451 @@
+{
+  "schema": "kiln2.wave25-fleet-convergence-and-sunset-plan.v1",
+  "recorded_at_utc": "2026-12-30T20:00:00Z",
+  "auditor": "cockpit-fleet-w25",
+  "mode": "strictly_read_only",
+  "live_kiln2_snapshot": {
+    "endpoint": "http://127.0.0.1:8096",
+    "cluster_id": "onix-prod",
+    "sequence": 144,
+    "current_fence": 64,
+    "enrolled_projects": 88,
+    "projects_digest": "b3:3bac9de97dde7cefe2e16e3015948a89a22dd187dea7c800c2aebd8b082aadea",
+    "sweep_receipt_digest": "b3:fe212489abf9fab933cda79ab0500cb5691f8ff49f71b0e4136809af8e157ed7",
+    "cas_cache_hit_rate_pct": 100,
+    "live_iroh_status_pre_wave24_restart": {
+      "schema": "kiln2.iroh-status.v1",
+      "enabled": true,
+      "transport": "iroh-1.5-quic",
+      "peers_count": 1,
+      "note": "Running :8096 binary predates Wave 24 restart and omits tls_provider/tls_kex_policy/non_claims; kiln-cockpit-gui handles both live pre-restart and Wave 24 PQ-KEX schemas cleanly."
+    }
+  },
+  "fleet_88_strict_convergence": {
+    "manifest": "~/git/OnixResearch/kiln2/deploy/projects.ncl",
+    "manifest_digest": "b3:d1f5d96d62640da361fa71481f6dbd7f22a75fbf2b03cf06bdb2338007bed7e6",
+    "summary": {
+      "total_repos": 88,
+      "strict_repos": 75,
+      "strict_admitted": 73,
+      "strict_needs_attention": 2,
+      "observe_repos": 13,
+      "observe_clean": 0,
+      "observe_with_issues": 13,
+      "gap_to_88_of_88_strict_green": 15
+    },
+    "strict_needs_attention": [
+      {
+        "repo": "OnixResearch/lattice",
+        "tier": "factory",
+        "vcs": "jj",
+        "verdict": "needs_attention",
+        "cairn_issues": 34,
+        "change_issues": 5,
+        "spec_issues": 1,
+        "mneme_passed": true,
+        "concrete_blockers": [
+          "add-matrix-fanout-and-content-addressed-node-cache: 4 task(s) missing [serial]/[parallel] concurrency markers, checkbox tasks missing known r[...] requirement references, and specs/workflow-execution/spec.md has 0 well-formed requirement blocks (lifecycle_validation.spec_substance.zero_requirements)",
+          "derive-world-lattice-fabric: metadata groups `derive-world` and `wave-4` are not allowed by cairn policy",
+          "reconnect-restored-guest-sessions: 4 task(s) missing [serial]/[parallel] concurrency markers",
+          "rising-tide-multi-host-promotion-gate: missing tasks.md"
+        ],
+        "unblock_action": "Archive or fix the 4 active changes in OnixResearch/lattice/.cairn/changes/ (add concurrency markers, requirement blocks + r[...] linkage, create tasks.md or archive rising-tide-multi-host-promotion-gate, remove/allow derive-world and wave-4 metadata groups) until `cairn validate --strict` exits 0."
+      },
+      {
+        "repo": "OnixResearch/onixos",
+        "tier": "core-infra",
+        "vcs": "git",
+        "verdict": "needs_attention",
+        "cairn_issues": 2,
+        "change_issues": 2,
+        "spec_issues": 0,
+        "mneme_passed": true,
+        "concrete_blockers": [
+          "onixos-molten-native-service: change_dependency.unknown_dependency: dependency `onixos-target-ucan-enforcement` is not active or archived",
+          "onixos-molten-native-service: change_dependency.unknown_dependency: dependency `require-endpoint-complete-service-readiness` is not active or archived"
+        ],
+        "unblock_action": "Remove or update the 2 dangling dependency IDs in OnixResearch/onixos/.cairn/changes/onixos-molten-native-service/metadata.json (or archive the stale change) so `cairn validate --strict` exits 0."
+      }
+    ],
+    "observe_repos": [
+      {
+        "repo": "OnixResearch/animus",
+        "tier": "factory",
+        "vcs": "git",
+        "remediation_batch": "A_stale_cairn_policy_json",
+        "cairn_issues": 0,
+        "concrete_blockers": [
+          "cairn-policy/generated/cairn-policy.json fails policy parse: `policy has invalid field generated_agent_workflow_policy`"
+        ],
+        "unblock_action": "Regenerate/strip obsolete `generated_agent_workflow_policy` field in cairn-policy/generated/cairn-policy.json, verify `cairn validate --strict` exits 0, then flip gate_mode to `strict`."
+      },
+      {
+        "repo": "OnixResearch/basalt",
+        "tier": "core-infra",
+        "vcs": "git",
+        "remediation_batch": "A_stale_cairn_policy_json",
+        "cairn_issues": 8,
+        "concrete_blockers": [
+          "cairn-policy/generated/cairn-policy.json fails live `cairn validate --strict`: `policy has invalid field generated_agent_workflow_policy`",
+          "Cached sweep prior to policy parse error also recorded 8 issues (1 change_issue) requiring remediation after policy JSON is fixed"
+        ],
+        "unblock_action": "Regenerate/strip `generated_agent_workflow_policy` in cairn-policy/generated/cairn-policy.json, fix the 1 remaining change_issue, verify `cairn validate --strict` exits 0, then flip gate_mode to `strict`."
+      },
+      {
+        "repo": "OnixResearch/trellis",
+        "tier": "factory",
+        "vcs": "git",
+        "remediation_batch": "A_stale_cairn_policy_json",
+        "cairn_issues": 2,
+        "concrete_blockers": [
+          "cairn-policy/generated/cairn-policy.json fails policy parse: `cairn.workflow.profile.registry at workflow_profile_policy.schemas: initial workflow profile is missing: outcome-machine`"
+        ],
+        "unblock_action": "Update workflow_profile_policy.schemas in cairn-policy/generated/cairn-policy.json to define or point to a valid initial workflow profile, verify `cairn validate --strict` exits 0, then flip gate_mode to `strict`."
+      },
+      {
+        "repo": "OnixResearch/data-lab",
+        "tier": "lab-app",
+        "vcs": "git",
+        "remediation_batch": "B_single_change_lab_scaffolding",
+        "cairn_issues": 8,
+        "change_issues": 1,
+        "spec_issues": 0,
+        "concrete_blockers": [
+          "add-cryptographic-split-rehash-and-wave-km-reaudit: 4 task(s) missing concurrency markers, missing delta specs, checkbox tasks missing known r[...] requirement linkage"
+        ],
+        "unblock_action": "Add [serial]/[parallel] markers, delta spec with bare r[...] requirements, and task r[...] linkage (or archive completed change) to pass `cairn validate --strict`, then flip gate_mode to `strict`."
+      },
+      {
+        "repo": "OnixResearch/fabric-lab",
+        "tier": "lab-app",
+        "vcs": "git",
+        "remediation_batch": "B_single_change_lab_scaffolding",
+        "cairn_issues": 8,
+        "change_issues": 1,
+        "spec_issues": 0,
+        "concrete_blockers": [
+          "add-bao-chunk-verified-resume-and-pinned-receipts: 4 task(s) missing concurrency markers, missing delta specs, checkbox tasks missing known r[...] requirement linkage"
+        ],
+        "unblock_action": "Add [serial]/[parallel] markers, delta spec with bare r[...] requirements, and task r[...] linkage (or archive completed change) to pass `cairn validate --strict`, then flip gate_mode to `strict`."
+      },
+      {
+        "repo": "OnixResearch/inference-lab",
+        "tier": "lab-app",
+        "vcs": "git",
+        "remediation_batch": "B_single_change_lab_scaffolding",
+        "cairn_issues": 7,
+        "change_issues": 1,
+        "spec_issues": 0,
+        "concrete_blockers": [
+          "add-gb10-dual-parity-and-txverify-assumption-audit: 3 task(s) missing concurrency markers, missing delta specs, checkbox tasks missing known r[...] requirement linkage"
+        ],
+        "unblock_action": "Add [serial]/[parallel] markers, delta spec with bare r[...] requirements, and task r[...] linkage (or archive completed change) to pass `cairn validate --strict`, then flip gate_mode to `strict`."
+      },
+      {
+        "repo": "OnixResearch/security-lab",
+        "tier": "lab-app",
+        "vcs": "git",
+        "remediation_batch": "B_single_change_lab_scaffolding",
+        "cairn_issues": 7,
+        "change_issues": 1,
+        "spec_issues": 0,
+        "concrete_blockers": [
+          "add-delegation-chain-and-prompt-framing-suite: 3 task(s) missing concurrency markers, missing delta specs, checkbox tasks missing known r[...] requirement linkage"
+        ],
+        "unblock_action": "Add [serial]/[parallel] markers, delta spec with bare r[...] requirements, and task r[...] linkage (or archive completed change) to pass `cairn validate --strict`, then flip gate_mode to `strict`."
+      },
+      {
+        "repo": "OnixResearch/systems-lab",
+        "tier": "lab-app",
+        "vcs": "git",
+        "remediation_batch": "B_single_change_lab_scaffolding",
+        "cairn_issues": 8,
+        "change_issues": 1,
+        "spec_issues": 0,
+        "concrete_blockers": [
+          "add-verified-chunk-resume-and-eat-budget-scheduler: 4 task(s) missing concurrency markers, missing delta specs, checkbox tasks missing known r[...] requirement linkage"
+        ],
+        "unblock_action": "Add [serial]/[parallel] markers, delta spec with bare r[...] requirements, and task r[...] linkage (or archive completed change) to pass `cairn validate --strict`, then flip gate_mode to `strict`."
+      },
+      {
+        "repo": "OnixResearch/trace-lab",
+        "tier": "lab-app",
+        "vcs": "git",
+        "remediation_batch": "B_single_change_lab_scaffolding",
+        "cairn_issues": 8,
+        "change_issues": 1,
+        "spec_issues": 0,
+        "concrete_blockers": [
+          "add-horizon-escalation-trace-oracle-and-lab-receipts: 4 task(s) missing concurrency markers, missing delta specs, checkbox tasks missing known r[...] requirement linkage"
+        ],
+        "unblock_action": "Add [serial]/[parallel] markers, delta spec with bare r[...] requirements, and task r[...] linkage (or archive completed change) to pass `cairn validate --strict`, then flip gate_mode to `strict`."
+      },
+      {
+        "repo": "OnixResearch/research-lab",
+        "tier": "lab-app",
+        "vcs": "git",
+        "remediation_batch": "C_multi_change_cairn_debt",
+        "cairn_issues": 48,
+        "change_issues": 6,
+        "spec_issues": 0,
+        "concrete_blockers": [
+          "6 hypothesis changes (`hyp-capability-sandbox-systems-lab`, `hyp-loop-horizon-inference-lab`, `hyp-retractable-state-memory-lab`, `hyp-split-quarantine-data-lab`, `hyp-state-exchange-systems-lab`, `hyp-structural-refactoring-data-lab`): 4 tasks each missing concurrency markers, missing delta specs, and missing r[...] task linkage"
+        ],
+        "unblock_action": "Batch-remediate all 6 hypothesis changes with delta specs, concurrency markers, and r[...] linkage (or archive superseded hypotheses), verify `cairn validate --strict`, then flip gate_mode to `strict`."
+      },
+      {
+        "repo": "OnixResearch/onix-mesh",
+        "tier": "core-infra",
+        "vcs": "git",
+        "remediation_batch": "C_multi_change_cairn_debt",
+        "cairn_issues": 59,
+        "change_issues": 3,
+        "spec_issues": 2,
+        "concrete_blockers": [
+          "admit-onix-mesh-aspen-system-extension: 8 task(s) missing concurrency markers",
+          "bootstrap-mesh-core-and-protocol: 6 task(s) missing concurrency markers + specs/continuity/spec.md scenario missing THEN clause(s)",
+          "ship-mobile-ffi-and-semantic-lenses: 8 task(s) missing concurrency markers + specs/mobile-and-lenses/spec.md scenario missing THEN clause(s)"
+        ],
+        "unblock_action": "Add [serial]/[parallel] markers to 22 tasks across the 3 changes and add THEN clauses to the 2 scenarios, verify `cairn validate --strict`, then flip gate_mode to `strict`."
+      },
+      {
+        "repo": "OnixResearch/compiler-lab",
+        "tier": "lab-app",
+        "vcs": "git",
+        "remediation_batch": "C_multi_change_cairn_debt",
+        "cairn_issues": 41,
+        "change_issues": 4,
+        "spec_issues": 5,
+        "concrete_blockers": [
+          "add-cargo-crate-mir-and-persistent-lean-server: 5 task(s) missing concurrency markers + specs/vein-equiv-verification/spec.md has 0 well-formed requirement blocks",
+          "derive-world-silicon-rsi-continuum: 4 task(s) missing concurrency markers, disallowed metadata groups `derive-world` and `wave-14`, and specs/silicon-rsi-continuum/spec.md requirements missing bare r[...] IDs"
+        ],
+        "unblock_action": "Fix requirement blocks + bare r[...] IDs, concurrency markers, and metadata groups on the 2 failing changes, verify `cairn validate --strict`, then flip gate_mode to `strict`."
+      },
+      {
+        "repo": "OnixComputer/onix-core",
+        "tier": "core-infra",
+        "vcs": "git",
+        "remediation_batch": "C_multi_change_cairn_debt",
+        "cairn_issues": 198,
+        "change_issues": 25,
+        "spec_issues": 8,
+        "concrete_blockers": [
+          "daily-driver-aspen3-cockpit: 8 task(s) missing concurrency markers",
+          "24 `mac-pro-*` benchmark/tuning changes each have 1 task missing concurrency markers (`mac-pro-apst-off`, `mac-pro-apst-revert`, `mac-pro-av1-wide`, `mac-pro-avif-wide-single`, `mac-pro-bgzf-threads`, `mac-pro-bulk-grep-wide`, `mac-pro-enc-wide-defaults`, `mac-pro-gblur-eight`, `mac-pro-gunzip-default-8`, `mac-pro-json-wide`, `mac-pro-jxl-pack-wide`, `mac-pro-jxl-restore16`, `mac-pro-pdf-jobs-32`, `mac-pro-pdf-jobs`, `mac-pro-sha-width`, `mac-pro-sort-wide`, `mac-pro-squashfs-wide`, `mac-pro-vips-zlibng-tiles`, `mac-pro-whisper-eight`, `mac-pro-wide-defaults`, `mac-pro-x264-wide`, `mac-pro-zip-artifact-fast`, etc.)",
+          "8 spec_issues across active changes"
+        ],
+        "unblock_action": "Archive completed `mac-pro-*` changes (or mechanically add `[serial]` markers + fix the 8 spec_issues and `daily-driver-aspen3-cockpit` tasks), verify `cairn validate --strict`, then flip gate_mode to `strict`."
+      }
+    ],
+    "recommended_convergence_waves": [
+      "Wave A (instant +5 strict, 78/88): Fix 2-line dangling deps in onixos, regenerate/fix cairn-policy.json in animus/basalt/trellis, fix 4 changes in lattice -> 78/88 strict green.",
+      "Wave B (mechanical +6 strict, 84/88): Add delta specs + [serial]/[parallel] + r[...] task linkage to the 6 single-change *-lab repos (data-lab, fabric-lab, inference-lab, security-lab, systems-lab, trace-lab).",
+      "Wave C (+4 strict, 88/88): Remediate multi-change Cairn debt in research-lab, onix-mesh, compiler-lab, and onix-core (archiving completed mac-pro-* changes), then flip all 13 `gate_mode = \"observe\"` entries in deploy/projects.ncl to `\"strict\"`."
+    ]
+  },
+  "onix_worktree_gc_audit": {
+    "installed_binary": "~/.local/bin/onix-worktree-gc",
+    "installed_binary_bytes": 2925176,
+    "installed_binary_mtime": "2026-12-21T15:18:00",
+    "source_repo": "OnixResearch/kiln (legacy!)",
+    "source_files": [
+      "~/git/OnixResearch/kiln/crates/kiln-cli/src/bin/onix-worktree-gc.rs",
+      "~/git/OnixResearch/kiln/crates/kiln-cli/src/ops_tools/worktree_gc.rs",
+      "~/git/OnixResearch/kiln/crates/kiln-cli/src/ops_tools/common.rs",
+      "~/git/OnixResearch/kiln/tools/onix-worktree-gc"
+    ],
+    "critical_bugs_found": [
+      {
+        "id": "BUG-1-LEGACY-PORT-8095",
+        "severity": "high",
+        "locations": [
+          "kiln/crates/kiln-cli/src/ops_tools/worktree_gc.rs:68 (DEFAULT_CLAIMS_URL = \"http://127.0.0.1:8095/v1/claims\")",
+          "kiln/crates/kiln-cli/src/ops_tools/common.rs:456 (FALLBACK_KILN_COORDINATOR_URL = \"http://127.0.0.1:8095\")",
+          "kiln/crates/kiln-cli/src/doctor/host/types.rs:6 (DEFAULT_CLAIMS_URL = \"http://127.0.0.1:8095/v1/claims\")",
+          "kiln/crates/kiln-cli/src/ops_tools/hot_ship.rs:43 (FLEET_SLO_URL = \"http://127.0.0.1:8095/v1/health\")",
+          "kiln/crates/kiln-cli/src/ops_tools/deploy_scripts.rs:47 (DEFAULT_CLAIMS_URL = \"http://127.0.0.1:8095\")"
+        ],
+        "observed_live_behavior": "Running `onix-worktree-gc --json` without flags fails with `claims_status: \"unreachable\"` (`Connection refused (os error 111)` on `127.0.0.1:8095`), leaving `claimed_repos: []` across 328 scanned worktrees (172 STALE_DIRTY, 156 UNPUSHED, 0 CLAIMED_SKIP)."
+      },
+      {
+        "id": "BUG-2-SILENT-KILN2-CLAIMS-SCHEMA-MISMATCH",
+        "severity": "critical",
+        "locations": [
+          "kiln/crates/kiln-cli/src/ops_tools/worktree_gc.rs:299-302"
+        ],
+        "observed_live_behavior": "Even when invoked with `--claims-url http://127.0.0.1:8096/v1/claims`, `onix-worktree-gc` reports `claims_status: \"loaded\"` with `claims_error: null`, YET parses `claimed_repos: []` and `CLAIMED_SKIP: 0` despite 2 active kiln2 claims (claim-000039 and claim-000040 covering 10+ repos). Root cause: parser expects legacy nested `scope.target.repository` instead of `kiln2.claims-summary.v1` flat `scopes: [\"Org/repo path\", ...]`.",
+        "safety_hazard": "Running `onix-worktree-gc --claims-url http://127.0.0.1:8096/v1/claims --apply` would silently bypass claim protection for actively claimed repositories."
+      }
+    ],
+    "recommended_fix": "Port worktree-gc out of legacy OnixResearch/kiln (which is slated for freeze/archive) into OnixResearch/kiln2 (or a dedicated small binary in onix-core) defaulting to `http://127.0.0.1:8096/v1/claims`, parsing `kiln2.claims-summary.v1` `scopes` (`split_whitespace().next()`), and failing closed if `total_active > 0 && claimed_repos.is_empty()`."
+  },
+  "stray_onixresearch_directories_audit": {
+    "total_stray_dirs": 29,
+    "mutated_or_deleted_count": 0,
+    "summary_by_classification": {
+      "safe_to_archive_non_git_scratch": 2,
+      "dirty_worktree_head_merged_into_molten_triage_diff_first": 22,
+      "unmerged_commits_ahead_of_main_review_before_archive": 5
+    },
+    "safe_to_archive_non_git_scratch": [
+      {
+        "dir": "~/git/OnixResearch/octet-anonymous-acquisition-24b1768d-1794594814816684313",
+        "size": "172M",
+        "kind": "non_git_scratch",
+        "contents_sample": ["build", "cache", "cargo", "complete-flake-input-archive", "config"],
+        "action": "safe_to_archive_or_delete_after_confirmation"
+      },
+      {
+        "dir": "~/git/OnixResearch/octet-anonymous-acquisition-24db8025-1794611576536534343",
+        "size": "53M",
+        "kind": "non_git_scratch",
+        "contents_sample": ["build", "cache", "cargo", "config", "environment.json"],
+        "action": "safe_to_archive_or_delete_after_confirmation"
+      }
+    ],
+    "dirty_worktree_head_merged_into_molten_triage_diff_first": [
+      { "name": "aspen-cluster-fixture-owner-20260929", "size": "352M", "parent": "aspen", "branch": "change/bound-cluster-harness-fixture-20260929", "head": "81baf80cb", "head_merged": "ancestor-of-molten", "dirty_files": 7, "untracked": 1 },
+      { "name": "aspen-cluster-private-composition-verify-20260929", "size": "347M", "parent": "aspen", "branch": "HEAD", "head": "85acd7e2d", "head_merged": "ancestor-of-molten", "dirty_files": 65, "untracked": 15 },
+      { "name": "aspen-cluster-private-sinks-20260929", "size": "346M", "parent": "aspen", "branch": "change/aspen-cluster-private-sinks-20260929", "head": "85acd7e2d", "head_merged": "ancestor-of-molten", "dirty_files": 2, "untracked": 0 },
+      { "name": "aspen-cluster-run-index-bound-owner-20260929", "size": "346M", "parent": "aspen", "branch": "change/aspen-cluster-run-index-bound-owner-20260929", "head": "85acd7e2d", "head_merged": "ancestor-of-molten", "dirty_files": 6, "untracked": 1 },
+      { "name": "aspen-effective-diff-bound-owner-20260929", "size": "346M", "parent": "aspen", "branch": "change/aspen-effective-diff-bound-owner-20260929", "head": "85acd7e2d", "head_merged": "ancestor-of-molten", "dirty_files": 3, "untracked": 1 },
+      { "name": "aspen-f09-f10-fod-verify-20260929", "size": "32M", "parent": "aspen", "branch": "HEAD", "head": "85acd7e2d", "head_merged": "ancestor-of-molten", "dirty_files": 10, "untracked": 0 },
+      { "name": "aspen-hardening-composition-verify-20260929", "size": "346M", "parent": "aspen", "branch": "HEAD", "head": "85acd7e2d", "head_merged": "ancestor-of-molten", "dirty_files": 20, "untracked": 1 },
+      { "name": "aspen-hardening-private-owner-20260929", "size": "346M", "parent": "aspen", "branch": "change/aspen-hardening-private-owner-20260929", "head": "85acd7e2d", "head_merged": "ancestor-of-molten", "dirty_files": 2, "untracked": 0 },
+      { "name": "aspen-lifecycle-probe-results-bound-owner-20260929", "size": "348M", "parent": "aspen", "branch": "change/aspen-lifecycle-probe-results-bound-owner-20260929", "head": "85acd7e2d", "head_merged": "ancestor-of-molten", "dirty_files": 4, "untracked": 1 },
+      { "name": "aspen-octet-quality-owner-20260929", "size": "32M", "parent": "aspen", "branch": "change/aspen-octet-quality-owner-20260929", "head": "85acd7e2d", "head_merged": "ancestor-of-molten", "dirty_files": 8, "untracked": 1 },
+      { "name": "aspen-performance-phase-owner-20260929", "size": "352M", "parent": "aspen", "branch": "change/preflight-performance-phase-count-20260929", "head": "81baf80cb", "head_merged": "ancestor-of-molten", "dirty_files": 4, "untracked": 1 },
+      { "name": "aspen-preflight-chunk-manifest-count-20260929", "size": "352M", "parent": "aspen", "branch": "preflight-chunk-manifest-count-20260929", "head": "81baf80cb", "head_merged": "ancestor-of-molten", "dirty_files": 4, "untracked": 1 },
+      { "name": "aspen-prolly-profile-preflight-owner-20260929", "size": "346M", "parent": "aspen", "branch": "change/aspen-prolly-profile-preflight-owner-20260929", "head": "85acd7e2d", "head_merged": "ancestor-of-molten", "dirty_files": 4, "untracked": 1 },
+      { "name": "aspen-provenance-binding-bound-owner-20260929", "size": "346M", "parent": "aspen", "branch": "change/aspen-provenance-binding-bound-owner-20260929", "head": "85acd7e2d", "head_merged": "ancestor-of-molten", "dirty_files": 4, "untracked": 1 },
+      { "name": "aspen-quality-composition-verify-20260929", "size": "32M", "parent": "aspen", "branch": "HEAD", "head": "85acd7e2d", "head_merged": "ancestor-of-molten", "dirty_files": 18, "untracked": 1 },
+      { "name": "aspen-radicle-fod-20260929", "size": "32M", "parent": "aspen", "branch": "change/correct-radicle-fod-a0de793-20260929", "head": "85acd7e2d", "head_merged": "ancestor-of-molten", "dirty_files": 6, "untracked": 0 },
+      { "name": "aspen-raft-placement-member-owner-20260929", "size": "352M", "parent": "aspen", "branch": "change/preflight-raft-placement-members-20260929", "head": "81baf80cb", "head_merged": "ancestor-of-molten", "dirty_files": 4, "untracked": 1 },
+      { "name": "aspen-redb-journal-restore-owner-20260929", "size": "352M", "parent": "aspen", "branch": "change/preflight-redb-durable-log-restore-20260929", "head": "81baf80cb", "head_merged": "ancestor-of-molten", "dirty_files": 7, "untracked": 1 },
+      { "name": "aspen-resource-deletion-growth-owner-20260929", "size": "346M", "parent": "aspen", "branch": "HEAD", "head": "85acd7e2d", "head_merged": "ancestor-of-molten", "dirty_files": 4, "untracked": 1 },
+      { "name": "aspen-resource-lifecycle-preflight-owner-20260929", "size": "352M", "parent": "aspen", "branch": "change/preflight-resource-lifecycle-20260929", "head": "81baf80cb", "head_merged": "ancestor-of-molten", "dirty_files": 6, "untracked": 1 },
+      { "name": "aspen-simulation-host-admission-owner-20260929", "size": "352M", "parent": "aspen", "branch": "change/preflight-simulation-world-before-hosts-20260929", "head": "81baf80cb", "head_merged": "ancestor-of-molten", "dirty_files": 4, "untracked": 1 },
+      { "name": "aspen-world-head-conflicts-bound-owner-20260929", "size": "346M", "parent": "aspen", "branch": "change/aspen-world-head-conflicts-bound-owner-20260929", "head": "85acd7e2d", "head_merged": "ancestor-of-molten", "dirty_files": 6, "untracked": 1 }
+    ],
+    "unmerged_commits_ahead_of_main_review_before_archive": [
+      {
+        "name": "chaoscontrol-iggy-cairns-20260828",
+        "size": "734M",
+        "parent": "chaoscontrol",
+        "branch": "plan/iggy-reliability-20260828",
+        "head": "291b5b68",
+        "commits_ahead_of_main": 2,
+        "tracked_dirty": 0,
+        "untracked_only": [".kiln/"],
+        "action": "verify_if_cherry_picked_or_preserve_branch_ref_before_worktree_remove"
+      },
+      {
+        "name": "lattice-iggy-cairns-20260828",
+        "size": "31M",
+        "parent": "lattice",
+        "branch": "plan/iggy-stream-adapter-20260828",
+        "head": "66ac7b18",
+        "commits_ahead_of_main": 1,
+        "tracked_dirty": 0,
+        "untracked_only": [".kiln/"],
+        "action": "verify_if_cherry_picked_or_preserve_branch_ref_before_worktree_remove"
+      },
+      {
+        "name": "onixos-iggy-cairns-20260828",
+        "size": "52M",
+        "parent": "onixos",
+        "branch": "plan/iggy-external-stream-service-20260828",
+        "head": "ed56cc7d",
+        "commits_ahead_of_main": 34,
+        "tracked_dirty": 0,
+        "untracked_only": [".kiln/"],
+        "action": "do_not_drop_branch_34_commits_ahead_archive_or_preserve_ref_before_worktree_remove"
+      },
+      {
+        "name": "bounded-tree-lattice-mantle-compat",
+        "size": "2.5M",
+        "parent": "bounded-tree",
+        "branch": "HEAD (detached)",
+        "head": "ae98da3",
+        "commits_ahead_of_main": 2,
+        "tracked_dirty": 0,
+        "untracked_only": [".kiln/"],
+        "action": "tag_or_verify_blake3_compat_commits_before_worktree_remove"
+      },
+      {
+        "name": "ucan-lattice-mantle-compat",
+        "size": "15M",
+        "parent": "ucan",
+        "branch": "native-mantle-blake3-182",
+        "head": "dd7b60a",
+        "commits_ahead_of_main": 2,
+        "tracked_dirty": 0,
+        "untracked_only": [".kiln/"],
+        "action": "preserve_branch_ref_before_worktree_remove"
+      }
+    ]
+  },
+  "legacy_kiln_sunset_plan": {
+    "repo_path": "~/git/OnixResearch/kiln",
+    "head_commit": "399d11c8",
+    "workspace_crates": 68,
+    "rust_loc": 97853,
+    "cairn_change_ref": "cutover-to-kiln2-aspen-lattice-projection",
+    "open_cairn_changes_in_legacy_kiln": 16,
+    "completed_phase3_milestones": {
+      "legacy_sunset_script_ok_local": true,
+      "kiln_fleet_units_masked_local": [
+        "kiln-fleet.service",
+        "kiln-fleet-spec-sync.timer",
+        "kiln-fleet-cairn-intake.timer",
+        "kiln-fleet-status-reporter.timer",
+        "kiln-fleet-github-poll.timer"
+      ],
+      "legacy_port_8095_closed": true,
+      "kiln2_service_active_on_8096": true,
+      "phase3_bao_archive_verified": true,
+      "archive_path": "/var/lib/kiln2/archives/legacy-kiln-fleet-20261229.tar.zst",
+      "archive_bao_root": "b3:45dd190de590bfc3a5c9f3c22472d9441f285036741bb7edf496cc23be451faa",
+      "phase3_receipt_admitted": true,
+      "harness_rules_cutover_ok": true
+    },
+    "remaining_steps_to_freeze_and_archive": [
+      {
+        "step": 1,
+        "phase": "Phase 3 (CLI & Tooling Cutover)",
+        "title": "Replace legacy kiln-cli operational binaries (`onix-worktree-gc`, `kiln-disk-gc`)",
+        "detail": "Port `onix-worktree-gc` (fixing :8095 default and `kiln2.claims-summary.v1` schema bug) and `kiln-disk-gc` (currently `kiln-disk-gc.service` is `failed` with `kiln-disk-gc.timer` still active) out of legacy `kiln/crates/kiln-cli` into `kiln2` or `onix-core`."
+      },
+      {
+        "step": 2,
+        "phase": "Phase 3 (Cockpit Decoupling)",
+        "title": "Decouple `OnixResearch/kiln-cockpit-gui` from legacy `kiln.git` Cargo dependencies",
+        "detail": "`kiln-cockpit-gui/Cargo.toml` still pins `kiln-fleet-core`, `kiln-rio-terminal`, and `kiln-ui-core` to `https://github.com/OnixResearch/kiln.git@ca4e7fca`. Extract or vendor/re-home those 3 crates (or pin an immutable archive tag) and point cockpit web/desktop defaults exclusively to `kiln2` `:8096`."
+      },
+      {
+        "step": 3,
+        "phase": "Phase 3/4 (Host Service Decommissioning via `onix-deploy`)",
+        "title": "Decommission remaining active legacy `kiln-*` systemd units and `onix-core` `:8095` modules",
+        "detail": "Retire active legacy units on `britton-desktop` (and verify `aspen3` via `nu scripts/legacy_kiln_sunset.nu verify` without `--skip-remote`): `kiln-web-service.service`, `kiln-worker-daemon.service`, `kiln-disk-gc.{service,timer}`, `kiln-factory-dns.timer`, `herdr-kiln.service`, and `kiln-aspen-{canary,ci}-*`. Remove or migrate legacy `modules/kiln-fleet/*`, `modules/kiln-factory/*`, and `:8095` references across 28 files in `onix-core` via `onix-deploy`."
+      },
+      {
+        "step": 4,
+        "phase": "Phase 3 (Forge Cutover & 7-Day Soak)",
+        "title": "Verify forge write-token revocation on legacy adapters & complete 7-day production soak",
+        "detail": "Confirm legacy `kiln-adapter-github` and `kiln-adapter-radicle` webhook/status write tokens are revoked, `kiln-forge-github` and `kiln-forge-radicle` exclusively gate merge trains, and record a 7-day zero-rollback production soak receipt."
+      },
+      {
+        "step": 5,
+        "phase": "Phase 4 (Immutable Archival & Repo Freeze)",
+        "title": "Export final Bao-verified archive bundle, close Cairn changes, and freeze `OnixResearch/kiln` read-only",
+        "detail": "Close/archive `cutover-to-kiln2-aspen-lattice-projection` (and triage/archive the 15 other open `.cairn/changes/`), export final immutable Bao-verified archive of legacy `kiln` receipts & Cairn history, mark `OnixResearch/kiln` read-only/archived on GitHub & Radicle with a README pointer to `OnixResearch/kiln2`, and retire `OnixResearch/kiln` from active `deploy/projects.ncl`."
+      }
+    ]
+  },
+  "non_claims": [
+    "All fleet convergence, stray directory, onix-worktree-gc, and legacy kiln checks in this artifact were executed strictly read-only; zero canonical checkouts, worktrees, or systemd services were modified or deleted.",
+    "Remote aspen3 systemd status was skipped (--skip-remote) during the local legacy_kiln_sunset.nu probe; remote unit verification requires running `nu scripts/legacy_kiln_sunset.nu verify` against aspen3.",
+    "Fleet 88/88 strict convergence blockers reflect `cairn validate --strict` and `factory_orchestrator.nu sweep` output at observation time and do not guarantee `cargo test` passes inside every observe-tier repo."
+  ]
+}

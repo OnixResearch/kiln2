@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Thin operator CLI (`kiln2`) over `kiln-projections`, `kiln-aspen-actors`, and `kiln-lattice-compiler`.
 mod commands;
+mod hotpath_cli;
 mod iroh_transport;
 mod mcp;
 mod ouroboros_daemon;
@@ -34,7 +35,7 @@ subcmd! {
         RisingTideCheck(cmd::RisingTideCheckArgs), OuroborosCheck(cmd::OuroborosCheckArgs), CasPlan(cmd::CasPlanArgs),
         RsiGate(cmd::RsiGateArgs), CairnBuildGate(cmd::CairnBuildGateArgs), OuroborosDaemon(ouroboros_daemon::OuroborosDaemonArgs),
         ReviewInversionGate(ouroboros_daemon::ReviewInversionGateArgs),
-        CutoverGate(cmd::CutoverGateArgs), EpistemicCockpit(cmd::EpistemicCockpitArgs), CockpitSteer(cmd::CockpitSteerArgs), TriadStatus, McpDescribe, McpServe { #[arg(long)] dev_domain: bool, #[arg(long)] shadow_readonly: bool }, FleetServe(server::FleetServerConfig), VaultVerify(vault::VaultVerifyArgs), PqcVerify(vault::PqcVerifyArgs), IrohRpc(iroh_transport::IrohRpcArgs),
+        CutoverGate(cmd::CutoverGateArgs), EpistemicCockpit(cmd::EpistemicCockpitArgs), CockpitSteer(cmd::CockpitSteerArgs), TriadStatus, McpDescribe, McpServe { #[arg(long)] dev_domain: bool, #[arg(long)] shadow_readonly: bool }, FleetServe(server::FleetServerConfig), VaultVerify(vault::VaultVerifyArgs), PqcVerify(vault::PqcVerifyArgs), IrohRpc(iroh_transport::IrohRpcArgs), EventBus(hotpath_cli::EventBusArgs), ProllyGc(hotpath_cli::ProllyGcArgs), SiliconRoute(hotpath_cli::SiliconRouteArgs),
     }
 }
 cmd::plain_struct! { DispatchOutput { stdout: String, exit_code: ExitCode } }
@@ -62,6 +63,7 @@ cmd::def_fns! {
             Command::McpServe { dev_domain, shadow_readonly } => { if l.is_live() { server::FleetTransportClient::new(l, 1)?.fetch_snapshot(&c)?; } let dom = if dev_domain { DevEphemeral } else { Production }; let mut st = if shadow_readonly { mcp::McpServerState::new_with_mode(&c, dom, 1, mcp::McpWriteMode::ShadowReadOnly)? } else { mcp::McpServerState::new(&c, dom, 1)? }; st.live_endpoint = std::env::var("KILN2_ENDPOINT").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()); let handled = mcp::run_mcp_stdio_loop(io::stdin().lock(), &mut io::stdout().lock(), &mut st)?; if st.live_endpoint.is_some() { Ok(cmd::mk! { DispatchOutput { stdout: String::new(), exit_code: ExitCode::SUCCESS } }) } else { out(&serde_json::json!({ "handled": handled }), true) } },
             Command::FleetServe(cfg) => out(&server::serve_fleet_http(&cfg, &l, &c)?, true), Command::VaultVerify(a) => out(&vault::run_vault_verify(&a)?, true), Command::PqcVerify(a) => out(&vault::run_pqc_verify(&a)?, true),
             Command::IrohRpc(a) => { let (v, ok) = iroh_transport::run_iroh_rpc_cli(&a)?; out(&v, ok) },
+            Command::EventBus(a) => { let (v, ok) = hotpath_cli::run_event_bus(&a)?; out(&v, ok) }, Command::ProllyGc(a) => { let (v, ok) = hotpath_cli::run_prolly_gc(&a)?; out(&v, ok) }, Command::SiliconRoute(a) => { let (v, ok) = hotpath_cli::run_silicon_route(&a)?; out(&v, ok) },
         } }
     }
 }
@@ -747,6 +749,62 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn cli_hotpath_subcommands_parse_and_execute_verify_and_fail_closed() -> TestResult {
+        let gc = dispatch(Cli::try_parse_from([
+            "kiln2",
+            "prolly-gc",
+            "--verify",
+            "--json",
+        ])?)?;
+        assert_eq!(gc.exit_code, ExitCode::SUCCESS);
+        let gc_doc: serde_json::Value = serde_json::from_str(&gc.stdout)?;
+        assert_eq!(gc_doc["schema"], kiln_domain::PROLLY_GC_VERIFY_SCHEMA);
+        assert_eq!(gc_doc["passed"], true);
+
+        let gc_sub = dispatch(Cli::try_parse_from([
+            "kiln2",
+            "prolly-gc",
+            "verify-gc",
+            "--json",
+        ])?)?;
+        assert_eq!(gc_sub.exit_code, ExitCode::SUCCESS);
+
+        // Negative: forbidden host path fails closed on all three subcommands.
+        let bad_ep = format!("http://127.0.0.1:8096/{}alice", concat!("/", "home", "/"));
+        assert!(
+            dispatch(Cli::try_parse_from([
+                "kiln2",
+                "event-bus",
+                "--endpoint",
+                &bad_ep,
+                "status"
+            ])?)
+            .is_err()
+        );
+        assert!(
+            dispatch(Cli::try_parse_from([
+                "kiln2",
+                "prolly-gc",
+                "--endpoint",
+                &bad_ep,
+                "audit"
+            ])?)
+            .is_err()
+        );
+        assert!(
+            dispatch(Cli::try_parse_from([
+                "kiln2",
+                "silicon-route",
+                "--endpoint",
+                &bad_ep,
+                "inventory"
+            ])?)
+            .is_err()
+        );
         Ok(())
     }
 }

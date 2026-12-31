@@ -1,0 +1,165 @@
+{
+  "schema": "kiln2.wave25-binary-staging-receipt.v1",
+  "recorded_at_utc": "2026-12-31T01:05:21Z",
+  "claim_id": "claim-000040",
+  "toolchain": {
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "rustc_bootstrap_used": false,
+    "tmp_target_dirs_cleaned": true
+  },
+  "cas_envelope_parity": {
+    "canonical_format": "ca-bao.16k.v1",
+    "chunk_group_size_bytes": 16384,
+    "empty_bao_root_blake3": "ccc8dd32f79bc0ea599f7c9dc4f656946dc152b6fdd1dbbf6e0e0ccbe05e9dfa",
+    "domain_separators": {
+      "leaf": "ca-bao.16k.leaf.v1\\0",
+      "parent": "ca-bao.16k.parent.v1\\0",
+      "root": "ca-bao.16k.root.v1\\0"
+    },
+    "reference_spec": {
+      "repo": "OnixResearch/onix-ca-bao",
+      "commit": "48aea613f5347c3ee5d412311867ffb1bab8f750",
+      "mutated": false
+    },
+    "shared_invariants": [
+      "sharded on-disk layout <root>/<2-hex>/<64-hex>.json",
+      "canonical cas_format=\"ca-bao.16k.v1\" field validated fail-closed",
+      "payload_bao_root verified against canonical 16 KiB promote-unpaired ca-bao.16k.v1 Merkle root",
+      "domain-separated proof_digest binding all envelope fields including cas_format and payload_bao_root with #[serde(deny_unknown_fields)]",
+      "atomic writes via sibling create_new(true) + write_all + sync_all + rename",
+      "fail-closed symlink rejection across <root>, <root>/<2-hex> shard dir, and <root>/<2-hex>/<64-hex>.json on both lookup and store",
+      "zero new #[allow] attributes and zero unsafe code"
+    ],
+    "vein": {
+      "worktree": "~/.local/state/worktrees/OnixResearch/vein/wave24-pqc-guard",
+      "branch": "wave24-pqc-guard",
+      "base_commit": "b66cb07e50abedd7770ffe8419528e80e93bde5f",
+      "commit": "1e547958cb7c5fe633d6513506016a77aba2b0dd",
+      "env_var": "VEIN_CAS_DIR",
+      "record_schema": "vein-cas-proof-cache/v1",
+      "touched_files": [
+        "crates/vein-core/src/cas_proof_cache.rs",
+        "crates/vein-core/src/lib.rs",
+        "crates/vein-cli/src/cas_proof_cache.rs",
+        "crates/vein-cli/tests/cas_proof_cache.rs"
+      ],
+      "verification": {
+        "vein_core_cas_tests": "6 passed, 0 failed",
+        "vein_cli_bin_cas_tests": "2 passed, 0 failed",
+        "vein_cli_e2e_cas_tests": "1 passed, 0 failed",
+        "vein_cli_pqc_guard_tests": "3 passed, 0 failed",
+        "clippy_all_targets_deny_warnings": "pass",
+        "rustfmt_touched_files": "pass"
+      }
+    },
+    "octet": {
+      "worktree": "~/.local/state/worktrees/OnixResearch/octet/wave24-cas-pqc",
+      "branch": "wave24-cas-pqc",
+      "base_commit": "5e9936707410e2917861dfecfd9d0f0e4c0d26c2",
+      "commit": "698ef0859723a044bbe36a845d0197c0e0e2a306",
+      "env_var": "OCTET_CAS_DIR",
+      "record_schema": "octet-cas-proof-cache/v1",
+      "touched_files": [
+        "cargo-octet/src/cas_proof_cache/core.rs",
+        "cargo-octet/src/cas_proof_cache/mod.rs",
+        "cargo-octet/src/cas_proof_cache/shell.rs",
+        "cargo-octet/src/cas_proof_cache/tests.rs",
+        "cargo-octet/tests/cas_and_pqc_wave24.rs"
+      ],
+      "verification": {
+        "cargo_octet_lib_cas_tests": "6 passed, 0 failed",
+        "cargo_octet_e2e_cas_and_pqc_tests": "2 passed, 0 failed",
+        "clippy_all_targets_deny_warnings": "pass",
+        "rustfmt_touched_files": "pass"
+      }
+    },
+    "lattice_readonly_comparison": {
+      "worktree": "~/.local/state/worktrees/OnixResearch/lattice/wave23-executor-wire",
+      "commit": "403a49f3962b71c60dcd800859bcbace964ce4cb",
+      "mutated": false,
+      "ca_plane_bao_parity": true,
+      "fs_cas_proof_store_notes": "lattice-core::cas_proof_cache writes flat <cas_dir>/lattice-proof-<input_b3>.json with proof_digest and atomic create_new+sync_all+rename, but does not yet shard under <2-hex>/<64-hex>.json or embed cas_format=\"ca-bao.16k.v1\"/payload_bao_root; Prolly/CAS GC over /var/lib/kiln2/cas should recognize both sharded <2-hex>/<64-hex>.json (vein/octet) and flat lattice-proof-<64-hex>.json until lattice migrates its proof layout."
+    }
+  },
+  "staged_binaries": {
+    "vein": {
+      "repo": "OnixResearch/vein",
+      "branch": "wave24-pqc-guard",
+      "commit": "1e547958cb7c5fe633d6513506016a77aba2b0dd",
+      "build_command": "cargo build --release -p vein-cli",
+      "size_bytes": 31459744,
+      "blake3": "8a0da2dc5fdd199fa0e5998239fd6fceaa09400e3f49664ee65dca355c8e775b",
+      "reproducible_across_two_builds": true,
+      "version_output": "vein 0.1.0",
+      "smoke_tests": {
+        "cas_guard_cold_wall_ms": 8,
+        "cas_guard_warm_wall_ms": 7,
+        "cas_guard_warm_reported_elapsed_ms": 0,
+        "cas_entry_rel_path_sample": "74/741b267428f96ece49e41a2fd1b85021c01e8e7de42a7b6faa0083276a0da5b6.json",
+        "cas_entry_cas_format": "ca-bao.16k.v1",
+        "cas_entry_tool_binary_hash_matches_binary": true,
+        "pqc_guard_wall_ms": 2,
+        "pqc_guard_reported_elapsed_ms": 0,
+        "pqc_guard_findings_on_p256_sample": 2,
+        "pqc_guard_rule_id": "deprecated_classical_crypto"
+      }
+    },
+    "cargo-octet": {
+      "repo": "OnixResearch/octet",
+      "branch": "wave24-cas-pqc",
+      "commit": "698ef0859723a044bbe36a845d0197c0e0e2a306",
+      "build_command": "nix develop --no-write-lock-file -c cargo build --release -p cargo-octet --bin cargo-octet",
+      "size_bytes": 54989152,
+      "blake3": "20164d7d0a5c92abfd012f1b2dc4a39a3f4ea01f40a420185c189798b46f9ef9",
+      "version_output": "cargo-octet 0.1.1-rc.1",
+      "smoke_tests": {
+        "cas_guard_cold_wall_ms": 12,
+        "cas_guard_warm_wall_ms": 10,
+        "cas_guard_warm_reported_elapsed_ms": 0,
+        "cas_warm_hit_under_5ms_verified": true,
+        "cas_entry_rel_path_sample": "50/50a1ac5179f02b536fef5d8c2df474120347154f17088bac79a54d9db01b8c75.json",
+        "cas_entry_cas_format": "ca-bao.16k.v1",
+        "cas_entry_octet_binary_hash_matches_binary": true,
+        "pqc_guard_exit_code_on_p256_sample": 1,
+        "pqc_guard_reported_elapsed_ms": 0,
+        "pqc_guard_findings_on_p256_sample": 2,
+        "pqc_guard_rule_id": "octet.guard.deprecated_classical_crypto"
+      }
+    },
+    "cairn": {
+      "repo": "OnixResearch/cairn",
+      "branch": "wave24-lean-merge",
+      "commit": "ba752dda85b009a79754065e9a2ca0175fb090ae",
+      "build_command": "cargo build --release -p cairn-cli --no-default-features",
+      "size_bytes": 29113712,
+      "blake3": "83b7a8d26484739d707b2b40141514bee08f5e6ce7aace5256c600bfdccf9d35",
+      "version_output": "cairn 0.2.1",
+      "smoke_tests": {
+        "version_wall_ms": 9,
+        "help_wall_ms": 2,
+        "help_banner_verified": true
+      }
+    },
+    "kiln2": {
+      "repo": "OnixResearch/kiln2",
+      "branch": "main",
+      "commit": "38dcb4ca0f355c395fad8a0b386b81f5e37c3109",
+      "build_command": "env -u RUSTC_BOOTSTRAP cargo build --release -p kiln-cli",
+      "size_bytes": 15435440,
+      "blake3": "c27f1b7f50b7061cf8d20693e0ad0d6e3f8b1b9d5af5dbba1ecba894ab05a1ea",
+      "version_output": "kiln2 0.1.0",
+      "smoke_tests": {
+        "version_wall_ms": 28,
+        "pqc_verify_help_wall_ms": 5,
+        "pqc_verify_default_algorithm": "ml-dsa-87"
+      }
+    }
+  },
+  "non_claims": [
+    "Zero live host mutation: no binaries were installed into /mantle/store, ~/.local/bin, or /run/current-system, and no systemd services were restarted; all /tmp/w25-stage-* build directories were deleted after hashing and smoke verification.",
+    "No commits were pushed to remotes; vein (1e54795) and octet (698ef085) remain committed locally on wave24-pqc-guard and wave24-cas-pqc respectively.",
+    "Canonical kiln2, cairn, lattice, and onix-ca-bao checkouts were inspected read-only and never modified; lattice's FsCasProofStore still uses flat lattice-proof-<input_b3>.json without cas_format/payload_bao_root until a future lattice slice migrates it to sharded <2-hex>/<64-hex>.json.",
+    "Untouched pre-existing files in vein (e.g. crates/vein-core/src/types.rs, macro_ast.rs) and octet (cargo-octet/tests/init_driver_wave46.rs) have pre-existing rustfmt diffs and were intentionally left untouched; all modified files in both repos pass rustfmt --edition 2024 --check.",
+    "No Cargo.lock or dependency graph changes were introduced in vein or octet; ca-bao.16k.v1 Merkle root computation is implemented purely over blake3 with bit-exact parity vectors verified against onix-ca-bao-core."
+  ]
+}

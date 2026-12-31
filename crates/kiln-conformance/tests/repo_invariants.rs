@@ -851,3 +851,135 @@ fn pqc_ml_dsa_87_and_hybrid_signature_conformance_fails_closed() -> Result<(), C
     assert!(verify_hybrid_ed25519_ml_dsa_87(b"tampered", &hybrid_pk, &hybrid_sig).is_err());
     Ok(())
 }
+
+#[test]
+fn hotpath_rust_kernels_and_thin_nu_wrapper_ratchet_hold() -> Result<(), ConformanceError> {
+    use kiln_domain::{
+        AcceleratorOffer, CasBlobEntry, EVENT_DEDUP_RING_CAPACITY, EventKind, HostSiliconOffer,
+        HotpathError, SiliconWorkload, plan_event_dispatch, plan_prolly_gc, route_silicon_workload,
+    };
+
+    // 1. Hot-path Nushell wrappers MUST stay thin (< 50 LOC) and delegate to native `kiln2` subcommands.
+    for (rel, subcmd) in [
+        ("scripts/kiln2_event_bus.nu", "event-bus"),
+        ("scripts/kiln2_prolly_gc.nu", "prolly-gc"),
+        ("scripts/kiln2_silicon_router.nu", "silicon-route"),
+    ] {
+        let src = read_repo_file(rel)?;
+        let loc = src.lines().count();
+        assert!(
+            loc < 50,
+            "{rel} wrapper regressed to {loc} LOC (must remain < 50 LOC)"
+        );
+        assert!(
+            src.contains(subcmd),
+            "{rel} must delegate to native `kiln2 {subcmd}`"
+        );
+    }
+
+    // 2. Event-bus pure kernel: deterministic dedup + forbidden host path fail-closed.
+    let first = plan_event_dispatch(EventKind::Commit, "OnixResearch/kiln2", "rev-a", &[])
+        .map_err(|e| ConformanceError::InvariantViolation(e.to_string()))?;
+    assert!(!first.deduplicated);
+    assert_eq!(first.workload, SiliconWorkload::RustBuild);
+    let dup = plan_event_dispatch(
+        EventKind::Commit,
+        "OnixResearch/kiln2",
+        "rev-a",
+        &first.updated_seen,
+    )
+    .map_err(|e| ConformanceError::InvariantViolation(e.to_string()))?;
+    assert!(dup.deduplicated);
+    assert_eq!(EVENT_DEDUP_RING_CAPACITY, 256);
+    let bad_repo = format!("{}alice/kiln2", concat!("/", "home", "/"));
+    assert_eq!(
+        plan_event_dispatch(EventKind::Webhook, &bad_repo, "HEAD", &[]),
+        Err(HotpathError::ForbiddenHostPath)
+    );
+
+    // 3. Prolly/CAS GC pure kernel: transitive reachability + retention grace.
+    let child = Blake3Hex64::hash_bytes(b"conf-child").to_hex();
+    let root = Blake3Hex64::hash_bytes(b"conf-root").to_hex();
+    let stale = Blake3Hex64::hash_bytes(b"conf-stale").to_hex();
+    let fresh = Blake3Hex64::hash_bytes(b"conf-fresh").to_hex();
+    let now = 1_750_000_000u64;
+    let plan = plan_prolly_gc(
+        &[format!("b3:{root}")],
+        &[
+            CasBlobEntry {
+                hash: root,
+                size_bytes: 64,
+                modified_secs: now - 86_400 * 30,
+                child_hashes: vec![child.clone()],
+            },
+            CasBlobEntry {
+                hash: child,
+                size_bytes: 32,
+                modified_secs: now - 86_400 * 30,
+                child_hashes: Vec::new(),
+            },
+            CasBlobEntry {
+                hash: stale.clone(),
+                size_bytes: 128,
+                modified_secs: now - 86_400 * 14,
+                child_hashes: Vec::new(),
+            },
+            CasBlobEntry {
+                hash: fresh,
+                size_bytes: 256,
+                modified_secs: now - 86_400,
+                child_hashes: Vec::new(),
+            },
+        ],
+        now,
+        7,
+    );
+    assert_eq!(plan.reachable_in_cas.len(), 2);
+    assert_eq!(plan.reclaimable_hashes, vec![stale]);
+    assert_eq!(plan.retained_by_grace_count, 1);
+
+    // 4. Silicon router pure kernel: heterogeneous routing + fail-closed without accelerator.
+    let cpu_host = HostSiliconOffer {
+        host_id: "cpu-only".into(),
+        role: "local".into(),
+        ok: true,
+        age_secs: 2,
+        source: "local".into(),
+        topology: "numa".into(),
+        backend: "linux".into(),
+        cpu_model_name: "EPYC".into(),
+        cpu_architecture: "x86_64".into(),
+        physical_cores: 16,
+        logical_cores: 32,
+        total_bytes: 137_438_953_472,
+        available_bytes: 100_000_000_000,
+        free_bytes: 90_000_000_000,
+        unified_gpu_total_bytes: 0,
+        unified_gpu_headroom_bytes: 0,
+        accelerators: Vec::new(),
+        views: vec!["view:host-cpu-ram".into()],
+        pools: vec!["pool:host-ram".into()],
+    };
+    let mut gpu_host = cpu_host.clone();
+    gpu_host.host_id = "aspen3".into();
+    gpu_host.accelerators = vec![AcceleratorOffer {
+        device_id: "npu-0".into(),
+        kind: "amd_xdna_npu".into(),
+        label: "AMD XDNA 2".into(),
+        hotplug_state: "attached".into(),
+        unified_memory_pool: true,
+        vram_total_mib: 0,
+        vram_used_mib: 0,
+        vram_free_mib: 0,
+        compute_util_permille: 0,
+    }];
+    assert_eq!(
+        route_silicon_workload(std::slice::from_ref(&cpu_host), SiliconWorkload::VeinEmbed),
+        Err(HotpathError::NoSuitableAccelerator("vein-embed"))
+    );
+    let routed = route_silicon_workload(&[cpu_host, gpu_host], SiliconWorkload::VeinEmbed)
+        .map_err(|e| ConformanceError::InvariantViolation(e.to_string()))?;
+    assert_eq!(routed.selected_host, "aspen3");
+    assert_eq!(routed.molten_compute_reserve_argv.len(), 14);
+    Ok(())
+}

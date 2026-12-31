@@ -10,6 +10,7 @@ pub mod bao_cas;
 pub mod capabilities;
 pub mod claims;
 pub mod drain;
+pub mod hotpath;
 pub mod merge_train;
 pub mod ouroboros;
 pub mod pqc;
@@ -70,7 +71,9 @@ macro_rules! plain_struct {
         $(#[$m])* pub struct $name $(<$lt>)? { $($fv $f: $t,)* }
     )*};
 }
-pub(crate) use {dto, err_enum, mk, plain_struct, serde_enum};
+macro_rules! def_fns { ($($item:item)*) => { $($item)* }; }
+pub use hotpath::*;
+pub(crate) use {def_fns, dto, err_enum, mk, plain_struct, serde_enum};
 
 pub use merge_train::{
     MergeGateVerdict, MergeTrainEntry, MergeTrainError, MergeTrainInput, NON_BYPASSABLE_CHECKS,

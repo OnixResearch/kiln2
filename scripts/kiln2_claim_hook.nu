@@ -99,10 +99,27 @@ def kiln2-get [url: string]: nothing -> any {
     }
 }
 
+def write-auth-headers []: nothing -> record {
+    let from_env = ($env.KILN2_WRITE_TOKEN? | default "" | str trim)
+    if ($from_env | is-not-empty) {
+        return { Authorization: $"Bearer ($from_env)" }
+    }
+    let token_file = ($env.KILN2_WRITE_TOKEN_FILE? | default "/etc/kiln2/local-write.token" | str trim)
+    if ($token_file | is-not-empty) and ($token_file | path exists) {
+        let tok = (try { open --raw $token_file | str trim } catch { "" })
+        if ($tok | is-not-empty) {
+            return { Authorization: $"Bearer ($tok)" }
+        }
+    }
+    {}
+}
+
 def kiln2-post [url: string, payload: record]: nothing -> any {
+    let hdrs = (write-auth-headers)
     let resp = (
         http post --full --allow-errors --max-time 10sec --redirect-mode error
             --content-type application/json
+            --headers $hdrs
             $url
             ($payload | to json --raw)
     )

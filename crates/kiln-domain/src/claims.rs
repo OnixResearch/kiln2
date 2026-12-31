@@ -343,6 +343,54 @@ impl ClaimRegistry {
     pub const fn current_fence(&self) -> u64 {
         self.global_fence
     }
+    pub const fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+    pub fn from_snapshot(
+        active_claims: Vec<ClaimLease>,
+        current_fence: u64,
+        min_next_seq: u64,
+    ) -> Result<Self, ClaimError> {
+        let (mut claims, mut next_seq, mut global_fence, mut last_time_ms) = (
+            BTreeMap::<ClaimId, ClaimLease>::new(),
+            min_next_seq,
+            current_fence,
+            0u64,
+        );
+        for lease in active_claims {
+            if lease.scopes.is_empty() {
+                return Err(ClaimError::EmptyScopes);
+            }
+            if has_secret_word(&lease.purpose) {
+                return Err(ClaimError::SecretScreenViolation);
+            }
+            for other in claims.values() {
+                if other.holder.session_id != lease.holder.session_id
+                    && other
+                        .scopes
+                        .iter()
+                        .any(|h| lease.scopes.iter().any(|w| h.overlaps(w)))
+                {
+                    return Err(ClaimError::ScopeConflict {
+                        holder_claim: other.id.0.clone(),
+                        holder_session: other.holder.session_id.clone(),
+                    });
+                }
+            }
+            if let Some(n) = lease
+                .id
+                .0
+                .strip_prefix("claim-")
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                next_seq = next_seq.max(n);
+            }
+            global_fence = global_fence.max(lease.fence);
+            last_time_ms = last_time_ms.max(lease.created_at_ms);
+            claims.insert(lease.id.clone(), lease);
+        }
+        Ok(mk! { Self { next_seq, global_fence, last_time_ms, claims } })
+    }
 }
 
 #[cfg(test)]

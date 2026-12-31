@@ -5,7 +5,7 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Component, Path};
 use std::process::Command;
-use std::sync::{Arc, OnceLock, mpsc as std_mpsc};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, ValueEnum};
@@ -31,7 +31,7 @@ use rustls_pki_types::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::commands::{CliError, consts, def_fns, dto, mk};
 use crate::mcp::has_secret;
@@ -230,7 +230,7 @@ def_fns! {
         };
         tokio::time::timeout(timeout, fut).await.map_err(|_| format!("quic RPC timed out after {}ms", timeout.as_millis()))?
     }
-    async fn handle_inbound_connection(incoming: noq::Incoming, allowed: Arc<BTreeSet<EndpointId>>, tx: std_mpsc::Sender<InboundIrohCall>) {
+    async fn handle_inbound_connection(incoming: noq::Incoming, allowed: Arc<BTreeSet<EndpointId>>, tx: mpsc::UnboundedSender<InboundIrohCall>) {
         let Ok(Ok(conn)) = tokio::time::timeout(RAFT_RPC_TIMEOUT, incoming).await else { return; };
         let Some(remote_id) = verified_remote_endpoint_id(&conn) else { conn.close(403u32.into(), b"unauthenticated"); return; };
         if !allowed.contains(&remote_id) { conn.close(403u32.into(), b"peer_not_allowlisted"); return; }
@@ -267,7 +267,7 @@ def_fns! {
         }
     }
     impl IrohRuntimeHandle {
-        pub fn start(secret_key_file: &str, bind_raw: Option<&str>, peer_args: &[String], tls_kex_policy: TlsKexPolicy) -> Result<(Self, std_mpsc::Receiver<InboundIrohCall>), CliError> {
+        pub fn start(secret_key_file: &str, bind_raw: Option<&str>, peer_args: &[String], tls_kex_policy: TlsKexPolicy) -> Result<(Self, mpsc::UnboundedReceiver<InboundIrohCall>), CliError> {
             let secret = load_secret_key_file(secret_key_file)?;
             let bind_addr: SocketAddr = bind_raw.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("127.0.0.1:0").parse().map_err(|e| te(format!("invalid --iroh-bind socket address: {e}")))?;
             let (mut peers, mut allowed_set, local_id) = (Vec::with_capacity(peer_args.len()), BTreeSet::new(), secret.public());
@@ -281,7 +281,7 @@ def_fns! {
                 let bound = ep.local_addr().map_err(|e| te(format!("query bound Iroh QUIC addr: {e}")))?;
                 Ok::<_, CliError>((ep, bound))
             })?;
-            let (tx, rx) = std_mpsc::channel();
+            let (tx, rx) = mpsc::unbounded_channel();
             let accept_ep = endpoint.clone();
             rt.spawn(async move { while let Some(incoming) = accept_ep.accept().await { tokio::spawn(handle_inbound_connection(incoming, Arc::clone(&allowed), tx.clone())); } });
             Ok((mk! { Self { rt: Some(rt), endpoint, client_raft, client_ctrl, endpoint_id_hex: local_id.to_string(), bound_addr, peers, tls_kex_policy } }, rx))
@@ -293,27 +293,32 @@ def_fns! {
             let peer_rows: Vec<Value> = self.peers.iter().map(|p| json!({ "endpoint_id": p.endpoint_id_hex, "addr": p.addr.to_string() })).collect();
             json!({ "schema": IROH_STATUS_SCHEMA, "enabled": true, "endpoint_id": self.endpoint_id_hex, "bound_addrs": [self.bound_addr.to_string()], "alpns": [String::from_utf8_lossy(IROH_RAFT_ALPN), String::from_utf8_lossy(IROH_CTRL_ALPN)], "peers": peer_rows, "transport": IROH_TRANSPORT_TAG, "tls_provider": posture.tls_provider, "tls_kex_policy": posture.tls_kex_policy.as_str(), "offered_kx_groups": posture.tls_kex_policy.offered_named_groups(), "pq_kex_enabled": posture.tls_kex_policy.offers_post_quantum_kex(), "strict_pq_kex": posture.tls_kex_policy.is_strict_pq(), "identity_signature_algorithm": posture.signature_algorithm.wire_id(), "non_claims": posture.non_claims })
         }
-        pub fn raft_rpc(&self, peer: &IrohPeerSpec, method: &str, path: &str, query: &str, body: Vec<u8>, timeout: Duration) -> Option<(u16, String)> {
+        pub async fn raft_rpc_async(&self, peer: &IrohPeerSpec, method: &str, path: &str, query: &str, body: Vec<u8>, timeout: Duration) -> Option<(u16, String)> {
             let payload = serde_json::to_vec(&mk! { IrohRaftRequest { method: method.to_owned(), path: path.to_owned(), query: query.to_owned(), body } }).ok()?;
-            let raw = self.rt.as_ref()?.block_on(exchange_bi_frame(&self.endpoint.clone(), self.client_raft.clone(), peer, &payload, timeout)).ok()?;
+            let (ep, cfg, peer) = (self.endpoint.clone(), self.client_raft.clone(), peer.clone());
+            let raw = self.rt.as_ref()?.spawn(async move { exchange_bi_frame(&ep, cfg, &peer, &payload, timeout).await }).await.ok()?.ok()?;
             let resp: IrohRaftResponse = serde_json::from_slice(&raw).ok()?;
             Some((resp.status, resp.body))
         }
-        pub fn ctrl_rpc(&self, peer: &IrohPeerSpec, req_val: &Value, timeout: Duration) -> Result<Value, String> {
+        pub async fn ctrl_rpc_async(&self, peer: &IrohPeerSpec, req_val: &Value, timeout: Duration) -> Result<Value, String> {
             let payload = serde_json::to_vec(req_val).map_err(|e| e.to_string())?;
+            let (ep, cfg, peer) = (self.endpoint.clone(), self.client_ctrl.clone(), peer.clone());
             let rt = self.rt.as_ref().ok_or_else(|| "iroh runtime stopped".to_owned())?;
-            let raw = rt.block_on(exchange_bi_frame(&self.endpoint.clone(), self.client_ctrl.clone(), peer, &payload, timeout))?;
+            let raw = rt.spawn(async move { exchange_bi_frame(&ep, cfg, &peer, &payload, timeout).await }).await.map_err(|e| e.to_string())??;
             serde_json::from_slice(&raw).map_err(|e| format!("invalid ctrl RPC JSON: {e}"))
         }
-        pub fn fetch_peer_offers(&self) -> Vec<Value> {
+        pub async fn fetch_peer_offers_async(&self) -> Vec<Value> {
             let req = json!({"action": "compute-offer"});
-            self.peers.iter().map(|peer| {
+            let mut out = Vec::with_capacity(self.peers.len());
+            for peer in &self.peers {
                 let source = format!("iroh-quic:{}", peer.endpoint_id_hex);
-                match self.ctrl_rpc(peer, &req, RAFT_RPC_TIMEOUT) {
+                let row = match self.ctrl_rpc_async(peer, &req, RAFT_RPC_TIMEOUT).await {
                     Ok(v) => json!({ "endpoint_id": peer.endpoint_id_hex, "addr": peer.addr.to_string(), "source": source, "ok": v.get("ok").and_then(Value::as_bool).unwrap_or(false), "path": v.get("path").cloned().unwrap_or(Value::Null), "blake3": v.get("blake3").cloned().unwrap_or(Value::Null), "age_secs": v.get("age_secs").cloned().unwrap_or(Value::Null), "offer": v.get("offer").cloned().unwrap_or(Value::Null), "probe_offer": v.get("probe_offer").cloned().unwrap_or(Value::Null), "free_storage_mib": v.get("free_storage_mib").cloned().unwrap_or(Value::Null), "cgroup_v2_delegated": v.get("cgroup_v2_delegated").cloned().unwrap_or(Value::Null), "error": v.get("error").cloned().unwrap_or(Value::Null) }),
                     Err(err) => json!({ "endpoint_id": peer.endpoint_id_hex, "addr": peer.addr.to_string(), "source": source, "ok": false, "path": DEFAULT_COMPUTE_OFFER_PATH, "blake3": Value::Null, "age_secs": Value::Null, "offer": Value::Null, "error": err }),
-                }
-            }).collect()
+                };
+                out.push(row);
+            }
+            out
         }
     }
     pub fn disabled_iroh_status_json() -> Value {

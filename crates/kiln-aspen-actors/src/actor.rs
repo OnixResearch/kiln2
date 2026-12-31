@@ -160,6 +160,49 @@ impl SdlcDataspaceActor {
         )
     }
 
+    pub fn from_snapshot(snap: &SdlcDataspaceSnapshot, min_claim_id_issued: u64) -> ARes<Self> {
+        let aid = if snap.actor_id.trim().is_empty() {
+            "kiln2-fleet-serve"
+        } else {
+            snap.actor_id.as_str()
+        };
+        let mut actor = Self::new(&snap.cluster_id, aid, 1)?;
+        actor.claims = kd::ClaimRegistry::from_snapshot(
+            snap.active_claims.clone(),
+            snap.current_fence,
+            min_claim_id_issued,
+        )?;
+        for c in &snap.active_claims {
+            actor.replace(
+                Key::Claim(c.id.clone()),
+                RuntimeValue::new(encode_claim_assertion(c)),
+                "sdlc.hydrate.claim",
+            )?;
+        }
+        for (h, d) in &snap.host_drains {
+            actor.drain_fsms.insert(
+                h.clone(),
+                HostDrainServiceFsm::start(&d.plan.host, &d.plan.plan_id)?,
+            );
+            actor.drains.insert(h.clone(), d.clone());
+            actor.replace(
+                Key::Drain(h.clone()),
+                RuntimeValue::new(encode_drain_assertion(d)),
+                "sdlc.hydrate.drain",
+            )?;
+        }
+        for (k, v) in &snap.merge_verdicts {
+            actor.merge_verdicts.insert(k.clone(), v.clone());
+            actor.replace(
+                Key::Verdict(k.clone()),
+                RuntimeValue::new(encode_merge_verdict_assertion(v)),
+                "sdlc.hydrate.verdict",
+            )?;
+        }
+        actor.sequence = snap.sequence;
+        Ok(actor)
+    }
+
     pub fn apply(&mut self, cmd: Cmd) -> ARes<Rcpt> {
         let c = cmd.cause_label();
         map_match!(cmd.partition() => { Sp::Claims => self.apply_claim(c, cmd), Sp::HostDrains => self.apply_drain(c, cmd), Sp::MergeTrain | Sp::CairnChanges => self.apply_verdict(c, cmd) })

@@ -31,8 +31,8 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener as AsyncTcpListener, TcpStream as AsyncTcpStream};
 use tokio::sync::{
-    Mutex as AsyncMutex, Notify, RwLock as AsyncRwLock, Semaphore, broadcast, mpsc as tokio_mpsc,
-    watch,
+    Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, RwLock as AsyncRwLock, Semaphore, broadcast,
+    mpsc as tokio_mpsc, watch,
 };
 
 use crate::commands::{
@@ -49,7 +49,7 @@ type Res<T> = Result<T, CliError>;
 aliases! { Snap = asp::SdlcDataspaceSnapshot, Env = RedbRaftSnapshotEnvelope, Rtr = asp::SdlcPartitionRouter, PFrame = asp::PartitionTransportFrame, Stream = proj::CockpitProjectionStream, SFrame = proj::CockpitStreamFrame, Cfg = FleetServerConfig, Eps = LiveEndpoints, HttpReq = Result<ParsedReq, (u16, String)> }
 consts! {
     pub MAX_FLEET_HTTP_BYTES: u64 = 262_144, MAX_STATIC_ASSET_BYTES: u64 = 33_554_432,
-    MAX_CONCURRENT_CONNS: usize = 256, SSE_BROADCAST_CAP: usize = 256, DEFAULT_SNAPSHOT_INTERVAL: u64 = 32,
+    MAX_CONCURRENT_CONNS: usize = 256, MAX_LIVE_SSE_CONNS: usize = 64, SSE_BROADCAST_CAP: usize = 256, DEFAULT_SNAPSHOT_INTERVAL: u64 = 32,
     pub MOLTEN_RAFT_RUNTIME_SCHEMA: &str = "molten-raft-runtime.edge.v1",
     pub MOLTEN_FABRIC_TRANSPORT_SCHEMA: &str = "molten-fabric-transport.iroh-quic.v1",
     pub OPERATOR_STEERING_SCHEMA: &str = "kiln2.operator-steering-receipt.v1",
@@ -141,7 +141,7 @@ def_fns! {
     struct ParsedReq { method: String, path: String, query: String, headers: BTreeMap<String, String>, body: Vec<u8>, iroh_verified: bool }
     impl ParsedReq { fn hdr(&self, name: &str) -> Option<&str> { self.headers.get(name).map(String::as_str) } }
     struct ServeState { env: Env, actor: asp::SdlcDataspaceActor, stream: Stream, last_now_ms: u64, db: Option<Database>, replicated_peers_ok: usize, seen_deliveries: BTreeSet<String>, role: NodeRole, leader_hint: Option<String>, trace_turns: Vec<TraceTurnRecord>, cas_mem: BTreeMap<String, Vec<u8>>, last_leader_contact: Instant, snap_dirty: bool }
-    struct ServeCtx { cfg: Cfg, cl: String, iroh: Option<Arc<IrohRuntimeHandle>>, state: AsyncRwLock<ServeState>, write_gate: AsyncMutex<()>, sse_tx: broadcast::Sender<String>, served: AtomicUsize, in_flight: AtomicUsize, drained: Notify, limit: usize, shutdown_tx: watch::Sender<bool> }
+    struct ServeCtx { cfg: Cfg, cl: String, iroh: Option<Arc<IrohRuntimeHandle>>, state: AsyncRwLock<ServeState>, write_gate: AsyncMutex<()>, sse_tx: broadcast::Sender<String>, sse_sem: Arc<Semaphore>, served: AtomicUsize, in_flight: AtomicUsize, drained: Notify, limit: usize, shutdown_tx: watch::Sender<bool> }
     struct PendingCommit { prev_commit: u64, env: Env }
     fn te(m: &str) -> CliError { CliError::Transport(m.into()) }
     fn td<E: std::fmt::Debug>(e: E) -> CliError { CliError::Transport(format!("bounded-http: {e:?}")) }
@@ -583,7 +583,13 @@ def_fns! {
             _ => Err(http_err(404, "unknown claim mutation route")),
         } }
     }
-    fn local_write_bearer() -> Option<String> {
+    fn is_loopback_host_port(hp: &str) -> bool {
+        let authority = hp.trim().split('/').next().unwrap_or("").trim().to_ascii_lowercase();
+        let host = if let Some(rest) = authority.strip_prefix('[') { rest.split_once(']').map_or("", |(h, _)| h) } else { authority.rsplit_once(':').map_or(authority.as_str(), |(h, _)| h) };
+        host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    }
+    fn local_write_bearer(hp: &str) -> Option<String> {
+        if !is_loopback_host_port(hp) { return None; }
         if let Ok(v) = std::env::var("KILN2_WRITE_TOKEN") && !v.trim().is_empty() { return Some(v.trim().to_owned()); }
         let path = std::env::var("KILN2_WRITE_TOKEN_FILE").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "/etc/kiln2/local-write.token".into());
         fs::read_to_string(path).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
@@ -592,7 +598,7 @@ def_fns! {
         let (hp, tmo) = (raw.trim().strip_prefix("http://").unwrap_or(raw.trim()).trim_end_matches('/'), Duration::from_secs(2));
         let mut sock = TcpStream::connect_timeout(&hp.to_socket_addrs().ok()?.next()?, tmo).ok()?;
         let _ = (sock.set_read_timeout(Some(tmo)), sock.set_write_timeout(Some(tmo)));
-        let auth = if peer_id.is_empty() && method == "POST" { local_write_bearer().map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n")) } else { String::new() };
+        let auth = if peer_id.is_empty() && method == "POST" { local_write_bearer(hp).map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n")) } else { String::new() };
         let cl = body.map_or_else(String::new, |b| format!("Content-Type: application/json\r\nContent-Length: {}\r\n", b.len()));
         sock.write_all(format!("{method} {path} HTTP/1.1\r\nHost: {hp}\r\nX-Kiln2-Peer-Id: {peer_id}\r\n{auth}{cl}Connection: close\r\n\r\n").as_bytes()).ok()?;
         if let Some(b) = body { sock.write_all(b).ok()?; }
@@ -768,46 +774,20 @@ def_fns! {
         }
     }
     fn handle_cas_put(cfg: &Cfg, req: &ParsedReq, st: &mut ServeState) -> (u16, String) {
-        if req.method != "POST" { return http_err(405, "POST required for CAS put"); }
-        if cfg.shadow_readonly { return http_err(403, "shadow_readonly forbids CAS writes"); }
-        if u64::try_from(req.body.len()).unwrap_or(u64::MAX) > MAX_FLEET_HTTP_BYTES { return http_err(413, "CAS block exceeds MAX_FLEET_HTTP_BYTES"); }
-        match cas_put_state(st.db.as_ref(), &mut st.cas_mem, cfg.cas_dir.as_deref(), &req.body) {
-            Ok((hex, already_present)) => (200, serde_json::json!({ "ok": true, "hash": format!("b3:{hex}"), "hex": hex, "bytes": req.body.len(), "already_present": already_present }).to_string()),
-            Err(e) => http_err(500, &e.to_string()),
-        }
+        if req.method != "POST" { return http_err(405, "POST required for CAS put"); } else if cfg.shadow_readonly { return http_err(403, "shadow_readonly forbids CAS writes"); } else if u64::try_from(req.body.len()).unwrap_or(u64::MAX) > MAX_FLEET_HTTP_BYTES { return http_err(413, "CAS block exceeds MAX_FLEET_HTTP_BYTES"); }
+        cas_put_state(st.db.as_ref(), &mut st.cas_mem, cfg.cas_dir.as_deref(), &req.body).map_or_else(|e| http_err(500, &e.to_string()), |(hex, already_present)| (200, serde_json::json!({ "ok": true, "hash": format!("b3:{hex}"), "hex": hex, "bytes": req.body.len(), "already_present": already_present }).to_string()))
     }
     fn handle_raft_sync_root(cfg: &Cfg, req: &ParsedReq, st: &mut ServeState) -> (u16, String) {
         if req.method != "POST" { return http_err(405, "POST required for raft sync-root"); }
         if let Err(e) = require_peer_auth(cfg, req, 503, 401) { return e; }
         let sr: RaftSyncRootRequest = match serde_json::from_slice(&req.body) { Ok(v) => v, Err(e) => return http_err(400, &format!("invalid raft sync-root request: {e}")) };
-        if let Err(e) = check_clean(&sr.leader_id, "invalid leader_id") { return e; }
-        if Blake3Hex64::parse(&sr.state_root).is_err() { return http_err(400, "invalid state_root digest"); }
+        if let Err(e) = check_clean(&sr.leader_id, "invalid leader_id") { return e; } else if Blake3Hex64::parse(&sr.state_root).is_err() { return http_err(400, "invalid state_root digest"); }
         let cur_term = st.env.hard_state.current_term.max(st.env.hard_state.term);
         if sr.term < cur_term { return (409, serde_json::json!({ "ok": false, "term": cur_term, "reason": "stale_term" }).to_string()); }
-        if let Some(blocks) = sr.blocks {
-            for (k, bytes) in blocks {
-                let Ok(expected) = Blake3Hex64::parse(&k) else { return http_err(400, "invalid supplied block hash key"); };
-                if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_FLEET_HTTP_BYTES { return http_err(413, "supplied CAS block exceeds MAX_FLEET_HTTP_BYTES"); }
-                if Blake3Hex64::hash_bytes(&bytes) != expected { return http_err(400, "CAS block BLAKE3 hash mismatch"); }
-                if let Err(e) = cas_put_state(st.db.as_ref(), &mut st.cas_mem, cfg.cas_dir.as_deref(), &bytes) { return http_err(500, &e.to_string()); }
-            }
-        }
+        if let Some(blocks) = sr.blocks { for (k, bytes) in blocks { let Ok(expected) = Blake3Hex64::parse(&k) else { return http_err(400, "invalid supplied block hash key"); }; if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_FLEET_HTTP_BYTES { return http_err(413, "supplied CAS block exceeds MAX_FLEET_HTTP_BYTES"); } else if Blake3Hex64::hash_bytes(&bytes) != expected { return http_err(400, "CAS block BLAKE3 hash mismatch"); } else if let Err(e) = cas_put_state(st.db.as_ref(), &mut st.cas_mem, cfg.cas_dir.as_deref(), &bytes) { return http_err(500, &e.to_string()); } } }
         let (mut seen, mut present_count, mut missing_hashes) = (BTreeSet::new(), 0usize, Vec::new());
-        for raw in &sr.block_hashes {
-            let Ok(parsed) = Blake3Hex64::parse(raw) else { return http_err(400, "invalid block_hashes entry"); };
-            let hex = parsed.to_hex();
-            if !seen.insert(hex.clone()) { continue; }
-            match cas_get_state(st, cfg.cas_dir.as_deref(), &hex) {
-                Ok(Some(_)) => present_count = present_count.saturating_add(1),
-                Ok(None) => missing_hashes.push(hex),
-                Err(e) => return http_err(500, &e.to_string()),
-            }
-        }
-        if sr.term > cur_term {
-            (st.env.hard_state.current_term, st.env.hard_state.term, st.env.hard_state.voted_for) = (sr.term, sr.term, None);
-            if st.role == NodeRole::Leader && cfg.local_node_id.as_deref() != Some(sr.leader_id.as_str()) { st.role = NodeRole::Follower; }
-            let _ = persist_hard_state_only(cfg, st, false);
-        }
+        for raw in &sr.block_hashes { let Ok(parsed) = Blake3Hex64::parse(raw) else { return http_err(400, "invalid block_hashes entry"); }; let hex = parsed.to_hex(); if !seen.insert(hex.clone()) { continue; } match cas_get_state(st, cfg.cas_dir.as_deref(), &hex) { Ok(Some(_)) => present_count = present_count.saturating_add(1), Ok(None) => missing_hashes.push(hex), Err(e) => return http_err(500, &e.to_string()) } }
+        if sr.term > cur_term { (st.env.hard_state.current_term, st.env.hard_state.term, st.env.hard_state.voted_for) = (sr.term, sr.term, None); if st.role == NodeRole::Leader && cfg.local_node_id.as_deref() != Some(sr.leader_id.as_str()) { st.role = NodeRole::Follower; } let _ = persist_hard_state_only(cfg, st, false); }
         (200, serde_json::json!({ "ok": true, "term": st.env.hard_state.current_term, "have_all": missing_hashes.is_empty(), "present_count": present_count, "missing_hashes": missing_hashes }).to_string())
     }
     fn handle_trace_replay(req: &ParsedReq) -> (u16, String) {
@@ -821,54 +801,34 @@ def_fns! {
         };
         let (mut replayed, mut first_div, mut merkle_ok, mut prev_hash, mut saw_hashed): (u64, Option<u64>, bool, Option<&str>, bool) = (0, None, true, None, false);
         for (idx, turn) in cap.turns.iter().enumerate() {
-            let chain_ok = if turn.turn_hash.is_empty() { !saw_hashed } else {
-                saw_hashed = true;
-                let link_ok = match prev_hash {
-                    Some(ph) => turn.prev_turn_hash == ph,
-                    None if idx == 0 && turn.turn_index > 1 => turn.prev_turn_hash == "genesis" || (turn.prev_turn_hash.starts_with("b3:") && Blake3Hex64::parse(&turn.prev_turn_hash).is_ok()),
-                    None => turn.prev_turn_hash == "genesis",
-                };
-                link_ok && canonical_turn_bytes(turn).is_ok_and(|b| Blake3Hex64::hash_bytes(&b).to_wire() == turn.turn_hash)
-            };
+            let chain_ok = if turn.turn_hash.is_empty() { !saw_hashed } else { saw_hashed = true; let link_ok = match prev_hash { Some(ph) => turn.prev_turn_hash == ph, None if idx == 0 && turn.turn_index > 1 => turn.prev_turn_hash == "genesis" || (turn.prev_turn_hash.starts_with("b3:") && Blake3Hex64::parse(&turn.prev_turn_hash).is_ok()), None => turn.prev_turn_hash == "genesis" }; link_ok && canonical_turn_bytes(turn).is_ok_and(|b| Blake3Hex64::hash_bytes(&b).to_wire() == turn.turn_hash) };
             if !chain_ok { merkle_ok = false; first_div = Some(turn.turn_index); break; }
             if !turn.turn_hash.is_empty() { prev_hash = Some(turn.turn_hash.as_str()); }
-            let pre_ok = effective_digest_for(&actor, &projects, &forge_events, &workflows).is_ok_and(|d| d == turn.pre_state_digest);
-            let step_ok = pre_ok && replay_one_turn(&mut actor, &mut projects, &mut forge_events, &mut workflows, turn).is_ok();
-            let post_ok = step_ok && effective_digest_for(&actor, &projects, &forge_events, &workflows).is_ok_and(|d| d == turn.post_state_digest);
-            if !post_ok { first_div = Some(turn.turn_index); break; }
+            let ok_step = effective_digest_for(&actor, &projects, &forge_events, &workflows).is_ok_and(|d| d == turn.pre_state_digest) && replay_one_turn(&mut actor, &mut projects, &mut forge_events, &mut workflows, turn).is_ok() && effective_digest_for(&actor, &projects, &forge_events, &workflows).is_ok_and(|d| d == turn.post_state_digest);
+            if !ok_step { first_div = Some(turn.turn_index); break; }
             replayed = replayed.saturating_add(1);
         }
         let final_digest = match effective_digest_for(&actor, &projects, &forge_events, &workflows) { Ok(d) => d, Err(e) => return http_err(500, &e.to_string()) };
         let ok = merkle_ok && first_div.is_none() && final_digest == cap.final_state_digest && replayed == u64::try_from(cap.turns.len()).unwrap_or(u64::MAX);
         (200, serde_json::json!({ "schema": FLIGHT_RECORDER_REPLAY_SCHEMA, "ok": ok, "deterministic": ok, "merkle_chain_valid": merkle_ok, "replayed_turns": replayed, "first_divergence_turn": first_div, "final_state_digest": final_digest, "expected_final_state_digest": cap.final_state_digest }).to_string())
     }
-    fn static_content_type(path: &Path) -> Option<&'static str> {
-        match path.extension().and_then(|e| e.to_str()) {
-            Some("html") => Some("text/html; charset=utf-8"), Some("js") => Some("application/javascript; charset=utf-8"),
-            Some("wasm") => Some("application/wasm"), Some("css") => Some("text/css; charset=utf-8"),
-            Some("svg") => Some("image/svg+xml"), Some("json") => Some("application/json"),
-            _ => None,
-        }
-    }
+    fn static_content_type(path: &Path) -> Option<&'static str> { match path.extension().and_then(|e| e.to_str()) { Some("html") => Some("text/html; charset=utf-8"), Some("js") => Some("application/javascript; charset=utf-8"), Some("wasm") => Some("application/wasm"), Some("css") => Some("text/css; charset=utf-8"), Some("svg") => Some("image/svg+xml"), Some("json") => Some("application/json"), _ => None } }
     fn handle_static_asset(web_dir: &str, req: &ParsedReq) -> (u16, &'static str, Vec<u8>) {
         let j = |(c, b): (u16, String)| (c, "application/json", b.into_bytes());
         if req.method != "GET" { return j(http_err(405, "GET required for static cockpit asset")); }
         let raw = req.path.as_str();
-        if raw.contains('\0') || raw.contains('\\') || raw.contains("..") || raw.contains('%') { return j(http_err(404, "asset not found")); }
         let rel = if raw == "/" || raw.is_empty() { "index.html" } else { raw.trim_start_matches('/') };
         let rel_path = Path::new(rel);
-        if rel.is_empty() || !rel_path.components().all(|c| matches!(c, Component::Normal(_))) { return j(http_err(404, "asset not found")); }
+        if raw.contains('\0') || raw.contains('\\') || raw.contains("..") || raw.contains('%') || rel.is_empty() || !rel_path.components().all(|c| matches!(c, Component::Normal(_))) { return j(http_err(404, "asset not found")); }
         let Some(ctype) = static_content_type(rel_path) else { return j(http_err(404, "unsupported static asset type")); };
         let (Ok(root), Ok(target)) = (fs::canonicalize(web_dir), fs::canonicalize(Path::new(web_dir).join(rel_path))) else { return j(http_err(404, "asset not found")); };
         if !target.starts_with(&root) || !target.is_file() { return j(http_err(404, "asset not found")); }
         let Ok(meta) = fs::metadata(&target) else { return j(http_err(404, "asset not found")); };
         if meta.len() > MAX_STATIC_ASSET_BYTES { return j(http_err(413, "static asset exceeds size bound")); }
-        match fs::read(&target) { Ok(bytes) => (200, ctype, bytes), Err(_) => j(http_err(404, "asset not found")) }
+        fs::read(&target).map_or_else(|_| j(http_err(404, "asset not found")), |bytes| (200, ctype, bytes))
     }
     fn handle_github_webhook(cfg: &Cfg, req: &ParsedReq, st: &mut ServeState) -> Result<(serde_json::Value, Option<PendingCommit>), (u16, String)> {
-        if req.method != "POST" { return Err(http_err(405, "POST required for github webhook")); }
-        if cfg.shadow_readonly { return Err(http_err(403, "shadow_readonly forbids github webhook ingress")); }
-        if st.role != NodeRole::Leader { return Err(not_leader_err(st)); }
+        if req.method != "POST" { return Err(http_err(405, "POST required for github webhook")); } else if cfg.shadow_readonly { return Err(http_err(403, "shadow_readonly forbids github webhook ingress")); } else if st.role != NodeRole::Leader { return Err(not_leader_err(st)); }
         let Some(sp) = cfg.github_webhook_secret_path.as_deref().filter(|s| !s.trim().is_empty()) else { return Err(http_err(503, "github webhook secret unconfigured")); };
         let Ok(raw_sec) = fs::read_to_string(sp) else { return Err(http_err(503, "github webhook secret unreadable")); };
         let secret = raw_sec.trim_end_matches(['\r', '\n']);
@@ -877,8 +837,7 @@ def_fns! {
         if verify_webhook_signature(secret.as_bytes(), &req.body, sig).is_err() { return Err(http_err(401, "invalid X-Hub-Signature-256")); }
         let event = req.hdr("x-github-event").ok_or_else(|| http_err(400, "missing X-GitHub-Event")).and_then(|v| check_clean(v, "invalid X-GitHub-Event"))?;
         let delivery_id = req.hdr("x-github-delivery").ok_or_else(|| http_err(400, "missing X-GitHub-Delivery")).and_then(|v| check_clean(v, "invalid X-GitHub-Delivery"))?;
-        if event == "ping" { return Ok((serde_json::json!({ "ok": true, "status": "pong", "event": "ping", "delivery_id": delivery_id }), None)); }
-        if st.seen_deliveries.contains(&delivery_id) { return Ok((serde_json::json!({ "ok": true, "status": "duplicate", "delivery_id": delivery_id }), None)); }
+        if event == "ping" { return Ok((serde_json::json!({ "ok": true, "status": "pong", "event": "ping", "delivery_id": delivery_id }), None)); } else if st.seen_deliveries.contains(&delivery_id) { return Ok((serde_json::json!({ "ok": true, "status": "duplicate", "delivery_id": delivery_id }), None)); }
         let payload: serde_json::Value = serde_json::from_slice(&req.body).map_err(|_| http_err(400, "invalid webhook JSON payload"))?;
         let repo = payload.pointer("/repository/full_name").and_then(serde_json::Value::as_str).ok_or_else(|| http_err(400, "missing repository.full_name")).and_then(validate_repo_slug)?;
         let (action, pr_number) = (payload.get("action").and_then(serde_json::Value::as_str).and_then(|s| check_clean(s, "action").ok()), payload.pointer("/pull_request/number").or_else(|| payload.get("number")).and_then(serde_json::Value::as_u64));
@@ -886,10 +845,7 @@ def_fns! {
         let pre_digest = effective_snap(&st.actor, &st.env).map_err(|e| http_err(500, &e.to_string()))?.state_digest;
         let ev = mk! { VerifiedForgeEvent { delivery_id: delivery_id.clone(), event: event.clone(), repo: repo.clone(), action, pr_number, head_sha, payload_blake3: Blake3Hex64::hash_bytes(&req.body) } };
         let ev_val = serde_json::to_value(&ev).map_err(|e| http_err(500, &e.to_string()))?;
-        st.seen_deliveries.insert(delivery_id.clone());
-        if st.env.forge_events.len() >= 256 { st.env.forge_events.remove(0); }
-        st.env.forge_events.push(ev);
-        st.env.ext_sequence = st.env.ext_sequence.saturating_add(1);
+        st.seen_deliveries.insert(delivery_id.clone()); if st.env.forge_events.len() >= 256 { st.env.forge_events.remove(0); } st.env.forge_events.push(ev); st.env.ext_sequence = st.env.ext_sequence.saturating_add(1);
         let ts = wall_now_ms(&mut st.last_now_ms, None);
         let (snap, job) = commit_local_with_trace(cfg, st, "github_webhook", pre_digest, ts, ev_val, false)?;
         Ok((serde_json::json!({ "ok": true, "status": "admitted", "event": event, "repo": repo, "delivery_id": delivery_id, "sequence": snap.sequence, "commit_index": st.env.hard_state.commit_index, "state_digest": snap.state_digest, "replicated_peers_ok": 0 }), Some(job)))
@@ -909,21 +865,12 @@ def_fns! {
         (200, serde_json::json!({ "count": projects.len(), "projects": projects, "projects_digest": pd, "commit_index": st.env.hard_state.commit_index, "sequence": snap.sequence }).to_string())
     }
     fn handle_projects_enroll(cfg: &Cfg, req: &ParsedReq, st: &mut ServeState) -> Result<(serde_json::Value, PendingCommit), (u16, String)> {
-        if cfg.shadow_readonly { return Err(http_err(403, "shadow_readonly forbids project enrollment")); }
-        if req.method != "POST" { return Err(http_err(405, "POST required for project enrollment")); }
-        if st.role != NodeRole::Leader { return Err(not_leader_err(st)); }
-        let raw_list = match serde_json::from_slice::<EnrollRequest>(&req.body) {
-            Ok(EnrollRequest::Batch(b)) => { if let Some(sv) = b.schema_version.as_deref() && sv != "kiln2.projects.v1" { return Err(http_err(400, "unsupported projects schema_version")); } b.projects }
-            Ok(EnrollRequest::Single(p)) => vec![p],
-            Err(e) => return Err(http_err(400, &format!("invalid project enrollment payload: {e}"))),
-        };
+        if cfg.shadow_readonly { return Err(http_err(403, "shadow_readonly forbids project enrollment")); } else if req.method != "POST" { return Err(http_err(405, "POST required for project enrollment")); } else if st.role != NodeRole::Leader { return Err(not_leader_err(st)); }
+        let raw_list = match serde_json::from_slice::<EnrollRequest>(&req.body) { Ok(EnrollRequest::Batch(b)) => { if let Some(sv) = b.schema_version.as_deref() && sv != "kiln2.projects.v1" { return Err(http_err(400, "unsupported projects schema_version")); } b.projects } Ok(EnrollRequest::Single(p)) => vec![p], Err(e) => return Err(http_err(400, &format!("invalid project enrollment payload: {e}"))) };
         if raw_list.is_empty() { return Err(http_err(400, "projects must not be empty")); }
         let validated: Vec<EnrolledProject> = raw_list.into_iter().map(validate_project).collect::<Result<_, _>>()?;
-        let pre_digest = effective_snap(&st.actor, &st.env).map_err(|e| http_err(500, &e.to_string()))?.state_digest;
-        let payload_val = serde_json::to_value(&validated).map_err(|e| http_err(500, &e.to_string()))?;
-        let enrolled_count = validated.len();
-        for p in validated { st.env.projects.insert(p.repo.clone(), p); }
-        st.env.ext_sequence = st.env.ext_sequence.saturating_add(1);
+        let (pre_digest, payload_val, enrolled_count) = (effective_snap(&st.actor, &st.env).map_err(|e| http_err(500, &e.to_string()))?.state_digest, serde_json::to_value(&validated).map_err(|e| http_err(500, &e.to_string()))?, validated.len());
+        for p in validated { st.env.projects.insert(p.repo.clone(), p); } st.env.ext_sequence = st.env.ext_sequence.saturating_add(1);
         let ts = wall_now_ms(&mut st.last_now_ms, None);
         let (snap, job) = commit_local_with_trace(cfg, st, "project_enroll", pre_digest, ts, payload_val, true)?;
         let pd = projects_digest(&st.env.projects).map_err(|e| http_err(500, &e.to_string()))?;
@@ -947,17 +894,11 @@ def_fns! {
     }
     fn handle_workflows_post(cfg: &Cfg, iroh: Option<&IrohRuntimeHandle>, req: &ParsedReq, st: &mut ServeState) -> Result<(serde_json::Value, PendingCommit), (u16, String)> {
         check_leader_post(cfg, req, st, "workflows")?;
-        let (wf, non_claims) = match serde_json::from_slice::<WorkflowSubmitRequest>(&req.body) {
-            Ok(WorkflowSubmitRequest::Compiled(r)) => { let r = *r; (r.workflow, r.non_claims) }
-            Ok(WorkflowSubmitRequest::Cairn(r)) => (lat::compile_cairn_verification_workflow(&r.cairn).map_err(|e| http_err(400, &e.to_string()))?, r.non_claims),
-            Ok(WorkflowSubmitRequest::MergeTrain(r)) => (lat::compile_merge_train_workflow(&r.merge_train).map_err(|e| http_err(400, &e.to_string()))?, r.non_claims),
-            Err(e) => return Err(http_err(400, &format!("invalid workflow request: {e}"))),
-        };
+        let (wf, non_claims) = match serde_json::from_slice::<WorkflowSubmitRequest>(&req.body) { Ok(WorkflowSubmitRequest::Compiled(r)) => { let r = *r; (r.workflow, r.non_claims) } Ok(WorkflowSubmitRequest::Cairn(r)) => (lat::compile_cairn_verification_workflow(&r.cairn).map_err(|e| http_err(400, &e.to_string()))?, r.non_claims), Ok(WorkflowSubmitRequest::MergeTrain(r)) => (lat::compile_merge_train_workflow(&r.merge_train).map_err(|e| http_err(400, &e.to_string()))?, r.non_claims), Err(e) => return Err(http_err(400, &format!("invalid workflow request: {e}"))) };
         check_nc(&non_claims).map_err(|e| http_err(400, &e.to_string()))?;
         if wf.request_identity != wf.request.identity || parse_b3(wf.request_identity.as_str()).is_err() || wf.request.consumer_ref.as_ref().is_some_and(|c| has_secret(c.as_str())) { return Err(http_err(400, "invalid or placeholder workflow identity")); }
         let dag = lat::compile_workflow_execution_dag(&wf).map_err(|e| http_err(400, &e.to_string()))?;
-        let (pre_digest, payload_val) = (effective_snap(&st.actor, &st.env).map_err(|e| http_err(500, &e.to_string()))?.state_digest, serde_json::to_value(&wf).map_err(|e| http_err(500, &e.to_string()))?);
-        let (req_id, kind) = (wf.request_identity.as_str().to_owned(), wf.kind);
+        let (pre_digest, payload_val, req_id, kind) = (effective_snap(&st.actor, &st.env).map_err(|e| http_err(500, &e.to_string()))?.state_digest, serde_json::to_value(&wf).map_err(|e| http_err(500, &e.to_string()))?, wf.request_identity.as_str().to_owned(), wf.kind);
         upsert_workflow(&mut st.env.compiled_workflows, wf); st.env.ext_sequence = st.env.ext_sequence.saturating_add(1);
         let ts = wall_now_ms(&mut st.last_now_ms, None);
         let (snap, job) = commit_local_with_trace(cfg, st, "workflow_admit", pre_digest, ts, payload_val, false)?;
@@ -1109,15 +1050,18 @@ def_fns! {
         };
         let _ = call.reply.send(resp_bytes);
     }
-    async fn handle_http_conn(ctx: Arc<ServeCtx>, mut sock: AsyncTcpStream, from_rep: bool, shutdown_rx: watch::Receiver<bool>) {
+    async fn handle_http_conn(ctx: Arc<ServeCtx>, mut sock: AsyncTcpStream, from_rep: bool, shutdown_rx: watch::Receiver<bool>, http_permit: OwnedSemaphorePermit) {
         let req = read_http_request_async(&mut sock).await;
-        if let Ok(ref parsed) = req && is_live_sse(parsed) { serve_live_sse(&ctx, &mut sock, shutdown_rx).await; } else {
+        if let Ok(ref parsed) = req && is_live_sse(parsed) {
+            drop(http_permit);
+            if let Ok(_sse_permit) = Arc::clone(&ctx.sse_sem).try_acquire_owned() { serve_live_sse(&ctx, &mut sock, shutdown_rx).await; } else { let body = http_err(503, "SSE subscriber limit reached").1; let hdr = format!("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()); let _ = tokio::time::timeout(Duration::from_secs(2), async { let _ = sock.write_all(hdr.as_bytes()).await; let _ = sock.write_all(body.as_bytes()).await; let _ = sock.shutdown().await; }).await; }
+        } else {
             let log_probe = from_rep && req.as_ref().is_ok_and(|r| r.method == "GET" && r.path == "/v1/raft/log");
             let (code, ctype, extra_hdr, body) = dispatch_fleet_http_async(&ctx, req).await;
             let (cache, extra) = (if ctype == "text/event-stream" { "Cache-Control: no-cache\r\n" } else { "" }, extra_hdr.as_deref().unwrap_or(""));
             let hdr = format!("HTTP/1.1 {code} {}\r\nContent-Type: {ctype}\r\n{cache}{extra}Content-Length: {}\r\nConnection: close\r\n\r\n", status_reason(code), body.len());
             let _ = tokio::time::timeout(Duration::from_secs(5), async { let _ = sock.write_all(hdr.as_bytes()).await; let _ = sock.write_all(&body).await; let _ = sock.shutdown().await; }).await;
-            drop(sock);
+            drop(sock); drop(http_permit);
             if !(log_probe && code == 200 && std::str::from_utf8(&body).is_ok_and(|s| s.contains("\"entries\":[]"))) && ctx.served.fetch_add(1, Ordering::AcqRel).saturating_add(1) >= ctx.limit { let _ = ctx.shutdown_tx.send(true); }
         }
         if ctx.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 { ctx.drained.notify_waiters(); }
@@ -1128,7 +1072,7 @@ def_fns! {
             let Ok(permit) = Arc::clone(&sem).acquire_owned().await else { break; };
             let (cctx, srx) = (Arc::clone(&ctx), ctx.shutdown_tx.subscribe());
             cctx.in_flight.fetch_add(1, Ordering::AcqRel);
-            tokio::spawn(async move { let _p = permit; handle_http_conn(cctx, sock, from_rep, srx).await; });
+            tokio::spawn(async move { handle_http_conn(cctx, sock, from_rep, srx, permit).await; });
         }
     }
     pub fn serve_fleet_http(cfg: &Cfg, eps: &Eps, cl: &str) -> Res<serde_json::Value> {
@@ -1140,7 +1084,7 @@ def_fns! {
         let (init_snap, init_th) = (effective_snap(&init_state.actor, &init_state.env)?, current_trace_head(&init_state.trace_turns, &init_state.env).to_owned());
         for (_, blk) in collect_state_cas_blocks(&mut init_state.env, &init_snap, &init_th)? { let _ = cas_put_state(init_state.db.as_ref(), &mut init_state.cas_mem, cfg.cas_dir.as_deref(), &blk)?; }
         let ((sse_tx, _), (shutdown_tx, mut shutdown_rx), limit) = (broadcast::channel(SSE_BROADCAST_CAP), watch::channel(false), map_match! { cfg.max_requests => { 0 => usize::MAX, n => n } });
-        let ctx = Arc::new(mk! { ServeCtx { cfg: cfg.clone(), cl: cl.to_owned(), iroh: iroh_handle, state: AsyncRwLock::new(init_state), write_gate: AsyncMutex::new(()), sse_tx, served: AtomicUsize::new(0), in_flight: AtomicUsize::new(0), drained: Notify::new(), limit, shutdown_tx } });
+        let ctx = Arc::new(mk! { ServeCtx { cfg: cfg.clone(), cl: cl.to_owned(), iroh: iroh_handle, state: AsyncRwLock::new(init_state), write_gate: AsyncMutex::new(()), sse_tx, sse_sem: Arc::new(Semaphore::new(MAX_LIVE_SSE_CONNS)), served: AtomicUsize::new(0), in_flight: AtomicUsize::new(0), drained: Notify::new(), limit, shutdown_tx } });
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().thread_name("kiln2-http").build().map_err(|e| te(&format!("tokio runtime init failed: {e}")))?;
         let out = rt.block_on(async {
             if (ctx.iroh.as_deref().is_some_and(|h| !h.peers().is_empty()) && ctx.cfg.role != NodeRole::Leader) || (!ctx.cfg.replication_peers.is_empty() && ctx.cfg.peer_trust_root.as_deref().is_some_and(|s| !s.trim().is_empty())) { let _ = run_raft_catchup_async(&ctx).await; }
@@ -1151,6 +1095,7 @@ def_fns! {
             if let Some(r) = rep_ln { bg.push(tokio::spawn(accept_loop(Arc::clone(&ctx), r, true, Arc::clone(&sem)))); }
             if let Some(mut rx) = iroh_rx { let ictx = Arc::clone(&ctx); bg.push(tokio::spawn(async move { while let Some(call) = rx.recv().await { let c = Arc::clone(&ictx); tokio::spawn(async move { handle_inbound_iroh_call_async(&c, call).await; }); } })); }
             if ctx.cfg.auto_elect_timeout_ms > 0 && !ctx.cfg.shadow_readonly && total_replication_peers(&ctx.cfg, ctx.iroh.as_deref()) > 0 { let wctx = Arc::clone(&ctx); bg.push(tokio::spawn(async move { let mut tick = tokio::time::interval(Duration::from_millis(20)); loop { tick.tick().await; let due = { let st = wctx.state.read().await; st.role == NodeRole::Follower && st.last_leader_contact.elapsed() >= Duration::from_millis(wctx.cfg.auto_elect_timeout_ms) }; if due { let _wg = wctx.write_gate.lock().await; let _ = run_raft_elect_async(&wctx).await; wctx.state.write().await.last_leader_contact = Instant::now(); } } })); }
+            if ctx.cfg.max_requests == 0 && ctx.cfg.redb_snapshot_path.is_some() { let sctx = Arc::clone(&ctx); bg.push(tokio::spawn(async move { let mut tick = tokio::time::interval(Duration::from_mins(1)); tick.tick().await; loop { tick.tick().await; if sctx.state.read().await.snap_dirty { let mut st = sctx.state.write().await; if st.snap_dirty { let _ = persist_hard_state_only(&sctx.cfg, &mut st, true); } } } })); }
             while !*shutdown_rx.borrow() { if shutdown_rx.changed().await.is_err() { break; } }
             for h in bg { h.abort(); }
             while ctx.in_flight.load(Ordering::Acquire) > 0 { let _ = tokio::time::timeout(Duration::from_millis(100), ctx.drained.notified()).await; }
@@ -2629,6 +2574,132 @@ mod tests {
         drop(sse_sock);
 
         srv.join().map_err(|_| te("sse server panicked"))??;
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn wave28_1_loopback_auth_guard_sse_isolation_and_drain_fsm_hydration() -> TestResult {
+        // 1. Loopback host check allows loopback and rejects off-host / spoofed domains.
+        for ok in [
+            "127.0.0.1:8096",
+            "localhost:8096",
+            "[::1]:8096",
+            "127.0.0.2:8096",
+        ] {
+            assert!(is_loopback_host_port(ok), "{ok} should be loopback");
+        }
+        for bad in [
+            "10.0.0.5:8096",
+            "100.108.13.4:8096",
+            "evil.example:8096",
+            "127.0.0.1.evil.example:8096",
+            "localhost.evil.example:8096",
+            "",
+        ] {
+            assert!(!is_loopback_host_port(bad), "{bad} must not be loopback");
+        }
+
+        // 2. SdlcDataspaceActor::from_snapshot replays halted host_drain supervision state.
+        let mut actor = SdlcDataspaceActor::new("onix-prod", "kiln2-drain", 1)?;
+        actor.apply(SdlcCommand::StartDrain(kiln_domain::HostDrainRequest {
+            host: "aspen3".to_owned(),
+            destination_host: "britton-desktop".to_owned(),
+            reason: "wave28.1-audit-drain".to_owned(),
+            budget: kiln_domain::FleetDisruptionBudget {
+                total_hosts: 3,
+                currently_unavailable: 0,
+                max_unavailable: 1,
+                min_available: 2,
+            },
+            raft_voters_total: 3,
+            raft_voters_healthy_after_drain: 2,
+            movable_guest_ids: vec!["vm-1".to_owned()],
+            pinned_workload_ids: Vec::new(),
+            allow_pinned_stop: false,
+            now_ms: 1_000,
+        }))?;
+        actor.apply(SdlcCommand::ObserveDrainStage {
+            host: "aspen3".to_owned(),
+            stage: kiln_domain::DrainStage::CordonHost,
+            status: kiln_domain::DrainStageStatus::Uncertain,
+        })?;
+        let drain_snap = actor.snapshot();
+        let hydrated = SdlcDataspaceActor::from_snapshot(&drain_snap, 0)?;
+        assert_eq!(hydrated.snapshot().state_digest, drain_snap.state_digest);
+        let rcpt = hydrated
+            .last_drain_fsm_receipt("aspen3")
+            .ok_or_else(|| te("missing hydrated drain FSM receipt"))?;
+        assert_eq!(rcpt.decision, "deny");
+
+        // 3. Dedicated SSE semaphore caps live streams at MAX_LIVE_SSE_CONNS (64) while
+        //    leaving /v1/health completely unstarved.
+        let dir = std::env::temp_dir().join(format!("kiln2-w281-sse-cap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        let (snap_path, db_path) = (dir.join("seed.json"), dir.join("state.redb"));
+        let seed = valid_redb_envelope("onix-prod", 1, 2, 7, "britton-desktop")?;
+        fs::write(&snap_path, serde_json::to_vec(&seed)?)?;
+
+        let probe = TcpListener::bind("127.0.0.1:0")?;
+        let addr = probe.local_addr()?;
+        drop(probe);
+
+        let peer_cfg = valid_fabric_peer_cfg();
+        let cfg = FleetServerConfig {
+            bind: addr.to_string(),
+            generation: 1,
+            max_requests: 1,
+            redb_snapshot_path: Some(snap_path.to_string_lossy().into_owned()),
+            redb_db_path: Some(db_path.to_string_lossy().into_owned()),
+            peer_trust_root: Some(peer_cfg.peer_trust_root_hex),
+            local_node_id: Some(peer_cfg.local_node_id_hex),
+            role: NodeRole::Leader,
+            ..FleetServerConfig::default()
+        };
+        let eps = LiveEndpoints {
+            fabric_peer: Some(peer_cfg.peer_uri),
+            ..LiveEndpoints::default()
+        };
+        let srv = std::thread::spawn(move || serve_fleet_http(&cfg, &eps, "onix-prod"));
+
+        // Open MAX_LIVE_SSE_CONNS (64) live SSE streams and read each header so permit is held.
+        let mut held = Vec::with_capacity(MAX_LIVE_SSE_CONNS);
+        for idx in 0..MAX_LIVE_SSE_CONNS {
+            let mut s = None;
+            for _ in 0..200 {
+                if let Ok(conn) = TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
+                    s = Some(conn);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let mut sock = s.ok_or_else(|| te("failed to connect SSE slot"))?;
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
+            sock.write_all(
+                format!("GET /v1/events/stream HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
+            )?;
+            let mut hdr = [0u8; 64];
+            let n = sock.read(&mut hdr)?;
+            assert!(
+                String::from_utf8_lossy(hdr.get(..n).unwrap_or(&[])).starts_with("HTTP/1.1 200"),
+                "SSE slot {idx} expected 200"
+            );
+            held.push(sock);
+        }
+
+        // 65th SSE stream fails closed with 503 Service Unavailable.
+        let (sse_over_code, sse_over_body) =
+            loopback_http_req(addr, "GET", "/v1/events/stream", None, None)?;
+        assert_eq!(sse_over_code, 503, "{sse_over_body}");
+        assert!(sse_over_body.contains("SSE subscriber limit reached"));
+
+        // Normal HTTP /v1/health still returns 200 (also triggers max_requests=1 clean exit).
+        let (hc, hb) = loopback_http_req(addr, "GET", "/v1/health", None, None)?;
+        assert_eq!(hc, 200, "{hb}");
+        drop(held);
+
+        srv.join().map_err(|_| te("sse-cap server panicked"))??;
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

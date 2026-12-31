@@ -351,19 +351,36 @@ impl ClaimRegistry {
         current_fence: u64,
         min_next_seq: u64,
     ) -> Result<Self, ClaimError> {
-        let (mut claims, mut next_seq, mut global_fence, mut last_time_ms) = (
+        let (mut claims, mut per_holder, mut next_seq, mut global_fence, mut last_time_ms) = (
             BTreeMap::<ClaimId, ClaimLease>::new(),
+            BTreeMap::<String, usize>::new(),
             min_next_seq,
             current_fence,
             0u64,
         );
         for lease in active_claims {
+            if lease.id.0.trim().is_empty()
+                || lease.holder.session_id.trim().is_empty()
+                || lease.holder.host.trim().is_empty()
+                || lease.expires_at_ms < lease.created_at_ms
+            {
+                return Err(ClaimError::InvalidField(
+                    "invalid claim id, holder, or expiry".to_string(),
+                ));
+            }
             if lease.scopes.is_empty() {
                 return Err(ClaimError::EmptyScopes);
             }
             if has_secret_word(&lease.purpose) {
                 return Err(ClaimError::SecretScreenViolation);
             }
+            let cnt = per_holder
+                .entry(lease.holder.session_id.clone())
+                .or_insert(0);
+            if *cnt >= MAX_CLAIMS_PER_HOLDER {
+                return Err(ClaimError::HolderClaimCapExceeded { active: *cnt });
+            }
+            *cnt = cnt.saturating_add(1);
             for other in claims.values() {
                 if other.holder.session_id != lease.holder.session_id
                     && other
@@ -468,6 +485,50 @@ mod tests {
             Err(ClaimError::NotFound(_))
         ));
         assert_eq!(reg.active_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn from_snapshot_enforces_holder_cap_expiry_and_non_empty_fields() -> Result<(), ClaimError> {
+        let mut reg = ClaimRegistry::new();
+        for i in 0..MAX_CLAIMS_PER_HOLDER {
+            reg.claim(req("sess-cap", "aspen1", &format!("u-{i}"), 1_000, 60_000))?;
+        }
+        let valid: Vec<ClaimLease> = reg.active_claims().cloned().collect();
+        let restored = ClaimRegistry::from_snapshot(valid.clone(), reg.current_fence(), 10)?;
+        assert_eq!(restored.active_count(), MAX_CLAIMS_PER_HOLDER);
+        assert_eq!(restored.next_seq(), 10);
+
+        // Exceeding MAX_CLAIMS_PER_HOLDER fails closed.
+        let mut over = valid.clone();
+        let mut extra = over.first().cloned().ok_or(ClaimError::EmptyScopes)?;
+        extra.id = ClaimId("claim-000099".to_string());
+        extra.scopes.clear();
+        extra.scopes.insert(ClaimScope {
+            target: "OnixResearch/kiln2".to_string(),
+            unit: "u-extra".to_string(),
+        });
+        over.push(extra);
+        assert_eq!(
+            ClaimRegistry::from_snapshot(over, 10, 10),
+            Err(ClaimError::HolderClaimCapExceeded {
+                active: MAX_CLAIMS_PER_HOLDER
+            })
+        );
+
+        // Inverted expiry or empty holder fails closed.
+        let mut bad_exp = valid.first().cloned().ok_or(ClaimError::EmptyScopes)?;
+        bad_exp.expires_at_ms = bad_exp.created_at_ms.saturating_sub(1);
+        assert!(matches!(
+            ClaimRegistry::from_snapshot(vec![bad_exp], 10, 10),
+            Err(ClaimError::InvalidField(_))
+        ));
+        let mut empty_holder = valid.first().cloned().ok_or(ClaimError::EmptyScopes)?;
+        empty_holder.holder.session_id = "   ".to_string();
+        assert!(matches!(
+            ClaimRegistry::from_snapshot(vec![empty_holder], 10, 10),
+            Err(ClaimError::InvalidField(_))
+        ));
         Ok(())
     }
 }

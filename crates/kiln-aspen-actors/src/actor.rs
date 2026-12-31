@@ -180,10 +180,29 @@ impl SdlcDataspaceActor {
             )?;
         }
         for (h, d) in &snap.host_drains {
-            actor.drain_fsms.insert(
-                h.clone(),
-                HostDrainServiceFsm::start(&d.plan.host, &d.plan.plan_id)?,
-            );
+            let mut fsm = HostDrainServiceFsm::start(&d.plan.host, &d.plan.plan_id)?;
+            for (&stage, &status) in &d.stage_status {
+                if status != kd::DrainStageStatus::Pending {
+                    fsm.observe_stage(stage, status)?;
+                    if stage == kd::DrainStage::TransferAgentClaims
+                        && status == kd::DrainStageStatus::Completed
+                    {
+                        fsm.record_claims_transferred()?;
+                    }
+                }
+            }
+            if d.outcome == kd::DrainOutcome::EvacuatedReadyForMaintenance {
+                fsm.verify_evacuation(actor.claims.claims_on_host(h).len(), Dss::Complete)?;
+            } else if matches!(
+                d.outcome,
+                kd::DrainOutcome::HaltedUncertain | kd::DrainOutcome::Failed
+            ) && fsm.is_healthy()
+            {
+                fsm.halt_on_fault(&DrainSupervisionFault::WatchdogSupervisionFailed {
+                    detail: "hydrated halted drain".to_string(),
+                })?;
+            }
+            actor.drain_fsms.insert(h.clone(), fsm);
             actor.drains.insert(h.clone(), d.clone());
             actor.replace(
                 Key::Drain(h.clone()),

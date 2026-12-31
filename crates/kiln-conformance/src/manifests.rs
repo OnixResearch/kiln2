@@ -763,7 +763,7 @@ pub fn expected_incident_mneme_guard_id(fingerprint: &Blake3Hex64) -> String {
     format!("p_inc_{prefix}")
 }
 
-fn contains_forbidden_host_prefix(text: &str) -> bool {
+pub(crate) fn contains_forbidden_host_prefix(text: &str) -> bool {
     let linux_home = concat!("/", "home", "/");
     let macos_users = concat!("/", "Users", "/");
     text.contains(linux_home) || text.contains(macos_users)

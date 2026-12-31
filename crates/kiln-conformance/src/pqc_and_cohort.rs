@@ -50,11 +50,7 @@ fn is_repeated_char_placeholder(hex: &str) -> bool {
     hex.bytes().all(|b| b == first)
 }
 
-fn contains_forbidden_host_path(path: &str) -> bool {
-    let linux_home = concat!("/", "home", "/");
-    let macos_users = concat!("/", "Users", "/");
-    path.contains(linux_home) || path.contains(macos_users)
-}
+use crate::manifests::contains_forbidden_host_prefix as contains_forbidden_host_path;
 
 /// Extract all `../<sibling>` crate dependencies from `[workspace.dependencies]` in root `Cargo.toml`.
 pub fn parse_workspace_sibling_crates(

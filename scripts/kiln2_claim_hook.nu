@@ -99,7 +99,16 @@ def kiln2-get [url: string]: nothing -> any {
     }
 }
 
-def write-auth-headers []: nothing -> record {
+def is-loopback-url [url: string]: nothing -> bool {
+    let stripped = ($url | str trim | str replace -r '^https?://' '')
+    let authority = ($stripped | split row '/' | get 0 | str lowercase)
+    ($authority | str starts-with "127.0.0.1:") or ($authority == "127.0.0.1") or ($authority | str starts-with "localhost:") or ($authority == "localhost") or ($authority | str starts-with "[::1]:") or ($authority == "[::1]")
+}
+
+def write-auth-headers [url: string]: nothing -> record {
+    if not (is-loopback-url $url) {
+        return {}
+    }
     let from_env = ($env.KILN2_WRITE_TOKEN? | default "" | str trim)
     if ($from_env | is-not-empty) {
         return { Authorization: $"Bearer ($from_env)" }
@@ -115,7 +124,7 @@ def write-auth-headers []: nothing -> record {
 }
 
 def kiln2-post [url: string, payload: record]: nothing -> any {
-    let hdrs = (write-auth-headers)
+    let hdrs = (write-auth-headers $url)
     let resp = (
         http post --full --allow-errors --max-time 10sec --redirect-mode error
             --content-type application/json

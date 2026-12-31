@@ -10,12 +10,13 @@
   "siblings": {
     "aspen": {
       "path": "../aspen",
-      "head": "ff1e611c01af5594298bd8fc2902217307f4cb3f",
+      "head": "b7fe543c18aa1439c2104e222f71ee6fb08838ad",
       "crates": [
         "aspen-sdk",
         "molten-core",
         "molten-preserves-core",
         "molten-dataspace-core",
+        "molten-evidence-proof-core",
         "molten-raft-core",
         "molten-raft-runtime",
         "molten-capability-authority-core",

@@ -500,6 +500,14 @@ pub fn verify_ml_dsa_87(
     Ok(build_pqc_signature_receipt(alg, &pk_arr, message, sig_arr))
 }
 
+pub fn verify_ed25519_strict(
+    message: &[u8],
+    public_key: &[u8],
+    signature: &[u8],
+) -> Result<(), PqcPolicyError> {
+    verify_ed25519_half(message, public_key, signature)
+}
+
 fn verify_ed25519_half(
     message: &[u8],
     public_key: &[u8],

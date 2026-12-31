@@ -101,8 +101,8 @@ pub use pqc::{
     PqcPolicyError, PqcSignatureReceipt, SLH_DSA_SHAKE_256F_PUBLIC_KEY_BYTES,
     SLH_DSA_SHAKE_256F_SIGNATURE_BYTES, SignatureAlgorithm, SignatureAlgorithmMetadata,
     TlsKexGroup, TlsKexPolicy, evaluate_crypto_agility_policy, ml_dsa_87_key_identity,
-    validate_signature_algorithm_metadata, verify_hybrid_ed25519_ml_dsa_87, verify_ml_dsa_87,
-    verify_negotiated_kex_group,
+    validate_signature_algorithm_metadata, verify_ed25519_strict, verify_hybrid_ed25519_ml_dsa_87,
+    verify_ml_dsa_87, verify_negotiated_kex_group,
 };
 pub use preserves::{DomainIdentity, encode_claim_preserves, encode_merge_verdict_preserves};
 pub use revocation_view_core::RevocationSnapshot;

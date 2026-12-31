@@ -68,6 +68,7 @@ in
     "molten-core",
     "molten-preserves-core",
     "molten-dataspace-core",
+    "molten-evidence-proof-core",
     "molten-raft-core",
     "molten-raft-runtime",
     "molten-capability-authority-core",

@@ -32,6 +32,7 @@ aspen-sdk = { path = "../aspen/crates/aspen-sdk" }
 molten-core = { path = "../aspen/crates/molten-core", default-features = false }
 molten-preserves-core = { path = "../aspen/crates/molten-preserves-core" }
 molten-dataspace-core = { path = "../aspen/crates/molten-dataspace-core" }
+molten-evidence-proof-core = { path = "../aspen/crates/molten-evidence-proof-core" }
 molten-raft-core = { path = "../aspen/crates/molten-raft-core" }
 molten-raft-runtime = { path = "../aspen/crates/molten-raft-runtime", default-features = false, features = ["no-reqwest", "pq-kex"] }
 molten-capability-authority-core = { path = "../aspen/crates/molten-capability-authority-core" }

@@ -1044,6 +1044,7 @@ dependencies = [
  "molten-capability-authority-core",
  "molten-core",
  "molten-dataspace-core",
+ "molten-evidence-proof-core",
  "molten-fastpath-core",
  "molten-preserves-core",
  "molten-raft-core",
@@ -1306,6 +1307,17 @@ version = "0.1.0"
 dependencies = [
  "molten-preserves-core",
  "molten-runtime-admission-core",
+ "serde",
+]
+
+[[package]]
+name = "molten-evidence-proof-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ed25519-dalek",
+ "kamacite-core",
+ "molten-preserves-core",
  "serde",
 ]
 

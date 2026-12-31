@@ -24,6 +24,7 @@ pub const ASPEN_EVIDENCE_SCHEMA: &str = "molten.evidence.flight-recorder.v1";
 plain_struct! {
     pub ProllyPreservesSnapshot { pub root_ref: String, pub top_node_ref: String, pub height: u16, pub entry_count: u32, pub blocks: Vec<(String, Vec<u8>)>, pub canonical_preserves: Vec<u8> }
     pub KilnFabricReply { pub kind: String, pub cluster: String, pub sequence: u64, pub current_fence: u64, pub active_claims: u64, pub state_digest: String, pub prolly_root: String, pub checkpoint_ref: String, pub blob_ref: String, pub logical_now_ms: u64 }
+    pub WasmFabricAudit { pub bytes_len: usize, pub import_count: u32, pub export_count: u32, pub wasi_imports: u32, pub blake3_hex: String }
 }
 
 def_fns! {
@@ -75,8 +76,45 @@ def_fns! {
         Ok(mk! { ProllyPreservesSnapshot { root_ref: r.root_ref.as_str().to_string(), top_node_ref: r.top_node_ref.as_str().to_string(), height: r.height, entry_count: r.entry_count, blocks: blks, canonical_preserves: encode_canonical_bytes(&doc) } })
     }
     pub fn encode_flight_recorder_preserves_evidence(cluster: &str, final_digest: &str, turn_count: u64, turn_hashes: &[&str]) -> (String, Vec<u8>) {
-        let doc = rec![ASPEN_EVIDENCE_SCHEMA; pb::string(PROLLY_PRESERVES_ENCODING), pb::string(cluster), pb::u64_value(turn_count), pb::string(final_digest), pb::sequence(turn_hashes.iter().map(|h| pb::string(*h)).collect())];
-        let bytes = encode_canonical_bytes(&doc); (kd::Blake3Hex64::hash_bytes(&bytes).to_wire(), bytes)
+        let bytes = encode_canonical_bytes(&rec![ASPEN_EVIDENCE_SCHEMA; pb::string(PROLLY_PRESERVES_ENCODING), pb::string(cluster), pb::u64_value(turn_count), pb::string(final_digest), pb::sequence(turn_hashes.iter().map(|h| pb::string(*h)).collect())]);
+        let dig = kd::Blake3Hex64::hash_bytes(&bytes); debug_assert!(molten_evidence_proof_core::refs::is_content_ref(&format!("blake3:{}", dig.to_hex()))); (dig.to_wire(), bytes)
+    }
+    pub fn build_dataspace_assertions_preserves(snap: &SdlcDataspaceSnapshot) -> Vec<u8> {
+        let mut all: Vec<PackedValue> = snap.active_claims.iter().map(encode_claim_assertion).collect();
+        all.extend(snap.host_drains.values().map(encode_drain_assertion)); all.extend(snap.merge_verdicts.values().map(encode_merge_verdict_assertion));
+        encode_canonical_bytes(&rec!["kiln2.aspen.dataspace-assertions.v1"; pb::string(PROLLY_PRESERVES_ENCODING), pb::string(&snap.cluster_id), pb::u64_value(snap.sequence), pb::sequence(all)])
+    }
+    fn read_leb_u32(b: &[u8], i: &mut usize) -> Option<u32> { let (mut v, mut sh) = (0u32, 0u32); loop { let byte = *b.get(*i)?; *i = i.saturating_add(1); v |= u32::from(byte & 0x7f).checked_shl(sh)?; if byte & 0x80 == 0 { return Some(v); } sh = sh.saturating_add(7); if sh >= 35 { return None; } } }
+    pub fn verify_wasm_zero_wasi(bytes: &[u8]) -> Result<WasmFabricAudit, &'static str> {
+        if bytes.len() < 8 || bytes.get(..8) != Some(&[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]) { return Err("invalid wasm32 module header"); }
+        let (mut i, mut imp_cnt, mut exp_cnt, mut wasi) = (8usize, 0u32, 0u32, 0u32);
+        while i < bytes.len() {
+            let sid = *bytes.get(i).ok_or("truncated wasm section id")?; i = i.saturating_add(1);
+            let slen = usize::try_from(read_leb_u32(bytes, &mut i).ok_or("invalid wasm section len")?).map_err(|_| "wasm section len overflow")?;
+            let (end, mut p) = (i.checked_add(slen).filter(|e| *e <= bytes.len()).ok_or("truncated wasm section")?, i);
+            if sid == 2 {
+                let n = read_leb_u32(bytes, &mut p).ok_or("invalid wasm import count")?; imp_cnt = n;
+                for _ in 0..n {
+                    let mlen = usize::try_from(read_leb_u32(bytes, &mut p).ok_or("wasm mod len")?).map_err(|_| "len")?;
+                    if core::str::from_utf8(bytes.get(p..p.saturating_add(mlen)).ok_or("wasm mod")?).map_err(|_| "utf8")?.starts_with("wasi") { wasi = wasi.saturating_add(1); }
+                    p = p.saturating_add(mlen); let nlen = usize::try_from(read_leb_u32(bytes, &mut p).ok_or("wasm name len")?).map_err(|_| "len")?; p = p.saturating_add(nlen);
+                    let kind = *bytes.get(p).ok_or("wasm imp kind")?; p = p.saturating_add(1);
+                    match kind { 0 => { let _ = read_leb_u32(bytes, &mut p).ok_or("wasm func idx")?; } 1 => { p = p.saturating_add(1); let f = *bytes.get(p).ok_or("tbl")?; p = p.saturating_add(1); let _ = read_leb_u32(bytes, &mut p); if f & 1 != 0 { let _ = read_leb_u32(bytes, &mut p); } } 2 => { let f = *bytes.get(p).ok_or("mem")?; p = p.saturating_add(1); let _ = read_leb_u32(bytes, &mut p); if f & 1 != 0 { let _ = read_leb_u32(bytes, &mut p); } } 3 => { p = p.saturating_add(2); } _ => return Err("unsupported wasm import kind") }
+                }
+            } else if sid == 7 { exp_cnt = read_leb_u32(bytes, &mut p).ok_or("invalid wasm export count")?; }
+            i = end;
+        }
+        if wasi > 0 { return Err("WASI imports forbidden in aspen:fabric@1.0.0 wasm component"); }
+        Ok(mk! { WasmFabricAudit { bytes_len: bytes.len(), import_count: imp_cnt, export_count: exp_cnt, wasi_imports: wasi, blake3_hex: kd::Blake3Hex64::hash_bytes(bytes).to_hex() } })
+    }
+    pub fn admit_aspen_capability_claim(cluster: &str, holder: &str, scope: &str, expires_at_tick: u64, now_tick: u64) -> Result<String, &'static str> {
+        use molten_capability_authority_core::credential::tokens::{CapabilityProofset, CapabilityRequest, CapabilityToken, admit_capability};
+        let href = |s: &str| format!("blake3:{}", kd::Blake3Hex64::hash_bytes(s.as_bytes()).to_hex());
+        let (ir, hr, sr, cr, rr) = (href(&format!("issuer:{cluster}")), href(&format!("holder:{holder}")), href(&format!("session:{cluster}:{holder}")), href(&format!("ctx:{cluster}")), href(&format!("res:{cluster}:{scope}")));
+        let tok = mk! { CapabilityToken { token_kind: "ucan".into(), issuer_ref: ir, holder_ref: hr.clone(), session_ref: sr.clone(), context_ref: cr.clone(), resource_ref: rr.clone(), ability: "kiln2/write".into(), scope: scope.into(), attenuation: "strict".into(), caveats: Vec::new(), expires_at_tick, revoked_refs: Vec::new(), policy_refs: Vec::new(), resource_refs: Vec::new(), delegation_refs: Vec::new(), evidence_refs: Vec::new() } };
+        let req = mk! { CapabilityRequest { holder_ref: hr.clone(), session_ref: sr.clone(), context_ref: cr.clone(), resource_ref: rr, ability: "kiln2/write".into(), scope: scope.into(), at_tick: now_tick, required_policy_refs: Vec::new(), required_resource_refs: Vec::new(), required_token_kind: None, caveat_context: Vec::new() } };
+        let rcpt = admit_capability(&mk! { CapabilityProofset { holder_ref: hr, session_ref: sr, context_ref: cr, tokens: alloc::vec![tok], policy_refs: Vec::new(), resource_refs: Vec::new(), revocation_refs: Vec::new(), evidence_refs: Vec::new() } }, &req).map_err(|_| "aspen capability request malformed")?;
+        if rcpt.decision == "pass" { Ok(rcpt.receipt_ref) } else { Err("aspen capability authority denied") }
     }
     pub struct KilnFabricComponent { actor: SdlcDataspaceActor }
     impl KilnFabricComponent {

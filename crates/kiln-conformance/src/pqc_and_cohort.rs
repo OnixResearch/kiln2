@@ -159,17 +159,7 @@ fn validate_cohort_sibling_pins(
     Ok((pinned_siblings, total_crates))
 }
 
-/// Validate `cohort-pins.json` structure and strict bidirectional sibling crate parity against `Cargo.toml`.
-pub fn check_cohort_pins_parity(
-    cargo_toml: &str,
-    cohort_pins_json: &str,
-) -> Result<usize, ConformanceError> {
-    let manifest: CohortPinsManifest =
-        serde_json::from_str(cohort_pins_json).map_err(|err| ConformanceError::Parse {
-            path: Path::new("cohort-pins.json").to_path_buf(),
-            message: err.to_string(),
-        })?;
-
+fn validate_cohort_manifest_header(manifest: &CohortPinsManifest) -> Result<(), ConformanceError> {
     if manifest.schema != COHORT_PINS_SCHEMA {
         return Err(ConformanceError::InvariantViolation(format!(
             "cohort-pins.json schema must be `{COHORT_PINS_SCHEMA}`, found `{}`",
@@ -194,6 +184,20 @@ pub fn check_cohort_pins_parity(
                 .to_owned(),
         ));
     }
+    Ok(())
+}
+
+/// Validate `cohort-pins.json` structure and strict bidirectional sibling crate parity against `Cargo.toml`.
+pub fn check_cohort_pins_parity(
+    cargo_toml: &str,
+    cohort_pins_json: &str,
+) -> Result<usize, ConformanceError> {
+    let manifest: CohortPinsManifest =
+        serde_json::from_str(cohort_pins_json).map_err(|err| ConformanceError::Parse {
+            path: Path::new("cohort-pins.json").to_path_buf(),
+            message: err.to_string(),
+        })?;
+    validate_cohort_manifest_header(&manifest)?;
 
     let cargo_siblings = parse_workspace_sibling_crates(cargo_toml)?;
     let (pinned_siblings, total_crates) = validate_cohort_sibling_pins(&manifest)?;
@@ -352,32 +356,7 @@ pub fn check_pqc_signature_manifest_invariants(cargo_toml: &str) -> Result<(), C
     ))
 }
 
-/// Verify CNSA 2.0 / USG Article 4687735 crypto-agility readiness invariants across `Cargo.toml`
-/// and the `kiln-domain` pure `#![no_std]` PQC policy kernel.
-pub fn verify_pqc_crypto_agility_invariants(root: &Path) -> Result<(), ConformanceError> {
-    let cargo_toml = read_text(&root.join("Cargo.toml"))?;
-    check_pqc_transport_manifest_invariants(&cargo_toml)?;
-    check_pqc_signature_manifest_invariants(&cargo_toml)?;
-
-    // Verify all 4 typed signature algorithms enforce exact RFC 8032 / FIPS 204 / FIPS 205 sizes.
-    for alg in [
-        SignatureAlgorithm::Ed25519,
-        SignatureAlgorithm::MlDsa87,
-        SignatureAlgorithm::SlhDsaShake256f,
-        SignatureAlgorithm::HybridEd25519MlDsa87,
-    ] {
-        validate_signature_algorithm_metadata(alg, alg.public_key_bytes(), alg.signature_bytes())
-            .map_err(|e| ConformanceError::InvariantViolation(e.to_string()))?;
-    }
-
-    // Verify strict PQ transport rejects classical X25519 downgrade fail-closed.
-    if verify_negotiated_kex_group(TlsKexPolicy::StrictHybridPqOnly, TlsKexGroup::X25519).is_ok() {
-        return Err(ConformanceError::InvariantViolation(
-            "StrictHybridPqOnly must reject classical X25519 negotiation".to_owned(),
-        ));
-    }
-
-    // Verify classical-only signatures without explicit non-claims fail closed.
+fn verify_pqc_policy_postures() -> Result<(), ConformanceError> {
     let unstated_classical = CryptoAgilityDescriptor {
         schema: CRYPTO_AGILITY_POSTURE_SCHEMA.to_owned(),
         signature_algorithm: SignatureAlgorithm::Ed25519,
@@ -400,7 +379,6 @@ pub fn verify_pqc_crypto_agility_invariants(root: &Path) -> Result<(), Conforman
         ));
     }
 
-    // Verify strict CNSA 2.0 posture admits ML-DSA-87 + ML-KEM-1024 + aws-lc-rs.
     let cnsa_full = CryptoAgilityDescriptor {
         schema: CRYPTO_AGILITY_POSTURE_SCHEMA.to_owned(),
         signature_algorithm: SignatureAlgorithm::MlDsa87,
@@ -424,6 +402,28 @@ pub fn verify_pqc_crypto_agility_invariants(root: &Path) -> Result<(), Conforman
             admitted.violations
         )));
     }
-
     Ok(())
+}
+
+/// Verify CNSA 2.0 / USG Article 4687735 crypto-agility readiness invariants across `Cargo.toml`
+/// and the `kiln-domain` pure `#![no_std]` PQC policy kernel.
+pub fn verify_pqc_crypto_agility_invariants(root: &Path) -> Result<(), ConformanceError> {
+    let cargo_toml = read_text(&root.join("Cargo.toml"))?;
+    check_pqc_transport_manifest_invariants(&cargo_toml)?;
+    check_pqc_signature_manifest_invariants(&cargo_toml)?;
+    for alg in [
+        SignatureAlgorithm::Ed25519,
+        SignatureAlgorithm::MlDsa87,
+        SignatureAlgorithm::SlhDsaShake256f,
+        SignatureAlgorithm::HybridEd25519MlDsa87,
+    ] {
+        validate_signature_algorithm_metadata(alg, alg.public_key_bytes(), alg.signature_bytes())
+            .map_err(|e| ConformanceError::InvariantViolation(e.to_string()))?;
+    }
+    if verify_negotiated_kex_group(TlsKexPolicy::StrictHybridPqOnly, TlsKexGroup::X25519).is_ok() {
+        return Err(ConformanceError::InvariantViolation(
+            "StrictHybridPqOnly must reject classical X25519 negotiation".to_owned(),
+        ));
+    }
+    verify_pqc_policy_postures()
 }

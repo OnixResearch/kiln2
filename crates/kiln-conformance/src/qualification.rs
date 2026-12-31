@@ -100,6 +100,12 @@ impl fmt::Display for ShadowParityDomain {
     }
 }
 
+macro_rules! dto {
+    ($(pub struct $name:ident { $($(#[$fa:meta])* pub $f:ident : $t:ty),* $(,)? })*) => {
+        $(#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)] #[serde(deny_unknown_fields)] pub struct $name { $($(#[$fa])* pub $f: $t),* })*
+    };
+}
+
 /// Pairwise differential observations for a single [`ShadowParityDomain`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ShadowDomainParityRecord {
@@ -107,8 +113,6 @@ pub struct ShadowDomainParityRecord {
     pub legacy: AdmittedObservation,
     pub kiln2: AdmittedObservation,
 }
-
-/// Input bundle submitted to [`evaluate_shadow_parity_qualification`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ShadowParityQualificationInput {
     pub candidate_id: String,
@@ -120,53 +124,23 @@ pub struct ShadowParityQualificationInput {
     pub non_claims: Vec<String>,
 }
 
-/// Evaluated pairwise differential outcome for one [`ShadowParityDomain`].
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ShadowDomainParityOutcome {
-    pub domain: ShadowParityDomain,
-    pub independent_backends: bool,
-    pub verdict: ComparisonVerdict,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mismatch: Option<MismatchPath>,
-    pub legacy_case_hex: String,
-    pub kiln2_case_hex: String,
-}
-
-/// Deterministic, content-addressed Phase 2 shadow-parity qualification receipt.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ShadowParityQualificationReport {
-    pub schema: String,
-    pub candidate_id: String,
-    pub shadow_namespace: String,
-    pub soak_hours: u64,
-    pub external_write_count: u64,
-    pub cockpit_dto_types_verified: usize,
-    pub domain_outcomes: Vec<ShadowDomainParityOutcome>,
-    pub non_claims: Vec<String>,
-    pub admitted: bool,
-    pub reasons: Vec<String>,
-    pub qualification_digest: Blake3Hex64,
+dto! {
+    pub struct ShadowDomainParityOutcome { pub domain: ShadowParityDomain, pub independent_backends: bool, pub verdict: ComparisonVerdict, #[serde(default, skip_serializing_if = "Option::is_none")] pub mismatch: Option<MismatchPath>, pub legacy_case_hex: String, pub kiln2_case_hex: String }
+    pub struct ShadowParityQualificationReport { pub schema: String, pub candidate_id: String, pub shadow_namespace: String, pub soak_hours: u64, pub external_write_count: u64, pub cockpit_dto_types_verified: usize, pub domain_outcomes: Vec<ShadowDomainParityOutcome>, pub non_claims: Vec<String>, pub admitted: bool, pub reasons: Vec<String>, pub qualification_digest: Blake3Hex64 }
 }
 
 impl ShadowParityQualificationReport {
-    /// Returns `true` only when all five domains and isolation invariants passed with zero reasons.
     pub fn is_admitted(&self) -> bool {
         self.admitted && self.reasons.is_empty()
     }
-
-    /// Return the recorded [`MismatchPath`] for `domain`, if any divergence occurred.
     pub fn mismatch_for(&self, domain: ShadowParityDomain) -> Option<MismatchPath> {
         self.domain_outcomes
             .iter()
-            .find(|outcome| outcome.domain == domain)
-            .and_then(|outcome| outcome.mismatch)
+            .find(|o| o.domain == domain)
+            .and_then(|o| o.mismatch)
     }
-
-    /// Returns `true` when at least one denial reason contains `needle`.
     pub fn has_reason_containing(&self, needle: &str) -> bool {
-        self.reasons.iter().any(|reason| reason.contains(needle))
+        self.reasons.iter().any(|r| r.contains(needle))
     }
 }
 
@@ -181,15 +155,12 @@ pub enum ChaosControlFaultCategory {
 }
 
 impl ChaosControlFaultCategory {
-    /// Complete ordered list of all four required `chaoscontrol-explore` fault categories.
     pub const ALL: [Self; 4] = [
         Self::NetworkPartition,
         Self::LeaderCrash,
         Self::ClockSkew,
         Self::MidDrainFault,
     ];
-
-    /// Canonical snake-case wire label.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::NetworkPartition => "network_partition",
@@ -199,71 +170,27 @@ impl ChaosControlFaultCategory {
         }
     }
 }
-
 impl fmt::Display for ChaosControlFaultCategory {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
 
-/// Replayable deterministic `chaoscontrol-explore` fault-injection run bound to a stage ID.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ChaosControlFaultRun {
-    pub category: ChaosControlFaultCategory,
-    pub stage_id: String,
-    pub seed: u64,
-    pub max_steps: u64,
-    pub passed: bool,
-}
-
-/// Input submitted to [`evaluate_dual_track_qualification`] and [`DualTrackQualificationGate`].
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DualTrackQualificationInput {
-    pub candidate_id: String,
-    pub chaoscontrol_envelope: ValenceEvidenceEnvelope,
-    pub chaoscontrol_fault_runs: Vec<ChaosControlFaultRun>,
-    pub multihost_envelope: ValenceEvidenceEnvelope,
-    pub non_claims: Vec<String>,
-}
-
-/// Deterministic, content-addressed dual-track (`ChaosControlVm` + `FleetMultiHost`) receipt.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DualTrackQualificationReport {
-    pub schema: String,
-    pub candidate_id: String,
-    pub track_a_chaoscontrol_admitted: bool,
-    pub track_b_multihost_admitted: bool,
-    pub covered_fault_categories: Vec<ChaosControlFaultCategory>,
-    pub missing_fault_categories: Vec<ChaosControlFaultCategory>,
-    pub distinct_physical_host_count: u16,
-    pub distinct_routable_address_count: u16,
-    pub validated_host_selector_count: usize,
-    pub chaoscontrol_report: RisingTideMandateReport,
-    pub multihost_report: RisingTideMandateReport,
-    pub violation_codes: Vec<MandateViolationCode>,
-    pub reasons: Vec<String>,
-    pub non_claims: Vec<String>,
-    pub admitted: bool,
-    pub qualification_digest: Blake3Hex64,
+dto! {
+    pub struct ChaosControlFaultRun { pub category: ChaosControlFaultCategory, pub stage_id: String, pub seed: u64, pub max_steps: u64, pub passed: bool }
+    pub struct DualTrackQualificationInput { pub candidate_id: String, pub chaoscontrol_envelope: ValenceEvidenceEnvelope, pub chaoscontrol_fault_runs: Vec<ChaosControlFaultRun>, pub multihost_envelope: ValenceEvidenceEnvelope, pub non_claims: Vec<String> }
+    pub struct DualTrackQualificationReport { pub schema: String, pub candidate_id: String, pub track_a_chaoscontrol_admitted: bool, pub track_b_multihost_admitted: bool, pub covered_fault_categories: Vec<ChaosControlFaultCategory>, pub missing_fault_categories: Vec<ChaosControlFaultCategory>, pub distinct_physical_host_count: u16, pub distinct_routable_address_count: u16, pub validated_host_selector_count: usize, pub chaoscontrol_report: RisingTideMandateReport, pub multihost_report: RisingTideMandateReport, pub violation_codes: Vec<MandateViolationCode>, pub reasons: Vec<String>, pub non_claims: Vec<String>, pub admitted: bool, pub qualification_digest: Blake3Hex64 }
 }
 
 impl DualTrackQualificationReport {
-    /// Returns `true` only when both Track A and Track B passed with zero violations or reasons.
     pub fn is_admitted(&self) -> bool {
         self.admitted && self.reasons.is_empty() && self.violation_codes.is_empty()
     }
-
-    /// Returns `true` when `violation_codes` contains `code`.
     pub fn has_violation(&self, code: MandateViolationCode) -> bool {
         self.violation_codes.contains(&code)
     }
-
-    /// Returns `true` when at least one denial reason contains `needle`.
     pub fn has_reason_containing(&self, needle: &str) -> bool {
-        self.reasons.iter().any(|reason| reason.contains(needle))
+        self.reasons.iter().any(|r| r.contains(needle))
     }
 }
 
@@ -923,62 +850,17 @@ impl fmt::Display for CutoverPhase {
     }
 }
 
-/// Legacy writer revocation and strictly monotonic epoch fence evidence for single-writer handoff.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CutoverAuthorityEvidence {
-    pub legacy_writer_revoked: bool,
-    pub legacy_forge_tokens_revoked: bool,
-    pub legacy_epoch: u64,
-    pub kiln2_epoch: u64,
-}
-
-/// Single-trunk `onix-deploy` deployment provenance for NixOS host cutover and decommission.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OnixDeployProvenance {
-    pub deploy_tool: String,
-    pub deploy_branch: String,
-    pub system_claim_minutes: u64,
-    pub prev_gen_rollback_enabled: bool,
-}
-
-/// Input bundle submitted to [`evaluate_single_writer_cutover`].
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SingleWriterCutoverInput {
-    pub shadow_parity: ShadowParityQualificationReport,
-    pub dual_track: DualTrackQualificationReport,
-    pub authority: CutoverAuthorityEvidence,
-    pub rollback_drill_steps: Vec<String>,
-    pub deploy: OnixDeployProvenance,
-    pub phase: CutoverPhase,
-    pub soak_days: u64,
-    pub rollback_triggers: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub archive_bao_root: Option<Blake3Hex64>,
-    pub non_claims: Vec<String>,
-}
-
-/// Deterministic, content-addressed Wave 5 single-writer cutover / archival verdict.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SingleWriterCutoverReport {
-    pub schema: String,
-    pub phase: CutoverPhase,
-    pub admitted: bool,
-    pub violation_codes: Vec<String>,
-    pub verdict_digest: Blake3Hex64,
-    pub non_claims: Vec<String>,
+dto! {
+    pub struct CutoverAuthorityEvidence { pub legacy_writer_revoked: bool, pub legacy_forge_tokens_revoked: bool, pub legacy_epoch: u64, pub kiln2_epoch: u64 }
+    pub struct OnixDeployProvenance { pub deploy_tool: String, pub deploy_branch: String, pub system_claim_minutes: u64, pub prev_gen_rollback_enabled: bool }
+    pub struct SingleWriterCutoverInput { pub shadow_parity: ShadowParityQualificationReport, pub dual_track: DualTrackQualificationReport, pub authority: CutoverAuthorityEvidence, pub rollback_drill_steps: Vec<String>, pub deploy: OnixDeployProvenance, pub phase: CutoverPhase, pub soak_days: u64, pub rollback_triggers: u64, #[serde(default, skip_serializing_if = "Option::is_none")] pub archive_bao_root: Option<Blake3Hex64>, pub non_claims: Vec<String> }
+    pub struct SingleWriterCutoverReport { pub schema: String, pub phase: CutoverPhase, pub admitted: bool, pub violation_codes: Vec<String>, pub verdict_digest: Blake3Hex64, pub non_claims: Vec<String> }
 }
 
 impl SingleWriterCutoverReport {
-    /// Returns `true` only when the verdict is admitted with zero violation codes.
     pub fn is_admitted(&self) -> bool {
         self.admitted && self.violation_codes.is_empty()
     }
-
-    /// Returns `true` when `violation_codes` contains `code`.
     pub fn has_violation(&self, code: &str) -> bool {
         self.violation_codes.iter().any(|entry| entry == code)
     }
@@ -1133,21 +1015,10 @@ fn compute_cutover_digest(
     buf.finish()
 }
 
-/// Combined Phase 2 shadow-parity qualification + deterministic five-domain World Replay report.
-///
-/// Replay evidence is strictly tagged `EvidenceProvenanceClass::CassetteReplay` and supplements—
-/// never replaces—Track A (`ChaosControlVm`) or Track B (`FleetMultiHost`) Rising-Tide evidence.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ShadowParityReplayQualificationReport {
-    pub shadow_parity: ShadowParityQualificationReport,
-    pub world_replay: crate::world_playback::FiveDomainReplayReport,
-    pub admitted: bool,
-    pub combined_digest: Blake3Hex64,
+dto! {
+    pub struct ShadowParityReplayQualificationReport { pub shadow_parity: ShadowParityQualificationReport, pub world_replay: crate::world_playback::FiveDomainReplayReport, pub admitted: bool, pub combined_digest: Blake3Hex64 }
 }
-
 impl ShadowParityReplayQualificationReport {
-    /// Returns `true` only when both shadow parity and sealed five-domain replay succeeded.
     pub fn is_admitted(&self) -> bool {
         self.admitted && self.shadow_parity.is_admitted() && self.world_replay.is_admitted()
     }
@@ -1197,70 +1068,24 @@ impl RsiFindingSource {
     }
 }
 
-/// Actionable `vein` or `cargo-octet` finding triggering an overnight subtractive RSI Cairn.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RsiTriggerFinding {
-    pub source: RsiFindingSource,
-    pub rule_id: String,
-    pub target_path: String,
-    pub summary: String,
-}
-
-/// Scheduled idle-compute subtractive RSI campaign input validated against
-/// `workflows/rsi-campaign.ncl`, `contracts/ouroboros-contracts.ncl`, and
-/// [`kiln_domain::evaluate_anti_goodhart_rsi_gate`].
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SubtractiveRsiCampaignInput {
-    pub campaign_workflow_path: String,
-    pub ouroboros_contract_verified: bool,
-    pub findings: Vec<RsiTriggerFinding>,
-    pub rsi_input: AntiGoodhartRsiInput,
-    pub expected_holdout_bao_root: Blake3Hex64,
-    pub workspace_crate_count: usize,
-    pub shipped_prod_loc_after: usize,
-    pub pure_core_crates_verified: usize,
-    pub cve_count: u32,
-    pub octet_findings: u32,
-    pub vein_findings: u32,
-    pub non_claims: Vec<String>,
-}
-
-/// Deterministic, content-addressed verdict emitted by [`evaluate_subtractive_rsi_campaign`].
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SubtractiveRsiCampaignReport {
-    pub schema: String,
-    pub campaign_tag: String,
-    pub workflow_path: String,
-    pub finding_count: usize,
-    pub promoted: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rsi_verdict: Option<RsiPromotionVerdict>,
-    pub violation_codes: Vec<String>,
-    pub reasons: Vec<String>,
-    pub non_claims: Vec<String>,
-    pub report_digest: Blake3Hex64,
+dto! {
+    pub struct RsiTriggerFinding { pub source: RsiFindingSource, pub rule_id: String, pub target_path: String, pub summary: String }
+    pub struct SubtractiveRsiCampaignInput { pub campaign_workflow_path: String, pub ouroboros_contract_verified: bool, pub findings: Vec<RsiTriggerFinding>, pub rsi_input: AntiGoodhartRsiInput, pub expected_holdout_bao_root: Blake3Hex64, pub workspace_crate_count: usize, pub shipped_prod_loc_after: usize, pub pure_core_crates_verified: usize, pub cve_count: u32, pub octet_findings: u32, pub vein_findings: u32, pub non_claims: Vec<String> }
+    pub struct SubtractiveRsiCampaignReport { pub schema: String, pub campaign_tag: String, pub workflow_path: String, pub finding_count: usize, pub promoted: bool, #[serde(default, skip_serializing_if = "Option::is_none")] pub rsi_verdict: Option<RsiPromotionVerdict>, pub violation_codes: Vec<String>, pub reasons: Vec<String>, pub non_claims: Vec<String>, pub report_digest: Blake3Hex64 }
 }
 
 impl SubtractiveRsiCampaignReport {
-    /// Returns `true` only when the campaign promoted with zero violations and a passing RSI verdict.
     pub fn is_promoted(&self) -> bool {
         self.promoted
             && self.violation_codes.is_empty()
             && self.reasons.is_empty()
             && self.rsi_verdict.as_ref().is_some_and(|v| v.promoted)
     }
-
-    /// Returns `true` when `violation_codes` contains `code`.
     pub fn has_violation(&self, code: &str) -> bool {
-        self.violation_codes.iter().any(|entry| entry == code)
+        self.violation_codes.iter().any(|e| e == code)
     }
-
-    /// Returns `true` when at least one denial reason contains `needle`.
     pub fn has_reason_containing(&self, needle: &str) -> bool {
-        self.reasons.iter().any(|reason| reason.contains(needle))
+        self.reasons.iter().any(|r| r.contains(needle))
     }
 }
 

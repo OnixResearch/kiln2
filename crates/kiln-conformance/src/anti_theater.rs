@@ -788,11 +788,11 @@ fn scan_ban3_line(
 }
 
 fn has_zero_fallback(code: &str) -> bool {
-    has_unwrap_or_zero(code) || has_unwrap_or_default(code)
+    has_method_call_matching(code, ".unwrap_or", is_zero_int_literal)
+        || has_method_call_matching(code, ".unwrap_or_default", str::is_empty)
 }
 
-fn has_unwrap_or_zero(code: &str) -> bool {
-    let needle = ".unwrap_or";
+fn has_method_call_matching(code: &str, needle: &str, pred: fn(&str) -> bool) -> bool {
     let mut offset = 0usize;
     while let Some(slice) = code.get(offset..) {
         let Some(rel) = slice.find(needle) else {
@@ -804,7 +804,7 @@ fn has_unwrap_or_zero(code: &str) -> bool {
         let ws = tail.len().saturating_sub(trimmed.len());
         if trimmed.starts_with('(')
             && let Some((inner, _)) = extract_balanced_parens(code, after_idx + ws)
-            && is_zero_int_literal(inner.trim())
+            && pred(inner.trim())
         {
             return true;
         }
@@ -822,28 +822,6 @@ fn is_zero_int_literal(lit: &str) -> bool {
     }
     let suffix = rest.strip_prefix('_').unwrap_or(rest);
     ZERO_INT_SUFFIXES.contains(&suffix)
-}
-
-fn has_unwrap_or_default(code: &str) -> bool {
-    let needle = ".unwrap_or_default";
-    let mut offset = 0usize;
-    while let Some(slice) = code.get(offset..) {
-        let Some(rel) = slice.find(needle) else {
-            break;
-        };
-        let after_idx = offset + rel + needle.len();
-        let tail = code.get(after_idx..).unwrap_or("");
-        let trimmed = tail.trim_start();
-        let ws = tail.len().saturating_sub(trimmed.len());
-        if trimmed.starts_with('(')
-            && let Some((inner, _)) = extract_balanced_parens(code, after_idx + ws)
-            && inner.trim().is_empty()
-        {
-            return true;
-        }
-        offset = after_idx;
-    }
-    false
 }
 
 fn has_dot_get_call(code: &str) -> bool {

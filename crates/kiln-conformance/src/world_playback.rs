@@ -318,21 +318,27 @@ fn push_diag(
     });
 }
 
+fn push_hdr_diag(
+    out: &mut Vec<ReplayDivergenceDiagnostic>,
+    code: &'static str,
+    jd: Blake3Hex64,
+    detail: String,
+) {
+    push_diag(out, code, None, None, None, jd, detail);
+}
+
 fn validate_journal_header(
     journal: &WorldReplayJournal,
     journal_id: &str,
     shadow_namespace: &str,
-    journal_digest: Blake3Hex64,
+    jd: Blake3Hex64,
     out: &mut Vec<ReplayDivergenceDiagnostic>,
 ) {
     if journal.schema.trim() != WORLD_REPLAY_JOURNAL_SCHEMA {
-        push_diag(
+        push_hdr_diag(
             out,
             "E_WRP_INVALID_SCHEMA",
-            None,
-            None,
-            None,
-            journal_digest,
+            jd,
             format!(
                 "expected replay journal schema `{WORLD_REPLAY_JOURNAL_SCHEMA}`, got `{}`",
                 journal.schema.trim()
@@ -340,35 +346,26 @@ fn validate_journal_header(
         );
     }
     if journal_id.is_empty() {
-        push_diag(
+        push_hdr_diag(
             out,
             "E_WRP_EMPTY_JOURNAL_ID",
-            None,
-            None,
-            None,
-            journal_digest,
+            jd,
             "replay journal_id must not be empty".to_owned(),
         );
     }
     if !is_valid_shadow_namespace(shadow_namespace) {
-        push_diag(
+        push_hdr_diag(
             out,
             "E_WRP_INVALID_SHADOW_NAMESPACE",
-            None,
-            None,
-            None,
-            journal_digest,
+            jd,
             format!("shadow_namespace `{shadow_namespace}` must be isolated under `shadow/<name>`"),
         );
     }
     if journal.external_write_count != 0 {
-        push_diag(
+        push_hdr_diag(
             out,
             "E_WRP_EXTERNAL_WRITE",
-            None,
-            None,
-            None,
-            journal_digest,
+            jd,
             format!(
                 "sealed replay recorded {} external write(s); expected 0",
                 journal.external_write_count
@@ -376,29 +373,23 @@ fn validate_journal_header(
         );
     }
     if !journal.sealed_observation_boundary {
-        push_diag(
+        push_hdr_diag(
             out,
             "E_WRP_UNSEALED_BOUNDARY",
-            None,
-            None,
-            None,
-            journal_digest,
+            jd,
             "replay requires sealed_observation_boundary = true (zero live clock/network reads)"
                 .to_owned(),
         );
     }
     if !has_non_empty_non_claims(&journal.non_claims) {
-        push_diag(
+        push_hdr_diag(
             out,
             "E_RTM_MISSING_NON_CLAIMS",
-            None,
-            None,
-            None,
-            journal_digest,
+            jd,
             "deterministic replay requires at least one non-empty non_claim".to_owned(),
         );
     }
-    validate_freshness(&journal.freshness, journal_digest, out);
+    validate_freshness(&journal.freshness, jd, out);
 }
 
 fn validate_freshness(
@@ -483,18 +474,16 @@ fn validate_single_effect(
     prev: Option<&PlaybackEffectEntry>,
     entry: &PlaybackEffectEntry,
     ev_idx: u64,
-    journal_digest: Blake3Hex64,
+    jd: Blake3Hex64,
     out: &mut Vec<ReplayDivergenceDiagnostic>,
 ) {
+    let mut emit = |code: &'static str, msg: String| {
+        push_diag(out, code, Some(entry.domain), None, Some(ev_idx), jd, msg);
+    };
     if let Some(p) = prev {
         if entry.sequence <= p.sequence {
-            push_diag(
-                out,
+            emit(
                 "E_WRP_NON_MONOTONIC_SEQUENCE",
-                Some(entry.domain),
-                None,
-                Some(ev_idx),
-                journal_digest,
                 format!(
                     "effect sequence regressed or repeated: prev={}, current={}",
                     p.sequence, entry.sequence
@@ -502,151 +491,130 @@ fn validate_single_effect(
             );
         }
         if entry.prev_entry_digest != Some(p.entry_digest) {
-            push_diag(
-                out,
+            emit(
                 "E_WRP_EFFECT_CHAIN_BROKEN",
-                Some(entry.domain),
-                None,
-                Some(ev_idx),
-                journal_digest,
                 "effect prev_entry_digest does not match prior entry_digest".to_owned(),
             );
         }
     } else if entry.prev_entry_digest.is_some() {
-        push_diag(
-            out,
+        emit(
             "E_WRP_EFFECT_CHAIN_BROKEN",
-            Some(entry.domain),
-            None,
-            Some(ev_idx),
-            journal_digest,
             "genesis effect entry must have prev_entry_digest = None".to_owned(),
         );
     }
-
     if entry.effect_kind.trim().is_empty() || entry.boundary_ref.trim().is_empty() {
-        push_diag(
-            out,
+        emit(
             "E_WRP_INVALID_EFFECT_BOUNDARY",
-            Some(entry.domain),
-            None,
-            Some(ev_idx),
-            journal_digest,
             "effect_kind and boundary_ref must be non-empty".to_owned(),
         );
     }
     if entry.used_live_fallback {
-        push_diag(
-            out,
+        emit(
             "E_WRP_LIVE_EFFECT_FALLBACK",
-            Some(entry.domain),
-            None,
-            Some(ev_idx),
-            journal_digest,
             "sealed replay attempted live effect fallback".to_owned(),
         );
     }
     if entry.entry_digest != compute_effect_entry_digest(entry) {
-        push_diag(
-            out,
+        emit(
             "E_WRP_EFFECT_CHAIN_BROKEN",
-            Some(entry.domain),
-            None,
-            Some(ev_idx),
-            journal_digest,
             "effect entry_digest failed BLAKE3 recomputation".to_owned(),
         );
+    }
+}
+
+fn evaluate_single_replay_domain(
+    record: &ShadowDomainParityRecord,
+    base_event_idx: Option<u64>,
+    jd: Blake3Hex64,
+    out: &mut Vec<ReplayDivergenceDiagnostic>,
+) -> ShadowDomainParityOutcome {
+    let independence = admit_independent_backends(Some(&record.legacy), Some(&record.kiln2));
+    let independent_backends = independence.is_ok();
+    if let Err(err) = independence {
+        push_diag(
+            out,
+            "E_WRP_NON_INDEPENDENT_BACKENDS",
+            Some(record.domain),
+            None,
+            base_event_idx,
+            jd,
+            format!(
+                "domain `{}` failed backend independence gate: {err:?}",
+                record.domain
+            ),
+        );
+    }
+    let (legacy_case, kiln2_case) = (
+        record.legacy.observation().case,
+        record.kiln2.observation().case,
+    );
+    if legacy_case != kiln2_case {
+        push_diag(
+            out,
+            "E_WRP_CASE_MISMATCH",
+            Some(record.domain),
+            None,
+            base_event_idx,
+            jd,
+            format!(
+                "domain `{}` compared observations from distinct cases",
+                record.domain
+            ),
+        );
+    }
+    let report = compare_pairwise(&record.legacy, &record.kiln2);
+    if report.verdict != ComparisonVerdict::Agreement || report.mismatch.is_some() {
+        let localized = report
+            .mismatch
+            .and_then(|m| m.index)
+            .map(u64::from)
+            .or(base_event_idx);
+        push_diag(
+            out,
+            "E_WRP_DOMAIN_DIVERGENCE",
+            Some(record.domain),
+            report.mismatch,
+            localized,
+            jd,
+            format!(
+                "domain `{}` diverged ({:?}) at {:?}",
+                record.domain, report.verdict, report.mismatch
+            ),
+        );
+    }
+    ShadowDomainParityOutcome {
+        domain: record.domain,
+        independent_backends,
+        verdict: report.verdict,
+        mismatch: report.mismatch,
+        legacy_case_hex: legacy_case.to_hex(),
+        kiln2_case_hex: kiln2_case.to_hex(),
     }
 }
 
 fn evaluate_replay_domains(
     records: &[ShadowDomainParityRecord],
     domain_first_seq: &BTreeMap<ShadowParityDomain, u64>,
-    journal_digest: Blake3Hex64,
+    jd: Blake3Hex64,
     out: &mut Vec<ReplayDivergenceDiagnostic>,
 ) -> Vec<ShadowDomainParityOutcome> {
-    let mut by_domain: BTreeMap<ShadowParityDomain, ShadowDomainParityOutcome> = BTreeMap::new();
-    let mut seen: BTreeSet<ShadowParityDomain> = BTreeSet::new();
-
+    let (mut by_domain, mut seen) = (BTreeMap::new(), BTreeSet::new());
     for record in records {
-        let base_event_idx = domain_first_seq.get(&record.domain).copied();
-        let independence = admit_independent_backends(Some(&record.legacy), Some(&record.kiln2));
-        let independent_backends = independence.is_ok();
-        if let Err(err) = independence {
-            push_diag(
-                out,
-                "E_WRP_NON_INDEPENDENT_BACKENDS",
-                Some(record.domain),
-                None,
-                base_event_idx,
-                journal_digest,
-                format!(
-                    "domain `{}` failed backend independence gate: {err:?}",
-                    record.domain
-                ),
-            );
-        }
-
-        let legacy_case = record.legacy.observation().case;
-        let kiln2_case = record.kiln2.observation().case;
-        if legacy_case != kiln2_case {
-            push_diag(
-                out,
-                "E_WRP_CASE_MISMATCH",
-                Some(record.domain),
-                None,
-                base_event_idx,
-                journal_digest,
-                format!(
-                    "domain `{}` compared observations from distinct cases",
-                    record.domain
-                ),
-            );
-        }
-
-        let report = compare_pairwise(&record.legacy, &record.kiln2);
-        if report.verdict != ComparisonVerdict::Agreement || report.mismatch.is_some() {
-            let localized_index = report
-                .mismatch
-                .and_then(|m| m.index)
-                .map(u64::from)
-                .or(base_event_idx);
-            push_diag(
-                out,
-                "E_WRP_DOMAIN_DIVERGENCE",
-                Some(record.domain),
-                report.mismatch,
-                localized_index,
-                journal_digest,
-                format!(
-                    "domain `{}` diverged ({:?}) at {:?}",
-                    record.domain, report.verdict, report.mismatch
-                ),
-            );
-        }
-
-        let outcome = ShadowDomainParityOutcome {
-            domain: record.domain,
-            independent_backends,
-            verdict: report.verdict,
-            mismatch: report.mismatch,
-            legacy_case_hex: legacy_case.to_hex(),
-            kiln2_case_hex: kiln2_case.to_hex(),
-        };
+        let base_idx = domain_first_seq.get(&record.domain).copied();
+        let outcome = evaluate_single_replay_domain(record, base_idx, jd, out);
         if !seen.insert(record.domain) {
             push_diag(
                 out,
                 "E_WRP_DUPLICATE_DOMAIN",
                 Some(record.domain),
                 None,
-                base_event_idx,
-                journal_digest,
+                base_idx,
+                jd,
                 format!("duplicate replay domain record for `{}`", record.domain),
             );
         }
         by_domain.insert(record.domain, outcome);
     }
-
     for required in ShadowParityDomain::ALL {
         if !by_domain.contains_key(&required) {
             push_diag(
@@ -655,7 +623,7 @@ fn evaluate_replay_domains(
                 Some(required),
                 None,
                 None,
-                journal_digest,
+                jd,
                 format!("replay missing required shadow parity domain `{required}`"),
             );
         }

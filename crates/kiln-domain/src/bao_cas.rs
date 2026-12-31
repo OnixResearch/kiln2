@@ -10,6 +10,7 @@ use artifact_transfer_core::{
     ChunkingAlgorithm, DigestAlgorithm, EmptyArtifactPolicy, GeometryLimits, TaggedDigest,
     validate_geometry,
 };
+// pqc-interop-quarantine: legacy Valence Ed25519 Bao attestation verification during CNSA 2.0 ML-DSA-87 transition
 use ed25519_dalek::{Signature, VerifyingKey};
 use molten_preserves_core::writer::encode_canonical;
 use molten_retention_core::holds::anchor::{PinInput, parse_pin, pin_value};

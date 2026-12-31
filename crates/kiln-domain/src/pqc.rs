@@ -3,6 +3,7 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+// pqc-interop-quarantine: RFC 7250 Iroh RPK Ed25519 and hybrid Ed25519+ML-DSA-87 transition verification
 use ed25519_dalek::{Signature as Ed25519Signature, VerifyingKey as Ed25519VerifyingKey};
 use fips204::ml_dsa_87::{
     PK_LEN as FIPS204_ML_DSA_87_PK_LEN, PublicKey as MlDsa87PublicKey,
@@ -11,8 +12,8 @@ use fips204::ml_dsa_87::{
 use fips204::traits::{SerDes as Fips204SerDes, Verifier as Fips204Verifier};
 
 use crate::capabilities::{
-    Blake3Hex64, PinnedTrustRoot, check_non_empty_text, contains_secret_token, update_nul_parts,
-    update_nul_strs,
+    Blake3Hex64, PinnedTrustRoot, check_non_empty_text, contains_secret_token, is_weak_key_bytes,
+    update_nul_parts, update_nul_strs,
 };
 use crate::{dto, err_enum, mk, serde_enum};
 
@@ -37,7 +38,7 @@ const _: () = assert!(ML_DSA_87_SIGNATURE_BYTES == FIPS204_ML_DSA_87_SIG_LEN);
 serde_enum! {
     #[derive(Ord, PartialOrd)] pub enum SignatureAlgorithm { Ed25519, MlDsa87, SlhDsaShake256f, HybridEd25519MlDsa87 }
     #[derive(Ord, PartialOrd)] pub enum TlsKexPolicy { ClassicalX25519Only, HybridX25519MlKem768Preferred, StrictHybridPqOnly, StrictCnsa20MlKem1024Only }
-    #[derive(Ord, PartialOrd)] pub enum TlsKexGroup { X25519, Secp256r1, Secp384r1, X25519MlKem768, MlKem768, MlKem1024 }
+    #[derive(Ord, PartialOrd)] pub enum TlsKexGroup { X25519, Secp384r1, X25519MlKem768, MlKem768, MlKem1024 }
     #[derive(Ord, PartialOrd)] pub enum CryptoAgilityComplianceProfile { TransitionWithExplicitNonClaims, StrictPqTransportAndTransitionSign, StrictCnsa20Full }
     #[derive(Ord, PartialOrd)] pub enum CryptoAgilityViolation { SchemaMismatch, EmptyOrSecretNonClaims, MissingClassicalSignatureNonClaim, MissingClassicalTransportNonClaim, EmptyTlsProvider, RingProviderCannotOfferPqKex, TransportNotStrictPq, TransportNotCnsa20MlKem1024, SignatureNotCnsa20Approved }
 }
@@ -223,7 +224,6 @@ impl TlsKexGroup {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::X25519 => "X25519",
-            Self::Secp256r1 => "secp256r1",
             Self::Secp384r1 => "secp384r1",
             Self::X25519MlKem768 => "X25519MLKEM768",
             Self::MlKem768 => "MLKEM768",
@@ -232,7 +232,7 @@ impl TlsKexGroup {
     }
     pub const fn is_post_quantum(self) -> bool {
         match self {
-            Self::X25519 | Self::Secp256r1 | Self::Secp384r1 => false,
+            Self::X25519 | Self::Secp384r1 => false,
             Self::X25519MlKem768 | Self::MlKem768 | Self::MlKem1024 => true,
         }
     }
@@ -430,10 +430,6 @@ fn hash_crypto_agility_verdict(
 /// Bit-compatible with `artifact-auth-mldsa::public_key_identity` (raw BLAKE3 over raw PK bytes).
 pub fn ml_dsa_87_key_identity(public_key: &[u8]) -> Blake3Hex64 {
     Blake3Hex64::hash_bytes(public_key)
-}
-
-fn is_weak_key_bytes(bytes: &[u8]) -> bool {
-    bytes.is_empty() || bytes.iter().all(|&b| b == 0) || bytes.iter().all(|&b| b == 0xff)
 }
 
 fn build_pqc_signature_receipt(

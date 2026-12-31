@@ -113,8 +113,11 @@ fn decode_hex_32(raw: &str) -> Option<[u8; 32]> {
 fn encode_hex_32(bytes: &[u8; 32]) -> String {
     content_identity_core::Digest::from_bytes(*bytes).to_hex()
 }
+pub(crate) fn is_weak_key_bytes(bytes: &[u8]) -> bool {
+    bytes.is_empty() || bytes.iter().all(|&b| b == 0) || bytes.iter().all(|&b| b == 0xff)
+}
 fn is_weak_key_32(bytes: &[u8; 32]) -> bool {
-    bytes.iter().all(|&b| b == 0) || bytes.iter().all(|&b| b == 0xff)
+    is_weak_key_bytes(bytes)
 }
 fn is_rfc1918_ipv4(ip: Ipv4Addr) -> bool {
     let [a, b, _, _] = ip.octets();

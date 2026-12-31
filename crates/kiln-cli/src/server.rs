@@ -25,8 +25,9 @@ use kiln_forge_github::{validate_repo_name, verify_webhook_signature};
 use kiln_lattice_compiler as lat;
 use kiln_projections as proj;
 use molten_core::compute_capacity as cap_core;
-use molten_raft_runtime::multiraft::{MultiRaftGroupConfig, MultiRaftNodeHost};
+use molten_raft_runtime::multiraft::{MultiRaftGroupConfig, MultiRaftNodeHost, ScopedWireFrame};
 use molten_raft_runtime::store::MultiRaftRedbStore;
+use molten_raft_runtime::wire::{ClusterKey, RuntimeFrame, decode_frame, encode_frame};
 use redb::{
     Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition, TableError,
 };
@@ -71,6 +72,7 @@ consts! {
     REDB_PROJECTS_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("kiln2_projects"),
     REDB_TRACE_LOG_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("kiln2_trace_log"),
     REDB_CAS_BLOCKS_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("kiln2_cas_blocks"),
+    REDB_COMPUTE_RES_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("kiln2_compute_reservations"),
 }
 copy_enum! {
     pub RaftStorageBackend { Redb, Sqlite, InMemoryEphemeral }
@@ -88,7 +90,7 @@ pub enum NodeRole {
 }
 cli_args! {
     LiveEndpoints { #[arg(long, global = true)] aspen_endpoint: Option<String>, #[arg(long, global = true)] lattice_endpoint: Option<String>, #[arg(long, global = true)] fabric_peer: Option<String>, #[arg(long, global = true)] authority_response_path: Option<String> }
-    FleetServerConfig { #[arg(long, default_value = "127.0.0.1:0")] bind: String, #[arg(long, default_value_t = 1)] generation: u64, #[arg(long, default_value_t = 1)] max_requests: usize, #[arg(long)] shadow_readonly: bool, #[arg(long)] redb_snapshot_path: Option<String>, #[arg(long)] redb_db_path: Option<String>, #[arg(long)] peer_trust_root: Option<String>, #[arg(long)] local_node_id: Option<String>, #[arg(long)] leadership_transfer_path: Option<String>, #[arg(long = "replication-peer")] replication_peers: Vec<String>, #[arg(long)] replication_bind: Option<String>, #[arg(long)] github_webhook_secret_path: Option<String>, #[arg(long, value_enum, default_value_t = NodeRole::Leader)] role: NodeRole, #[arg(long)] cockpit_web_dir: Option<String>, #[arg(long)] cas_dir: Option<String>, #[arg(long, default_value_t = 0)] auto_elect_timeout_ms: u64, #[arg(long)] iroh_secret_key_file: Option<String>, #[arg(long)] iroh_bind: Option<String>, #[arg(long = "iroh-peer")] iroh_peers: Vec<String>, #[arg(long, value_enum, default_value_t = iroh_tx::IrohTlsKexPolicyArg::HybridPqPreferred)] iroh_tls_kex_policy: iroh_tx::IrohTlsKexPolicyArg, #[arg(long)] local_write_token_file: Option<String>, #[arg(long, default_value_t = 32)] snapshot_interval: u64, #[arg(long)] unix_bind: Option<String>, #[arg(long)] vault_url: Option<String>, #[arg(long)] vault_socket: Option<String>, #[arg(long)] molten_bin: Option<String>, #[arg(long)] capability_pubkey_file: Option<String>, #[arg(long)] fabric_ticket_path: Option<String>, #[arg(long)] compute_state_root: Option<String> }
+    FleetServerConfig { #[arg(long, default_value = "127.0.0.1:0")] bind: String, #[arg(long, default_value_t = 1)] generation: u64, #[arg(long, default_value_t = 1)] max_requests: usize, #[arg(long)] shadow_readonly: bool, #[arg(long)] redb_snapshot_path: Option<String>, #[arg(long)] redb_db_path: Option<String>, #[arg(long)] peer_trust_root: Option<String>, #[arg(long)] local_node_id: Option<String>, #[arg(long)] leadership_transfer_path: Option<String>, #[arg(long = "replication-peer")] replication_peers: Vec<String>, #[arg(long)] replication_bind: Option<String>, #[arg(long)] github_webhook_secret_path: Option<String>, #[arg(long, value_enum, default_value_t = NodeRole::Leader)] role: NodeRole, #[arg(long)] cockpit_web_dir: Option<String>, #[arg(long)] cas_dir: Option<String>, #[arg(long, default_value_t = 0)] auto_elect_timeout_ms: u64, #[arg(long)] iroh_secret_key_file: Option<String>, #[arg(long)] iroh_bind: Option<String>, #[arg(long = "iroh-peer")] iroh_peers: Vec<String>, #[arg(long, value_enum, default_value_t = iroh_tx::IrohTlsKexPolicyArg::HybridPqPreferred)] iroh_tls_kex_policy: iroh_tx::IrohTlsKexPolicyArg, #[arg(long)] local_write_token_file: Option<String>, #[arg(long, default_value_t = 32)] snapshot_interval: u64, #[arg(long)] unix_bind: Option<String>, #[arg(long = "uds-allow-uid")] uds_allow_uids: Vec<u32>, #[arg(long)] vault_url: Option<String>, #[arg(long)] vault_socket: Option<String>, #[arg(long)] molten_bin: Option<String>, #[arg(long)] capability_pubkey_file: Option<String>, #[arg(long)] fabric_ticket_path: Option<String>, #[arg(long)] actor_wasm_path: Option<String>, #[arg(long)] compute_state_root: Option<String>, #[arg(long)] compute_offer_path: Option<String> }
 }
 impl LiveEndpoints {
     cgetters! { pub fn is_live(&self) -> bool { self.aspen_endpoint.is_some() || self.lattice_endpoint.is_some() || self.fabric_peer.is_some() } }
@@ -144,7 +146,7 @@ def_fns! {
     #[derive(Clone, Debug, Deserialize)] struct RaftVoteResp { term: u64, vote_granted: bool }
     #[derive(Clone, Debug, Deserialize)] struct RaftAppendErrResp { #[serde(default)] term: u64, #[serde(default)] reason: String }
     #[derive(Clone, Debug, Deserialize)] struct RaftLogPage { entries: Vec<Env> }
-    struct ParsedReq { method: String, path: String, query: String, headers: BTreeMap<String, String>, body: Vec<u8>, iroh_verified: bool }
+    struct ParsedReq { method: String, path: String, query: String, headers: BTreeMap<String, String>, body: Vec<u8>, iroh_verified: bool, uds_peer_uid: Option<u32> }
     impl ParsedReq { fn hdr(&self, name: &str) -> Option<&str> { self.headers.get(name).map(String::as_str) } }
     #[derive(Default)] struct ReadCacheMap { epoch: u64, entries: BTreeMap<String, (u16, &'static str, Arc<Vec<u8>>)> }
     struct LatencyRing { count: AtomicUsize, slots: [AtomicU64; 64] }
@@ -156,7 +158,7 @@ def_fns! {
     #[derive(Default)] struct ServeMetrics { http_reqs: AtomicU64, cache_hits: AtomicU64, cache_misses: AtomicU64, write_commits: AtomicU64, write_batches: AtomicU64, write_batch_max: AtomicU64, repl_ok: AtomicU64, repl_err: AtomicU64, last_write_us: AtomicU64, last_repl_us: AtomicU64, projects_elided: AtomicU64, projects_bytes_saved: AtomicU64, log_pruned: AtomicU64, redb_compactions: AtomicU64, active_sse: AtomicU64, keepalive_reused: AtomicU64, write_lat: LatencyRing, repl_lat: LatencyRing }
     struct QueuedClaimWrite { path: String, body: Vec<u8>, started: Instant, reply: oneshot::Sender<(u16, String)> }
     #[derive(Default)] struct WriteBatchQueue { flushing: bool, pending: Vec<QueuedClaimWrite> }
-    struct ServeState { env: Env, actor: asp::SdlcDataspaceActor, multiraft: MultiRaftNodeHost, multiraft_ops: u64, prolly_root: String, prolly_block_hashes: Vec<String>, compute_state: cap_core::CapacityState, stream: Stream, last_now_ms: u64, db: Option<Database>, replicated_peers_ok: usize, seen_deliveries: BTreeSet<String>, role: NodeRole, leader_hint: Option<String>, trace_turns: Vec<TraceTurnRecord>, cas_mem: BTreeMap<String, Vec<u8>>, last_leader_contact: Instant, snap_dirty: bool, cached_projects_root: String, cached_forge_root: String, ext_digest_tail: Vec<u8>, cached_projects_digest: Blake3Hex64, pruned_since_compact: u64 }
+    struct ServeState { env: Env, actor: asp::SdlcDataspaceActor, multiraft: MultiRaftNodeHost, multiraft_ops: u64, mraft_outbox: Vec<ScopedWireFrame>, prolly_root: String, prolly_block_hashes: Vec<String>, compute_state: cap_core::CapacityState, persisted_reservations: Vec<serde_json::Value>, actor_wasm_audit: Option<serde_json::Value>, stream: Stream, last_now_ms: u64, db: Option<Database>, replicated_peers_ok: usize, seen_deliveries: BTreeSet<String>, role: NodeRole, leader_hint: Option<String>, trace_turns: Vec<TraceTurnRecord>, cas_mem: BTreeMap<String, Vec<u8>>, last_leader_contact: Instant, snap_dirty: bool, cached_projects_root: String, cached_forge_root: String, ext_digest_tail: Vec<u8>, cached_projects_digest: Blake3Hex64, pruned_since_compact: u64 }
     struct ServeCtx { cfg: Cfg, cl: String, cap_pubkeys: Vec<[u8; 32]>, iroh: Option<Arc<IrohRuntimeHandle>>, state: AsyncRwLock<ServeState>, write_gate: AsyncMutex<()>, write_q: AsyncMutex<WriteBatchQueue>, sse_tx: broadcast::Sender<String>, sse_sem: Arc<Semaphore>, cache_epoch: AtomicU64, read_cache: StdRwLock<ReadCacheMap>, metrics: ServeMetrics, served: AtomicUsize, in_flight: AtomicUsize, drained: Notify, limit: usize, shutdown_tx: watch::Sender<bool> }
     impl ServeCtx { fn bump_cache(&self) { self.cache_epoch.fetch_add(1, Ordering::AcqRel); } }
     struct PendingCommit { prev_commit: u64, projects_dirty: bool, pruned: u64, started: Instant, entries: Vec<Env> }
@@ -349,12 +351,20 @@ def_fns! {
     }
     fn require_local_write_auth(cfg: &Cfg, cl: &str, pubkeys: &[[u8; 32]], req: &ParsedReq) -> Result<(), (u16, String)> {
         if let Some(cap) = req.hdr("authorization").and_then(|v| v.split_once(' ')).filter(|(s, _)| s.eq_ignore_ascii_case("capability")).map(|(_, t)| t.trim()) { let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_secs().max(1)); return if cap.starts_with("aspen.cap.v1:") { vault::verify_aspen_signed_capability(cap, cl, now_secs, "kiln2:write", pubkeys).map(|_| ()).map_err(|e| http_err(401, &e.to_string())) } else { verify_scoped_cap_token(cap, McpTrustDomain::Production, cl, now_secs, "kiln2:write").map_err(|e| http_err(401, &e.to_string())) }; }
+        if let Some(uid) = req.uds_peer_uid && (uid == 0 || cfg.uds_allow_uids.contains(&uid)) { return Ok(()); }
         let Some(path) = cfg.local_write_token_file.as_deref().map(str::trim).filter(|s| !s.is_empty()) else { return Ok(()); };
         let raw = resolve_secret_spec(cfg, path)?; let exp = raw.trim(); if exp.is_empty() { return Err(http_err(503, "local write token empty")); }
         if req.hdr("authorization").and_then(|v| v.split_once(' ')).filter(|(s, _)| s.eq_ignore_ascii_case("bearer")).map(|(_, t)| t.trim()).is_some_and(|t| ct_eq(exp, t)) { Ok(()) } else { Err(http_err(401, "missing or invalid Authorization Bearer or Capability token")) }
     }
     fn partition_for_kind(kind: &str) -> asp::SdlcPartition { match kind { "merge_verdict" => asp::SdlcPartition::MergeTrain, "workflow_admit" | "project_enroll" | "github_webhook" => asp::SdlcPartition::CairnChanges, k if k.contains("drain") => asp::SdlcPartition::HostDrains, _ => asp::SdlcPartition::Claims } }
-    fn propose_multiraft_op(st: &mut ServeState, kind: &str, seq: u64, payload: &[u8]) { let _ = st.multiraft.propose_command(partition_for_kind(kind).group_id(), format!("blake3:{}", Blake3Hex64::hash_slices(&[kind.as_bytes(), &seq.to_le_bytes(), payload]).to_hex()), payload.to_vec()); st.multiraft_ops = st.multiraft_ops.saturating_add(1); }
+    fn multiraft_cluster_key(cl: &str) -> Res<ClusterKey> { ClusterKey::from_secret(Blake3Hex64::hash_bytes(format!("kiln2-mraft-v1:{cl}").as_bytes()).as_bytes()).map_err(|e| te(&format!("multiraft key: {e}"))) }
+    fn parse_group_label(lbl: &str) -> Option<molten_raft_core::multiraft::MultiRaftGroupId> { match lbl { "kiln-fleet" => Some(molten_raft_core::multiraft::MultiRaftGroupId::KilnFleet), s => s.strip_prefix("custom:").and_then(|n| n.parse::<u64>().ok()).map(molten_raft_core::multiraft::MultiRaftGroupId::Custom) } }
+    fn encode_scoped_frame(key: &ClusterKey, f: &ScopedWireFrame) -> Option<serde_json::Value> { let rf = mk! { RuntimeFrame { envelope: f.envelope.clone(), command_payloads: f.command_payloads.clone(), snapshot_bytes: f.snapshot_bytes.clone(), sender_seeded: false, bootstrap_seed: false, genesis_seed: None } }; let wire = encode_frame(key, &rf).ok()?; Some(serde_json::json!({ "group": f.routing_key.group_id.as_label(), "gen": f.routing_key.generation, "wire_b64": vault::encode_b64_standard(&wire) })) }
+    fn decode_scoped_frame(key: &ClusterKey, v: &serde_json::Value) -> Option<ScopedWireFrame> { let gid = parse_group_label(v.get("group")?.as_str()?)?; let gen_n = v.get("gen")?.as_u64()?; let raw = vault::decode_b64_standard(v.get("wire_b64")?.as_str()?)?; let rf = decode_frame(key, &raw).ok()?; let rk = molten_raft_core::multiraft::MultiRaftRoutingKey::new(gid, molten_raft_core::model::RaftEngineProfile::Dynamic, gen_n).ok()?; Some(mk! { ScopedWireFrame { routing_key: rk, envelope: rf.envelope, command_payloads: rf.command_payloads, config_entries: Vec::new(), snapshot_config: None, snapshot_bytes: rf.snapshot_bytes } }) }
+    fn propose_multiraft_op(st: &mut ServeState, kind: &str, seq: u64, payload: &[u8]) { if let Ok(rep) = st.multiraft.propose_command(partition_for_kind(kind).group_id(), format!("blake3:{}", Blake3Hex64::hash_slices(&[kind.as_bytes(), &seq.to_le_bytes(), payload]).to_hex()), payload.to_vec()) { st.mraft_outbox.extend(rep.outbound_frames); } st.multiraft_ops = st.multiraft_ops.saturating_add(1); }
+    fn handle_multiraft_frame(cfg: &Cfg, cl: &str, req: &ParsedReq, st: &mut ServeState) -> (u16, String) { if req.method != "POST" { return http_err(405, "POST required for multiraft frame"); } else if let Err(e) = require_peer_auth(cfg, req, 403, 403) { return e; } let Ok(key) = multiraft_cluster_key(cl) else { return http_err(500, "multiraft key error"); }; let Ok(val) = serde_json::from_slice::<serde_json::Value>(&req.body) else { return http_err(400, "invalid multiraft frame JSON"); }; let Some(arr) = val.get("frames").and_then(serde_json::Value::as_array) else { return http_err(400, "missing frames array"); }; let (local_id, mut delivered, mut replies) = (cfg.local_node_id.as_deref().unwrap_or(&st.env.leader_node_id).to_owned(), 0usize, Vec::new()); for item in arr.iter().take(64) { if let Some(frame) = decode_scoped_frame(&key, item) && frame.envelope.to == local_id && let Ok(rep) = st.multiraft.deliver_scoped_frame(frame) { delivered = delivered.saturating_add(1); for out in &rep.outbound_frames { if let Some(enc) = encode_scoped_frame(&key, out) { replies.push(enc); } } } } (200, serde_json::json!({ "ok": true, "delivered": delivered, "replies": replies }).to_string()) }
+    fn redb_read_compute_res(db: Option<&Database>) -> Vec<serde_json::Value> { let Some(d) = db else { return Vec::new(); }; let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |x| x.as_secs()); let Ok(rtx) = d.begin_read() else { return Vec::new(); }; let Ok(tbl) = rtx.open_table(REDB_COMPUTE_RES_TABLE) else { return Vec::new(); }; let Ok(iter) = tbl.iter() else { return Vec::new(); }; iter.flatten().filter_map(|(_, v)| serde_json::from_slice::<serde_json::Value>(v.value()).ok()).filter(|v| v.get("valid_until").and_then(serde_json::Value::as_u64).is_none_or(|e| e >= now)).collect() }
+    fn redb_put_compute_res(db: Option<&Database>, id: &str, val: &serde_json::Value) { if let Some(d) = db && let Ok(bytes) = serde_json::to_vec(val) && let Ok(wtx) = d.begin_write() { if let Ok(mut tbl) = wtx.open_table(REDB_COMPUTE_RES_TABLE) { let _ = tbl.insert(id, bytes.as_slice()); } let _ = wtx.commit(); } }
     fn refresh_prolly_state(st_root: &mut String, st_hashes: &mut Vec<String>, env: &mut Env, snap: &Snap, cas_blocks: &mut Vec<(String, Vec<u8>)>) { if let Ok(pr) = asp::build_prolly_preserves_snapshot(snap, &[("projects/root", env.state_roots.get("projects_root").map_or("", String::as_str).as_bytes())]) { st_root.clone_from(&pr.root_ref); *st_hashes = pr.blocks.iter().map(|(h, _)| h.clone()).collect(); env.state_roots.insert("prolly_root".into(), pr.root_ref); cas_blocks.extend(pr.blocks); } }
     fn init_multiraft_host(cfg: &Cfg, local_id: &str) -> Res<MultiRaftNodeHost> {
         let store = if let Some(p) = cfg.redb_db_path.as_deref().filter(|s| !s.trim().is_empty()) { MultiRaftRedbStore::open(Path::new(&format!("{p}.multiraft"))).map_err(|e| te(&format!("multiraft store: {e}")))? } else { MultiRaftRedbStore::in_memory().map_err(|e| te(&format!("multiraft mem: {e}")))? };
@@ -589,11 +599,12 @@ def_fns! {
         let host = if let Some(rest) = authority.strip_prefix('[') { rest.split_once(']').map_or("", |(h, _)| h) } else { authority.rsplit_once(':').map_or(authority.as_str(), |(h, _)| h) };
         host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
     }
-    fn local_write_bearer(hp: &str) -> Option<String> {
+    fn local_write_auth_header(hp: &str) -> Option<String> {
         if !is_loopback_host_port(hp) { return None; }
-        if let Ok(v) = std::env::var("KILN2_WRITE_TOKEN") && !v.trim().is_empty() { return Some(v.trim().to_owned()); }
+        if let Ok(v) = std::env::var("KILN2_CAPABILITY_TOKEN") && !v.trim().is_empty() { return Some(format!("Authorization: Capability {}\r\n", v.trim())); }
+        if let Ok(v) = std::env::var("KILN2_WRITE_TOKEN") && !v.trim().is_empty() { return Some(format!("Authorization: Bearer {}\r\n", v.trim())); }
         let path = std::env::var("KILN2_WRITE_TOKEN_FILE").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "/etc/kiln2/local-write.token".into());
-        cached_read_secret_file(&path).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+        cached_read_secret_file(&path).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).map(|t| format!("Authorization: Bearer {t}\r\n"))
     }
     fn http_exchange_once(sock: &mut TcpStream, req_hdr: &[u8], body: Option<&[u8]>, max_resp: u64) -> Option<(u16, String, bool)> {
         sock.write_all(req_hdr).ok()?; if let Some(b) = body { sock.write_all(b).ok()?; }
@@ -607,7 +618,7 @@ def_fns! {
     pub(crate) fn peer_http(raw: &str, method: &str, path: &str, peer_id: &str, body: Option<&[u8]>, max_resp: u64) -> Option<(u16, String)> {
         static KA_POOL: OnceLock<StdMutex<BTreeMap<String, TcpStream>>> = OnceLock::new();
         let (hp, tmo) = (raw.trim().strip_prefix("http://").unwrap_or(raw.trim()).trim_end_matches('/'), Duration::from_secs(5));
-        let auth = if peer_id.is_empty() && method == "POST" { local_write_bearer(hp).map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n")) } else { String::new() };
+        let auth = if peer_id.is_empty() && method == "POST" { local_write_auth_header(hp).unwrap_or_default() } else { String::new() };
         let cl = body.map_or_else(String::new, |b| format!("Content-Type: application/json\r\nContent-Length: {}\r\n", b.len()));
         let req_hdr = format!("{method} {path} HTTP/1.1\r\nHost: {hp}\r\nX-Kiln2-Peer-Id: {peer_id}\r\n{auth}{cl}Connection: keep-alive\r\n\r\n");
         let pool = KA_POOL.get_or_init(|| StdMutex::new(BTreeMap::new()));
@@ -665,6 +676,14 @@ def_fns! {
         }
         (ok, higher_term)
     }
+    async fn pump_multiraft_frames(ctx: &ServeCtx, initial: Vec<ScopedWireFrame>) -> usize {
+        let Ok(key) = multiraft_cluster_key(&ctx.cl) else { return 0; }; let (mut pending, mut delivered, pid) = (initial, 0usize, ctx.cfg.local_node_id.clone().unwrap_or_default()); for _ in 0..8 { let encoded: Vec<serde_json::Value> = pending.drain(..).filter(|f| !f.envelope.to.starts_with("aspen-voter-")).filter_map(|f| encode_scoped_frame(&key, &f)).take(64).collect(); if encoded.is_empty() { break; } let Ok(body) = serde_json::to_vec(&serde_json::json!({ "frames": encoded })) else { break; }; let mut reply_vals = Vec::new(); if let Some(h) = ctx.iroh.as_deref() && !h.peers().is_empty() { for peer in h.peers() { if let Some((200, b)) = h.raft_rpc_async(peer, "POST", "/v1/multiraft/frame", "", body.clone(), iroh_tx::RAFT_RPC_TIMEOUT).await && let Ok(v) = serde_json::from_str::<serde_json::Value>(&b) && let Some(arr) = v.get("replies").and_then(serde_json::Value::as_array) { reply_vals.extend(arr.iter().cloned()); } } } else { for raw in &ctx.cfg.replication_peers { if let Some((200, b)) = peer_http_async(raw, "POST", "/v1/multiraft/frame", &pid, Some(&body), MAX_FLEET_HTTP_BYTES).await && let Ok(v) = serde_json::from_str::<serde_json::Value>(&b) && let Some(arr) = v.get("replies").and_then(serde_json::Value::as_array) { reply_vals.extend(arr.iter().cloned()); } } }
+            if reply_vals.is_empty() { break; } let mut st = ctx.state.write().await; let lid = ctx.cfg.local_node_id.as_deref().unwrap_or(&st.env.leader_node_id).to_owned(); for rv in &reply_vals { if let Some(frame) = decode_scoped_frame(&key, rv) && frame.envelope.to == lid && let Ok(rep) = st.multiraft.deliver_scoped_frame(frame) { delivered = delivered.saturating_add(1); pending.extend(rep.outbound_frames); } } } delivered
+    }
+    async fn tick_multiraft_leader_async(ctx: &ServeCtx) -> usize {
+        if total_replication_peers(&ctx.cfg, ctx.iroh.as_deref()) == 0 { return 0; } let (out, had_non_leader) = { let mut st = ctx.state.write().await; if st.role != NodeRole::Leader { return 0; } let (mut out, mut non_leader) = (std::mem::take(&mut st.mraft_outbox), false); for part in asp::SdlcPartition::ALL { let gid = part.group_id(); let Some(gs) = st.multiraft.group_state(gid) else { continue; }; let ev = if gs.role == molten_raft_core::model::ReplicaRole::Leader { molten_raft_core::model::ReplicaEvent::HeartbeatTimeout } else { non_leader = true; molten_raft_core::model::ReplicaEvent::ElectionTimeout { timer_ref: gs.active_election_timer_ref.clone() } }; if let Ok(rep) = st.multiraft.step_group(gid, ev) { out.extend(rep.outbound_frames); } } (out, non_leader) }; let mut n = pump_multiraft_frames(ctx, out).await; if had_non_leader { let hb: Vec<ScopedWireFrame> = { let mut st = ctx.state.write().await; asp::SdlcPartition::ALL.into_iter().filter_map(|p| st.multiraft.step_group(p.group_id(), molten_raft_core::model::ReplicaEvent::HeartbeatTimeout).ok().map(|r| r.outbound_frames)).flatten().collect() }; n = n.saturating_add(pump_multiraft_frames(ctx, hb).await); }
+        if n > 0 { ctx.bump_cache(); } n
+    }
     fn emit_sse_if_subscribed(ctx: &ServeCtx, st: &ServeState) { if ctx.sse_tx.receiver_count() > 0 && let Ok(frame) = build_cockpit_sse(st) { let _ = ctx.sse_tx.send(frame); } }
     async fn finish_replication(ctx: &ServeCtx, job: PendingCommit) -> usize {
         if job.pruned > 0 { ctx.metrics.log_pruned.fetch_add(job.pruned, Ordering::Relaxed); }
@@ -678,10 +697,9 @@ def_fns! {
         ctx.metrics.write_batch_max.fetch_max(batch_n, Ordering::Relaxed);
         ctx.metrics.last_write_us.store(write_us, Ordering::Relaxed); ctx.metrics.last_repl_us.store(repl_us, Ordering::Relaxed);
         ctx.metrics.write_lat.record(write_us); if total_replication_peers(&ctx.cfg, ctx.iroh.as_deref()) > 0 { ctx.metrics.repl_lat.record(repl_us); if ok_n > 0 { ctx.metrics.repl_ok.fetch_add(batch_n, Ordering::Relaxed); } else { ctx.metrics.repl_err.fetch_add(batch_n, Ordering::Relaxed); } }
-        let mut st = ctx.state.write().await; st.replicated_peers_ok = ok_n;
-        if higher_term > st.env.hard_state.current_term { (st.env.hard_state.current_term, st.env.hard_state.term, st.env.hard_state.voted_for, st.env.hard_state.leader_lease_until_ms) = (higher_term, higher_term, None, 0); if st.role == NodeRole::Leader { st.role = NodeRole::Follower; } let _ = persist_hard_state_only(&ctx.cfg, &mut st, false); }
-        ctx.bump_cache();
-        emit_sse_if_subscribed(ctx, &st); ok_n
+        let mraft_frames = { let mut st = ctx.state.write().await; st.replicated_peers_ok = ok_n; if higher_term > st.env.hard_state.current_term { (st.env.hard_state.current_term, st.env.hard_state.term, st.env.hard_state.voted_for, st.env.hard_state.leader_lease_until_ms) = (higher_term, higher_term, None, 0); if st.role == NodeRole::Leader { st.role = NodeRole::Follower; } let _ = persist_hard_state_only(&ctx.cfg, &mut st, false); } ctx.bump_cache(); emit_sse_if_subscribed(ctx, &st); std::mem::take(&mut st.mraft_outbox) };
+        if !mraft_frames.is_empty() && pump_multiraft_frames(ctx, mraft_frames).await > 0 { let hb: Vec<ScopedWireFrame> = { let mut st = ctx.state.write().await; asp::SdlcPartition::ALL.into_iter().filter_map(|p| st.multiraft.step_group(p.group_id(), molten_raft_core::model::ReplicaEvent::HeartbeatTimeout).ok().map(|r| r.outbound_frames)).flatten().collect() }; let _ = pump_multiraft_frames(ctx, hb).await; ctx.bump_cache(); }
+        ok_n
     }
     fn handle_raft_replicate(cfg: &Cfg, cl: &str, req: &ParsedReq, st: &mut ServeState, metrics: &ServeMetrics) -> (u16, String) {
         if req.method != "POST" { return http_err(405, "POST required for replication"); } else if let Err(e) = require_peer_auth(cfg, req, 403, 403) { return e; } else if u64::try_from(req.body.len()).unwrap_or(u64::MAX) > MAX_FLEET_HTTP_BYTES { return http_err(413, "replication payload exceeds MAX_FLEET_HTTP_BYTES"); }
@@ -971,7 +989,7 @@ def_fns! {
         if u64::try_from(sse.len()).unwrap_or(u64::MAX) > MAX_FLEET_HTTP_BYTES { return Err(http_err(500, "cockpit SSE frame exceeds MAX_FLEET_HTTP_BYTES")); }
         Ok(sse)
     }
-    async fn read_http_request_async<S: AsyncRead + AsyncWrite + Unpin>(sock: &mut S, buf: &mut Vec<u8>, timeout: Duration) -> Option<HttpReq> {
+    async fn read_http_request_async<S: AsyncRead + AsyncWrite + Unpin>(sock: &mut S, buf: &mut Vec<u8>, timeout: Duration, uds_peer_uid: Option<u32>) -> Option<HttpReq> {
         tokio::time::timeout(timeout, async {
             let (max, mut chunk) = (usize::try_from(MAX_FLEET_HTTP_BYTES).unwrap_or(262_144), [0u8; 4_096]);
             let hdr_end = loop { if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") { break pos + 4; } else if buf.len() >= max { return Some(Err(http_err(413, "HTTP request exceeds MAX_FLEET_HTTP_BYTES"))); } let n = match sock.read(&mut chunk).await { Ok(n) => n, Err(e) => return Some(Err(http_err(400, &e.to_string()))) }; if n == 0 { return if buf.is_empty() { None } else { Some(Err(http_err(400, "truncated HTTP headers"))) }; } buf.extend_from_slice(chunk.get(..n).unwrap_or(&[])); };
@@ -985,12 +1003,12 @@ def_fns! {
             if expect_100 && buf.len().saturating_sub(hdr_end) < content_len { let _ = sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await; }
             while buf.len().saturating_sub(hdr_end) < content_len { let n = match sock.read(&mut chunk).await { Ok(n) => n, Err(e) => return Some(Err(http_err(400, &e.to_string()))) }; if n == 0 { return Some(Err(http_err(400, "truncated HTTP body"))); } buf.extend_from_slice(chunk.get(..n).unwrap_or(&[])); }
             let total = hdr_end.saturating_add(content_len); let body = buf.get(hdr_end..total).unwrap_or(&[]).to_vec(); buf.drain(..total);
-            Some(Ok(mk! { ParsedReq { method, path, query, headers, body, iroh_verified: false } }))
+            Some(Ok(mk! { ParsedReq { method, path, query, headers, body, iroh_verified: false, uds_peer_uid } }))
         }).await.unwrap_or_else(|_| if buf.is_empty() { None } else { Some(Err(http_err(400, "HTTP request read timed out"))) })
     }
     fn is_live_sse(req: &ParsedReq) -> bool { req.method == "GET" && (req.path == "/v1/events/stream" || (req.path == "/v1/cockpit/events" && req.query.split('&').any(|p| matches!(p, "live=1" | "stream=1")))) }
     fn is_cacheable_get(req: &ParsedReq) -> bool { req.method == "GET" && req.query.is_empty() && matches!(req.path.as_str(), "/v1/health" | "/v1/status" | "/v1/claims" | "/v1/projects" | "/v1/cas/roots" | "/v1/merge-verdicts" | "/v1/workflows" | "/v1/cockpit/contract" | "/v1/cockpit/factory" | "/v1/cockpit/events") }
-    fn is_read_only_req(req: &ParsedReq) -> bool { let p = req.path.as_str(); matches!(p, "/v1/health" | "/v1/metrics" | "/v1/status" | "/v1/claims" | "/v1/projects" | "/v1/iroh/status" | "/v1/iroh/offers" | "/v1/cas/roots" | "/v1/state/preserves" | "/v1/prolly/diff" | "/v1/multiraft/status" | "/v1/fabric/descriptor" | "/v1/fabric/assertions" | "/v1/vault/status" | "/v1/trace/export" | "/v1/trace/replay" | "/v1/raft/log" | "/v1/cockpit/contract" | "/v1/cockpit/factory" | "/v1/cockpit/events" | "/v1/cockpit/steer" | "/v1/snapshot") || (req.method == "GET" && matches!(p, "/v1/workflows" | "/v1/merge-verdicts")) || p.starts_with("/v1/cas/block") || p.starts_with("/v1/trace/turn") || !p.starts_with("/v1/") }
+    fn is_read_only_req(req: &ParsedReq) -> bool { let p = req.path.as_str(); matches!(p, "/v1/health" | "/v1/metrics" | "/v1/status" | "/v1/claims" | "/v1/projects" | "/v1/iroh/status" | "/v1/iroh/offers" | "/v1/compute/offers" | "/v1/cas/roots" | "/v1/state/preserves" | "/v1/prolly/diff" | "/v1/multiraft/status" | "/v1/fabric/descriptor" | "/v1/fabric/assertions" | "/v1/vault/status" | "/v1/trace/export" | "/v1/trace/replay" | "/v1/raft/log" | "/v1/cockpit/contract" | "/v1/cockpit/factory" | "/v1/cockpit/events" | "/v1/cockpit/steer" | "/v1/snapshot") || (req.method == "GET" && matches!(p, "/v1/workflows" | "/v1/merge-verdicts")) || p.starts_with("/v1/cas/block") || p.starts_with("/v1/trace/turn") || !p.starts_with("/v1/") }
     fn build_metrics_response(ctx: &ServeCtx, req: &ParsedReq) -> (u16, &'static str, Option<String>, Arc<Vec<u8>>) {
         if req.method != "GET" { return (405, "application/json", None, Arc::new(http_err(405, "GET required for metrics").1.into_bytes())); }
         let m = &ctx.metrics;
@@ -1003,52 +1021,27 @@ def_fns! {
         let body = serde_json::json!({ "schema": METRICS_SCHEMA, "cluster": ctx.cl, "http_requests_total": reqs, "read_cache_hits": hits, "read_cache_misses": misses, "read_cache_hit_bps": hit_bps, "keepalive_reused_reqs": ka, "write_commits_total": commits, "write_batches_total": batches, "write_batch_max": bmax, "replicated_writes_ok": rok, "replicated_writes_err": rerr, "last_write_us": lw, "last_repl_us": lr, "write_latency_us": { "p50": wp50, "p95": wp95, "p99": wp99, "max": wmax, "samples": wn }, "repl_latency_us": { "p50": rp50, "p95": rp95, "p99": rp99, "max": rmax, "samples": rn }, "projects_elided_writes": pe, "projects_elided_bytes_saved": pbs, "quic_pool": ps, "redb_log_pruned_total": lp, "redb_compactions_total": rc, "active_sse_conns": sse, "max_raft_log_window": MAX_REDB_RAFT_LOG_WINDOW }).to_string();
         (200, "application/json", None, Arc::new(body.into_bytes()))
     }
-    fn inspect_fabric_ticket(cfg: &Cfg) -> Option<serde_json::Value> { let path = cfg.fabric_ticket_path.as_deref().filter(|s| !s.trim().is_empty())?; let bytes = fs::read(path).ok()?; Some(serde_json::json!({ "path": path, "live": true, "bytes": bytes.len(), "blake3": Blake3Hex64::hash_bytes(&bytes).to_wire() })) }
+    fn extract_preserves_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> { let pat = format!("<{tag} \""); let rest = text.split_once(&pat)?.1; rest.split_once('"').map(|(v, _)| v) }
+    fn inspect_fabric_ticket(cfg: &Cfg) -> Option<serde_json::Value> { let path = cfg.fabric_ticket_path.as_deref().filter(|s| !s.trim().is_empty())?; let bytes = fs::read(path).ok()?; let text = std::str::from_utf8(&bytes).unwrap_or(""); Some(serde_json::json!({ "path": path, "live": true, "bytes": bytes.len(), "blake3": Blake3Hex64::hash_bytes(&bytes).to_wire(), "endpoint_id": extract_preserves_tag(text, "endpoint-id"), "topic": extract_preserves_tag(text, "topic") })) }
+    fn inspect_actor_wasm(cfg: &Cfg) -> Option<serde_json::Value> { let path = cfg.actor_wasm_path.as_deref().filter(|s| !s.trim().is_empty())?; let bytes = fs::read(path).ok()?; let a = asp::verify_wasm_zero_wasi(&bytes).ok()?; Some(serde_json::json!({ "path": path, "bytes": a.bytes_len, "blake3": format!("b3:{}", a.blake3_hex), "import_count": a.import_count, "export_count": a.export_count, "wasi_imports": a.wasi_imports, "zero_wasi_verified": true })) }
     fn build_health_json(cfg: &Cfg, iroh: Option<&IrohRuntimeHandle>, st: &ServeState) -> (u16, String) {
-        let (snap, lid, sr, mr_groups, vault_backed) = (effective_snap_state(st), st.env.hard_state.leader_id.as_deref().unwrap_or(st.env.leader_node_id.as_str()), st.env.state_roots.get("state_root").cloned().unwrap_or_default(), st.multiraft.summaries().len(), cfg.local_write_token_file.as_deref().is_some_and(|s| s.starts_with("vault:")));
-        let mut obj = serde_json::json!({ "status": "ok", "mode": if cfg.shadow_readonly { "read_only_shadow" } else { "live_read_write" }, "async_runtime": "tokio-rwlock-wal", "role": st.role.as_str(), "current_term": st.env.hard_state.current_term, "leader_id": lid, "trace_turn_count": st.trace_turns.len(), "state_root": sr, "prolly_root": st.prolly_root, "prolly_block_count": st.prolly_block_hashes.len(), "dataspace_encoding": asp::PROLLY_PRESERVES_ENCODING, "multiraft_runtime": "molten-raft-runtime", "multiraft_groups": mr_groups, "multiraft_proposed_ops": st.multiraft_ops, "multiraft_pq_kex": true, "fabric_component": aspen_sdk::WIT_PACKAGE, "fabric_ticket_live": inspect_fabric_ticket(cfg).is_some(), "compute_engine": "molten-core::compute_capacity", "vault_secrets_backed": vault_backed, "unix_bind": cfg.unix_bind, "vault_url": cfg.vault_url });
+        let (snap, lid, sr, sums, vault_backed) = (effective_snap_state(st), st.env.hard_state.leader_id.as_deref().unwrap_or(st.env.leader_node_id.as_str()), st.env.state_roots.get("state_root").cloned().unwrap_or_default(), st.multiraft.summaries(), cfg.local_write_token_file.as_deref().is_some_and(|s| s.starts_with("vault:")));
+        let (mr_groups, mr_leaders, mr_commits): (usize, usize, u64) = (sums.len(), sums.values().filter(|g| g.role == molten_raft_core::model::ReplicaRole::Leader).count(), sums.values().map(|g| g.commit_index).sum());
+        let mut obj = serde_json::json!({ "status": "ok", "mode": if cfg.shadow_readonly { "read_only_shadow" } else { "live_read_write" }, "async_runtime": "tokio-rwlock-wal", "role": st.role.as_str(), "current_term": st.env.hard_state.current_term, "leader_id": lid, "trace_turn_count": st.trace_turns.len(), "state_root": sr, "prolly_root": st.prolly_root, "prolly_block_count": st.prolly_block_hashes.len(), "dataspace_encoding": asp::PROLLY_PRESERVES_ENCODING, "multiraft_runtime": "molten-raft-runtime", "multiraft_groups": mr_groups, "multiraft_leader_groups": mr_leaders, "multiraft_commit_total": mr_commits, "multiraft_proposed_ops": st.multiraft_ops, "multiraft_pq_kex": true, "fabric_component": aspen_sdk::WIT_PACKAGE, "fabric_ticket_live": inspect_fabric_ticket(cfg).is_some(), "actor_wasm_verified": st.actor_wasm_audit.is_some(), "compute_engine": "molten-core::compute_capacity", "persisted_compute_reservations": st.persisted_reservations.len(), "vault_secrets_backed": vault_backed, "unix_bind": cfg.unix_bind, "vault_url": cfg.vault_url });
         if let Some(m) = obj.as_object_mut() && let Some(e) = serde_json::json!({ "cas_block_count": cas_block_count(st), "runtime": MOLTEN_RAFT_RUNTIME_SCHEMA, "transport": MOLTEN_FABRIC_TRANSPORT_SCHEMA, "cluster": snap.cluster_id, "schema_blake3": proj::COCKPIT_DTO_SCHEMA_BLAKE3, "sequence": snap.sequence, "current_fence": snap.current_fence, "commit_index": st.env.hard_state.commit_index, "active_claim_count": snap.active_claims.len(), "merge_verdict_count": snap.merge_verdicts.len(), "compiled_workflow_count": st.env.compiled_workflows.len(), "enrolled_project_count": st.env.projects.len(), "state_digest": snap.state_digest, "redb_durable": st.db.is_some(), "redb_log_entries": redb_log_entries(st.db.as_ref()), "replicated_peers_ok": st.replicated_peers_ok, "replication_peer_count": total_replication_peers(cfg, iroh), "iroh_enabled": iroh.is_some(), "iroh_endpoint_id": iroh.map(IrohRuntimeHandle::endpoint_id_hex), "non_claims": [RUNTIME_NC] }).as_object() { for (k, v) in e { m.insert(k.clone(), v.clone()); } }
         (200, obj.to_string())
     }
     fn build_multiraft_status_json(st: &ServeState) -> (u16, String) { let groups: Vec<serde_json::Value> = st.multiraft.summaries().into_values().map(|g| serde_json::json!({ "group_id": g.group_id.as_label(), "node_id": g.node_id, "role": format!("{:?}", g.role).to_ascii_lowercase(), "current_term": g.current_term, "commit_index": g.commit_index, "last_log_index": g.last_log_index, "config_epoch": g.config_epoch, "group_binding_ref": g.group_binding_ref })).collect(); (200, serde_json::json!({ "schema": "kiln2.multiraft-status.v1", "runtime": "molten-raft-runtime", "pq_kex_enforced": true, "proposed_ops": st.multiraft_ops, "group_count": groups.len(), "groups": groups }).to_string()) }
     fn handle_prolly_diff(req: &ParsedReq, st: &ServeState) -> (u16, String) { let (since, snap, pr_root) = (req.query.split('&').find_map(|p| p.strip_prefix("since=")).unwrap_or(""), effective_snap_state(st), st.env.state_roots.get("projects_root").map_or("", String::as_str)); let Ok(pr) = asp::build_prolly_preserves_snapshot(&snap, &[("projects/root", pr_root.as_bytes())]) else { return http_err(500, "prolly diff failed"); }; let (hashes, unchanged): (Vec<&str>, bool) = (pr.blocks.iter().map(|(h, _)| h.as_str()).collect(), !since.is_empty() && since == pr.root_ref); (200, serde_json::json!({ "schema": "kiln2.prolly-diff.v1", "dataspace_encoding": asp::PROLLY_PRESERVES_ENCODING, "prolly_root": pr.root_ref, "top_node_ref": pr.top_node_ref, "since": since, "unchanged": unchanged, "height": pr.height, "entry_count": pr.entry_count, "block_count": hashes.len(), "block_hashes": if unchanged { Vec::<&str>::new() } else { hashes } }).to_string()) }
-    fn build_fabric_descriptor_json(cfg: &Cfg) -> (u16, String) { let d = asp::KilnFabricComponent::DESCRIPTOR; let ifaces: Vec<&str> = d.required_interfaces.iter().map(|i| i.wit_import()).collect(); (200, serde_json::json!({ "name": d.name, "kind": d.kind.as_str(), "wit_package": d.wit_package, "wit_world": d.wit_world, "profile": aspen_sdk::FABRIC_PROFILE_ID, "wasi_forbidden": true, "wasm32_target": "wasm32-unknown-unknown", "dataspace_encoding": asp::PROLLY_PRESERVES_ENCODING, "live_fabric_ticket": inspect_fabric_ticket(cfg), "required_interfaces": ifaces }).to_string()) }
+    fn build_fabric_descriptor_json(cfg: &Cfg, st: &ServeState) -> (u16, String) { let d = asp::KilnFabricComponent::DESCRIPTOR; let ifaces: Vec<&str> = d.required_interfaces.iter().map(|i| i.wit_import()).collect(); let assert_bytes = asp::build_dataspace_assertions_preserves(&effective_snap_state(st)); (200, serde_json::json!({ "name": d.name, "kind": d.kind.as_str(), "wit_package": d.wit_package, "wit_world": d.wit_world, "profile": aspen_sdk::FABRIC_PROFILE_ID, "wasi_forbidden": true, "wasm32_target": "wasm32-unknown-unknown", "dataspace_encoding": asp::PROLLY_PRESERVES_ENCODING, "dataspace_assertions_bytes": assert_bytes.len(), "dataspace_assertions_digest": Blake3Hex64::hash_bytes(&assert_bytes).to_wire(), "live_fabric_ticket": inspect_fabric_ticket(cfg), "actor_wasm": st.actor_wasm_audit, "required_interfaces": ifaces }).to_string()) }
     fn handle_fabric_invoke_locked(st: &ServeState, req: &ParsedReq) -> (u16, &'static str, Option<String>, Vec<u8>) { let jr = |(c, b): (u16, String)| (c, "application/json", None, b.into_bytes()); if req.method != "POST" { return jr(http_err(405, "POST required for fabric invoke")); } let (mut comp, mut host) = (asp::KilnFabricComponent::new(st.actor.clone()), aspen_sdk::mock::InMemoryFabricHost::new(&st.env.snapshot.actor_id, st.last_now_ms.max(1))); let mut actx = aspen_sdk::ActorContext::new(&mut host); match aspen_sdk::dispatch_invoke(&mut comp, &mut actx, &req.body) { Ok(reply) => (200, "application/vnd.preserves.packed", Some(format!("X-Kiln2-Fabric-World: {}\r\n", aspen_sdk::WIT_PACKAGE)), reply), Err(e) => jr(http_err(400, &e)) } }
-    fn build_live_compute_offer(now_secs: u64, host_id: &str, charge_cursor: u64, rev: u64) -> cap_core::Offer {
-        let mi = fs::read_to_string("/proc/meminfo").unwrap_or_default(); let parse_kb = |k: &str| mi.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<u64>().ok()).map(|kb| kb.saturating_mul(1_024));
-        let (mem_total, auth) = (parse_kb("MemTotal:").unwrap_or(17_179_869_184), format!("authority:{host_id}")); let mem_avail = parse_kb("MemAvailable:").unwrap_or(mem_total / 2).min(mem_total);
-        let (mut pools, mut views) = (vec![mk! { cap_core::Pool { id: "pool:host-ram".into(), kind: cap_core::PoolKind::UnifiedMemoryBytes, authority_id: auth.clone(), total: mem_total, allocatable: mem_total, observed_used: Some(mem_total.saturating_sub(mem_avail)), observed_free: Some(mem_avail), is_observation_debited: true } }], vec![mk! { cap_core::View { id: "view:host-cpu-ram".into(), device_id: format!("host:{host_id}"), partition_id: None, granularity: cap_core::Granularity::Partition, backing_pools: vec!["pool:host-ram".into()], is_grouping_enforced: true } }]);
-        if let Ok(raw) = fs::read_to_string(iroh_tx::DEFAULT_COMPUTE_OFFER_PATH) && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) && let Some(accs) = v.get("accelerators").and_then(serde_json::Value::as_array) {
-            let mut tt_pools = Vec::new();
-            for (idx, acc) in accs.iter().enumerate() { let kind = acc.get("backend").or_else(|| acc.get("kind")).and_then(serde_json::Value::as_str).unwrap_or("accel"); let dev = acc.get("device_id").or_else(|| acc.get("id")).and_then(serde_json::Value::as_str).map_or_else(|| format!("{kind}-{idx}"), str::to_owned); let (pid, vid, tot, pk) = if kind.contains("tenstorrent") { (format!("pool:{dev}"), format!("view:{dev}"), 1u64, cap_core::PoolKind::Chips) } else { (format!("pool:{dev}-memory"), format!("view:{dev}"), acc.get("vram_bytes").and_then(serde_json::Value::as_u64).unwrap_or(8_589_934_592), cap_core::PoolKind::DedicatedMemoryBytes) };
-                if !pools.iter().any(|p| p.id == pid) { pools.push(mk! { cap_core::Pool { id: pid.clone(), kind: pk, authority_id: auth.clone(), total: tot, allocatable: tot, observed_used: Some(0), observed_free: Some(tot), is_observation_debited: true } }); }
-                if !views.iter().any(|vw| vw.id == vid) { views.push(mk! { cap_core::View { id: vid, device_id: dev, partition_id: None, granularity: cap_core::Granularity::Chip, backing_pools: vec![pid.clone()], is_grouping_enforced: true } }); }
-                if kind.contains("tenstorrent") { tt_pools.push(pid); } }
-            if tt_pools.len() >= 2 { views.push(mk! { cap_core::View { id: "view:tenstorrent-mesh".into(), device_id: "tenstorrent-mesh".into(), partition_id: None, granularity: cap_core::Granularity::Mesh, backing_pools: tt_pools, is_grouping_enforced: true } }); }
-        }
-        let qual_ref = format!("blake3:{}", Blake3Hex64::hash_bytes(format!("kiln2.compute-qual.v1:{host_id}:{mem_total}:{mem_avail}").as_bytes()).to_hex());
-        mk! { cap_core::Offer { schema: cap_core::OFFER_SCHEMA.into(), host_id: host_id.into(), host_incarnation: format!("inc:{host_id}"), device_incarnation: format!("dev:{host_id}"), provider_profile_ref: "blake3:1111111111111111111111111111111111111111111111111111111111111111".into(), source_profile_ref: "blake3:2222222222222222222222222222222222222222222222222222222222222222".into(), revision: rev.max(1), topology_generation: 1, observed_at: now_secs.max(1), observation_charge_cursor: Some(charge_cursor), expires_at: now_secs.saturating_add(300), health: cap_core::Health::Healthy, label_authority: molten_core::fabric_membership::LabelAuthority::Authoritative, compatibility: mk! { cap_core::Compatibility { backend: Some("aspen-in-process".into()), runtime: Some("kiln2".into()), architecture: Some("x86_64-linux".into()), topology: Some("host".into()), qualification_refs: vec![qual_ref] } }, pools, views } }
+    fn build_live_compute_offer(cfg: &Cfg, now_secs: u64, host_id: &str, charge_cursor: u64, rev: u64) -> cap_core::Offer {
+        let mi = fs::read_to_string("/proc/meminfo").unwrap_or_default(); let parse_kb = |k: &str| mi.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<u64>().ok()).map(|kb| kb.saturating_mul(1_024)); let (mem_total, auth) = (parse_kb("MemTotal:").unwrap_or(17_179_869_184), format!("authority:{host_id}")); let mem_avail = parse_kb("MemAvailable:").unwrap_or(mem_total / 2).min(mem_total); let (mut pools, mut views) = (vec![mk! { cap_core::Pool { id: "pool:host-ram".into(), kind: cap_core::PoolKind::UnifiedMemoryBytes, authority_id: auth.clone(), total: mem_total, allocatable: mem_total, observed_used: Some(mem_total.saturating_sub(mem_avail)), observed_free: Some(mem_avail), is_observation_debited: true } }], vec![mk! { cap_core::View { id: "view:host-cpu-ram".into(), device_id: format!("host:{host_id}"), partition_id: None, granularity: cap_core::Granularity::Partition, backing_pools: vec!["pool:host-ram".into()], is_grouping_enforced: true } }]); let offer_path = cfg.compute_offer_path.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(iroh_tx::DEFAULT_COMPUTE_OFFER_PATH); if let Ok(raw) = fs::read_to_string(offer_path) && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) && let Some(accs) = v.get("accelerators").and_then(serde_json::Value::as_array) { let mut tt_pools = Vec::new(); for (idx, acc) in accs.iter().enumerate() { let kind = acc.get("backend").or_else(|| acc.get("kind")).and_then(serde_json::Value::as_str).unwrap_or("accel"); let dev = acc.get("device_id").or_else(|| acc.get("id")).and_then(serde_json::Value::as_str).map_or_else(|| format!("{kind}-{idx}"), str::to_owned); let vram_tot = acc.get("vram_bytes").and_then(serde_json::Value::as_u64).or_else(|| acc.get("vram_total_mib").and_then(serde_json::Value::as_u64).map(|m| m.saturating_mul(1_048_576))).unwrap_or(8_589_934_592); let vram_used = acc.get("vram_used_mib").and_then(serde_json::Value::as_u64).map_or(0, |m| m.saturating_mul(1_048_576)).min(vram_tot); let (pid, vid, tot, used, pk) = if kind.contains("tenstorrent") { (format!("pool:{dev}"), format!("view:{dev}"), 1u64, 0u64, cap_core::PoolKind::Chips) } else { (format!("pool:{dev}-memory"), format!("view:{dev}"), vram_tot, vram_used, cap_core::PoolKind::DedicatedMemoryBytes) }; if !pools.iter().any(|p| p.id == pid) { pools.push(mk! { cap_core::Pool { id: pid.clone(), kind: pk, authority_id: auth.clone(), total: tot, allocatable: tot, observed_used: Some(used), observed_free: Some(tot.saturating_sub(used)), is_observation_debited: true } }); }
+            if !views.iter().any(|vw| vw.id == vid) { views.push(mk! { cap_core::View { id: vid, device_id: dev, partition_id: None, granularity: cap_core::Granularity::Chip, backing_pools: vec![pid.clone()], is_grouping_enforced: true } }); }
+            if kind.contains("tenstorrent") { tt_pools.push(pid); } } if tt_pools.len() >= 2 { views.push(mk! { cap_core::View { id: "view:tenstorrent-mesh".into(), device_id: "tenstorrent-mesh".into(), partition_id: None, granularity: cap_core::Granularity::Mesh, backing_pools: tt_pools, is_grouping_enforced: true } }); } } let qual_ref = format!("blake3:{}", Blake3Hex64::hash_bytes(format!("kiln2.compute-qual.v1:{host_id}:{mem_total}:{mem_avail}").as_bytes()).to_hex()); mk! { cap_core::Offer { schema: cap_core::OFFER_SCHEMA.into(), host_id: host_id.into(), host_incarnation: format!("inc:{host_id}"), device_incarnation: format!("dev:{host_id}"), provider_profile_ref: "blake3:1111111111111111111111111111111111111111111111111111111111111111".into(), source_profile_ref: "blake3:2222222222222222222222222222222222222222222222222222222222222222".into(), revision: rev.max(1), topology_generation: 1, observed_at: now_secs.max(1), observation_charge_cursor: Some(charge_cursor), expires_at: now_secs.saturating_add(300), health: cap_core::Health::Healthy, label_authority: molten_core::fabric_membership::LabelAuthority::Authoritative, compatibility: mk! { cap_core::Compatibility { backend: Some("aspen-in-process".into()), runtime: Some("kiln2".into()), architecture: Some("x86_64-linux".into()), topology: Some("host".into()), qualification_refs: vec![qual_ref] } }, pools, views } }
     }
-    fn handle_compute_reserve_in_process(cfg: &Cfg, req: &ParsedReq, st: &mut ServeState) -> (u16, String) {
-        if req.method != "POST" { return http_err(405, "POST required for compute reserve"); } else if cfg.shadow_readonly { return http_err(403, "shadow_readonly forbids compute reservations"); }
-        let cr: ComputeReserveRequest = match serde_json::from_slice(&req.body) { Ok(v) => v, Err(e) => return http_err(400, &format!("invalid compute reserve request: {e}")) };
-        let Ok(view_id) = check_clean(&cr.view, "invalid compute view") else { return http_err(400, "invalid compute view"); };
-        if view_id.len() > cap_core::MAX_TEXT || cr.pools.is_empty() || cr.pools.len() > cap_core::MAX_ITEMS { return http_err(400, "compute reservation view or pool bounds violated"); }
-        let consumer = match cr.consumer.as_deref().map_or(Ok("kiln2-operator".to_owned()), |c| check_clean(c, "invalid consumer")) { Ok(c) => c, Err(e) => return e };
-        let (ttl, mut claims) = (cr.ttl_secs.unwrap_or(60).clamp(1, 86_400), Vec::with_capacity(cr.pools.len()));
-        for p in &cr.pools { let Ok(clean) = check_clean(p, "invalid pool spec") else { return http_err(400, "invalid pool spec"); }; let Some((pid, qstr)) = clean.split_once('=') else { return http_err(400, "pool must be POOL_ID=QUANTITY"); }; let Ok(qty) = qstr.trim().parse::<u64>() else { return http_err(400, "pool quantity must be positive integer"); }; if pid.trim().is_empty() || qty == 0 || clean.len() > cap_core::MAX_TEXT { return http_err(400, "pool must be POOL_ID=QUANTITY"); } claims.push(mk! { cap_core::Claim { pool_id: pid.trim().to_owned(), quantity: qty } }); }
-        let (now_secs, host_id) = (SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_secs().max(1)), fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "britton-desktop".into()));
-        let offer = build_live_compute_offer(now_secs, &host_id, st.compute_state.charge_cursor, st.compute_state.offers.get(&host_id).map_or(now_secs.max(1), |prev| prev.revision.saturating_add(1).max(now_secs)));
-        let Some(view) = offer.views.iter().find(|v| v.id == view_id).cloned() else { return http_err(409, &format!("molten-core compute reserve denied: unknown compute view {view_id}")); };
-        match cap_core::observe(&st.compute_state, offer.clone()) { Ok(ns) => st.compute_state = ns, Err(issue) => return http_err(409, &format!("molten-core compute observe denied: {issue:?}")) }
-        let op_id = format!("op-{consumer}-{now_secs}-{}", st.compute_state.allocations.len().saturating_add(1));
-        let grant_ref = format!("blake3:{}", Blake3Hex64::hash_bytes(format!("{host_id}:{consumer}:{op_id}").as_bytes()).to_hex());
-        let tr = cap_core::reserve(&st.compute_state, &mk! { cap_core::ReservationInput { host_id: offer.host_id.clone(), host_incarnation: offer.host_incarnation.clone(), device_incarnation: offer.device_incarnation.clone(), offer_revision: offer.revision, topology_generation: offer.topology_generation, now: now_secs, view_id: view.id.clone(), granularity: view.granularity, compatibility: mk! { cap_core::RequiredCompatibility { backend: None, runtime: None, architecture: None, topology: None } }, minimum_label_authority: molten_core::fabric_membership::LabelAuthority::Authoritative, consumer_id: consumer.clone(), operation_id: op_id, attempt_id: "attempt-1".into(), owner_generation: 1, grant_ref: grant_ref.clone(), grant: mk! { cap_core::GrantFacts { grant_ref, consumer_id: consumer, is_valid: true, is_revoked: false, expires_at: now_secs.saturating_add(ttl) } }, claims, serving_allocation_id: None, kind: cap_core::AllocationKind::Execution } });
-        match tr.decision {
-            cap_core::ReservationOutcome::Reserved { allocation, .. } | cap_core::ReservationOutcome::Existing { allocation } => { st.compute_state = tr.state; let (mem_max, cg_hash) = (allocation.claims.iter().find(|c| c.pool_id == "pool:host-ram").map(|c| c.quantity), Blake3Hex64::hash_bytes(allocation.id.as_bytes()).to_hex()); let cg_name = format!("aspen-{}-{}", allocation.id, cg_hash.get(..16).unwrap_or("0")); (200, serde_json::json!({ "ok": true, "schema": cap_core::RESERVATION_SCHEMA, "compute_engine": "molten-core::compute_capacity", "subprocess_invocations": 0, "state_root": cfg.compute_state_root.as_deref().or(cr.state_root.as_deref()), "reservation": { "schema": cap_core::RESERVATION_SCHEMA, "allocation_id": allocation.id, "host_id": allocation.host_id, "view_id": allocation.view_id, "consumer_id": allocation.consumer_id, "valid_until": allocation.valid_until, "is_active": true, "isolation_plan": { "allocation_id": allocation.id, "host_id": allocation.host_id, "view_id": allocation.view_id, "cgroup_name": cg_name, "cgroup_memory_max_bytes": mem_max, "valid_until": allocation.valid_until } } }).to_string()) }
-            cap_core::ReservationOutcome::Rejected(issue) => http_err(409, &format!("molten-core compute reserve denied: {issue:?}")),
-        }
-    }
+    fn handle_compute_offers(cfg: &Cfg, st: &ServeState) -> (u16, String) { let (now_secs, host_id) = (SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_secs().max(1)), fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "britton-desktop".into())); let offer = build_live_compute_offer(cfg, now_secs, &host_id, st.compute_state.charge_cursor, now_secs); let pools: Vec<serde_json::Value> = offer.pools.iter().map(|p| serde_json::json!({ "id": p.id, "total": p.total, "observed_used": p.observed_used, "observed_free": p.observed_free })).collect(); let views: Vec<serde_json::Value> = offer.views.iter().map(|v| serde_json::json!({ "id": v.id, "device_id": v.device_id, "backing_pools": v.backing_pools })).collect(); (200, serde_json::json!({ "schema": "kiln2.compute-offers.v1", "compute_engine": "molten-core::compute_capacity", "host_id": host_id, "offer_path": cfg.compute_offer_path.as_deref().unwrap_or(iroh_tx::DEFAULT_COMPUTE_OFFER_PATH), "pools": pools, "views": views, "persisted_reservations": st.persisted_reservations }).to_string()) }
+    fn handle_compute_reserve_in_process(cfg: &Cfg, req: &ParsedReq, st: &mut ServeState) -> (u16, String) { if req.method != "POST" { return http_err(405, "POST required for compute reserve"); } else if cfg.shadow_readonly { return http_err(403, "shadow_readonly forbids compute reservations"); } let cr: ComputeReserveRequest = match serde_json::from_slice(&req.body) { Ok(v) => v, Err(e) => return http_err(400, &format!("invalid compute reserve request: {e}")) }; let Ok(view_id) = check_clean(&cr.view, "invalid compute view") else { return http_err(400, "invalid compute view"); }; if view_id.len() > cap_core::MAX_TEXT || cr.pools.is_empty() || cr.pools.len() > cap_core::MAX_ITEMS { return http_err(400, "compute reservation view or pool bounds violated"); } let consumer = match cr.consumer.as_deref().map_or(Ok("kiln2-operator".to_owned()), |c| check_clean(c, "invalid consumer")) { Ok(c) => c, Err(e) => return e }; let (ttl, mut claims) = (cr.ttl_secs.unwrap_or(60).clamp(1, 86_400), Vec::with_capacity(cr.pools.len())); for p in &cr.pools { let Ok(clean) = check_clean(p, "invalid pool spec") else { return http_err(400, "invalid pool spec"); }; let Some((pid, qstr)) = clean.split_once('=') else { return http_err(400, "pool must be POOL_ID=QUANTITY"); }; let Ok(qty) = qstr.trim().parse::<u64>() else { return http_err(400, "pool quantity must be positive integer"); }; if pid.trim().is_empty() || qty == 0 || clean.len() > cap_core::MAX_TEXT { return http_err(400, "pool must be POOL_ID=QUANTITY"); } claims.push(mk! { cap_core::Claim { pool_id: pid.trim().to_owned(), quantity: qty } }); } let (now_secs, host_id) = (SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_secs().max(1)), fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "britton-desktop".into())); let offer = build_live_compute_offer(cfg, now_secs, &host_id, st.compute_state.charge_cursor, st.compute_state.offers.get(&host_id).map_or(now_secs.max(1), |prev| prev.revision.saturating_add(1).max(now_secs))); let Some(view) = offer.views.iter().find(|v| v.id == view_id).cloned() else { return http_err(409, &format!("molten-core compute reserve denied: unknown compute view {view_id}")); }; match cap_core::observe(&st.compute_state, offer.clone()) { Ok(ns) => st.compute_state = ns, Err(issue) => return http_err(409, &format!("molten-core compute observe denied: {issue:?}")) } let op_id = format!("op-{consumer}-{now_secs}-{}", st.compute_state.allocations.len().saturating_add(1)); let grant_ref = format!("blake3:{}", Blake3Hex64::hash_bytes(format!("{host_id}:{consumer}:{op_id}").as_bytes()).to_hex()); let tr = cap_core::reserve(&st.compute_state, &mk! { cap_core::ReservationInput { host_id: offer.host_id.clone(), host_incarnation: offer.host_incarnation.clone(), device_incarnation: offer.device_incarnation.clone(), offer_revision: offer.revision, topology_generation: offer.topology_generation, now: now_secs, view_id: view.id.clone(), granularity: view.granularity, compatibility: mk! { cap_core::RequiredCompatibility { backend: None, runtime: None, architecture: None, topology: None } }, minimum_label_authority: molten_core::fabric_membership::LabelAuthority::Authoritative, consumer_id: consumer.clone(), operation_id: op_id, attempt_id: "attempt-1".into(), owner_generation: 1, grant_ref: grant_ref.clone(), grant: mk! { cap_core::GrantFacts { grant_ref, consumer_id: consumer, is_valid: true, is_revoked: false, expires_at: now_secs.saturating_add(ttl) } }, claims, serving_allocation_id: None, kind: cap_core::AllocationKind::Execution } }); match tr.decision { cap_core::ReservationOutcome::Reserved { allocation, .. } | cap_core::ReservationOutcome::Existing { allocation } => { st.compute_state = tr.state; let (mem_max, cg_hash) = (allocation.claims.iter().find(|c| c.pool_id == "pool:host-ram").map(|c| c.quantity), Blake3Hex64::hash_bytes(allocation.id.as_bytes()).to_hex()); let cg_name = format!("aspen-{}-{}", allocation.id, cg_hash.get(..16).unwrap_or("0")); let res_val = serde_json::json!({ "schema": cap_core::RESERVATION_SCHEMA, "allocation_id": allocation.id, "host_id": allocation.host_id, "view_id": allocation.view_id, "consumer_id": allocation.consumer_id, "valid_until": allocation.valid_until, "is_active": true, "isolation_plan": { "allocation_id": allocation.id, "host_id": allocation.host_id, "view_id": allocation.view_id, "cgroup_name": cg_name, "cgroup_memory_max_bytes": mem_max, "valid_until": allocation.valid_until } }); redb_put_compute_res(st.db.as_ref(), &allocation.id, &res_val); st.persisted_reservations.retain(|v| v.get("allocation_id").and_then(serde_json::Value::as_str) != Some(allocation.id.as_str())); st.persisted_reservations.push(res_val.clone()); (200, serde_json::json!({ "ok": true, "schema": cap_core::RESERVATION_SCHEMA, "compute_engine": "molten-core::compute_capacity", "subprocess_invocations": 0, "redb_durable": st.db.is_some(), "state_root": cfg.compute_state_root.as_deref().or(cr.state_root.as_deref()), "reservation": res_val }).to_string()) } cap_core::ReservationOutcome::Rejected(issue) => http_err(409, &format!("molten-core compute reserve denied: {issue:?}")), } }
     fn dispatch_read_locked(cfg: &Cfg, iroh: Option<&IrohRuntimeHandle>, st: &ServeState, req: &ParsedReq) -> (u16, &'static str, Option<String>, Vec<u8>) {
         let jr = |(c, b): (u16, String)| (c, "application/json", None, b.into_bytes());
         match req.path.as_str() {
@@ -1056,8 +1049,9 @@ def_fns! {
             "/v1/state/preserves" => { let snap = effective_snap_state(st); let pr = st.env.state_roots.get("projects_root").map_or("", String::as_str); return asp::build_prolly_preserves_snapshot(&snap, &[("projects/root", pr.as_bytes())]).map_or_else(|e| jr(http_err(500, &e.to_string())), |p| (200, "application/vnd.preserves.packed", Some(format!("X-Kiln2-Prolly-Root: {}\r\n", p.root_ref)), p.canonical_preserves)); }
             "/v1/prolly/diff" => return jr(handle_prolly_diff(req, st)),
             "/v1/multiraft/status" => return jr(build_multiraft_status_json(st)),
+            "/v1/compute/offers" => return jr(handle_compute_offers(cfg, st)),
             "/v1/claims" if req.query.split('&').any(|p| p == "format=preserves") => { let snap = effective_snap_state(st); return asp::build_prolly_preserves_snapshot(&snap, &[]).map_or_else(|e| jr(http_err(500, &e.to_string())), |p| (200, "application/vnd.preserves.packed", Some(format!("X-Kiln2-Prolly-Root: {}\r\n", p.root_ref)), p.canonical_preserves)); }
-            "/v1/fabric/descriptor" => return jr(build_fabric_descriptor_json(cfg)),
+            "/v1/fabric/descriptor" => return jr(build_fabric_descriptor_json(cfg, st)),
             "/v1/fabric/assertions" => { let snap = effective_snap_state(st); return (200, "application/vnd.preserves.packed", Some(format!("X-Kiln2-Prolly-Root: {}\r\n", st.prolly_root)), asp::build_dataspace_assertions_preserves(&snap)); }
             "/v1/cas/block" | "/v1/cas/block/" | "/v1/trace/turn" | "/v1/trace/turn/" => return jr(http_err(400, "invalid 64-hex BLAKE3 digest")),
             p if p.starts_with("/v1/cas/block/") => return handle_cas_block(cfg, req, st, p.strip_prefix("/v1/cas/block/").unwrap_or(""), false),
@@ -1118,10 +1112,11 @@ def_fns! {
         let jr = |(c, b): (u16, String)| (c, "application/json", None, Arc::new(b.into_bytes()));
         let req = match req { Ok(v) => v, Err(e) => return jr(e) };
         ctx.metrics.http_reqs.fetch_add(1, Ordering::Relaxed);
-        if (is_claim_write_route(&req.path) || matches!(req.path.as_str(), "/v1/projects/enroll" | "/v1/cas/put" | "/v1/raft/elect" | "/v1/cockpit/steer" | "/v1/fabric/invoke" | "/v1/compute/reserve") || (req.method == "POST" && matches!(req.path.as_str(), "/v1/merge-verdicts" | "/v1/workflows"))) && let Err(e) = require_local_write_auth(&ctx.cfg, &ctx.cl, &ctx.cap_pubkeys, &req) { return jr(e); }
+        if (is_claim_write_route(&req.path) || matches!(req.path.as_str(), "/v1/projects/enroll" | "/v1/cas/put" | "/v1/raft/elect" | "/v1/multiraft/tick" | "/v1/cockpit/steer" | "/v1/fabric/invoke" | "/v1/compute/reserve") || (req.method == "POST" && matches!(req.path.as_str(), "/v1/merge-verdicts" | "/v1/workflows"))) && let Err(e) = require_local_write_auth(&ctx.cfg, &ctx.cl, &ctx.cap_pubkeys, &req) { return jr(e); }
         match req.path.as_str() {
             "/v1/metrics" => return build_metrics_response(ctx, &req),
             "/v1/trace/replay" => return jr(handle_trace_replay(&req)),
+            "/v1/multiraft/tick" => { if req.method != "POST" { return jr(http_err(405, "POST required for multiraft tick")); } let delivered = tick_multiraft_leader_async(ctx).await; let st = ctx.state.read().await; let (_, status_str) = build_multiraft_status_json(&st); return jr((200, serde_json::json!({ "ok": true, "delivered": delivered, "status": serde_json::from_str::<serde_json::Value>(&status_str).unwrap_or(serde_json::Value::Null) }).to_string())); }
             "/v1/vault/status" => { let vu = ctx.cfg.vault_url.clone().unwrap_or_else(|| "http://127.0.0.1:8443".into()); let vs = ctx.cfg.vault_socket.clone(); let ub = ctx.cfg.unix_bind.clone(); let vb = ctx.cfg.local_write_token_file.as_deref().is_some_and(|s| s.starts_with("vault:")); let cap_keys = ctx.cap_pubkeys.len(); let probed = tokio::task::spawn_blocking(move || vault::probe_live_vault_health(&vu)).await.ok().and_then(Result::ok); return jr((200, serde_json::json!({ "ok": probed.is_some(), "vault_url": ctx.cfg.vault_url.as_deref().unwrap_or("http://127.0.0.1:8443"), "vault_socket": vs, "unix_bind": ub, "vault_secrets_backed": vb, "capability_authority": "molten-capability-authority-core", "capability_pubkeys_loaded": cap_keys, "vault_health": probed }).to_string())); }
             "/v1/compute/reserve" => { let mut st = ctx.state.write().await; return jr(handle_compute_reserve_in_process(&ctx.cfg, &req, &mut st)); }
             "/v1/fabric/invoke" => { let st = ctx.state.read().await; let (c, ct, ex, b) = handle_fabric_invoke_locked(&st, &req); return (c, ct, ex, Arc::new(b)); }
@@ -1151,6 +1146,7 @@ def_fns! {
                 "/v1/raft/append" => { let r = handle_raft_append(&ctx.cfg, &ctx.cl, &req, st, &ctx.metrics); if r.0 == 200 { ctx.bump_cache(); emit_sse_if_subscribed(ctx, st); } return jr(r); }
                 "/v1/raft/vote" => { let r = handle_raft_vote(&ctx.cfg, &req, st); if r.0 == 200 { ctx.bump_cache(); } return jr(r); }
                 "/v1/raft/sync-root" => { let r = handle_raft_sync_root(&ctx.cfg, &req, st); if r.0 == 200 { ctx.bump_cache(); } return jr(r); }
+                "/v1/multiraft/frame" => { let r = handle_multiraft_frame(&ctx.cfg, &ctx.cl, &req, st); if r.0 == 200 { ctx.bump_cache(); } return jr(r); }
                 "/v1/cas/put" => { let r = handle_cas_put(&ctx.cfg, &req, st); if r.0 == 200 { ctx.bump_cache(); } return jr(r); }
                 "/v1/forge/github/webhook" => handle_github_webhook(&ctx.cfg, &req, st),
                 "/v1/projects/enroll" => handle_projects_enroll(&ctx.cfg, &req, st).map(|(v, j)| (v, Some(j))),
@@ -1186,10 +1182,10 @@ def_fns! {
                 let (status, body) = match iroh_tx::decode_raft_wire_req(&call.payload) {
                     Ok(rr) => {
                         let mut headers = BTreeMap::new(); headers.insert("x-kiln2-peer-id".into(), call.remote_endpoint_id);
-                        let req = mk! { ParsedReq { method: rr.method, path: rr.path, query: rr.query, headers, body: rr.body, iroh_verified: true } };
+                        let req = mk! { ParsedReq { method: rr.method, path: rr.path, query: rr.query, headers, body: rr.body, iroh_verified: true, uds_peer_uid: None } };
                         if req.path == "/v1/raft/log" { let st = ctx.state.read().await; handle_raft_log(&ctx.cfg, &req, &st) } else {
                             let _wg = ctx.write_gate.lock().await; let mut st = ctx.state.write().await;
-                            let res = match req.path.as_str() { "/v1/raft/replicate" => handle_raft_replicate(&ctx.cfg, &ctx.cl, &req, &mut st, &ctx.metrics), "/v1/raft/append" => handle_raft_append(&ctx.cfg, &ctx.cl, &req, &mut st, &ctx.metrics), "/v1/raft/vote" => handle_raft_vote(&ctx.cfg, &req, &mut st), "/v1/raft/sync-root" => handle_raft_sync_root(&ctx.cfg, &req, &mut st), _ => http_err(404, "unknown iroh raft route") };
+                            let res = match req.path.as_str() { "/v1/raft/replicate" => handle_raft_replicate(&ctx.cfg, &ctx.cl, &req, &mut st, &ctx.metrics), "/v1/raft/append" => handle_raft_append(&ctx.cfg, &ctx.cl, &req, &mut st, &ctx.metrics), "/v1/raft/vote" => handle_raft_vote(&ctx.cfg, &req, &mut st), "/v1/raft/sync-root" => handle_raft_sync_root(&ctx.cfg, &req, &mut st), "/v1/multiraft/frame" => handle_multiraft_frame(&ctx.cfg, &ctx.cl, &req, &mut st), _ => http_err(404, "unknown iroh raft route") };
                             if res.0 == 200 { ctx.bump_cache(); if matches!(req.path.as_str(), "/v1/raft/replicate" | "/v1/raft/append") { emit_sse_if_subscribed(ctx, &st); } }
                             res
                         }
@@ -1201,7 +1197,7 @@ def_fns! {
             IrohAlpn::Ctrl => {
                 let req_val = serde_json::from_slice::<serde_json::Value>(&call.payload).unwrap_or(serde_json::Value::Null);
                 let action = req_val.get("action").and_then(serde_json::Value::as_str).unwrap_or("");
-                let get_req = |p: &str| mk! { ParsedReq { method: "GET".into(), path: p.into(), query: String::new(), headers: BTreeMap::new(), body: Vec::new(), iroh_verified: true } };
+                let get_req = |p: &str| mk! { ParsedReq { method: "GET".into(), path: p.into(), query: String::new(), headers: BTreeMap::new(), body: Vec::new(), iroh_verified: true, uds_peer_uid: None } };
                 let out = match action {
                     "health" => { let st = ctx.state.read().await; build_health_json(&ctx.cfg, ctx.iroh.as_deref(), &st).1 }
                     "cas-roots" => { let st = ctx.state.read().await; handle_cas_roots(&ctx.cfg, &get_req("/v1/cas/roots"), &st).1 }
@@ -1219,12 +1215,12 @@ def_fns! {
         };
         let _ = call.reply.send(resp_bytes);
     }
-    async fn handle_http_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(ctx: Arc<ServeCtx>, mut sock: S, from_rep: bool, shutdown_rx: watch::Receiver<bool>, mut http_permit: Option<OwnedSemaphorePermit>) {
+    async fn handle_http_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(ctx: Arc<ServeCtx>, mut sock: S, from_rep: bool, uds_peer_uid: Option<u32>, shutdown_rx: watch::Receiver<bool>, mut http_permit: Option<OwnedSemaphorePermit>) {
         let mut buf = Vec::with_capacity(4_096);
         for req_idx in 0..MAX_KEEPALIVE_REQS {
             if *shutdown_rx.borrow() { break; }
             let timeout = if req_idx == 0 { Duration::from_secs(5) } else { HTTP_KEEPALIVE_TIMEOUT };
-            let Some(req) = read_http_request_async(&mut sock, &mut buf, timeout).await else { break; };
+            let Some(req) = read_http_request_async(&mut sock, &mut buf, timeout, uds_peer_uid).await else { break; };
             if req_idx > 0 { ctx.metrics.keepalive_reused.fetch_add(1, Ordering::Relaxed); }
             if let Ok(ref parsed) = req && is_live_sse(parsed) {
                 drop(http_permit.take());
@@ -1252,15 +1248,16 @@ def_fns! {
             let Ok(permit) = Arc::clone(&sem).acquire_owned().await else { break; };
             let (cctx, srx) = (Arc::clone(&ctx), ctx.shutdown_tx.subscribe());
             cctx.in_flight.fetch_add(1, Ordering::AcqRel);
-            tokio::spawn(async move { handle_http_conn(cctx, sock, from_rep, srx, Some(permit)).await; });
+            tokio::spawn(async move { handle_http_conn(cctx, sock, from_rep, None, srx, Some(permit)).await; });
         }
     }
     async fn unix_accept_loop(ctx: Arc<ServeCtx>, ln: UnixListener, sem: Arc<Semaphore>) {
         while let Ok((sock, _)) = ln.accept().await {
+            let peer_uid = sock.peer_cred().ok().map(|c| c.uid());
             let Ok(permit) = Arc::clone(&sem).acquire_owned().await else { break; };
             let (cctx, srx) = (Arc::clone(&ctx), ctx.shutdown_tx.subscribe());
             cctx.in_flight.fetch_add(1, Ordering::AcqRel);
-            tokio::spawn(async move { handle_http_conn(cctx, sock, false, srx, Some(permit)).await; });
+            tokio::spawn(async move { handle_http_conn(cctx, sock, false, peer_uid, srx, Some(permit)).await; });
         }
     }
     pub fn serve_fleet_http(cfg: &Cfg, eps: &Eps, cl: &str) -> Res<serde_json::Value> {
@@ -1270,8 +1267,8 @@ def_fns! {
         let (trace_turns, leader_hint) = (redb_read_traces(db.as_ref())?, cfg.replication_peers.first().cloned().or_else(|| cfg.iroh_peers.first().cloned()));
         let (ext_digest_tail, cached_projects_digest) = (build_ext_digest_tail(&env.projects, &env.forge_events, &env.compiled_workflows)?, projects_digest(&env.projects)?);
         let multiraft = init_multiraft_host(cfg, cfg.local_node_id.as_deref().unwrap_or(&env.leader_node_id))?;
-        let cap_pubkeys = cfg.capability_pubkey_file.as_deref().map(vault::load_capability_pubkeys).unwrap_or_default();
-        let mut init_state = mk! { ServeState { env, actor, multiraft, multiraft_ops: 0, prolly_root: String::new(), prolly_block_hashes: Vec::new(), compute_state: cap_core::CapacityState::default(), stream: Stream::new(), last_now_ms, db, replicated_peers_ok: 0, seen_deliveries, role: cfg.role, leader_hint, trace_turns, cas_mem: BTreeMap::new(), last_leader_contact: Instant::now(), snap_dirty: false, cached_projects_root: String::new(), cached_forge_root: String::new(), ext_digest_tail, cached_projects_digest, pruned_since_compact: 0 } };
+        let (cap_pubkeys, persisted_reservations, actor_wasm_audit) = (cfg.capability_pubkey_file.as_deref().map(vault::load_capability_pubkeys).unwrap_or_default(), redb_read_compute_res(db.as_ref()), inspect_actor_wasm(cfg));
+        let mut init_state = mk! { ServeState { env, actor, multiraft, multiraft_ops: 0, mraft_outbox: Vec::new(), prolly_root: String::new(), prolly_block_hashes: Vec::new(), compute_state: cap_core::CapacityState::default(), persisted_reservations, actor_wasm_audit, stream: Stream::new(), last_now_ms, db, replicated_peers_ok: 0, seen_deliveries, role: cfg.role, leader_hint, trace_turns, cas_mem: BTreeMap::new(), last_leader_contact: Instant::now(), snap_dirty: false, cached_projects_root: String::new(), cached_forge_root: String::new(), ext_digest_tail, cached_projects_digest, pruned_since_compact: 0 } };
         let (init_snap, init_th) = (effective_snap_state(&init_state), current_trace_head(&init_state.trace_turns, &init_state.env).to_owned());
         let mut init_blks = collect_state_cas_blocks(&mut init_state.env, &init_snap, &init_th, &mut init_state.cached_projects_root, &mut init_state.cached_forge_root, true, true)?;
         refresh_prolly_state(&mut init_state.prolly_root, &mut init_state.prolly_block_hashes, &mut init_state.env, &init_snap, &mut init_blks);
@@ -1297,6 +1294,7 @@ def_fns! {
                 if !uds_ok && let Some(vu) = ctx.cfg.vault_url.as_deref().filter(|s| !s.trim().is_empty()) { let _ = vault::fetch_secret_from_vault_http(vu, sid, "kiln2.service", &host_slug); }
             }
             if let Some(mut rx) = iroh_rx { let ictx = Arc::clone(&ctx); bg.push(tokio::spawn(async move { while let Some(call) = rx.recv().await { let c = Arc::clone(&ictx); tokio::spawn(async move { handle_inbound_iroh_call_async(&c, call).await; }); } })); }
+            if ctx.cfg.max_requests == 0 && !ctx.cfg.shadow_readonly && total_replication_peers(&ctx.cfg, ctx.iroh.as_deref()) > 0 { let mctx = Arc::clone(&ctx); bg.push(tokio::spawn(async move { tokio::time::sleep(Duration::from_millis(500)).await; let mut tick = tokio::time::interval(Duration::from_secs(3)); loop { tick.tick().await; let _ = tick_multiraft_leader_async(&mctx).await; } })); }
             if ctx.cfg.auto_elect_timeout_ms > 0 && !ctx.cfg.shadow_readonly && total_replication_peers(&ctx.cfg, ctx.iroh.as_deref()) > 0 { let wctx = Arc::clone(&ctx); bg.push(tokio::spawn(async move { let mut tick = tokio::time::interval(Duration::from_millis(20)); loop { tick.tick().await; let due = { let st = wctx.state.read().await; st.role == NodeRole::Follower && st.last_leader_contact.elapsed() >= Duration::from_millis(wctx.cfg.auto_elect_timeout_ms) }; if due { let _wg = wctx.write_gate.lock().await; let _ = run_raft_elect_async(&wctx).await; wctx.state.write().await.last_leader_contact = Instant::now(); } } })); }
             if ctx.cfg.max_requests == 0 && (ctx.cfg.redb_snapshot_path.is_some() || ctx.cfg.redb_db_path.is_some()) { let sctx = Arc::clone(&ctx); bg.push(tokio::spawn(async move { let mut tick = tokio::time::interval(Duration::from_mins(1)); tick.tick().await; loop { tick.tick().await; let (dirty, need_compact) = { let st = sctx.state.read().await; (st.snap_dirty && sctx.cfg.redb_snapshot_path.is_some(), st.pruned_since_compact >= 16) }; if dirty || need_compact { let _wg = sctx.write_gate.lock().await; let mut st = sctx.state.write().await; if st.snap_dirty && sctx.cfg.redb_snapshot_path.is_some() && let Ok(p) = persist_hard_state_only(&sctx.cfg, &mut st, true) && p > 0 { sctx.metrics.log_pruned.fetch_add(p, Ordering::Relaxed); }
                 if compact_redb_if_needed(&mut st, false) { sctx.metrics.redb_compactions.fetch_add(1, Ordering::Relaxed); } } } })); }
@@ -3980,6 +3978,238 @@ mod tests {
         // Drain final 1 request so server exits cleanly (max_requests=10)
         let _ = loopback_http_req(http_addr, "GET", "/v1/vault/status", None, None)?;
         srv.join().map_err(|_| te("w34 server panicked"))??;
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn wave35_live_multiraft_election_commit_cap_mint_actor_wasm_and_live_offers() -> TestResult {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        let dir = std::env::temp_dir().join(format!(
+            "kiln2-w35-e2e-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        fs::create_dir_all(&dir)?;
+
+        // Prepare Ed25519 signing seed, pubkeys file, clean zero-WASI wasm, live ticket, and compute offer.
+        let seed_path = dir.join("cap-signer.key");
+        let seed = [0x42u8; 32];
+        fs::write(&seed_path, seed)?;
+        let minted = vault::run_cap_mint(
+            &vault::CapMintArgs {
+                signing_key_file: seed_path.display().to_string(),
+                holder: "w35-agent".into(),
+                scope: "kiln2:write".into(),
+                ttl_secs: 300,
+                nonce: Some("w35-nonce-1".into()),
+            },
+            "w35-cluster",
+        )?;
+        let cap_tok = minted["token"]
+            .as_str()
+            .ok_or_else(|| te("missing minted token"))?
+            .to_owned();
+        let pk_hex = minted["verifying_key_hex"]
+            .as_str()
+            .ok_or_else(|| te("missing pk"))?;
+        let pubkeys_file = dir.join("pubkeys.json");
+        fs::write(
+            &pubkeys_file,
+            format!(r#"{{"ed25519_public_keys":["{pk_hex}"]}}"#),
+        )?;
+
+        let wasm_file = dir.join("kiln_aspen_actors.wasm");
+        fs::write(&wasm_file, [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])?;
+
+        let ticket_file = dir.join("live-ticket.preserves");
+        fs::write(
+            &ticket_file,
+            r#"<node-control-live-ticket-v1 <live <endpoint-id "iroh:aaaa1111"> <topic "node-control">>>"#,
+        )?;
+
+        let offer_file = dir.join("compute-offer.v1.json");
+        fs::write(
+            &offer_file,
+            r#"{"schema":"molten.compute.offer.v1","host_id":"w35-host","revision":1,"topology_generation":1,"observed_at_ms":1000,"accelerators":[{"device_id":"amd-gpu-0","kind":"amd_rocm_gpu","vram_total_mib":33004,"vram_used_mib":29}]}"#,
+        )?;
+
+        let tok_file = dir.join("write.token");
+        fs::write(&tok_file, "w35-fallback-token-0123456789")?;
+
+        let (node_a, node_b) = (
+            Blake3Hex64::hash_bytes(b"w35-node-a").to_hex(),
+            Blake3Hex64::hash_bytes(b"w35-node-b").to_hex(),
+        );
+        let snap_leader = dir.join("leader.snap.json");
+        let snap_follower = dir.join("follower.snap.json");
+        let env = valid_redb_envelope("w35-cluster", 1, 1, 1, &node_a)?;
+        fs::write(&snap_leader, serde_json::to_vec(&env)?)?;
+        fs::write(&snap_follower, serde_json::to_vec(&env)?)?;
+
+        let reserve_port = || -> Result<SocketAddr, Box<dyn Error>> {
+            let l = TcpListener::bind("127.0.0.1:0")?;
+            let a = l.local_addr()?;
+            drop(l);
+            Ok(a)
+        };
+        let leader_addr = reserve_port()?;
+        let follower_addr = reserve_port()?;
+
+        let eps_f = LiveEndpoints {
+            aspen_endpoint: None,
+            lattice_endpoint: None,
+            fabric_peer: Some(format!("iroh://{node_a}@192.168.1.10:9444")),
+            authority_response_path: None,
+        };
+        let eps_l = LiveEndpoints {
+            aspen_endpoint: None,
+            lattice_endpoint: None,
+            fabric_peer: Some(format!("iroh://{node_b}@192.168.1.11:9444")),
+            authority_response_path: None,
+        };
+
+        let follower_cfg = FleetServerConfig {
+            bind: follower_addr.to_string(),
+            generation: 1,
+            max_requests: 0,
+            redb_snapshot_path: Some(snap_follower.display().to_string()),
+            redb_db_path: Some(dir.join("follower.redb").display().to_string()),
+            peer_trust_root: Some(node_a.clone()),
+            local_node_id: Some(node_b.clone()),
+            role: NodeRole::Follower,
+            ..FleetServerConfig::default()
+        };
+        let leader_cfg = FleetServerConfig {
+            bind: leader_addr.to_string(),
+            generation: 1,
+            max_requests: 0,
+            redb_snapshot_path: Some(snap_leader.display().to_string()),
+            redb_db_path: Some(dir.join("leader.redb").display().to_string()),
+            peer_trust_root: Some(node_b),
+            local_node_id: Some(node_a),
+            replication_peers: vec![format!("http://{follower_addr}")],
+            local_write_token_file: Some(tok_file.display().to_string()),
+            capability_pubkey_file: Some(pubkeys_file.display().to_string()),
+            fabric_ticket_path: Some(ticket_file.display().to_string()),
+            actor_wasm_path: Some(wasm_file.display().to_string()),
+            compute_offer_path: Some(offer_file.display().to_string()),
+            role: NodeRole::Leader,
+            ..FleetServerConfig::default()
+        };
+
+        let f_srv =
+            std::thread::spawn(move || serve_fleet_http(&follower_cfg, &eps_f, "w35-cluster"));
+        let l_srv =
+            std::thread::spawn(move || serve_fleet_http(&leader_cfg, &eps_l, "w35-cluster"));
+        for addr in [follower_addr, leader_addr] {
+            let mut ready = false;
+            for _ in 0..80 {
+                if TcpStream::connect(addr).is_ok() {
+                    ready = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            if !ready {
+                if f_srv.is_finished() {
+                    let r = f_srv.join();
+                    return Err(te(&format!("follower exited early: {r:?}")).into());
+                }
+                if l_srv.is_finished() {
+                    let r = l_srv.join();
+                    return Err(te(&format!("leader exited early: {r:?}")).into());
+                }
+                return Err(te(&format!("server {addr} failed to start")).into());
+            }
+        }
+
+        // 1. Trigger Multi-Raft election & heartbeat commit across leader <-> follower.
+        let mut s_tick = TcpStream::connect(leader_addr)?;
+        s_tick.write_all(
+            format!(
+                "POST /v1/multiraft/tick HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Capability {cap_tok}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )?;
+        let mut tick_raw = String::new();
+        s_tick.read_to_string(&mut tick_raw)?;
+        assert!(tick_raw.starts_with("HTTP/1.1 200"), "{tick_raw}");
+        let tick_json: serde_json::Value =
+            serde_json::from_str(tick_raw.split_once("\r\n\r\n").ok_or_else(|| te("hdr"))?.1)?;
+        let groups = tick_json["status"]["groups"]
+            .as_array()
+            .ok_or_else(|| te("groups"))?;
+        assert_eq!(groups.len(), 4);
+        assert!(
+            groups.iter().all(|g| g["role"] == "leader"
+                && g["current_term"].as_u64().unwrap_or(0) >= 1
+                && g["commit_index"].as_u64().unwrap_or(0) >= 1),
+            "all 4 Multi-Raft partitions must elect leader and commit: {tick_json}"
+        );
+
+        // Follower Multi-Raft status must also show term >= 1 and commit_index >= 1!
+        let (fc, fb) = loopback_http_req(follower_addr, "GET", "/v1/multiraft/status", None, None)?;
+        assert_eq!(fc, 200);
+        let fj: serde_json::Value = serde_json::from_str(&fb)?;
+        let fgroups = fj["groups"].as_array().ok_or_else(|| te("fgroups"))?;
+        assert!(
+            fgroups
+                .iter()
+                .all(|g| g["current_term"].as_u64().unwrap_or(0) >= 1
+                    && g["commit_index"].as_u64().unwrap_or(0) >= 1),
+            "follower Multi-Raft groups must commit: {fj}"
+        );
+
+        // 2. Verify parsed live fabric ticket + verified zero-WASI actor wasm on /v1/fabric/descriptor.
+        let (dc, db) = loopback_http_req(leader_addr, "GET", "/v1/fabric/descriptor", None, None)?;
+        assert_eq!(dc, 200);
+        let dj: serde_json::Value = serde_json::from_str(&db)?;
+        assert_eq!(dj["live_fabric_ticket"]["endpoint_id"], "iroh:aaaa1111");
+        assert_eq!(dj["live_fabric_ticket"]["topic"], "node-control");
+        assert_eq!(dj["actor_wasm"]["zero_wasi_verified"], true);
+        assert_eq!(dj["actor_wasm"]["wasi_imports"], 0);
+
+        // 3. Verify live compute offer vram_total_mib parsing (33004 MiB) + durable reservation in redb.
+        let (oc, ob) = loopback_http_req(leader_addr, "GET", "/v1/compute/offers", None, None)?;
+        assert_eq!(oc, 200);
+        let oj: serde_json::Value = serde_json::from_str(&ob)?;
+        let amd_pool = oj["pools"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|p| p["id"] == "pool:amd-gpu-0-memory"))
+            .ok_or_else(|| te("missing amd-gpu-0 pool"))?;
+        assert_eq!(amd_pool["total"], 33_004u64 * 1_048_576);
+
+        let res_body = br#"{"view":"view:amd-gpu-0","pools":["pool:amd-gpu-0-memory=1048576"],"consumer":"w35-gpu","ttl_secs":120}"#;
+        let mut s_res = TcpStream::connect(leader_addr)?;
+        s_res.write_all(
+            format!(
+                "POST /v1/compute/reserve HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Capability {cap_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                res_body.len()
+            )
+            .as_bytes(),
+        )?;
+        s_res.write_all(res_body)?;
+        let mut rr = String::new();
+        s_res.read_to_string(&mut rr)?;
+        assert!(rr.starts_with("HTTP/1.1 200"), "{rr}");
+        let rj: serde_json::Value =
+            serde_json::from_str(rr.split_once("\r\n\r\n").ok_or_else(|| te("hdr"))?.1)?;
+        assert_eq!(rj["redb_durable"], true);
+        assert_eq!(rj["subprocess_invocations"], 0);
+
+        let (oc2, ob2) = loopback_http_req(leader_addr, "GET", "/v1/compute/offers", None, None)?;
+        assert_eq!(oc2, 200);
+        let oj2: serde_json::Value = serde_json::from_str(&ob2)?;
+        assert_eq!(
+            oj2["persisted_reservations"].as_array().map_or(0, Vec::len),
+            1
+        );
+
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

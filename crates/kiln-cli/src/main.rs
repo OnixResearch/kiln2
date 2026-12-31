@@ -35,7 +35,7 @@ subcmd! {
         RisingTideCheck(cmd::RisingTideCheckArgs), OuroborosCheck(cmd::OuroborosCheckArgs), CasPlan(cmd::CasPlanArgs),
         RsiGate(cmd::RsiGateArgs), CairnBuildGate(cmd::CairnBuildGateArgs), OuroborosDaemon(ouroboros_daemon::OuroborosDaemonArgs),
         ReviewInversionGate(ouroboros_daemon::ReviewInversionGateArgs),
-        CutoverGate(cmd::CutoverGateArgs), EpistemicCockpit(cmd::EpistemicCockpitArgs), CockpitSteer(cmd::CockpitSteerArgs), TriadStatus, McpDescribe, McpServe { #[arg(long)] dev_domain: bool, #[arg(long)] shadow_readonly: bool }, FleetServe(server::FleetServerConfig), VaultVerify(vault::VaultVerifyArgs), PqcVerify(vault::PqcVerifyArgs), IrohRpc(iroh_transport::IrohRpcArgs), EventBus(hotpath_cli::EventBusArgs), ProllyGc(hotpath_cli::ProllyGcArgs), SiliconRoute(hotpath_cli::SiliconRouteArgs),
+        CutoverGate(cmd::CutoverGateArgs), EpistemicCockpit(cmd::EpistemicCockpitArgs), CockpitSteer(cmd::CockpitSteerArgs), TriadStatus, McpDescribe, McpServe { #[arg(long)] dev_domain: bool, #[arg(long)] shadow_readonly: bool }, FleetServe(Box<server::FleetServerConfig>), VaultVerify(vault::VaultVerifyArgs), PqcVerify(vault::PqcVerifyArgs), CapMint(vault::CapMintArgs), IrohRpc(iroh_transport::IrohRpcArgs), EventBus(hotpath_cli::EventBusArgs), ProllyGc(hotpath_cli::ProllyGcArgs), SiliconRoute(hotpath_cli::SiliconRouteArgs),
     }
 }
 cmd::plain_struct! { DispatchOutput { stdout: String, exit_code: ExitCode } }
@@ -61,7 +61,7 @@ cmd::def_fns! {
             Command::CockpitSteer(a) => { let dec = cmd::run_cockpit_steer(&c, &a)?; out(&dec, dec.admitted) },
             Command::McpDescribe => out(&cmd::describe_mcp_surface(), true),
             Command::McpServe { dev_domain, shadow_readonly } => { if l.is_live() { server::FleetTransportClient::new(l, 1)?.fetch_snapshot(&c)?; } let dom = if dev_domain { DevEphemeral } else { Production }; let mut st = if shadow_readonly { mcp::McpServerState::new_with_mode(&c, dom, 1, mcp::McpWriteMode::ShadowReadOnly)? } else { mcp::McpServerState::new(&c, dom, 1)? }; st.live_endpoint = std::env::var("KILN2_ENDPOINT").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()); let handled = mcp::run_mcp_stdio_loop(io::stdin().lock(), &mut io::stdout().lock(), &mut st)?; if st.live_endpoint.is_some() { Ok(cmd::mk! { DispatchOutput { stdout: String::new(), exit_code: ExitCode::SUCCESS } }) } else { out(&serde_json::json!({ "handled": handled }), true) } },
-            Command::FleetServe(cfg) => out(&server::serve_fleet_http(&cfg, &l, &c)?, true), Command::VaultVerify(a) => out(&vault::run_vault_verify(&a)?, true), Command::PqcVerify(a) => out(&vault::run_pqc_verify(&a)?, true),
+            Command::FleetServe(cfg) => out(&server::serve_fleet_http(&cfg, &l, &c)?, true), Command::VaultVerify(a) => out(&vault::run_vault_verify(&a)?, true), Command::PqcVerify(a) => out(&vault::run_pqc_verify(&a)?, true), Command::CapMint(a) => out(&vault::run_cap_mint(&a, &c)?, true),
             Command::IrohRpc(a) => { let (v, ok) = iroh_transport::run_iroh_rpc_cli(&a)?; out(&v, ok) },
             Command::EventBus(a) => { let (v, ok) = hotpath_cli::run_event_bus(&a)?; out(&v, ok) }, Command::ProllyGc(a) => { let (v, ok) = hotpath_cli::run_prolly_gc(&a)?; out(&v, ok) }, Command::SiliconRoute(a) => { let (v, ok) = hotpath_cli::run_silicon_route(&a)?; out(&v, ok) },
         } }

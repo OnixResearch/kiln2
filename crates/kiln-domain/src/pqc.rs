@@ -4,7 +4,10 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 // pqc-interop-quarantine: RFC 7250 Iroh RPK Ed25519 and hybrid Ed25519+ML-DSA-87 transition verification
-use ed25519_dalek::{Signature as Ed25519Signature, VerifyingKey as Ed25519VerifyingKey};
+use ed25519_dalek::{
+    Signature as Ed25519Signature, Signer as Ed25519Signer, SigningKey as Ed25519SigningKey,
+    VerifyingKey as Ed25519VerifyingKey,
+};
 use fips204::ml_dsa_87::{
     PK_LEN as FIPS204_ML_DSA_87_PK_LEN, PublicKey as MlDsa87PublicKey,
     SIG_LEN as FIPS204_ML_DSA_87_SIG_LEN,
@@ -506,6 +509,11 @@ pub fn verify_ed25519_strict(
     signature: &[u8],
 ) -> Result<(), PqcPolicyError> {
     verify_ed25519_half(message, public_key, signature)
+}
+
+pub fn sign_ed25519_seed(seed: &[u8; 32], message: &[u8]) -> ([u8; 32], [u8; 64]) {
+    let sk = Ed25519SigningKey::from_bytes(seed);
+    (sk.verifying_key().to_bytes(), sk.sign(message).to_bytes())
 }
 
 fn verify_ed25519_half(

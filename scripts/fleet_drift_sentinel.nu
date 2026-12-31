@@ -919,9 +919,40 @@ def run-live-scan [
                 ($remote_offer | reject drifts)
             ]
         }
+        mantle_provenance: (probe-mantle-binary-provenance $local_svcs.services)
         drifts: $all_drifts
         non_claims: $SENTINEL_NON_CLAIMS
     }
+}
+
+def probe-mantle-binary-provenance [local_services: list<record>]: nothing -> record {
+    let pubkeys_file = "/etc/molten/trusted-source-gate-pubkeys.json"
+    let home_mantle = if ($env.HOME? | default "" | is-not-empty) { $"($env.HOME)/.local/bin/mantle" } else { "" }
+    let path_mantle = (try { (which mantle | get -o 0.path | default "") } catch { "" })
+    let mantle_bin = ([$home_mantle $path_mantle "/run/current-system/sw/bin/mantle"] | where {|p| ($p | is-not-empty) and ($p | path exists) } | first | default "")
+    if ($mantle_bin | is-empty) or (not ($pubkeys_file | path exists)) {
+        return { checked: 0, verified: 0, all_verified: true, binaries: [] }
+    }
+    let pubkey = (try { (open --raw $pubkeys_file | from json).ed25519_public_keys.0? | default "" } catch { "" })
+    if ($pubkey | is-empty) {
+        return { checked: 0, verified: 0, all_verified: true, binaries: [] }
+    }
+    let bins = (
+        $local_services
+        | each {|s|
+            let parsed = ($s.exec_start | parse --regex 'path=(/mantle/store/[^ ;]+)')
+            if ($parsed | is-not-empty) { $parsed.0.capture0 } else { "" }
+        }
+        | where {|p| ($p | str ends-with "/bin/kiln2") or ($p | str ends-with "/bin/molten") }
+        | uniq
+    )
+    let results = ($bins | each {|bp|
+        let r = (^$mantle_bin elf verify-provenance $bp --trusted-pubkey $pubkey --json | complete)
+        let ok = if $r.exit_code == 0 { (try { ($r.stdout | from json).verified? | default false } catch { false }) } else { false }
+        { binary: $bp, verified: $ok, signer_pubkey: $pubkey }
+    })
+    let verified_cnt = ($results | where verified == true | length)
+    { checked: ($results | length), verified: $verified_cnt, all_verified: ($verified_cnt == ($results | length)), binaries: $results }
 }
 
 def build-remediation-proposal-item [drift: record, aspen3_ssh: string]: nothing -> record {

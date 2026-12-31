@@ -109,6 +109,10 @@ def write-auth-headers [url: string]: nothing -> record {
     if not (is-loopback-url $url) {
         return {}
     }
+    let cap_tok = ($env.KILN2_CAPABILITY_TOKEN? | default "" | str trim)
+    if ($cap_tok | is-not-empty) {
+        return { Authorization: $"Capability ($cap_tok)" }
+    }
     let from_env = ($env.KILN2_WRITE_TOKEN? | default "" | str trim)
     if ($from_env | is-not-empty) {
         return { Authorization: $"Bearer ($from_env)" }

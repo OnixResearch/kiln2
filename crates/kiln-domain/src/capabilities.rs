@@ -197,6 +197,9 @@ impl Blake3Hex64 {
     pub fn hash_bytes(bytes: &[u8]) -> Self {
         Self(*blake3::hash(bytes).as_bytes())
     }
+    pub fn hash_slices(parts: &[&[u8]]) -> Self {
+        Self(domain_hash_parts(parts))
+    }
     pub fn parse(raw: &str) -> Result<Self, CapabilityError> {
         let hex = raw.strip_prefix(B3_WIRE_PREFIX).unwrap_or(raw);
         if hex.starts_with(B3_WIRE_PREFIX) {

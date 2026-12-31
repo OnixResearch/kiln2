@@ -62,7 +62,7 @@ secret-screen-core = { path = "../secret-screen-core" }
 # Minimal audited crates.io dependencies (zero OpenSSL, zero SQLite, zero unsafe)
 blake3 = { version = "1.8.3", default-features = false }
 clap = { version = "4.6", features = ["derive", "env"] }
-ed25519-dalek = { version = "3.0.0", default-features = false }
+ed25519-dalek = { version = "3.0.0", default-features = false } # pqc-interop-quarantine: hybrid Ed25519+ML-DSA-87 & RFC 7250 RPK peer interop only
 fips204 = { version = "0.5.2", default-features = false, features = ["ml-dsa-87"] }
 hmac = { version = "0.13", default-features = false }
 iroh-base = { version = "1.5.0", default-features = false, features = ["key"] }
@@ -106,5 +106,11 @@ artifact-binding-core = { path = "../artifact/crates/artifact-binding-core" }
 
 [patch."https://seed.radicle.garden/zA14jhTdwST4PxPBdsryc4zS7Kpq.git"]
 content-identity-core = { path = "../content-identity-core" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
 
 

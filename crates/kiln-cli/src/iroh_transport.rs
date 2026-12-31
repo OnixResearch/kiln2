@@ -183,10 +183,11 @@ def_fns! {
         tokio::time::timeout(timeout, async {
             let cached = { let mut g = pc.pool.lock().await; match g.get(&key) { Some(c) if c.close_reason().is_none() => Some(c.clone()), Some(_) => { g.remove(&key); None } None => None } };
             let mut retried = false;
-            if let Some(conn) = cached { if let Ok(resp) = roundtrip_on_conn(&conn, payload).await { pc.stats.pool_hits.fetch_add(1, Ordering::Relaxed); return Ok(resp); } pc.pool.lock().await.remove(&key); retried = true; }
+            if let Some(conn) = cached { if let Ok(resp) = roundtrip_on_conn(&conn, payload).await { pc.stats.pool_hits.fetch_add(1, Ordering::Relaxed); return Ok(resp); } let mut g = pc.pool.lock().await; if g.get(&key).is_some_and(|cur| cur.stable_id() == conn.stable_id()) { g.remove(&key); } retried = true; }
             let conn = pc.endpoint.connect_with(pc.client_cfg, peer.addr, &sn).map_err(|e| format!("quic connect_with: {e}"))?.await.map_err(|e| format!("quic handshake failed: {e}"))?;
             pc.stats.pool_connects.fetch_add(1, Ordering::Relaxed); if retried { pc.stats.pool_reconnects.fetch_add(1, Ordering::Relaxed); }
-            let resp = roundtrip_on_conn(&conn, payload).await?; pc.pool.lock().await.insert(key, conn); Ok::<Vec<u8>, String>(resp)
+            let sid = conn.stable_id(); pc.pool.lock().await.insert(key, conn.clone());
+            match roundtrip_on_conn(&conn, payload).await { Ok(resp) => Ok::<Vec<u8>, String>(resp), Err(e) => { let mut g = pc.pool.lock().await; if g.get(&key).is_some_and(|cur| cur.stable_id() == sid) { g.remove(&key); } Err(e) } }
         }).await.map_err(|_| format!("quic RPC timed out after {}ms", timeout.as_millis()))?
     }
     async fn handle_inbound_connection(incoming: noq::Incoming, allowed: Arc<BTreeSet<EndpointId>>, tx: mpsc::UnboundedSender<InboundIrohCall>) {

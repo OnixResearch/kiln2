@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock as StdRwLock};
+use std::sync::{Arc, OnceLock, RwLock as StdRwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bounded_http_core as http;
@@ -143,26 +143,28 @@ def_fns! {
     impl ParsedReq { fn hdr(&self, name: &str) -> Option<&str> { self.headers.get(name).map(String::as_str) } }
     #[derive(Default)] struct ReadCacheMap { epoch: u64, entries: BTreeMap<String, (u16, &'static str, Arc<Vec<u8>>)> }
     #[derive(Default)] struct ServeMetrics { http_reqs: AtomicU64, cache_hits: AtomicU64, cache_misses: AtomicU64, write_commits: AtomicU64, repl_ok: AtomicU64, repl_err: AtomicU64, last_write_us: AtomicU64, last_repl_us: AtomicU64, projects_elided: AtomicU64, projects_bytes_saved: AtomicU64, log_pruned: AtomicU64, redb_compactions: AtomicU64, active_sse: AtomicU64, keepalive_reused: AtomicU64 }
-    struct ServeState { env: Env, actor: asp::SdlcDataspaceActor, stream: Stream, last_now_ms: u64, db: Option<Database>, replicated_peers_ok: usize, seen_deliveries: BTreeSet<String>, role: NodeRole, leader_hint: Option<String>, trace_turns: Vec<TraceTurnRecord>, cas_mem: BTreeMap<String, Vec<u8>>, last_leader_contact: Instant, snap_dirty: bool, cached_projects_root: String, cached_forge_root: String, pruned_since_compact: u64 }
+    struct ServeState { env: Env, actor: asp::SdlcDataspaceActor, stream: Stream, last_now_ms: u64, db: Option<Database>, replicated_peers_ok: usize, seen_deliveries: BTreeSet<String>, role: NodeRole, leader_hint: Option<String>, trace_turns: Vec<TraceTurnRecord>, cas_mem: BTreeMap<String, Vec<u8>>, last_leader_contact: Instant, snap_dirty: bool, cached_projects_root: String, cached_forge_root: String, ext_digest_tail: Vec<u8>, cached_projects_digest: Blake3Hex64, pruned_since_compact: u64 }
     struct ServeCtx { cfg: Cfg, cl: String, iroh: Option<Arc<IrohRuntimeHandle>>, state: AsyncRwLock<ServeState>, write_gate: AsyncMutex<()>, sse_tx: broadcast::Sender<String>, sse_sem: Arc<Semaphore>, cache_epoch: AtomicU64, read_cache: StdRwLock<ReadCacheMap>, metrics: ServeMetrics, served: AtomicUsize, in_flight: AtomicUsize, drained: Notify, limit: usize, shutdown_tx: watch::Sender<bool> }
     impl ServeCtx { fn bump_cache(&self) { self.cache_epoch.fetch_add(1, Ordering::AcqRel); } }
-    struct PendingCommit { prev_commit: u64, projects_dirty: bool, started: Instant, env: Env }
+    struct PendingCommit { prev_commit: u64, projects_dirty: bool, pruned: u64, started: Instant, env: Env }
     fn te(m: &str) -> CliError { CliError::Transport(m.into()) }
     fn td<E: std::fmt::Debug>(e: E) -> CliError { CliError::Transport(format!("bounded-http: {e:?}")) }
     fn opt<'a>(v: Option<&'a str>, m: &str) -> Res<&'a str> { v.ok_or_else(|| te(m)) }
     fn check_nc(nc: &[String]) -> Res<()> { guard_all! { te; (!nc.is_empty() && nc.iter().all(|s| !s.trim().is_empty() && !has_secret(s)), "non_claims missing or secret-bearing") }; Ok(()) }
     pub fn compute_redb_snapshot_blake3(snap: &Snap) -> Res<Blake3Hex64> { Ok(Blake3Hex64::hash_bytes(&serde_json::to_vec(snap)?)) }
     fn projects_digest(projects: &BTreeMap<String, EnrolledProject>) -> Res<Blake3Hex64> { Ok(Blake3Hex64::hash_bytes(&serde_json::to_vec(projects)?)) }
-    fn effective_digest_for(actor: &asp::SdlcDataspaceActor, projects: &BTreeMap<String, EnrolledProject>, forge_events: &[VerifiedForgeEvent], workflows: &[lat::CompiledWorkflow]) -> Res<Blake3Hex64> {
-        let base = actor.snapshot().state_digest;
-        if projects.is_empty() && forge_events.is_empty() && workflows.is_empty() { Ok(base) } else if workflows.is_empty() { Ok(Blake3Hex64::hash_bytes(&serde_json::to_vec(&(&base, projects, forge_events))?)) } else { Ok(Blake3Hex64::hash_bytes(&serde_json::to_vec(&(&base, projects, forge_events, workflows))?)) }
+    fn build_ext_digest_tail(projects: &BTreeMap<String, EnrolledProject>, forge_events: &[VerifiedForgeEvent], workflows: &[lat::CompiledWorkflow]) -> Res<Vec<u8>> {
+        if projects.is_empty() && forge_events.is_empty() && workflows.is_empty() { return Ok(Vec::new()); }
+        let (pj, fj) = (serde_json::to_vec(projects)?, serde_json::to_vec(forge_events)?);
+        let mut out = Vec::with_capacity(pj.len() + fj.len() + 64); out.push(b','); out.extend_from_slice(&pj); out.push(b','); out.extend_from_slice(&fj);
+        if !workflows.is_empty() { out.push(b','); out.extend_from_slice(&serde_json::to_vec(workflows)?); }
+        out.push(b']'); Ok(out)
     }
-    fn effective_snap(actor: &asp::SdlcDataspaceActor, env: &Env) -> Res<Snap> {
-        let mut s = actor.snapshot();
-        s.sequence = s.sequence.saturating_add(env.ext_sequence);
-        s.state_digest = effective_digest_for(actor, &env.projects, &env.forge_events, &env.compiled_workflows)?;
-        Ok(s)
-    }
+    fn effective_digest_with_tail(base: Blake3Hex64, ext_tail: &[u8]) -> Blake3Hex64 { if ext_tail.is_empty() { base } else { let w = base.to_wire(); Blake3Hex64::hash_slices(&[b"[\"", w.as_bytes(), b"\"", ext_tail]) } }
+    fn refresh_ext_cache(st: &mut ServeState) -> Res<()> { st.ext_digest_tail = build_ext_digest_tail(&st.env.projects, &st.env.forge_events, &st.env.compiled_workflows)?; st.cached_projects_digest = projects_digest(&st.env.projects)?; Ok(()) }
+    fn effective_digest_for(actor: &asp::SdlcDataspaceActor, projects: &BTreeMap<String, EnrolledProject>, forge_events: &[VerifiedForgeEvent], workflows: &[lat::CompiledWorkflow]) -> Res<Blake3Hex64> { Ok(effective_digest_with_tail(actor.snapshot().state_digest, &build_ext_digest_tail(projects, forge_events, workflows)?)) }
+    fn effective_snap_state(st: &ServeState) -> Snap { let mut s = st.actor.snapshot(); s.sequence = s.sequence.saturating_add(st.env.ext_sequence); s.state_digest = effective_digest_with_tail(s.state_digest, &st.ext_digest_tail); s }
+    fn effective_snap(actor: &asp::SdlcDataspaceActor, env: &Env) -> Res<Snap> { let mut s = actor.snapshot(); s.sequence = s.sequence.saturating_add(env.ext_sequence); s.state_digest = effective_digest_with_tail(s.state_digest, &build_ext_digest_tail(&env.projects, &env.forge_events, &env.compiled_workflows)?); Ok(s) }
     fn http_tok(h: &str) -> Option<&str> { h.lines().next()?.split_whitespace().nth(1) }
     fn has_forbidden_cmd(s: &str) -> bool { let l = s.to_ascii_lowercase(); matches!(l.trim(), "nix" | "sh" | "bash" | "python" | "python3") || ["nix-env", "nix-build", "nixos-rebuild", "switch-to-configuration", "/nix/store", "sqlite", "rusqlite", "libsqlite", "/bin/sh", "bash", "python3"].iter().any(|p| l.contains(p)) }
     fn check_steer_field(s: &str, m: &str) -> Res<String> { guard_all! { te; (!has_secret(s), "secret-bearing steering input rejected"), (!has_forbidden_cmd(s), "forbidden Nix, SQLite, or shell command rejected"), (!s.trim().is_empty(), m) }; Ok(s.trim().into()) }
@@ -307,12 +309,12 @@ def_fns! {
             edge.apply_leadership_transfer(&tx)?;
             if let Some(ld) = edge.leader_node_id() { rcpt.leader_node_id = ld.into(); env.leader_node_id = ld.into(); env.hard_state.leader_id = Some(ld.into()); }
         }
-        if !from_db && let Some(d) = db.as_ref() { let _ = persist_commit_atomic(Some(d), &mut BTreeMap::new(), &Cfg::default(), mk! { PersistBatch { force_snap: false, projects_dirty: true, trace_rec: None, cas_blocks: &[] } }, &env)?; }
+        if !from_db && let Some(d) = db.as_ref() { let _ = persist_commit_atomic(Some(d), &mut BTreeMap::new(), &Cfg::default(), mk! { PersistBatch { force_snap: false, projects_dirty: true, trace_rec: None, cas_blocks: &[] } }, &mut env)?; }
         Ok((env, rcpt, db))
     }
     fn claim_num(id: &str) -> Option<u64> { id.strip_prefix("claim-")?.parse().ok() }
     fn scope_covers(outer: &ClaimScope, inner: &ClaimScope) -> bool { outer.target == inner.target && (outer.is_whole_target() || outer.unit == inner.unit || inner.unit.strip_prefix(outer.unit.as_str()).is_some_and(|r| r.starts_with('/'))) }
-    fn status_reason(code: u16) -> &'static str { map_match! { code => { 200 => "OK", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 409 => "Conflict", 413 => "Payload Too Large", 500 => "Internal Server Error", 503 => "Service Unavailable", _ => "Error" } } }
+    fn status_reason(code: u16) -> &'static str { map_match! { code => { 200 => "OK", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 409 => "Conflict", 413 => "Payload Too Large", 500 => "Internal Server Error", 501 => "Not Implemented", 503 => "Service Unavailable", _ => "Error" } } }
     fn ct_eq(a: &str, b: &str) -> bool { let (ab, bb) = (a.as_bytes(), b.as_bytes()); ab.len() == bb.len() && ab.iter().zip(bb).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0 }
     fn peer_id_matches(expected_csv: &str, got: &str) -> bool { expected_csv.split(',').map(str::trim).filter(|s| !s.is_empty()).any(|p| ct_eq(got, p)) }
     fn require_peer_auth(cfg: &Cfg, req: &ParsedReq, unset_code: u16, bad_code: u16) -> Result<(), (u16, String)> {
@@ -321,9 +323,17 @@ def_fns! {
         if !req.hdr("x-kiln2-peer-id").is_some_and(|got| peer_id_matches(expected, got)) { return Err(http_err(bad_code, "missing or invalid X-Kiln2-Peer-Id")); }
         Ok(())
     }
+    type SecretFileCache = StdRwLock<BTreeMap<String, (Option<SystemTime>, u64, String)>>;
+    fn cached_read_secret_file(path: &str) -> Result<String, std::io::Error> {
+        static CACHE: OnceLock<SecretFileCache> = OnceLock::new();
+        let meta = fs::metadata(path)?; let sig = (meta.modified().ok(), meta.len());
+        let lock = CACHE.get_or_init(|| StdRwLock::new(BTreeMap::new()));
+        if let Ok(g) = lock.read() && let Some((m, l, v)) = g.get(path) && *m == sig.0 && *l == sig.1 { return Ok(v.clone()); }
+        let raw = fs::read_to_string(path)?; if let Ok(mut g) = lock.write() { g.insert(path.to_owned(), (sig.0, sig.1, raw.clone())); } Ok(raw)
+    }
     fn require_local_write_auth(cfg: &Cfg, req: &ParsedReq) -> Result<(), (u16, String)> {
         let Some(path) = cfg.local_write_token_file.as_deref().map(str::trim).filter(|s| !s.is_empty()) else { return Ok(()); };
-        let raw = fs::read_to_string(path).map_err(|_| http_err(503, "local write token file unavailable"))?;
+        let raw = cached_read_secret_file(path).map_err(|_| http_err(503, "local write token file unavailable"))?;
         let exp = raw.trim(); if exp.is_empty() { return Err(http_err(503, "local write token file empty")); }
         let got = req.hdr("authorization").and_then(|v| v.split_once(' ')).filter(|(s, _)| s.eq_ignore_ascii_case("bearer")).map(|(_, t)| t.trim());
         if got.is_some_and(|t| ct_eq(exp, t)) { Ok(()) } else { Err(http_err(401, "missing or invalid Authorization Bearer token")) }
@@ -442,15 +452,17 @@ def_fns! {
     }
     fn should_compact_snap(has_db: bool, interval: u64, commit_index: u64, force: bool) -> bool { !has_db || force || commit_index.is_multiple_of(if interval == 0 { DEFAULT_SNAPSHOT_INTERVAL } else { interval }) }
     #[derive(Clone, Copy)] struct PersistBatch<'a> { force_snap: bool, projects_dirty: bool, trace_rec: Option<&'a TraceTurnRecord>, cas_blocks: &'a [(String, Vec<u8>)] }
-    fn persist_commit_atomic(db: Option<&Database>, cas_mem: &mut BTreeMap<String, Vec<u8>>, cfg: &Cfg, batch: PersistBatch<'_>, env: &Env) -> Res<(bool, u64)> {
+    fn persist_commit_atomic(db: Option<&Database>, cas_mem: &mut BTreeMap<String, Vec<u8>>, cfg: &Cfg, batch: PersistBatch<'_>, env: &mut Env) -> Res<(bool, u64)> {
         let (bytes, mut pruned) = (serde_json::to_vec(env)?, 0u64);
+        let slim_log = if db.is_some() && !batch.projects_dirty && !env.projects.is_empty() && env.state_roots.contains_key("projects_root") { let saved = std::mem::take(&mut env.projects); let res = serde_json::to_vec(env); env.projects = saved; res.ok() } else { None };
+        let log_slice = slim_log.as_deref().unwrap_or(&bytes);
         if let Some(d) = db {
             let wtx = d.begin_write().map_err(|e| te(&format!("redb write tx: {e}")))?;
             {
                 if !batch.cas_blocks.is_empty() { let mut ct = wtx.open_table(REDB_CAS_BLOCKS_TABLE).map_err(|e| te(&format!("redb cas table: {e}")))?; for (hex, blk) in batch.cas_blocks { ct.insert(hex.as_str(), blk.as_slice()).map_err(|e| te(&format!("redb cas put: {e}")))?; } }
                 if let Some(rec) = batch.trace_rec { let tb = serde_json::to_vec(rec)?; wtx.open_table(REDB_TRACE_LOG_TABLE).map_err(|e| te(&format!("redb trace_log: {e}")))?.insert(rec.turn_index, tb.as_slice()).map_err(|e| te(&format!("redb trace put: {e}")))?; }
                 wtx.open_table(REDB_HARD_STATE_TABLE).map_err(|e| te(&format!("redb hard_state: {e}")))?.insert("current", bytes.as_slice()).map_err(|e| te(&format!("redb insert current: {e}")))?;
-                { let mut lt = wtx.open_table(REDB_RAFT_LOG_TABLE).map_err(|e| te(&format!("redb raft_log: {e}")))?; lt.insert(env.hard_state.commit_index, bytes.as_slice()).map_err(|e| te(&format!("redb insert log: {e}")))?; let cutoff = env.hard_state.commit_index.saturating_sub(MAX_REDB_RAFT_LOG_WINDOW); if cutoff > 0 { let old: Vec<u64> = lt.range(..=cutoff).map_err(|e| te(&format!("redb prune range: {e}")))?.filter_map(|i| i.ok().map(|(k, _)| k.value())).collect(); for k in old { if lt.remove(k).map_err(|e| te(&format!("redb prune rm: {e}")))?.is_some() { pruned = pruned.saturating_add(1); } } } }
+                { let mut lt = wtx.open_table(REDB_RAFT_LOG_TABLE).map_err(|e| te(&format!("redb raft_log: {e}")))?; lt.insert(env.hard_state.commit_index, log_slice).map_err(|e| te(&format!("redb insert log: {e}")))?; let cutoff = env.hard_state.commit_index.saturating_sub(MAX_REDB_RAFT_LOG_WINDOW); if cutoff > 0 { let old: Vec<u64> = lt.range(..=cutoff).map_err(|e| te(&format!("redb prune range: {e}")))?.filter_map(|i| i.ok().map(|(k, _)| k.value())).collect(); for k in old { if lt.remove(k).map_err(|e| te(&format!("redb prune rm: {e}")))?.is_some() { pruned = pruned.saturating_add(1); } } } }
                 if batch.projects_dirty { let mut pt = wtx.open_table(REDB_PROJECTS_TABLE).map_err(|e| te(&format!("redb projects: {e}")))?; let stale: Vec<String> = pt.iter().map_err(|e| te(&format!("redb projects iter: {e}")))?.filter_map(|i| i.ok().map(|(k, _)| k.value().to_owned())).filter(|k| !env.projects.contains_key(k)).collect(); for k in stale { let _ = pt.remove(k.as_str()).map_err(|e| te(&format!("redb projects rm: {e}")))?; } for (repo, proj) in &env.projects { let pb = serde_json::to_vec(proj)?; pt.insert(repo.as_str(), pb.as_slice()).map_err(|e| te(&format!("redb projects put: {e}")))?; } }
             }
             wtx.commit().map_err(|e| te(&format!("redb commit: {e}")))?;
@@ -459,16 +471,30 @@ def_fns! {
         let wrote = if let Some(path) = cfg.redb_snapshot_path.as_deref() && should_compact_snap(db.is_some(), cfg.snapshot_interval, env.hard_state.commit_index, batch.force_snap) { write_snap_file(path, env.hard_state.commit_index, &bytes)?; true } else { false };
         Ok((wrote, pruned))
     }
-    fn persist_hard_state_only(cfg: &Cfg, st: &mut ServeState, force_snap: bool) -> Res<u64> { let (w, p) = persist_commit_atomic(st.db.as_ref(), &mut st.cas_mem, cfg, mk! { PersistBatch { force_snap, projects_dirty: false, trace_rec: None, cas_blocks: &[] } }, &st.env)?; st.snap_dirty = !w; st.pruned_since_compact = st.pruned_since_compact.saturating_add(p); Ok(p) }
-    fn compact_redb_if_needed(st: &mut ServeState, force: bool) -> bool { if !(force || st.pruned_since_compact >= 32) { return false; } let Some(db) = st.db.as_mut() else { return false; }; let ok = db.compact().unwrap_or(false); st.pruned_since_compact = 0; ok }
+    fn persist_hard_state_only(cfg: &Cfg, st: &mut ServeState, force_snap: bool) -> Res<u64> { let (w, p) = persist_commit_atomic(st.db.as_ref(), &mut st.cas_mem, cfg, mk! { PersistBatch { force_snap, projects_dirty: false, trace_rec: None, cas_blocks: &[] } }, &mut st.env)?; st.snap_dirty = !w; st.pruned_since_compact = st.pruned_since_compact.saturating_add(p); Ok(p) }
+    fn compact_redb_if_needed(st: &mut ServeState, force: bool) -> bool { if !(force || st.pruned_since_compact >= 16) { return false; } let Some(db) = st.db.as_mut() else { return false; }; let ok = db.compact().unwrap_or(false); st.pruned_since_compact = 0; ok }
+    fn redb_slim_and_prune_on_boot(db: &Database, cur: &Env) -> Res<(u64, u64)> {
+        let (cur_proot, cutoff, mut pruned, mut slimmed) = (cur.state_roots.get("projects_root").map(String::as_str), cur.hard_state.commit_index.saturating_sub(MAX_REDB_RAFT_LOG_WINDOW), 0u64, 0u64);
+        let wtx = db.begin_write().map_err(|e| te(&format!("redb boot tx: {e}")))?;
+        {
+            let mut lt = wtx.open_table(REDB_RAFT_LOG_TABLE).map_err(|e| te(&format!("redb raft_log: {e}")))?;
+            if cutoff > 0 { let old: Vec<u64> = lt.range(..=cutoff).map_err(|e| te(&format!("redb boot prune: {e}")))?.filter_map(|i| i.ok().map(|(k, _)| k.value())).collect(); for k in old { if lt.remove(k).map_err(|e| te(&format!("redb boot rm: {e}")))?.is_some() { pruned = pruned.saturating_add(1); } } }
+            if let Some(proot) = cur_proot && !cur.projects.is_empty() {
+                let mut updates: Vec<(u64, Vec<u8>)> = Vec::new();
+                for item in lt.iter().map_err(|e| te(&format!("redb boot iter: {e}")))? { let (k, v) = item.map_err(|e| te(&format!("redb boot entry: {e}")))?; let raw = v.value(); if raw.len() > 8_192 && let Ok(mut e) = serde_json::from_slice::<Env>(raw) && !e.projects.is_empty() && e.state_roots.get("projects_root").map(String::as_str) == Some(proot) { e.projects.clear(); if let Ok(sb) = serde_json::to_vec(&e) && sb.len() < raw.len() { updates.push((k.value(), sb)); } } }
+                for (k, sb) in updates { lt.insert(k, sb.as_slice()).map_err(|e| te(&format!("redb boot slim: {e}")))?; slimmed = slimmed.saturating_add(1); }
+            }
+        }
+        wtx.commit().map_err(|e| te(&format!("redb boot commit: {e}")))?; Ok((pruned, slimmed))
+    }
     fn redb_read_log_since(db: Option<&Database>, cur: &Env, since: u64) -> Res<Vec<Env>> {
         let Some(d) = db else { return Ok(if cur.hard_state.commit_index > since { vec![cur.clone()] } else { Vec::new() }); };
         if since == u64::MAX || since >= cur.hard_state.commit_index { return Ok(Vec::new()); }
         let rtx = d.begin_read().map_err(|e| te(&format!("redb read tx: {e}")))?;
         let t = match rtx.open_table(REDB_RAFT_LOG_TABLE) { Ok(t) => t, Err(TableError::TableDoesNotExist(_)) => return Ok(vec![cur.clone()]), Err(e) => return Err(te(&format!("redb raft_log: {e}"))) };
         if let Some(min_k) = t.first().map_err(|e| te(&format!("redb first: {e}")))?.map(|(k, _)| k.value()) && since > 0 && min_k > since.saturating_add(1) { return Ok(vec![cur.clone()]); }
-        let mut out = Vec::new();
-        for item in t.range(since.saturating_add(1)..).map_err(|e| te(&format!("redb range: {e}")))? { let (_, v) = item.map_err(|e| te(&format!("redb range entry: {e}")))?; out.push(serde_json::from_slice::<Env>(v.value())?); }
+        let (cur_proot, empty_proot, cas_t, mut out) = (cur.state_roots.get("projects_root").map(String::as_str), Blake3Hex64::hash_bytes(b"{}").to_hex(), rtx.open_table(REDB_CAS_BLOCKS_TABLE).ok(), Vec::new());
+        for item in t.range(since.saturating_add(1)..).map_err(|e| te(&format!("redb range: {e}")))? { let (_, v) = item.map_err(|e| te(&format!("redb range entry: {e}")))?; let mut e = serde_json::from_slice::<Env>(v.value())?; if e.projects.is_empty() && let Some(pr) = e.state_roots.get("projects_root").map(String::as_str) && pr != empty_proot { if cur_proot == Some(pr) && !cur.projects.is_empty() { e.projects.clone_from(&cur.projects); } else if let Some(raw_p) = cas_t.as_ref().and_then(|ct| ct.get(pr).ok().flatten()) && let Ok(pm) = serde_json::from_slice::<BTreeMap<String, EnrolledProject>>(raw_p.value()) { e.projects = pm; } else { return Ok(vec![cur.clone()]); } } out.push(e); }
         out.sort_by_key(|e| e.hard_state.commit_index); if out.is_empty() && cur.hard_state.commit_index > since { out.push(cur.clone()); } Ok(out)
     }
     fn redb_log_entries(db: Option<&Database>) -> u64 { db.and_then(|d| d.begin_read().ok()).and_then(|r| r.open_table(REDB_RAFT_LOG_TABLE).ok()).and_then(|t| t.len().ok()).unwrap_or(0) }
@@ -502,16 +528,17 @@ def_fns! {
     fn commit_local_with_trace(cfg: &Cfg, st: &mut ServeState, kind: &str, pre_digest: Blake3Hex64, ts: u64, payload_json: serde_json::Value, projects_dirty: bool) -> Result<(Snap, PendingCommit), (u16, String)> {
         let started = Instant::now();
         let (prev_commit, forge_dirty) = (st.env.hard_state.commit_index, kind == "github_webhook");
+        if projects_dirty || forge_dirty || kind == "workflow_admit" { refresh_ext_cache(st).map_err(|e| http_err(500, &e.to_string()))?; }
         sync_hard_state(&mut st.env);
-        let snap = effective_snap(&st.actor, &st.env).map_err(|e| http_err(500, &e.to_string()))?;
+        let snap = effective_snap_state(st);
         let (rec, trace_blk) = build_trace_turn(st, kind, (pre_digest, snap.state_digest), ts, payload_json).map_err(|e| http_err(500, &e.to_string()))?;
         prepare_redb_envelope(&mut st.env, snap.clone()).map_err(|e| http_err(500, &e.to_string()))?;
         st.env.last_trace_turn = Some(rec.clone());
         let mut cas_blocks = collect_state_cas_blocks(&mut st.env, &snap, &rec.turn_hash, &mut st.cached_projects_root, &mut st.cached_forge_root, projects_dirty, forge_dirty).map_err(|e| http_err(500, &e.to_string()))?;
         cas_blocks.push(trace_blk);
-        let (wrote, pruned) = persist_commit_atomic(st.db.as_ref(), &mut st.cas_mem, cfg, mk! { PersistBatch { force_snap: false, projects_dirty, trace_rec: Some(&rec), cas_blocks: &cas_blocks } }, &st.env).map_err(|e| http_err(500, &e.to_string()))?;
+        let (wrote, pruned) = persist_commit_atomic(st.db.as_ref(), &mut st.cas_mem, cfg, mk! { PersistBatch { force_snap: false, projects_dirty, trace_rec: Some(&rec), cas_blocks: &cas_blocks } }, &mut st.env).map_err(|e| http_err(500, &e.to_string()))?;
         st.snap_dirty = !wrote; st.pruned_since_compact = st.pruned_since_compact.saturating_add(pruned); st.trace_turns.push(rec);
-        Ok((snap, mk! { PendingCommit { prev_commit, projects_dirty, started, env: st.env.clone() } }))
+        Ok((snap, mk! { PendingCommit { prev_commit, projects_dirty, pruned, started, env: st.env.clone() } }))
     }
     fn apply_claim_acquire_at(actor: &mut asp::SdlcDataspaceActor, now_ms: u64, req: ClaimAcquireRequest) -> Result<ClaimMutationResponse, (u16, String)> {
         let (holder, scopes, purpose, whole_reason) = (parse_holder(req.holder)?, check_scopes(req.scopes)?, check_clean(&req.purpose, "invalid claim purpose")?, req.whole_reason.map(|r| check_clean(&r, "invalid whole_reason")).transpose()?);
@@ -593,12 +620,12 @@ def_fns! {
         if !is_loopback_host_port(hp) { return None; }
         if let Ok(v) = std::env::var("KILN2_WRITE_TOKEN") && !v.trim().is_empty() { return Some(v.trim().to_owned()); }
         let path = std::env::var("KILN2_WRITE_TOKEN_FILE").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "/etc/kiln2/local-write.token".into());
-        fs::read_to_string(path).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+        cached_read_secret_file(&path).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
     }
     pub(crate) fn peer_http(raw: &str, method: &str, path: &str, peer_id: &str, body: Option<&[u8]>, max_resp: u64) -> Option<(u16, String)> {
-        let (hp, tmo) = (raw.trim().strip_prefix("http://").unwrap_or(raw.trim()).trim_end_matches('/'), Duration::from_secs(2));
+        let (hp, tmo) = (raw.trim().strip_prefix("http://").unwrap_or(raw.trim()).trim_end_matches('/'), Duration::from_secs(5));
         let mut sock = TcpStream::connect_timeout(&hp.to_socket_addrs().ok()?.next()?, tmo).ok()?;
-        let _ = (sock.set_read_timeout(Some(tmo)), sock.set_write_timeout(Some(tmo)));
+        let _ = (sock.set_nodelay(true), sock.set_read_timeout(Some(tmo)), sock.set_write_timeout(Some(tmo)));
         let auth = if peer_id.is_empty() && method == "POST" { local_write_bearer(hp).map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n")) } else { String::new() };
         let cl = body.map_or_else(String::new, |b| format!("Content-Type: application/json\r\nContent-Length: {}\r\n", b.len()));
         sock.write_all(format!("{method} {path} HTTP/1.1\r\nHost: {hp}\r\nX-Kiln2-Peer-Id: {peer_id}\r\n{auth}{cl}Connection: close\r\n\r\n").as_bytes()).ok()?;
@@ -609,8 +636,9 @@ def_fns! {
     }
     async fn peer_http_async(raw: &str, method: &str, path: &str, peer_id: &str, body: Option<&[u8]>, max_resp: u64) -> Option<(u16, String)> {
         let hp = raw.trim().strip_prefix("http://").unwrap_or(raw.trim()).trim_end_matches('/').to_owned();
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
             let mut sock = AsyncTcpStream::connect(&hp).await.ok()?;
+            let _ = sock.set_nodelay(true);
             let cl = body.map_or_else(String::new, |b| format!("Content-Type: application/json\r\nContent-Length: {}\r\n", b.len()));
             sock.write_all(format!("{method} {path} HTTP/1.1\r\nHost: {hp}\r\nX-Kiln2-Peer-Id: {peer_id}\r\n{cl}Connection: close\r\n\r\n").as_bytes()).await.ok()?;
             if let Some(b) = body { sock.write_all(b).await.ok()?; }
@@ -649,6 +677,7 @@ def_fns! {
     }
     fn emit_sse_if_subscribed(ctx: &ServeCtx, st: &ServeState) { if ctx.sse_tx.receiver_count() > 0 && let Ok(frame) = build_cockpit_sse(st) { let _ = ctx.sse_tx.send(frame); } }
     async fn finish_replication(ctx: &ServeCtx, job: PendingCommit) -> usize {
+        if job.pruned > 0 { ctx.metrics.log_pruned.fetch_add(job.pruned, Ordering::Relaxed); }
         let repl_t0 = Instant::now();
         let (ok_n, higher_term) = push_envelope_to_peers_async(ctx, &job).await;
         let repl_us = u64::try_from(repl_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -662,7 +691,7 @@ def_fns! {
         ctx.bump_cache();
         emit_sse_if_subscribed(ctx, &st); ok_n
     }
-    fn apply_incoming_envelope(cfg: &Cfg, cl: &str, st: &mut ServeState, mut incoming: Env, strict: bool) -> Result<(Snap, u64), (u16, String)> {
+    fn apply_incoming_envelope(cfg: &Cfg, cl: &str, st: &mut ServeState, mut incoming: Env, strict: bool, projects_elided: bool) -> Result<(Snap, u64), (u16, String)> {
         sync_hard_state(&mut incoming);
         let mut edge = MoltenRaftRuntimeEdge::new(cl, st.env.generation.max(cfg.generation)).map_err(|e| http_err(400, &e.to_string()))?;
         (edge.last_term, edge.last_commit_index) = (st.env.hard_state.term, st.env.hard_state.commit_index);
@@ -671,25 +700,27 @@ def_fns! {
         if strict && (incoming.hard_state.commit_index <= st.env.hard_state.commit_index || incoming.snapshot.sequence <= cur_seq) { return Err(http_err(400, "catch-up entry commit_index or sequence not strictly monotonic")); }
         if !strict && incoming.snapshot.sequence < cur_seq { return Err(http_err(400, "replicated snapshot sequence regressed")); }
         let next_actor = hydrate_actor_from_envelope(&incoming).map_err(|e| http_err(400, &e.to_string()))?;
-        let next_snap = effective_snap(&next_actor, &incoming).map_err(|e| http_err(400, &e.to_string()))?;
+        let (proj_dirty, forge_dirty, wf_dirty) = (!projects_elided && incoming.projects != st.env.projects, incoming.forge_events != st.env.forge_events, incoming.compiled_workflows != st.env.compiled_workflows);
+        let next_snap = if !proj_dirty && !forge_dirty && !wf_dirty { let mut s = next_actor.snapshot(); s.sequence = s.sequence.saturating_add(incoming.ext_sequence); s.state_digest = effective_digest_with_tail(s.state_digest, &st.ext_digest_tail); s } else { effective_snap(&next_actor, &incoming).map_err(|e| http_err(400, &e.to_string()))? };
         if next_snap.state_digest != incoming.snapshot.state_digest { return Err(http_err(400, "replicated state_digest verification failed")); }
         let (mut new_turn, mut extra_blk) = (None, None);
         if let Some(turn) = incoming.last_trace_turn.clone() && !st.trace_turns.iter().any(|t| t.turn_index == turn.turn_index) { if let Ok(c) = canonical_turn_bytes(&turn) { extra_blk = Some((Blake3Hex64::hash_bytes(&c).to_hex(), c)); } new_turn = Some(turn); }
         let th = incoming.state_roots.get("trace_head_hash").map(String::as_str).filter(|s| !s.is_empty()).or_else(|| new_turn.as_ref().map(|t| t.turn_hash.as_str()).filter(|s| !s.is_empty())).unwrap_or_else(|| current_trace_head(&st.trace_turns, &st.env)).to_owned();
-        let (proj_dirty, forge_dirty) = (incoming.projects != st.env.projects, incoming.forge_events != st.env.forge_events);
         let mut cas_blocks = collect_state_cas_blocks(&mut incoming, &next_snap, &th, &mut st.cached_projects_root, &mut st.cached_forge_root, proj_dirty, forge_dirty).map_err(|e| http_err(500, &e.to_string()))?;
         if let Some(b) = extra_blk { cas_blocks.push(b); }
-        let (wrote, pruned) = persist_commit_atomic(st.db.as_ref(), &mut st.cas_mem, cfg, mk! { PersistBatch { force_snap: false, projects_dirty: proj_dirty, trace_rec: new_turn.as_ref(), cas_blocks: &cas_blocks } }, &incoming).map_err(|e| http_err(500, &e.to_string()))?;
+        let (wrote, pruned) = persist_commit_atomic(st.db.as_ref(), &mut st.cas_mem, cfg, mk! { PersistBatch { force_snap: false, projects_dirty: proj_dirty, trace_rec: new_turn.as_ref(), cas_blocks: &cas_blocks } }, &mut incoming).map_err(|e| http_err(500, &e.to_string()))?;
         st.snap_dirty = !wrote; st.pruned_since_compact = st.pruned_since_compact.saturating_add(pruned);
         if let Some(t) = new_turn { st.trace_turns.push(t); st.trace_turns.sort_by_key(|x| x.turn_index); }
         st.last_now_ms = st.last_now_ms.max(incoming.snapshot.active_claims.iter().map(|c| c.created_at_ms).max().unwrap_or(0));
         for ev in &incoming.forge_events { st.seen_deliveries.insert(ev.delivery_id.clone()); }
-        st.last_leader_contact = Instant::now(); (st.actor, st.env) = (next_actor, incoming); Ok((next_snap, pruned))
+        st.last_leader_contact = Instant::now(); (st.actor, st.env) = (next_actor, incoming);
+        if proj_dirty || forge_dirty || wf_dirty { let _ = refresh_ext_cache(st); }
+        Ok((next_snap, pruned))
     }
-    fn handle_raft_replicate(cfg: &Cfg, cl: &str, req: &ParsedReq, st: &mut ServeState) -> (u16, String) {
+    fn handle_raft_replicate(cfg: &Cfg, cl: &str, req: &ParsedReq, st: &mut ServeState, metrics: &ServeMetrics) -> (u16, String) {
         if req.method != "POST" { return http_err(405, "POST required for replication"); } else if let Err(e) = require_peer_auth(cfg, req, 403, 403) { return e; } else if u64::try_from(req.body.len()).unwrap_or(u64::MAX) > MAX_FLEET_HTTP_BYTES { return http_err(413, "replication payload exceeds MAX_FLEET_HTTP_BYTES"); }
         let incoming: Env = match serde_json::from_slice(&req.body) { Ok(v) => v, Err(e) => return http_err(400, &format!("invalid replication envelope: {e}")) };
-        match apply_incoming_envelope(cfg, cl, st, incoming, false) { Ok((snap, _)) => (200, serde_json::json!({ "replicated": true, "sequence": snap.sequence, "commit_index": st.env.hard_state.commit_index, "state_digest": snap.state_digest, "redb_durable": st.db.is_some() }).to_string()), Err(e) => e }
+        match apply_incoming_envelope(cfg, cl, st, incoming, false, false) { Ok((snap, p)) => { if p > 0 { metrics.log_pruned.fetch_add(p, Ordering::Relaxed); } (200, serde_json::json!({ "replicated": true, "sequence": snap.sequence, "commit_index": st.env.hard_state.commit_index, "state_digest": snap.state_digest, "redb_durable": st.db.is_some() }).to_string()) } Err(e) => e }
     }
     fn handle_raft_vote(cfg: &Cfg, req: &ParsedReq, st: &mut ServeState) -> (u16, String) {
         if req.method != "POST" { return http_err(405, "POST required for raft vote"); } else if let Err(e) = require_peer_auth(cfg, req, 503, 401) { return e; }
@@ -719,33 +750,31 @@ def_fns! {
         if elected && let Some(hb) = hb_opt { if let Some(h) = ctx.iroh.as_deref() && !h.peers().is_empty() { for p in h.peers() { let _ = h.raft_rpc_async(p, "POST", "/v1/raft/append", "", hb.clone(), iroh_tx::RAFT_RPC_TIMEOUT).await; } } else { for peer in &ctx.cfg.replication_peers { let _ = peer_http_async(peer, "POST", "/v1/raft/append", &cid, Some(&hb), MAX_FLEET_HTTP_BYTES).await; } } }
         Ok(out)
     }
-    fn handle_raft_append(cfg: &Cfg, cl: &str, req: &ParsedReq, st: &mut ServeState) -> (u16, String) {
+    fn handle_raft_append(cfg: &Cfg, cl: &str, req: &ParsedReq, st: &mut ServeState, metrics: &ServeMetrics) -> (u16, String) {
         if req.method != "POST" { return http_err(405, "POST required for raft append"); } else if let Err(e) = require_peer_auth(cfg, req, 503, 401) { return e; }
         let mut ar: RaftAppendRequest = match serde_json::from_slice(&req.body) { Ok(v) => v, Err(e) => return http_err(400, &format!("invalid raft append request: {e}")) };
         let cur_term = st.env.hard_state.current_term.max(st.env.hard_state.term);
         if ar.term < cur_term { return (409, serde_json::json!({ "ok": false, "term": cur_term, "reason": "stale_term" }).to_string()); }
         let leader_id = match check_clean(&ar.leader_id, "invalid leader_id") { Ok(v) => v, Err(e) => return e };
-        if let Some(expected_proot) = ar.projects_omitted_root.as_deref() {
-            if st.env.state_roots.get("projects_root").map(String::as_str) != Some(expected_proot) || st.env.projects.is_empty() { return (409, serde_json::json!({ "ok": false, "term": cur_term, "reason": "need_full_projects" }).to_string()); }
-            for entry in &mut ar.entries { if entry.projects.is_empty() { entry.projects.clone_from(&st.env.projects); } }
-        }
+        let elided = if let Some(expected_proot) = ar.projects_omitted_root.as_deref() { if st.env.state_roots.get("projects_root").map(String::as_str) != Some(expected_proot) || st.env.projects.is_empty() { return (409, serde_json::json!({ "ok": false, "term": cur_term, "reason": "need_full_projects" }).to_string()); } for entry in &mut ar.entries { if entry.projects.is_empty() { entry.projects.clone_from(&st.env.projects); } } true } else { false };
         ar.entries.sort_by_key(|e| e.hard_state.commit_index);
         let (mut applied, mut last_snap) = (0usize, None);
-        for entry in ar.entries { if entry.hard_state.commit_index > st.env.hard_state.commit_index { match apply_incoming_envelope(cfg, cl, st, entry, false) { Ok((snap, _)) => { last_snap = Some(snap); applied = applied.saturating_add(1); } Err(e) => return e } } }
+        for entry in ar.entries { if entry.hard_state.commit_index > st.env.hard_state.commit_index { match apply_incoming_envelope(cfg, cl, st, entry, false, elided) { Ok((snap, p)) => { if p > 0 { metrics.log_pruned.fetch_add(p, Ordering::Relaxed); } last_snap = Some(snap); applied = applied.saturating_add(1); } Err(e) => return e } } }
         let meta_changed = ar.term > cur_term || st.env.hard_state.current_term != ar.term || st.env.hard_state.leader_id.as_deref() != Some(leader_id.as_str()) || st.env.leader_node_id != leader_id || (st.role == NodeRole::Leader && cfg.local_node_id.as_deref() != Some(leader_id.as_str()));
         if ar.term > cur_term { st.env.hard_state.voted_for = None; }
         (st.env.hard_state.current_term, st.env.hard_state.term) = (ar.term, ar.term); (st.env.hard_state.leader_id, st.env.leader_node_id) = (Some(leader_id.clone()), leader_id.clone());
         if st.role == NodeRole::Leader && cfg.local_node_id.as_deref() != Some(leader_id.as_str()) { st.role = NodeRole::Follower; }
         st.last_leader_contact = Instant::now();
         if (applied == 0 || meta_changed) && let Err(e) = persist_hard_state_only(cfg, st, false) { return http_err(500, &e.to_string()); }
-        let snap = match last_snap { Some(s) => s, None => match effective_snap(&st.actor, &st.env) { Ok(s) => s, Err(e) => return http_err(500, &e.to_string()) } };
+        let snap = last_snap.unwrap_or_else(|| effective_snap_state(st));
         (200, serde_json::json!({ "ok": true, "term": st.env.hard_state.current_term, "applied": applied, "commit_index": st.env.hard_state.commit_index, "sequence": snap.sequence, "state_digest": snap.state_digest }).to_string())
     }
     fn parse_since(q: &str) -> Result<u64, (u16, String)> { for p in q.split('&').filter(|p| !p.is_empty()) { if let Some(("since", v)) = p.split_once('=') { return v.parse::<u64>().map_err(|_| http_err(400, "invalid since query parameter")); } } Ok(0) }
     fn handle_raft_log(cfg: &Cfg, req: &ParsedReq, st: &ServeState) -> (u16, String) {
         if req.method != "GET" { return http_err(405, "GET required for raft log"); } else if let Err(e) = require_peer_auth(cfg, req, 503, 401) { return e; }
         let since = match parse_since(&req.query) { Ok(v) => v, Err(e) => return e };
-        let (entries, snap) = match (redb_read_log_since(st.db.as_ref(), &st.env, since), effective_snap(&st.actor, &st.env)) { (Ok(e), Ok(s)) => (e, s), (Err(e), _) | (_, Err(e)) => return http_err(500, &e.to_string()) };
+        let entries = match redb_read_log_since(st.db.as_ref(), &st.env, since) { Ok(e) => e, Err(e) => return http_err(500, &e.to_string()) };
+        let snap = effective_snap_state(st);
         (200, serde_json::json!({ "peer_id": cfg.local_node_id.as_deref().unwrap_or(&st.env.leader_node_id), "current_commit_index": st.env.hard_state.commit_index, "current_sequence": snap.sequence, "entries": entries }).to_string())
     }
     async fn run_raft_catchup_async(ctx: &ServeCtx) -> (usize, usize, usize) {
@@ -753,7 +782,7 @@ def_fns! {
         let (mut ok_peers, mut applied, mut responses) = (0usize, 0usize, Vec::new());
         let queried = if let Some(h) = ctx.iroh.as_deref() && !h.peers().is_empty() { for p in h.peers() { if let Some((200, b)) = h.raft_rpc_async(p, "GET", "/v1/raft/log", &since_q, Vec::new(), iroh_tx::RAFT_RPC_TIMEOUT).await { responses.push(b); } } h.peers().len() } else { for raw in &ctx.cfg.replication_peers { if let Some((200, b)) = peer_http_async(raw, "GET", &format!("/v1/raft/log?{since_q}"), &pid, None, MAX_FLEET_HTTP_BYTES.saturating_mul(8)).await { responses.push(b); } } ctx.cfg.replication_peers.len() };
         let mut st = ctx.state.write().await;
-        for body in responses { let Ok(mut page) = serde_json::from_str::<RaftLogPage>(&body) else { continue; }; ok_peers = ok_peers.saturating_add(1); page.entries.sort_by_key(|e| e.hard_state.commit_index); for entry in page.entries { if entry.hard_state.commit_index > st.env.hard_state.commit_index { if apply_incoming_envelope(&ctx.cfg, &ctx.cl, &mut st, entry, true).is_ok() { applied = applied.saturating_add(1); } else { break; } } } }
+        for body in responses { let Ok(mut page) = serde_json::from_str::<RaftLogPage>(&body) else { continue; }; ok_peers = ok_peers.saturating_add(1); page.entries.sort_by_key(|e| e.hard_state.commit_index); for entry in page.entries { if entry.hard_state.commit_index > st.env.hard_state.commit_index { if let Ok((_, p)) = apply_incoming_envelope(&ctx.cfg, &ctx.cl, &mut st, entry, true, false) { if p > 0 { ctx.metrics.log_pruned.fetch_add(p, Ordering::Relaxed); } applied = applied.saturating_add(1); } else { break; } } } }
         if applied > 0 { ctx.bump_cache(); emit_sse_if_subscribed(ctx, &st); }
         (queried, ok_peers, applied)
     }
@@ -761,7 +790,7 @@ def_fns! {
         if req.method != "GET" { return http_err(405, "GET required for trace export"); }
         let since = match parse_since(&req.query) { Ok(v) => v, Err(e) => return e };
         let turns: Vec<TraceTurnRecord> = st.trace_turns.iter().filter(|t| t.turn_index > since).cloned().collect();
-        let snap = match effective_snap(&st.actor, &st.env) { Ok(s) => s, Err(e) => return http_err(500, &e.to_string()) };
+        let snap = effective_snap_state(st);
         let turn_count = u64::try_from(turns.len()).unwrap_or(u64::MAX);
         let actor_id = Some(snap.actor_id.clone());
         let base_envelope = turns.first().and_then(|first| {
@@ -791,7 +820,7 @@ def_fns! {
     }
     fn handle_cas_roots(cfg: &Cfg, req: &ParsedReq, st: &ServeState) -> (u16, String) {
         if req.method != "GET" { return http_err(405, "GET required for cas roots"); }
-        let snap = match effective_snap(&st.actor, &st.env) { Ok(s) => s, Err(e) => return http_err(500, &e.to_string()) };
+        let snap = effective_snap_state(st);
         let root = |k: &str| st.env.state_roots.get(k).cloned().unwrap_or_default();
         (200, serde_json::json!({ "schema": CAS_ROOTS_SCHEMA, "cluster": snap.cluster_id, "commit_index": st.env.hard_state.commit_index, "sequence": snap.sequence, "current_term": st.env.hard_state.current_term, "state_root": root("state_root"), "projects_root": root("projects_root"), "claims_root": root("claims_root"), "forge_root": root("forge_root"), "trace_head_hash": current_trace_head(&st.trace_turns, &st.env), "block_count": cas_block_count(st), "cas_dir_enabled": cfg.cas_dir.as_deref().is_some_and(|s| !s.trim().is_empty()) }).to_string())
     }
@@ -875,7 +904,7 @@ def_fns! {
         let repo = payload.pointer("/repository/full_name").and_then(serde_json::Value::as_str).ok_or_else(|| http_err(400, "missing repository.full_name")).and_then(validate_repo_slug)?;
         let (action, pr_number) = (payload.get("action").and_then(serde_json::Value::as_str).and_then(|s| check_clean(s, "action").ok()), payload.pointer("/pull_request/number").or_else(|| payload.get("number")).and_then(serde_json::Value::as_u64));
         let head_sha = payload.pointer("/pull_request/head/sha").or_else(|| payload.pointer("/check_run/head_sha")).or_else(|| payload.pointer("/check_suite/head_sha")).or_else(|| payload.get("after")).and_then(serde_json::Value::as_str).and_then(|s| check_clean(s, "head_sha").ok());
-        let pre_digest = effective_snap(&st.actor, &st.env).map_err(|e| http_err(500, &e.to_string()))?.state_digest;
+        let pre_digest = effective_snap_state(st).state_digest;
         let ev = mk! { VerifiedForgeEvent { delivery_id: delivery_id.clone(), event: event.clone(), repo: repo.clone(), action, pr_number, head_sha, payload_blake3: Blake3Hex64::hash_bytes(&req.body) } };
         let ev_val = serde_json::to_value(&ev).map_err(|e| http_err(500, &e.to_string()))?;
         st.seen_deliveries.insert(delivery_id.clone()); if st.env.forge_events.len() >= 256 { st.env.forge_events.remove(0); } st.env.forge_events.push(ev); st.env.ext_sequence = st.env.ext_sequence.saturating_add(1);
@@ -893,7 +922,7 @@ def_fns! {
     }
     fn handle_projects_list(req: &ParsedReq, st: &ServeState) -> (u16, String) {
         if req.method != "GET" { return http_err(405, "GET required for projects"); }
-        let (pd, snap) = match (projects_digest(&st.env.projects), effective_snap(&st.actor, &st.env)) { (Ok(d), Ok(s)) => (d, s), (Err(e), _) | (_, Err(e)) => return http_err(500, &e.to_string()) };
+        let (pd, snap) = (st.cached_projects_digest, effective_snap_state(st));
         let projects: Vec<&EnrolledProject> = st.env.projects.values().collect();
         (200, serde_json::json!({ "count": projects.len(), "projects": projects, "projects_digest": pd, "commit_index": st.env.hard_state.commit_index, "sequence": snap.sequence }).to_string())
     }
@@ -902,12 +931,11 @@ def_fns! {
         let raw_list = match serde_json::from_slice::<EnrollRequest>(&req.body) { Ok(EnrollRequest::Batch(b)) => { if let Some(sv) = b.schema_version.as_deref() && sv != "kiln2.projects.v1" { return Err(http_err(400, "unsupported projects schema_version")); } b.projects } Ok(EnrollRequest::Single(p)) => vec![p], Err(e) => return Err(http_err(400, &format!("invalid project enrollment payload: {e}"))) };
         if raw_list.is_empty() { return Err(http_err(400, "projects must not be empty")); }
         let validated: Vec<EnrolledProject> = raw_list.into_iter().map(validate_project).collect::<Result<_, _>>()?;
-        let (pre_digest, payload_val, enrolled_count) = (effective_snap(&st.actor, &st.env).map_err(|e| http_err(500, &e.to_string()))?.state_digest, serde_json::to_value(&validated).map_err(|e| http_err(500, &e.to_string()))?, validated.len());
+        let (pre_digest, payload_val, enrolled_count) = (effective_snap_state(st).state_digest, serde_json::to_value(&validated).map_err(|e| http_err(500, &e.to_string()))?, validated.len());
         for p in validated { st.env.projects.insert(p.repo.clone(), p); } st.env.ext_sequence = st.env.ext_sequence.saturating_add(1);
         let ts = wall_now_ms(&mut st.last_now_ms, None);
         let (snap, job) = commit_local_with_trace(cfg, st, "project_enroll", pre_digest, ts, payload_val, true)?;
-        let pd = projects_digest(&st.env.projects).map_err(|e| http_err(500, &e.to_string()))?;
-        Ok((serde_json::json!({ "ok": true, "enrolled_count": enrolled_count, "total_projects": st.env.projects.len(), "projects_digest": pd, "sequence": snap.sequence, "commit_index": st.env.hard_state.commit_index, "state_digest": snap.state_digest, "replicated_peers_ok": 0 }), job))
+        Ok((serde_json::json!({ "ok": true, "enrolled_count": enrolled_count, "total_projects": st.env.projects.len(), "projects_digest": st.cached_projects_digest, "sequence": snap.sequence, "commit_index": st.env.hard_state.commit_index, "state_digest": snap.state_digest, "replicated_peers_ok": 0 }), job))
     }
     fn check_leader_post(cfg: &Cfg, req: &ParsedReq, st: &ServeState, label: &str) -> Result<(), (u16, String)> { if req.method != "POST" { Err(http_err(405, &format!("GET or POST required for {label}"))) } else if cfg.shadow_readonly { Err(http_err(403, &format!("shadow_readonly forbids {label} mutations"))) } else if st.role != NodeRole::Leader { Err(not_leader_err(st)) } else { Ok(()) } }
     fn handle_merge_verdicts_post(cfg: &Cfg, iroh: Option<&IrohRuntimeHandle>, req: &ParsedReq, st: &mut ServeState) -> Result<(serde_json::Value, PendingCommit), (u16, String)> {
@@ -918,7 +946,7 @@ def_fns! {
         if mr.entry.head_digest.is_repeated_byte_placeholder() { return Err(http_err(400, "placeholder head_digest forbidden")); }
         for f in &mut mr.changed_files { *f = check_clean(f, "invalid changed_file")?; }
         let verdict = evaluate_merge_gate(&mk! { MergeTrainInput { entry: mr.entry, changed_files: mr.changed_files, octet_seams_passed: mr.octet_seams_passed, drift_findings: mr.drift_findings, proof_receipts: mr.proof_receipts, negative_deny_receipts: mr.negative_deny_receipts } }).map_err(|e| http_err(400, &e.to_string()))?;
-        let (pre_digest, payload_val) = (effective_snap(&st.actor, &st.env).map_err(|e| http_err(500, &e.to_string()))?.state_digest, serde_json::to_value(&verdict).map_err(|e| http_err(500, &e.to_string()))?);
+        let (pre_digest, payload_val) = (effective_snap_state(st).state_digest, serde_json::to_value(&verdict).map_err(|e| http_err(500, &e.to_string()))?);
         st.actor.apply(asp::SdlcCommand::RecordMergeVerdict(verdict.clone())).map_err(|e| map_actor_err(&st.actor, None, e))?;
         let ts = wall_now_ms(&mut st.last_now_ms, None);
         let (snap, job) = commit_local_with_trace(cfg, st, "merge_verdict", pre_digest, ts, payload_val, false)?;
@@ -931,14 +959,14 @@ def_fns! {
         check_nc(&non_claims).map_err(|e| http_err(400, &e.to_string()))?;
         if wf.request_identity != wf.request.identity || parse_b3(wf.request_identity.as_str()).is_err() || wf.request.consumer_ref.as_ref().is_some_and(|c| has_secret(c.as_str())) { return Err(http_err(400, "invalid or placeholder workflow identity")); }
         let dag = lat::compile_workflow_execution_dag(&wf).map_err(|e| http_err(400, &e.to_string()))?;
-        let (pre_digest, payload_val, req_id, kind) = (effective_snap(&st.actor, &st.env).map_err(|e| http_err(500, &e.to_string()))?.state_digest, serde_json::to_value(&wf).map_err(|e| http_err(500, &e.to_string()))?, wf.request_identity.as_str().to_owned(), wf.kind);
+        let (pre_digest, payload_val, req_id, kind) = (effective_snap_state(st).state_digest, serde_json::to_value(&wf).map_err(|e| http_err(500, &e.to_string()))?, wf.request_identity.as_str().to_owned(), wf.kind);
         upsert_workflow(&mut st.env.compiled_workflows, wf); st.env.ext_sequence = st.env.ext_sequence.saturating_add(1);
         let ts = wall_now_ms(&mut st.last_now_ms, None);
         let (snap, job) = commit_local_with_trace(cfg, st, "workflow_admit", pre_digest, ts, payload_val, false)?;
         Ok((serde_json::json!({ "ok": true, "request_identity": req_id, "kind": kind, "dag_digest": dag.summary.dag_digest, "compiled_workflow_count": st.env.compiled_workflows.len(), "sequence": snap.sequence, "commit_index": st.env.hard_state.commit_index, "state_digest": snap.state_digest, "redb_durable": st.db.is_some(), "replicated_peers_ok": 0, "replication_peer_count": total_replication_peers(cfg, iroh), "non_claims": non_claims }), job))
     }
     fn build_cockpit_sse(st: &ServeState) -> Result<String, (u16, String)> {
-        let snap = effective_snap(&st.actor, &st.env).map_err(|e| http_err(500, &e.to_string()))?;
+        let snap = effective_snap_state(st);
         let ef = proj::project_epistemic_cockpit_frame(None, proj::StreamResumeMode::FullResync, &snap, &st.env.compiled_workflows, &[], &[], &proj::default_factory_epistemic_input(&snap)).map_err(|e| http_err(400, &e.to_string()))?;
         proj::verify_epistemic_cockpit_frame(&ef, None).map_err(|e| http_err(400, &e.to_string()))?;
         let ef_json = serde_json::to_string(&ef).map_err(|e| http_err(500, &e.to_string()))?;
@@ -954,12 +982,13 @@ def_fns! {
             let Ok(head) = std::str::from_utf8(buf.get(..hdr_end).unwrap_or(&[])) else { return Some(Err(http_err(400, "non-UTF8 HTTP headers"))) };
             let (method, raw_path) = (head.lines().next().and_then(|l| l.split_whitespace().next()).unwrap_or("").to_owned(), http_tok(head).unwrap_or(""));
             let (path, query) = raw_path.split_once('?').map_or((raw_path.to_owned(), String::new()), |(p, q)| (p.to_owned(), q.to_owned()));
-            let (mut content_len, mut expect_100, mut headers) = (0usize, false, BTreeMap::new());
-            for (k, v) in head.lines().skip(1).filter_map(|l| l.split_once(':')) { let (kl, vt) = (k.trim().to_ascii_lowercase(), v.trim()); if kl == "content-length" { content_len = match vt.parse::<usize>() { Ok(v) => v, Err(_) => return Some(Err(http_err(400, "invalid Content-Length"))) }; } else if kl == "expect" && vt.to_ascii_lowercase().contains("100-continue") { expect_100 = true; } headers.insert(kl, vt.to_owned()); }
+            let (mut content_len, mut expect_100, mut headers): (Option<usize>, bool, BTreeMap<String, String>) = (None, false, BTreeMap::new());
+            for (k, v) in head.lines().skip(1).filter_map(|l| l.split_once(':')) { let (kl, vt) = (k.trim().to_ascii_lowercase(), v.trim()); if kl == "transfer-encoding" { return Some(Err(http_err(501, "Transfer-Encoding unsupported"))); } else if kl == "content-length" { let Ok(parsed) = vt.parse::<usize>() else { return Some(Err(http_err(400, "invalid Content-Length"))) }; if content_len.is_some_and(|prev| prev != parsed) { return Some(Err(http_err(400, "conflicting Content-Length headers"))); } content_len = Some(parsed); } else if kl == "expect" && vt.to_ascii_lowercase().contains("100-continue") { expect_100 = true; } headers.insert(kl, vt.to_owned()); }
+            let content_len = content_len.unwrap_or(0);
             if content_len > max { return Some(Err(http_err(413, "HTTP body exceeds MAX_FLEET_HTTP_BYTES"))); }
             if expect_100 && buf.len().saturating_sub(hdr_end) < content_len { let _ = sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await; }
-            while buf.len().saturating_sub(hdr_end) < content_len { let n = match sock.read(&mut chunk).await { Ok(n) => n, Err(e) => return Some(Err(http_err(400, &e.to_string()))) }; if n == 0 { break; } buf.extend_from_slice(chunk.get(..n).unwrap_or(&[])); }
-            let total = hdr_end.saturating_add(content_len).min(buf.len()); let body = buf.get(hdr_end..total).unwrap_or(&[]).to_vec(); buf.drain(..total);
+            while buf.len().saturating_sub(hdr_end) < content_len { let n = match sock.read(&mut chunk).await { Ok(n) => n, Err(e) => return Some(Err(http_err(400, &e.to_string()))) }; if n == 0 { return Some(Err(http_err(400, "truncated HTTP body"))); } buf.extend_from_slice(chunk.get(..n).unwrap_or(&[])); }
+            let total = hdr_end.saturating_add(content_len); let body = buf.get(hdr_end..total).unwrap_or(&[]).to_vec(); buf.drain(..total);
             Some(Ok(mk! { ParsedReq { method, path, query, headers, body, iroh_verified: false } }))
         }).await.unwrap_or_else(|_| if buf.is_empty() { None } else { Some(Err(http_err(400, "HTTP request read timed out"))) })
     }
@@ -980,7 +1009,7 @@ def_fns! {
         (200, "application/json", None, Arc::new(body.into_bytes()))
     }
     fn build_health_json(cfg: &Cfg, iroh: Option<&IrohRuntimeHandle>, st: &ServeState) -> (u16, String) {
-        let snap = match effective_snap(&st.actor, &st.env) { Ok(s) => s, Err(e) => return http_err(500, &e.to_string()) };
+        let snap = effective_snap_state(st);
         let (lid, sr) = (st.env.hard_state.leader_id.as_deref().unwrap_or(st.env.leader_node_id.as_str()), st.env.state_roots.get("state_root").cloned().unwrap_or_default());
         (200, serde_json::json!({ "status": "ok", "mode": if cfg.shadow_readonly { "read_only_shadow" } else { "live_read_write" }, "async_runtime": "tokio-rwlock-wal", "role": st.role.as_str(), "current_term": st.env.hard_state.current_term, "leader_id": lid, "trace_turn_count": st.trace_turns.len(), "state_root": sr, "cas_block_count": cas_block_count(st), "runtime": MOLTEN_RAFT_RUNTIME_SCHEMA, "transport": MOLTEN_FABRIC_TRANSPORT_SCHEMA, "cluster": snap.cluster_id, "schema_blake3": proj::COCKPIT_DTO_SCHEMA_BLAKE3, "sequence": snap.sequence, "current_fence": snap.current_fence, "commit_index": st.env.hard_state.commit_index, "active_claim_count": snap.active_claims.len(), "merge_verdict_count": snap.merge_verdicts.len(), "compiled_workflow_count": st.env.compiled_workflows.len(), "enrolled_project_count": st.env.projects.len(), "state_digest": snap.state_digest, "redb_durable": st.db.is_some(), "redb_log_entries": redb_log_entries(st.db.as_ref()), "replicated_peers_ok": st.replicated_peers_ok, "replication_peer_count": total_replication_peers(cfg, iroh), "iroh_enabled": iroh.is_some(), "iroh_endpoint_id": iroh.map(IrohRuntimeHandle::endpoint_id_hex), "non_claims": [RUNTIME_NC] }).to_string())
     }
@@ -992,14 +1021,14 @@ def_fns! {
             p if p.starts_with("/v1/cas/block/") => return handle_cas_block(cfg, req, st, p.strip_prefix("/v1/cas/block/").unwrap_or(""), false),
             p if p.starts_with("/v1/trace/turn/") => return handle_cas_block(cfg, req, st, p.strip_prefix("/v1/trace/turn/").unwrap_or(""), true),
             "/v1/trace/export" => return jr(handle_trace_export(req, st)), "/v1/projects" => return jr(handle_projects_list(req, st)),
-            "/v1/merge-verdicts" => return jr(effective_snap(&st.actor, &st.env).and_then(|s| Ok(serde_json::to_string(&proj::project_merge_train(&s))?)).map_or_else(|e| http_err(500, &e.to_string()), |b| (200, b))),
-            "/v1/workflows" => { let snap = match effective_snap(&st.actor, &st.env) { Ok(s) => s, Err(e) => return jr(http_err(500, &e.to_string())) }; let ids: Vec<&str> = st.env.compiled_workflows.iter().map(|w| w.request_identity.as_str()).collect(); return jr((200, serde_json::json!({ "count": ids.len(), "compiled_workflow_count": ids.len(), "workflow_identities": ids, "workflows": st.env.compiled_workflows, "commit_index": st.env.hard_state.commit_index, "sequence": snap.sequence, "state_digest": snap.state_digest }).to_string())); }
+            "/v1/merge-verdicts" => return jr(serde_json::to_string(&proj::project_merge_train(&effective_snap_state(st))).map_or_else(|e| http_err(500, &e.to_string()), |b| (200, b))),
+            "/v1/workflows" => { let snap = effective_snap_state(st); let ids: Vec<&str> = st.env.compiled_workflows.iter().map(|w| w.request_identity.as_str()).collect(); return jr((200, serde_json::json!({ "count": ids.len(), "compiled_workflow_count": ids.len(), "workflow_identities": ids, "workflows": st.env.compiled_workflows, "commit_index": st.env.hard_state.commit_index, "sequence": snap.sequence, "state_digest": snap.state_digest }).to_string())); }
             "/v1/cockpit/events" => return if req.method == "GET" { build_cockpit_sse(st).map_or_else(jr, |b| (200, "text/event-stream", None, b.into_bytes())) } else { jr(http_err(405, "GET required for cockpit events")) },
             "/v1/health" => return jr(build_health_json(cfg, iroh, st)),
             p if !p.starts_with("/v1/") => { if let Some(web_dir) = cfg.cockpit_web_dir.as_deref().filter(|s| !s.trim().is_empty()) { let (c, ct, b) = handle_static_asset(web_dir, req); return (c, ct, None, b); } }
             _ => {}
         }
-        let snap = match effective_snap(&st.actor, &st.env) { Ok(s) => s, Err(e) => return jr(http_err(500, &e.to_string())) };
+        let snap = effective_snap_state(st);
         let (rt, mut scratch) = (st.actor.partitions(), Stream::new());
         jr(asp::encode_partition_transport_frame(rt, asp::SdlcPartition::Claims, snap.state_digest.as_bytes()).map_err(CliError::from).and_then(|f| run_fleet_serve_request(&req.path, rt, &f, cfg.generation, &snap, &st.env.compiled_workflows, &mut scratch)).unwrap_or_else(|e| http_err(400, &e.to_string())))
     }
@@ -1013,7 +1042,7 @@ def_fns! {
             "/v1/trace/replay" => return jr(handle_trace_replay(&req)),
             "/v1/cockpit/steer" => return jr(run_fleet_steering_request(ctx.cfg.shadow_readonly, &ctx.cl, McpTrustDomain::Production, ctx.cfg.generation, &req.body).unwrap_or_else(|e| http_err(403, &e.to_string()))),
             "/v1/iroh/status" => return if req.method == "GET" { jr((200, ctx.iroh.as_deref().map_or_else(iroh_tx::disabled_iroh_status_json, IrohRuntimeHandle::status_json).to_string())) } else { jr(http_err(405, "GET required for iroh status")) },
-            "/v1/iroh/offers" => return if req.method == "GET" { let fresh = req.query.split('&').any(|p| matches!(p, "fresh=1" | "nocache=1")); let (peers, local) = (match ctx.iroh.as_deref() { Some(h) => h.fetch_peer_offers_async(fresh).await, None => Vec::new() }, tokio::task::spawn_blocking(move || iroh_tx::read_local_compute_offer_cached(iroh_tx::DEFAULT_COMPUTE_OFFER_PATH, fresh)).await.unwrap_or(serde_json::Value::Null)); jr((200, serde_json::json!({ "schema": iroh_tx::IROH_OFFERS_SCHEMA, "transport": iroh_tx::IROH_TRANSPORT_TAG, "ssh_invocations": 0, "local": local, "peers": peers }).to_string())) } else { jr(http_err(405, "GET required for iroh offers")) },
+            "/v1/iroh/offers" => return if req.method == "GET" { let fresh = req.query.split('&').any(|p| matches!(p, "fresh=1" | "nocache=1")); let local_jh = tokio::task::spawn_blocking(move || iroh_tx::read_local_compute_offer_cached(iroh_tx::DEFAULT_COMPUTE_OFFER_PATH, fresh)); let peers = match ctx.iroh.as_deref() { Some(h) => h.fetch_peer_offers_async(fresh).await, None => Vec::new() }; let local = local_jh.await.unwrap_or(serde_json::Value::Null); jr((200, serde_json::json!({ "schema": iroh_tx::IROH_OFFERS_SCHEMA, "transport": iroh_tx::IROH_TRANSPORT_TAG, "ssh_invocations": 0, "local": local, "peers": peers }).to_string())) } else { jr(http_err(405, "GET required for iroh offers")) },
             _ if is_cacheable_get(&req) => {
                 let epoch = ctx.cache_epoch.load(Ordering::Acquire);
                 if let Ok(g) = ctx.read_cache.read() && g.epoch == epoch && let Some((c, ct, b)) = g.entries.get(&req.path) { ctx.metrics.cache_hits.fetch_add(1, Ordering::Relaxed); return (*c, *ct, None, Arc::clone(b)); }
@@ -1028,12 +1057,12 @@ def_fns! {
         }
         let _wg = ctx.write_gate.lock().await;
         if req.path == "/v1/raft/elect" { return if req.method != "POST" { jr(http_err(405, "POST required for raft elect")) } else if ctx.cfg.shadow_readonly { jr(http_err(403, "shadow_readonly forbids leader election")) } else { jr(run_raft_elect_async(ctx).await.map_or_else(|e| e, |v| (200, v.to_string()))) }; }
-        if req.path == "/v1/raft/catchup" { if req.method != "POST" { return jr(http_err(405, "POST required for raft catchup")); } let (pq, okp, ea) = run_raft_catchup_async(ctx).await; let st = ctx.state.read().await; let snap = match effective_snap(&st.actor, &st.env) { Ok(s) => s, Err(e) => return jr(http_err(500, &e.to_string())) }; return jr((200, serde_json::json!({ "ok": true, "caught_up": okp > 0, "entries_applied": ea, "peers_queried": pq, "commit_index": st.env.hard_state.commit_index, "sequence": snap.sequence, "state_digest": snap.state_digest }).to_string())); }
+        if req.path == "/v1/raft/catchup" { if req.method != "POST" { return jr(http_err(405, "POST required for raft catchup")); } let (pq, okp, ea) = run_raft_catchup_async(ctx).await; let st = ctx.state.read().await; let snap = effective_snap_state(&st); return jr((200, serde_json::json!({ "ok": true, "caught_up": okp > 0, "entries_applied": ea, "peers_queried": pq, "commit_index": st.env.hard_state.commit_index, "sequence": snap.sequence, "state_digest": snap.state_digest }).to_string())); }
         let pending: Result<(serde_json::Value, Option<PendingCommit>), (u16, String)> = {
             let mut st_guard = ctx.state.write().await; let st = &mut *st_guard;
             match req.path.as_str() {
-                "/v1/raft/replicate" => { let r = handle_raft_replicate(&ctx.cfg, &ctx.cl, &req, st); if r.0 == 200 { ctx.bump_cache(); emit_sse_if_subscribed(ctx, st); } return jr(r); }
-                "/v1/raft/append" => { let r = handle_raft_append(&ctx.cfg, &ctx.cl, &req, st); if r.0 == 200 { ctx.bump_cache(); emit_sse_if_subscribed(ctx, st); } return jr(r); }
+                "/v1/raft/replicate" => { let r = handle_raft_replicate(&ctx.cfg, &ctx.cl, &req, st, &ctx.metrics); if r.0 == 200 { ctx.bump_cache(); emit_sse_if_subscribed(ctx, st); } return jr(r); }
+                "/v1/raft/append" => { let r = handle_raft_append(&ctx.cfg, &ctx.cl, &req, st, &ctx.metrics); if r.0 == 200 { ctx.bump_cache(); emit_sse_if_subscribed(ctx, st); } return jr(r); }
                 "/v1/raft/vote" => { let r = handle_raft_vote(&ctx.cfg, &req, st); if r.0 == 200 { ctx.bump_cache(); } return jr(r); }
                 "/v1/raft/sync-root" => { let r = handle_raft_sync_root(&ctx.cfg, &req, st); if r.0 == 200 { ctx.bump_cache(); } return jr(r); }
                 "/v1/cas/put" => { let r = handle_cas_put(&ctx.cfg, &req, st); if r.0 == 200 { ctx.bump_cache(); } return jr(r); }
@@ -1043,7 +1072,7 @@ def_fns! {
                 "/v1/workflows" => handle_workflows_post(&ctx.cfg, ctx.iroh.as_deref(), &req, st).map(|(v, j)| (v, Some(j))),
                 p if is_claim_write_route(p) => (|| {
                     if ctx.cfg.shadow_readonly { return Err(http_err(403, "shadow_readonly forbids claim mutations")); } else if req.method != "POST" { return Err(http_err(405, "POST required for claim mutations")); } else if st.role != NodeRole::Leader { return Err(not_leader_err(st)); }
-                    let pre_digest = effective_snap(&st.actor, &st.env).map_err(|e| http_err(500, &e.to_string()))?.state_digest;
+                    let pre_digest = effective_snap_state(st).state_digest;
                     let payload_val: serde_json::Value = serde_json::from_slice(&req.body).map_err(|e| http_err(400, &format!("invalid claim request: {e}")))?;
                     let (mut resp, kind, ts) = run_claim_write_resp(p, ctx.cfg.shadow_readonly, &mut st.actor, &mut st.last_now_ms, &req.body)?;
                     if let Some(n) = claim_num(&resp.lease.id.0) { st.env.max_claim_id_issued = st.env.max_claim_id_issued.max(n); }
@@ -1051,7 +1080,7 @@ def_fns! {
                     (resp.sequence, resp.state_digest, resp.redb_durable, resp.replicated_peers_ok, resp.replication_peer_count) = (snap.sequence, snap.state_digest, st.db.is_some(), 0, total_replication_peers(&ctx.cfg, ctx.iroh.as_deref()));
                     Ok((serde_json::to_value(&resp).map_err(|e| http_err(500, &e.to_string()))?, Some(job)))
                 })(),
-                _ => { let snap = match effective_snap(&st.actor, &st.env) { Ok(s) => s, Err(e) => return jr(http_err(500, &e.to_string())) }; let rt = st.actor.partitions(); return jr(asp::encode_partition_transport_frame(rt, asp::SdlcPartition::Claims, snap.state_digest.as_bytes()).map_err(CliError::from).and_then(|f| run_fleet_serve_request(&req.path, rt, &f, ctx.cfg.generation, &snap, &st.env.compiled_workflows, &mut st.stream)).unwrap_or_else(|e| http_err(400, &e.to_string()))); }
+                _ => { let snap = effective_snap_state(st); let rt = st.actor.partitions(); return jr(asp::encode_partition_transport_frame(rt, asp::SdlcPartition::Claims, snap.state_digest.as_bytes()).map_err(CliError::from).and_then(|f| run_fleet_serve_request(&req.path, rt, &f, ctx.cfg.generation, &snap, &st.env.compiled_workflows, &mut st.stream)).unwrap_or_else(|e| http_err(400, &e.to_string()))); }
             }
         };
         let (mut val, job_opt) = match pending { Ok(v) => v, Err(e) => return jr(e) };
@@ -1084,7 +1113,7 @@ def_fns! {
                         let req = mk! { ParsedReq { method: rr.method, path: rr.path, query: rr.query, headers, body: rr.body, iroh_verified: true } };
                         if req.path == "/v1/raft/log" { let st = ctx.state.read().await; handle_raft_log(&ctx.cfg, &req, &st) } else {
                             let _wg = ctx.write_gate.lock().await; let mut st = ctx.state.write().await;
-                            let res = match req.path.as_str() { "/v1/raft/replicate" => handle_raft_replicate(&ctx.cfg, &ctx.cl, &req, &mut st), "/v1/raft/append" => handle_raft_append(&ctx.cfg, &ctx.cl, &req, &mut st), "/v1/raft/vote" => handle_raft_vote(&ctx.cfg, &req, &mut st), "/v1/raft/sync-root" => handle_raft_sync_root(&ctx.cfg, &req, &mut st), _ => http_err(404, "unknown iroh raft route") };
+                            let res = match req.path.as_str() { "/v1/raft/replicate" => handle_raft_replicate(&ctx.cfg, &ctx.cl, &req, &mut st, &ctx.metrics), "/v1/raft/append" => handle_raft_append(&ctx.cfg, &ctx.cl, &req, &mut st, &ctx.metrics), "/v1/raft/vote" => handle_raft_vote(&ctx.cfg, &req, &mut st), "/v1/raft/sync-root" => handle_raft_sync_root(&ctx.cfg, &req, &mut st), _ => http_err(404, "unknown iroh raft route") };
                             if res.0 == 200 { ctx.bump_cache(); if matches!(req.path.as_str(), "/v1/raft/replicate" | "/v1/raft/append") { emit_sse_if_subscribed(ctx, &st); } }
                             res
                         }
@@ -1102,7 +1131,7 @@ def_fns! {
                     "cas-roots" => { let st = ctx.state.read().await; handle_cas_roots(&ctx.cfg, &get_req("/v1/cas/roots"), &st).1 }
                     "compute-offer" => tokio::task::spawn_blocking(|| iroh_tx::read_local_compute_offer_cached(iroh_tx::DEFAULT_COMPUTE_OFFER_PATH, false)).await.unwrap_or(serde_json::Value::Null).to_string(),
                     "drift-snapshot" => {
-                        let (health_val, proj_cnt, pd, cidx, seq) = { let st = ctx.state.read().await; (serde_json::from_str(&build_health_json(&ctx.cfg, ctx.iroh.as_deref(), &st).1).unwrap_or(serde_json::Value::Null), st.env.projects.len(), projects_digest(&st.env.projects).ok(), st.env.hard_state.commit_index, effective_snap(&st.actor, &st.env).ok().map_or(0, |s| s.sequence)) };
+                        let (health_val, proj_cnt, pd, cidx, seq) = { let st = ctx.state.read().await; (serde_json::from_str(&build_health_json(&ctx.cfg, ctx.iroh.as_deref(), &st).1).unwrap_or(serde_json::Value::Null), st.env.projects.len(), Some(st.cached_projects_digest), st.env.hard_state.commit_index, effective_snap_state(&st).sequence) };
                         let (bin_path, bin_b3, services, offer) = tokio::task::spawn_blocking(|| { let (bp, b3, sv) = iroh_tx::collect_local_drift_metadata(); (bp, b3, sv, iroh_tx::read_local_compute_offer_cached(iroh_tx::DEFAULT_COMPUTE_OFFER_PATH, false)) }).await.unwrap_or_default();
                         serde_json::json!({ "schema": iroh_tx::IROH_DRIFT_SNAPSHOT_SCHEMA, "ok": true, "transport": iroh_tx::IROH_TRANSPORT_TAG, "ssh_invocations": 0, "kiln2_binary_path": bin_path, "kiln2_binary_blake3": bin_b3, "health": health_val, "projects": { "count": proj_cnt, "projects_digest": pd, "commit_index": cidx, "sequence": seq }, "compute_offer": offer, "services": services }).to_string()
                     }
@@ -1155,11 +1184,12 @@ def_fns! {
         let (iroh_handle, iroh_rx): (Option<Arc<IrohRuntimeHandle>>, Option<tokio_mpsc::UnboundedReceiver<InboundIrohCall>>) = if let Some(key_file) = cfg.iroh_secret_key_file.as_deref() { let (h, rx) = IrohRuntimeHandle::start(key_file, cfg.iroh_bind.as_deref(), &cfg.iroh_peers, cfg.iroh_tls_kex_policy.into_domain())?; (Some(Arc::new(h)), Some(rx)) } else { (None, None) };
         let (actor, last_now_ms, seen_deliveries) = (hydrate_actor_from_envelope(&env)?, env.snapshot.active_claims.iter().map(|c| c.created_at_ms).max().unwrap_or(0), env.forge_events.iter().map(|e| e.delivery_id.clone()).collect());
         let (trace_turns, leader_hint) = (redb_read_traces(db.as_ref())?, cfg.replication_peers.first().cloned().or_else(|| cfg.iroh_peers.first().cloned()));
-        let mut init_state = mk! { ServeState { env, actor, stream: Stream::new(), last_now_ms, db, replicated_peers_ok: 0, seen_deliveries, role: cfg.role, leader_hint, trace_turns, cas_mem: BTreeMap::new(), last_leader_contact: Instant::now(), snap_dirty: false, cached_projects_root: String::new(), cached_forge_root: String::new(), pruned_since_compact: 0 } };
-        let (init_snap, init_th) = (effective_snap(&init_state.actor, &init_state.env)?, current_trace_head(&init_state.trace_turns, &init_state.env).to_owned());
+        let (ext_digest_tail, cached_projects_digest) = (build_ext_digest_tail(&env.projects, &env.forge_events, &env.compiled_workflows)?, projects_digest(&env.projects)?);
+        let mut init_state = mk! { ServeState { env, actor, stream: Stream::new(), last_now_ms, db, replicated_peers_ok: 0, seen_deliveries, role: cfg.role, leader_hint, trace_turns, cas_mem: BTreeMap::new(), last_leader_contact: Instant::now(), snap_dirty: false, cached_projects_root: String::new(), cached_forge_root: String::new(), ext_digest_tail, cached_projects_digest, pruned_since_compact: 0 } };
+        let (init_snap, init_th) = (effective_snap_state(&init_state), current_trace_head(&init_state.trace_turns, &init_state.env).to_owned());
         for (_, blk) in collect_state_cas_blocks(&mut init_state.env, &init_snap, &init_th, &mut init_state.cached_projects_root, &mut init_state.cached_forge_root, true, true)? { let _ = cas_put_state(init_state.db.as_ref(), &mut init_state.cas_mem, cfg.cas_dir.as_deref(), &blk)?; }
-        let boot_pruned = if cfg.max_requests == 0 && redb_log_entries(init_state.db.as_ref()) > MAX_REDB_RAFT_LOG_WINDOW { persist_hard_state_only(cfg, &mut init_state, false).unwrap_or(0) } else { 0 };
-        let boot_compacted = if boot_pruned > 0 { compact_redb_if_needed(&mut init_state, true) } else { false };
+        let (boot_pruned, boot_slimmed) = if cfg.max_requests == 0 && let Some(d) = init_state.db.as_ref() { redb_slim_and_prune_on_boot(d, &init_state.env).unwrap_or((0, 0)) } else { (0, 0) };
+        let boot_compacted = if boot_pruned > 0 || boot_slimmed > 0 { compact_redb_if_needed(&mut init_state, true) } else { false };
         let ((sse_tx, _), (shutdown_tx, mut shutdown_rx), limit) = (broadcast::channel(SSE_BROADCAST_CAP), watch::channel(false), map_match! { cfg.max_requests => { 0 => usize::MAX, n => n } });
         let ctx = Arc::new(mk! { ServeCtx { cfg: cfg.clone(), cl: cl.to_owned(), iroh: iroh_handle, state: AsyncRwLock::new(init_state), write_gate: AsyncMutex::new(()), sse_tx, sse_sem: Arc::new(Semaphore::new(MAX_LIVE_SSE_CONNS)), cache_epoch: AtomicU64::new(1), read_cache: StdRwLock::new(ReadCacheMap::default()), metrics: ServeMetrics::default(), served: AtomicUsize::new(0), in_flight: AtomicUsize::new(0), drained: Notify::new(), limit, shutdown_tx } });
         if boot_pruned > 0 { ctx.metrics.log_pruned.fetch_add(boot_pruned, Ordering::Relaxed); }
@@ -1174,7 +1204,7 @@ def_fns! {
             if let Some(r) = rep_ln { bg.push(tokio::spawn(accept_loop(Arc::clone(&ctx), r, true, Arc::clone(&sem)))); }
             if let Some(mut rx) = iroh_rx { let ictx = Arc::clone(&ctx); bg.push(tokio::spawn(async move { while let Some(call) = rx.recv().await { let c = Arc::clone(&ictx); tokio::spawn(async move { handle_inbound_iroh_call_async(&c, call).await; }); } })); }
             if ctx.cfg.auto_elect_timeout_ms > 0 && !ctx.cfg.shadow_readonly && total_replication_peers(&ctx.cfg, ctx.iroh.as_deref()) > 0 { let wctx = Arc::clone(&ctx); bg.push(tokio::spawn(async move { let mut tick = tokio::time::interval(Duration::from_millis(20)); loop { tick.tick().await; let due = { let st = wctx.state.read().await; st.role == NodeRole::Follower && st.last_leader_contact.elapsed() >= Duration::from_millis(wctx.cfg.auto_elect_timeout_ms) }; if due { let _wg = wctx.write_gate.lock().await; let _ = run_raft_elect_async(&wctx).await; wctx.state.write().await.last_leader_contact = Instant::now(); } } })); }
-            if ctx.cfg.max_requests == 0 && (ctx.cfg.redb_snapshot_path.is_some() || ctx.cfg.redb_db_path.is_some()) { let sctx = Arc::clone(&ctx); bg.push(tokio::spawn(async move { let mut tick = tokio::time::interval(Duration::from_mins(1)); tick.tick().await; loop { tick.tick().await; let (dirty, need_compact) = { let st = sctx.state.read().await; (st.snap_dirty && sctx.cfg.redb_snapshot_path.is_some(), st.pruned_since_compact >= 32) }; if dirty || need_compact { let _wg = sctx.write_gate.lock().await; let mut st = sctx.state.write().await; if st.snap_dirty && sctx.cfg.redb_snapshot_path.is_some() && let Ok(p) = persist_hard_state_only(&sctx.cfg, &mut st, true) && p > 0 { sctx.metrics.log_pruned.fetch_add(p, Ordering::Relaxed); }
+            if ctx.cfg.max_requests == 0 && (ctx.cfg.redb_snapshot_path.is_some() || ctx.cfg.redb_db_path.is_some()) { let sctx = Arc::clone(&ctx); bg.push(tokio::spawn(async move { let mut tick = tokio::time::interval(Duration::from_mins(1)); tick.tick().await; loop { tick.tick().await; let (dirty, need_compact) = { let st = sctx.state.read().await; (st.snap_dirty && sctx.cfg.redb_snapshot_path.is_some(), st.pruned_since_compact >= 16) }; if dirty || need_compact { let _wg = sctx.write_gate.lock().await; let mut st = sctx.state.write().await; if st.snap_dirty && sctx.cfg.redb_snapshot_path.is_some() && let Ok(p) = persist_hard_state_only(&sctx.cfg, &mut st, true) && p > 0 { sctx.metrics.log_pruned.fetch_add(p, Ordering::Relaxed); }
                 if compact_redb_if_needed(&mut st, false) { sctx.metrics.redb_compactions.fetch_add(1, Ordering::Relaxed); } } } })); }
             while !*shutdown_rx.borrow() { if shutdown_rx.changed().await.is_err() { break; } }
             for h in bg { h.abort(); }
@@ -1851,7 +1881,7 @@ mod tests {
                 trace_rec: None,
                 cas_blocks: &[],
             },
-            &env,
+            &mut env,
         )?;
         assert_eq!(redb_log_entries(Some(&db)), 1);
 
@@ -1884,7 +1914,7 @@ mod tests {
                 trace_rec: None,
                 cas_blocks: &[],
             },
-            &env,
+            &mut env,
         )?;
         drop(db);
 
@@ -3026,6 +3056,175 @@ mod tests {
 
         l_srv.join().map_err(|_| te("leader panicked"))??;
         f_srv.join().map_err(|_| te("follower panicked"))??;
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn wave31_ext_digest_cache_slim_redb_log_and_http_parser_hardening() -> TestResult {
+        // 1. Verify zero-alloc streaming Blake3Hex64::hash_slices matches exact serde_json tuple hashing
+        //    across empty, projects-only, projects+forge, and projects+forge+workflows states.
+        let (actor, _) = seeded_actor_and_frame("onix-w31")?;
+        let base = actor.snapshot().state_digest;
+        let mut projects = BTreeMap::new();
+        for i in 0..12 {
+            let repo = format!("OnixResearch/w31-repo-{i}");
+            projects.insert(
+                repo.clone(),
+                EnrolledProject {
+                    repo,
+                    vcs: "pijul+git".into(),
+                    default_branch: "main".into(),
+                    claim_units: vec!["crates/a".into(), "crates/b".into()],
+                    cairn_enabled: true,
+                    vein_octet_enabled: true,
+                    mneme_enabled: true,
+                    mantle_native: true,
+                    tier: Some("tier-1".into()),
+                },
+            );
+        }
+        let forge = vec![VerifiedForgeEvent {
+            delivery_id: "deliv-w31-1".into(),
+            event: "push".into(),
+            repo: "OnixResearch/w31-repo-0".into(),
+            action: None,
+            pr_number: None,
+            head_sha: Some("a".repeat(40)),
+            payload_blake3: Blake3Hex64::hash_bytes(b"w31-forge"),
+        }];
+        let wf = crate::commands::run_train_compile(crate::commands::TrainCompileArgs {
+            batch_id: "wave31-batch".into(),
+            repo: "OnixResearch/w31-repo-0".into(),
+            change_id: "chg-w31".into(),
+            revision: "w31rev1".into(),
+        })?
+        .lattice_workflow;
+        let empty_p = BTreeMap::new();
+        let tail0 = build_ext_digest_tail(&empty_p, &[], &[])?;
+        assert!(tail0.is_empty());
+        assert_eq!(effective_digest_with_tail(base, &tail0), base);
+
+        let tail1 = build_ext_digest_tail(&projects, &[], &[])?;
+        let exp1 = Blake3Hex64::hash_bytes(&serde_json::to_vec(&(
+            &base,
+            &projects,
+            &Vec::<VerifiedForgeEvent>::new(),
+        ))?);
+        assert_eq!(effective_digest_with_tail(base, &tail1), exp1);
+
+        let tail2 = build_ext_digest_tail(&projects, &forge, &[])?;
+        let exp2 = Blake3Hex64::hash_bytes(&serde_json::to_vec(&(&base, &projects, &forge))?);
+        assert_eq!(effective_digest_with_tail(base, &tail2), exp2);
+
+        let wfs = vec![wf];
+        let tail3 = build_ext_digest_tail(&projects, &forge, &wfs)?;
+        let exp3 = Blake3Hex64::hash_bytes(&serde_json::to_vec(&(&base, &projects, &forge, &wfs))?);
+        assert_eq!(effective_digest_with_tail(base, &tail3), exp3);
+
+        // 2. Verify slim REDB_RAFT_LOG_TABLE persistence, rehydration, and boot slimming.
+        let dir = std::env::temp_dir().join(format!("kiln2-w31-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        let db_path = dir.join("state.redb");
+        let db = redb_open_or_create(&db_path.to_string_lossy())?;
+        let mut env = valid_redb_envelope("onix-w31", 1, 2, 10, "leader-w31")?;
+        env.projects = projects.clone();
+        let proot = Blake3Hex64::hash_bytes(&serde_json::to_vec(&env.projects)?).to_hex();
+        env.state_roots.insert("projects_root".into(), proot);
+        let full_bytes = serde_json::to_vec(&env)?;
+        let mut cas_mem = BTreeMap::new();
+        // Commit 10 with projects_dirty=true stores full entry; commit 11 with projects_dirty=false stores slim entry!
+        let _ = persist_commit_atomic(
+            Some(&db),
+            &mut cas_mem,
+            &Cfg::default(),
+            PersistBatch {
+                force_snap: false,
+                projects_dirty: true,
+                trace_rec: None,
+                cas_blocks: &[],
+            },
+            &mut env,
+        )?;
+        env.hard_state.commit_index = 11;
+        env.hard_state.applied_index = 11;
+        let _ = persist_commit_atomic(
+            Some(&db),
+            &mut cas_mem,
+            &Cfg::default(),
+            PersistBatch {
+                force_snap: false,
+                projects_dirty: false,
+                trace_rec: None,
+                cas_blocks: &[],
+            },
+            &mut env,
+        )?;
+        let (len10, len11) = {
+            let rtx = db.begin_read()?;
+            let lt = rtx.open_table(REDB_RAFT_LOG_TABLE)?;
+            (
+                lt.get(10)?.map_or(0, |g| g.value().len()),
+                lt.get(11)?.map_or(0, |g| g.value().len()),
+            )
+        };
+        assert_eq!(len10, full_bytes.len());
+        assert!(
+            len11 * 2 < full_bytes.len(),
+            "expected slim log entry: {len11} vs {}",
+            full_bytes.len()
+        );
+        let rehydrated = redb_read_log_since(Some(&db), &env, 10)?;
+        assert_eq!(rehydrated.len(), 1);
+        assert_eq!(rehydrated.first().map(|e| &e.projects), Some(&projects));
+        let (_p, _s) = redb_slim_and_prune_on_boot(&db, &env)?;
+
+        // 3. Verify HTTP parser rejects Transfer-Encoding (501), conflicting Content-Length (400), and truncated body (400).
+        let ln = TcpListener::bind("127.0.0.1:0")?;
+        let addr = ln.local_addr()?;
+        drop(ln);
+        let snap_path = dir.join("snap.json");
+        let s_env = valid_redb_envelope("shadow-w31", 1, 2, 10, "leader-w31")?;
+        fs::write(&snap_path, serde_json::to_vec(&s_env)?)?;
+        let cfg = FleetServerConfig {
+            bind: addr.to_string(),
+            generation: 1,
+            max_requests: 3,
+            shadow_readonly: true,
+            redb_snapshot_path: Some(snap_path.to_string_lossy().into_owned()),
+            ..FleetServerConfig::default()
+        };
+        let srv = std::thread::spawn(move || {
+            serve_fleet_http(&cfg, &LiveEndpoints::default(), "shadow-w31")
+        });
+        let raw_exchange = |payload: &[u8]| -> Result<String, Box<dyn Error>> {
+            for _ in 0..100 {
+                if let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(50)) {
+                    s.set_read_timeout(Some(Duration::from_secs(2)))?;
+                    s.write_all(payload)?;
+                    let _ = s.shutdown(std::net::Shutdown::Write);
+                    let mut out = String::new();
+                    s.read_to_string(&mut out)?;
+                    return Ok(out);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(te("connect failed").into())
+        };
+        let r_te = raw_exchange(b"POST /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n")?;
+        assert!(r_te.starts_with("HTTP/1.1 501"), "expected 501: {r_te}");
+        let r_cl = raw_exchange(b"POST /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 5\r\nConnection: close\r\n\r\n{}")?;
+        assert!(
+            r_cl.starts_with("HTTP/1.1 400"),
+            "expected 400 conflicting CL: {r_cl}"
+        );
+        let r_trunc = raw_exchange(b"POST /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 50\r\nConnection: close\r\n\r\n{\"a\":1}")?;
+        assert!(
+            r_trunc.starts_with("HTTP/1.1 400"),
+            "expected 400 truncated body: {r_trunc}"
+        );
+        srv.join().map_err(|_| te("server panicked"))??;
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

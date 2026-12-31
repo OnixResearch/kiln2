@@ -118,6 +118,9 @@ def_fns! {
             "kiln2_rising_tide_check" => { let mut r: cmd::RisingTideCheckArgs = parse_arg(a)?; if r.subject_id.is_empty() { st.cid().clone_into(&mut r.subject_id); } to_json(cmd::run_rising_tide_check(r)) },
             "kiln2_ouroboros_check" => to_json(cmd::run_ouroboros_check(parse_arg(a)?)), "kiln2_cas_plan" => to_json(cmd::run_cas_plan(parse_arg(a)?)),
             "kiln2_rsi_gate" => to_json(cmd::run_rsi_gate(parse_arg(a)?)), "kiln2_cairn_build_gate" => to_json(cmd::run_cairn_build_gate(parse_arg(a)?)),
+            "kiln2_ouroboros_daemon" => to_json(crate::ouroboros_daemon::run_ouroboros_daemon_cycle(parse_arg(a)?)),
+            "kiln2_review_inversion_gate" => to_json(crate::ouroboros_daemon::run_review_inversion_gate(parse_arg(a)?)),
+            "kiln2_cutover_gate" => to_json(Ok(cmd::run_cutover_gate(parse_arg(a)?))),
             "kiln2_cockpit_steer" => cockpit_steer_tool(a, st), "kiln2_apply_command" => apply_mutation(parse_arg(a)?, st),
             "kiln2_claim_acquire" => claim_write_tool("acquire", a, st), "kiln2_claim_touch" => claim_write_tool("touch", a, st),
             "kiln2_claim_renew" => claim_write_tool("renew", a, st), "kiln2_claim_release" => claim_write_tool("release", a, st),
@@ -545,6 +548,41 @@ mod tests {
             rollback_steer_rpc(&tok, SCOPE_MANTLE_ROLLBACK, &dig, &dig, Some("sqlite3")),
         ] {
             assert!(handle_mcp_jsonrpc_line(&bad, &mut live).error.is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn every_listed_mcp_tool_is_dispatched_not_unknown() -> TestResult {
+        let mut st = McpServerState::new("onix-prod", McpTrustDomain::Production, 1_000)?;
+        let list_resp = handle_mcp_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+            &mut st,
+        );
+        assert!(list_resp.error.is_none());
+        let tools = list_resp
+            .result
+            .and_then(|v| v.get("tools").and_then(Value::as_array).cloned())
+            .ok_or("missing tools list")?;
+        assert!(!tools.is_empty());
+        for tool in tools {
+            let name = tool
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or("missing tool name")?;
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": {}, "_meta": { "progressToken": "t" } }
+            });
+            let resp = handle_mcp_jsonrpc_line(&req.to_string(), &mut st);
+            if let Some(err) = resp.error {
+                assert_ne!(
+                    err.code, -32601,
+                    "listed MCP tool `{name}` was not wired into dispatch_tool"
+                );
+            }
         }
         Ok(())
     }

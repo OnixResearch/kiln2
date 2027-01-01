@@ -508,6 +508,10 @@ def ensure-sharded-blob [flat_dest: string, cas_dir: string, hex: string]: nothi
         return { ok: false, path: $sharded_dest, hardlinked: false }
     }
 
+    # When invoked directly as root on a service-owned CAS dir (e.g. /var/lib/kiln2/cas owned by molten),
+    # mirror the parent cas_dir owner/group onto newly created objects/ subdirs and blobs so the daemon never hits EACCES.
+    let _ = (^chown $"--reference=($cas_dir)" ($cas_dir | path join "objects") $sharded_dir $flat_dest | complete)
+
     let ln_out = (^ln -f $flat_dest $sharded_dest | complete)
     if $ln_out.exit_code == 0 {
         return { ok: true, path: $sharded_dest, hardlinked: true }

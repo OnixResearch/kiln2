@@ -5,6 +5,7 @@
 # over Tailscale HTTPS (read-only) and local UDS SO_PEERCRED (fail-closed writes):
 #   - list    : GET /v1/changes (graceful fallback to /v1/merge-verdicts + worker-completed.json)
 #   - show    : GET /v1/cas/block/<hex> with fail-closed BLAKE3 proof-bundle verification
+#   - repro   : GET /v1/cas/block/<hex>, verify BLAKE3, and emit a one-command local reproducer
 #   - approve : POST /v1/changes/decide (decision: "approve_ban5") over UDS SO_PEERCRED
 #   - reject  : POST /v1/changes/decide (decision: "reject") over UDS SO_PEERCRED
 #
@@ -481,6 +482,134 @@ def "main show" [
     }
 }
 
+# Fetch a sovereign CAS delivery bundle, verify BLAKE3 integrity, and emit a one-command local reproducer.
+def "main repro" [
+    --cas-hash: string                     # Content-addressed BLAKE3 hash b3:<64-hex> or <64-hex>
+    --endpoint: string = $DEFAULT_ENDPOINT # kiln2 HTTPS/HTTP endpoint
+    --json                                 # Emit structured JSON output
+] {
+    let norm = (normalize-b3-digest $cas_hash "cas-hash")
+    let base = (trim-slash $endpoint)
+    let cas_url = $"($base)/v1/cas/block/($norm.hex)"
+
+    let resp = (http get --full --raw --allow-errors --max-time 15sec --redirect-mode error $cas_url)
+    let status = ($resp.status | into int)
+    if $status != 200 {
+        let err_report = {
+            schema: "kiln2.cockpit-change-repro.v1"
+            ok: false
+            endpoint: $base
+            cas_hash: $norm.hash
+            cas_hex: $norm.hex
+            cas_url: $cas_url
+            http_status: $status
+            cas_verified: false
+            error: $"CAS block fetch failed with HTTP ($status)"
+            nix_invocations: $NIX_INVOCATIONS
+            github_pr_used: false
+            non_claims: $COCKPIT_CHANGES_NON_CLAIMS
+        }
+        if $json {
+            print ($err_report | to json --indent 2)
+        } else {
+            print -e $"ERROR: CAS block ($norm.hash) fetch failed at ($cas_url) with HTTP ($status)"
+        }
+        exit 1
+    }
+
+    let raw_body = $resp.body
+    let body_type = ($raw_body | describe)
+    let byte_len = if $body_type == "binary" {
+        $raw_body | bytes length
+    } else {
+        $raw_body | str length
+    }
+    let computed_hex = ($raw_body | ^b3sum --no-names | str trim | str lowercase)
+    if $computed_hex != $norm.hex {
+        error make { msg: $"fail-closed CAS integrity mismatch: expected ($norm.hex), got ($computed_hex)" }
+    }
+
+    let json_text = if $body_type == "binary" {
+        $raw_body | decode utf-8
+    } else {
+        $raw_body | into string
+    }
+    let bundle = ($json_text | from json)
+    let bundle_schema = ($bundle.schema? | default "" | into string)
+    let repo = ($bundle.repo? | default "" | into string)
+    let slug = ($bundle.change_id? | default ($bundle.slug? | default "") | into string)
+    let base_branch = ($bundle.base_branch? | default "main" | into string)
+    let head_sha = ($bundle.commit_sha? | default ($bundle.head_sha? | default "") | into string | str trim)
+    if ($head_sha | is-empty) {
+        error make { msg: $"CAS bundle ($norm.hash) is missing commit_sha/head_sha; cannot synthesize reproducer" }
+    }
+    if not ($head_sha =~ '^[0-9a-fA-F]{7,64}$') {
+        error make { msg: $"CAS bundle ($norm.hash) has invalid commit_sha format: ($head_sha)" }
+    }
+    let commit_digest = ($bundle.commit_digest? | default "" | into string)
+    let changed_files = ($bundle.changed_files? | default [])
+    let test_receipt_digest = ($bundle.test_digest? | default ($bundle.test_receipt_digest? | default "") | into string)
+    let clippy_receipt_digest = ($bundle.clippy_digest? | default "" | into string)
+    let merge_verdict_gate_digest = ($bundle.merge_verdict_gate_digest? | default "" | into string)
+    let delivery_status = ($bundle.delivery_status? | default "" | into string)
+
+    let target_dir = $"/tmp/kiln2-repro-(short-sha $head_sha)"
+    let repro_steps = [
+        $"git checkout ($head_sha)"
+        $"CARGO_TARGET_DIR=($target_dir) cargo test"
+        $"CARGO_TARGET_DIR=($target_dir) cargo clippy --workspace --lib --bins -- -D warnings"
+    ]
+    let repro_command = ($repro_steps | str join " && ")
+
+    let report = {
+        schema: "kiln2.cockpit-change-repro.v1"
+        ok: true
+        endpoint: $base
+        cas_hash: $norm.hash
+        cas_hex: $norm.hex
+        cas_url: $cas_url
+        http_status: $status
+        cas_verified: true
+        bytes: $byte_len
+        bundle_schema: $bundle_schema
+        repo: $repo
+        slug: $slug
+        change_id: $slug
+        base_branch: $base_branch
+        delivery_status: $delivery_status
+        head_sha: $head_sha
+        commit_digest: $commit_digest
+        changed_files: $changed_files
+        changed_files_count: ($changed_files | length)
+        test_receipt_digest: $test_receipt_digest
+        clippy_receipt_digest: $clippy_receipt_digest
+        merge_verdict_gate_digest: $merge_verdict_gate_digest
+        target_dir: $target_dir
+        repro_command: $repro_command
+        repro_steps: $repro_steps
+        nix_invocations: $NIX_INVOCATIONS
+        github_pr_used: false
+        non_claims: $COCKPIT_CHANGES_NON_CLAIMS
+    }
+
+    if $json {
+        print ($report | to json --indent 2)
+    } else {
+        print $"Sovereign CAS Reproducer: ($norm.hash)"
+        print $"  CAS Verified  : true | bytes=($byte_len) | schema=($bundle_schema)"
+        print $"  Repo / Slug   : ($repo) | ($slug)"
+        print $"  Head SHA      : ($head_sha) [base=($base_branch)]"
+        print $"  Test Receipt  : ($test_receipt_digest)"
+        print $"  Clippy Digest : ($clippy_receipt_digest)"
+        print $"  Changed Files : ($changed_files | length)"
+        for f in $changed_files {
+            print $"    - ($f)"
+        }
+        print $"  Repro Command :"
+        print $"    ($repro_command)"
+    }
+}
+
 # Record a Ban-5 operator approval for a sovereign Change Request over UDS SO_PEERCRED.
 def "main approve" [
     --change-id: string                 # Sovereign Change Request ID
@@ -507,9 +636,10 @@ def "main reject" [
 
 # Sovereign kiln2 Cockpit Change Request Review CLI.
 def main [] {
-    print "Usage: nu scripts/kiln2_cockpit_changes.nu <list|show|approve|reject> [options]"
+    print "Usage: nu scripts/kiln2_cockpit_changes.nu <list|show|repro|approve|reject> [options]"
     print "  list    [--endpoint https://britton-desktop.bison-tailor.ts.net:8096] [--json]"
     print "  show    --cas-hash <b3:...> [--endpoint https://britton-desktop.bison-tailor.ts.net:8096] [--json]"
+    print "  repro   --cas-hash <b3:...> [--endpoint https://britton-desktop.bison-tailor.ts.net:8096] [--json]"
     print "  approve --change-id <ID> --expected-head-digest <b3:...> --operator <NAME> [--note \"...\"] [--socket /run/kiln2/kiln2.sock] [--json]"
     print "  reject  --change-id <ID> --expected-head-digest <b3:...> --operator <NAME> --note \"...\" [--socket /run/kiln2/kiln2.sock] [--json]"
 }

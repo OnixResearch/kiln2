@@ -64,6 +64,16 @@ def_fns! {
         else if body.contains("nix build") || body.contains("nix develop") || (body.contains("flake.nix") && body.contains("derivation")) { ExecutabilityVerdict::Quarantined(QuarantineReason::NixBuildRequired) }
         else { ExecutabilityVerdict::Executable { unchecked_tasks } }
     }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)] #[serde(rename_all = "snake_case")]
+    pub enum CairnBudgetVerdict { SingleWorkerReady, SplitRecommended { suggested_slices: usize, reason: &'static str } }
+    #[must_use]
+    pub fn classify_cairn_budget(unchecked_tasks: usize, crate_count: usize, est_compile_secs: u64) -> CairnBudgetVerdict {
+        if unchecked_tasks <= 10 && crate_count <= 6 && est_compile_secs <= 420 { return CairnBudgetVerdict::SingleWorkerReady; }
+        let by_compile = usize::try_from(est_compile_secs.div_ceil(240)).unwrap_or(6);
+        let suggested_slices = unchecked_tasks.div_ceil(4).max(crate_count.div_ceil(4)).max(by_compile).clamp(2, 6);
+        let reason = if unchecked_tasks > 10 { "unchecked_tasks_exceeds_budget" } else if crate_count > 6 { "crate_count_exceeds_budget" } else { "est_compile_secs_exceeds_budget" };
+        CairnBudgetVerdict::SplitRecommended { suggested_slices, reason }
+    }
 }
 
 #[cfg(test)]
@@ -435,6 +445,77 @@ The pull request check reaches the derivation that `flake.nix` exports as `packa
         assert_eq!(
             serde_json::from_str::<ExecutabilityVerdict>(&quar_json)?,
             quar
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cairn_budget_verdict_enforces_thresholds_and_bounds_suggested_slices() -> TestResult {
+        // Exact boundary and below stay SingleWorkerReady.
+        assert_eq!(
+            classify_cairn_budget(0, 1, 0),
+            CairnBudgetVerdict::SingleWorkerReady
+        );
+        assert_eq!(
+            classify_cairn_budget(10, 6, 420),
+            CairnBudgetVerdict::SingleWorkerReady
+        );
+
+        // Exceeding unchecked_tasks (> 10) recommends splitting with bounded slices in 2..=6.
+        assert_eq!(
+            classify_cairn_budget(11, 2, 120),
+            CairnBudgetVerdict::SplitRecommended {
+                suggested_slices: 3,
+                reason: "unchecked_tasks_exceeds_budget",
+            }
+        );
+        assert_eq!(
+            classify_cairn_budget(100, 1, 60),
+            CairnBudgetVerdict::SplitRecommended {
+                suggested_slices: 6,
+                reason: "unchecked_tasks_exceeds_budget",
+            }
+        );
+
+        // Exceeding crate_count (> 6) recommends splitting even with few tasks.
+        assert_eq!(
+            classify_cairn_budget(3, 7, 180),
+            CairnBudgetVerdict::SplitRecommended {
+                suggested_slices: 2,
+                reason: "crate_count_exceeds_budget",
+            }
+        );
+        assert_eq!(
+            classify_cairn_budget(2, 40, 180),
+            CairnBudgetVerdict::SplitRecommended {
+                suggested_slices: 6,
+                reason: "crate_count_exceeds_budget",
+            }
+        );
+
+        // Exceeding est_compile_secs (> 420) recommends splitting with bounded slices in 2..=6.
+        assert_eq!(
+            classify_cairn_budget(4, 3, 421),
+            CairnBudgetVerdict::SplitRecommended {
+                suggested_slices: 2,
+                reason: "est_compile_secs_exceeds_budget",
+            }
+        );
+        assert_eq!(
+            classify_cairn_budget(4, 3, u64::MAX),
+            CairnBudgetVerdict::SplitRecommended {
+                suggested_slices: 6,
+                reason: "est_compile_secs_exceeds_budget",
+            }
+        );
+
+        // Verify snake_case JSON serialization.
+        let ready_json = serde_json::to_string(&CairnBudgetVerdict::SingleWorkerReady)?;
+        assert_eq!(ready_json, r#""single_worker_ready""#);
+        let split_json = serde_json::to_string(&classify_cairn_budget(12, 2, 120))?;
+        assert_eq!(
+            split_json,
+            r#"{"split_recommended":{"suggested_slices":3,"reason":"unchecked_tasks_exceeds_budget"}}"#
         );
         Ok(())
     }

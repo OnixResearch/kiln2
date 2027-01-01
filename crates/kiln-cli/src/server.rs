@@ -167,9 +167,8 @@ def_fns! {
     }
     #[derive(Default)] struct ServeMetrics { http_reqs: AtomicU64, cache_hits: AtomicU64, cache_misses: AtomicU64, write_commits: AtomicU64, write_batches: AtomicU64, write_batch_max: AtomicU64, repl_ok: AtomicU64, repl_err: AtomicU64, last_write_us: AtomicU64, last_repl_us: AtomicU64, projects_elided: AtomicU64, projects_bytes_saved: AtomicU64, log_pruned: AtomicU64, redb_compactions: AtomicU64, active_sse: AtomicU64, keepalive_reused: AtomicU64, write_lat: LatencyRing, repl_lat: LatencyRing }
     struct QueuedClaimWrite { path: String, body: Vec<u8>, started: Instant, reply: oneshot::Sender<(u16, String)> }
-    #[derive(Default)] struct WriteBatchQueue { flushing: bool, pending: Vec<QueuedClaimWrite> }
     struct ServeState { env: Env, actor: asp::SdlcDataspaceActor, multiraft: MultiRaftNodeHost, multiraft_ops: u64, mraft_outbox: Vec<ScopedWireFrame>, prolly_root: String, prolly_block_hashes: Vec<String>, compute_state: cap_core::CapacityState, persisted_reservations: Vec<serde_json::Value>, actor_wasm_audit: Option<serde_json::Value>, stream: Stream, last_now_ms: u64, db: Option<Database>, replicated_peers_ok: usize, seen_deliveries: BTreeSet<String>, role: NodeRole, leader_hint: Option<String>, trace_turns: Vec<TraceTurnRecord>, cas_mem: BTreeMap<String, Vec<u8>>, last_leader_contact: Instant, snap_dirty: bool, cached_projects_root: String, cached_forge_root: String, ext_digest_tail: Vec<u8>, cached_projects_digest: Blake3Hex64, pruned_since_compact: u64 }
-    struct ServeCtx { cfg: Cfg, cl: String, cap_pubkeys: Vec<[u8; 32]>, iroh: Option<Arc<IrohRuntimeHandle>>, state: AsyncRwLock<ServeState>, write_gate: AsyncMutex<()>, write_q: AsyncMutex<WriteBatchQueue>, sse_tx: broadcast::Sender<String>, sse_sem: Arc<Semaphore>, cache_epoch: AtomicU64, read_cache_tx: watch::Sender<Arc<ReadCacheSnapshot>>, read_cache_rx: watch::Receiver<Arc<ReadCacheSnapshot>>, metrics: ServeMetrics, telemetry: crate::telemetry::TelemetryRegistry, served: AtomicUsize, in_flight: AtomicUsize, drained: Notify, limit: usize, shutdown_tx: watch::Sender<bool> }
+    struct ServeCtx { cfg: Cfg, cl: String, cap_pubkeys: Vec<[u8; 32]>, iroh: Option<Arc<IrohRuntimeHandle>>, state: AsyncRwLock<ServeState>, write_gate: AsyncMutex<()>, write_tx: tokio_mpsc::Sender<QueuedClaimWrite>, sse_tx: broadcast::Sender<String>, sse_sem: Arc<Semaphore>, cache_epoch: AtomicU64, read_cache_tx: watch::Sender<Arc<ReadCacheSnapshot>>, read_cache_rx: watch::Receiver<Arc<ReadCacheSnapshot>>, metrics: ServeMetrics, telemetry: crate::telemetry::TelemetryRegistry, served: AtomicUsize, in_flight: AtomicUsize, drained: Notify, limit: usize, shutdown_tx: watch::Sender<bool> }
     impl ServeCtx { fn bump_cache(&self) { let next = self.cache_epoch.fetch_add(1, Ordering::AcqRel).saturating_add(1); self.read_cache_tx.send_if_modified(|cur| if cur.epoch < next { *cur = Arc::new(mk! { ReadCacheSnapshot { epoch: next, entries: BTreeMap::new() } }); true } else { false }); } }
     struct PendingCommit { prev_commit: u64, projects_dirty: bool, pruned: u64, started: Instant, entries: Vec<Env> }
     fn te(m: &str) -> CliError { CliError::Transport(m.into()) }
@@ -1000,9 +999,10 @@ def_fns! {
         jr(asp::encode_partition_transport_frame(rt, asp::SdlcPartition::Claims, snap.state_digest.as_bytes()).map_err(CliError::from).and_then(|f| run_fleet_serve_request(&req.path, rt, &f, cfg.generation, &snap, &st.env.compiled_workflows, &mut scratch)).unwrap_or_else(|e| http_err(400, &e.to_string())))
     }
     struct BatchReadyItem { val: serde_json::Value, env: Env, rec: TraceTurnRecord, cas_blocks: Vec<(String, Vec<u8>)>, reply: oneshot::Sender<(u16, String)> }
-    async fn flush_claim_batch_loop(ctx: Arc<ServeCtx>) {
-        loop {
-            let queued = { let mut q = ctx.write_q.lock().await; if q.pending.is_empty() { q.flushing = false; return; } let n = q.pending.len().min(MAX_WRITE_BATCH); q.pending.drain(..n).collect::<Vec<_>>() };
+    async fn claim_write_actor_loop(ctx: Arc<ServeCtx>, mut write_rx: tokio_mpsc::Receiver<QueuedClaimWrite>) {
+        while let Some(first) = write_rx.recv().await {
+            let mut queued = Vec::with_capacity(MAX_WRITE_BATCH); queued.push(first);
+            while queued.len() < MAX_WRITE_BATCH && let Ok(next) = write_rx.try_recv() { queued.push(next); }
             let _wg = ctx.write_gate.lock().await;
             let batch_started = queued.first().map_or_else(Instant::now, |q| q.started);
             ctx.telemetry.record_stage(crate::telemetry::ComponentStage::ActorQueue, u64::try_from(batch_started.elapsed().as_micros()).unwrap_or(u64::MAX));
@@ -1033,11 +1033,10 @@ def_fns! {
             for mut it in ready { if let Some(obj) = it.val.as_object_mut() { obj.insert("replicated_peers_ok".into(), serde_json::json!(ok_n)); } let _ = it.reply.send((200, it.val.to_string())); }
         }
     }
-    async fn enqueue_claim_write_async(ctx: &Arc<ServeCtx>, req: ParsedReq) -> (u16, String) {
+    async fn enqueue_claim_write_async(ctx: &ServeCtx, req: ParsedReq) -> (u16, String) {
         if ctx.cfg.shadow_readonly { return http_err(403, "shadow_readonly forbids claim mutations"); } else if req.method != "POST" { return http_err(405, "POST required for claim mutations"); }
         let (tx, rx) = oneshot::channel();
-        let should_flush = { let mut q = ctx.write_q.lock().await; q.pending.push(mk! { QueuedClaimWrite { path: req.path, body: req.body, started: Instant::now(), reply: tx } }); if q.flushing { false } else { q.flushing = true; true } };
-        if should_flush { tokio::spawn(flush_claim_batch_loop(Arc::clone(ctx))); }
+        if ctx.write_tx.send(mk! { QueuedClaimWrite { path: req.path, body: req.body, started: Instant::now(), reply: tx } }).await.is_err() { return http_err(503, "claim batch writer unavailable"); }
         rx.await.unwrap_or_else(|_| http_err(500, "claim batch writer cancelled"))
     }
     async fn dispatch_fleet_http_async(ctx: &Arc<ServeCtx>, req: HttpReq) -> (u16, &'static str, Option<String>, Arc<Vec<u8>>) {
@@ -1183,8 +1182,8 @@ def_fns! {
         for (_, blk) in init_blks { let _ = cas_put_state(init_state.db.as_ref(), &mut init_state.cas_mem, cfg.cas_dir.as_deref(), &blk)?; }
         let (boot_pruned, boot_slimmed) = if cfg.max_requests == 0 && let Some(d) = init_state.db.as_ref() { redb_slim_and_prune_on_boot(d, &init_state.env).unwrap_or((0, 0)) } else { (0, 0) };
         let boot_compacted = if boot_pruned > 0 || boot_slimmed > 0 { compact_redb_if_needed(&mut init_state, true) } else { false };
-        let ((sse_tx, _), (shutdown_tx, mut shutdown_rx), (read_cache_tx, read_cache_rx), limit) = (broadcast::channel(SSE_BROADCAST_CAP), watch::channel(false), watch::channel(Arc::new(mk! { ReadCacheSnapshot { epoch: 1, entries: BTreeMap::new() } })), map_match! { cfg.max_requests => { 0 => usize::MAX, n => n } });
-        let ctx = Arc::new(mk! { ServeCtx { cfg: cfg.clone(), cl: cl.to_owned(), cap_pubkeys, iroh: iroh_handle, state: AsyncRwLock::new(init_state), write_gate: AsyncMutex::new(()), write_q: AsyncMutex::new(WriteBatchQueue::default()), sse_tx, sse_sem: Arc::new(Semaphore::new(MAX_LIVE_SSE_CONNS)), cache_epoch: AtomicU64::new(1), read_cache_tx, read_cache_rx, metrics: ServeMetrics::default(), telemetry: crate::telemetry::TelemetryRegistry::default(), served: AtomicUsize::new(0), in_flight: AtomicUsize::new(0), drained: Notify::new(), limit, shutdown_tx } });
+        let ((sse_tx, _), (shutdown_tx, mut shutdown_rx), (read_cache_tx, read_cache_rx), (write_tx, write_rx), limit) = (broadcast::channel(SSE_BROADCAST_CAP), watch::channel(false), watch::channel(Arc::new(mk! { ReadCacheSnapshot { epoch: 1, entries: BTreeMap::new() } })), tokio_mpsc::channel(512), map_match! { cfg.max_requests => { 0 => usize::MAX, n => n } });
+        let ctx = Arc::new(mk! { ServeCtx { cfg: cfg.clone(), cl: cl.to_owned(), cap_pubkeys, iroh: iroh_handle, state: AsyncRwLock::new(init_state), write_gate: AsyncMutex::new(()), write_tx, sse_tx, sse_sem: Arc::new(Semaphore::new(MAX_LIVE_SSE_CONNS)), cache_epoch: AtomicU64::new(1), read_cache_tx, read_cache_rx, metrics: ServeMetrics::default(), telemetry: crate::telemetry::TelemetryRegistry::default(), served: AtomicUsize::new(0), in_flight: AtomicUsize::new(0), drained: Notify::new(), limit, shutdown_tx } });
         if boot_pruned > 0 { ctx.metrics.log_pruned.fetch_add(boot_pruned, Ordering::Relaxed); }
         if boot_compacted { ctx.metrics.redb_compactions.fetch_add(1, Ordering::Relaxed); }
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().thread_name("kiln2-http").build().map_err(|e| te(&format!("tokio runtime init failed: {e}")))?;
@@ -1192,6 +1191,7 @@ def_fns! {
             if (ctx.iroh.as_deref().is_some_and(|h| !h.peers().is_empty()) && ctx.cfg.role != NodeRole::Leader) || (!ctx.cfg.replication_peers.is_empty() && ctx.cfg.peer_trust_root.as_deref().is_some_and(|s| !s.trim().is_empty())) { let _ = run_raft_catchup_async(&ctx).await; }
             let ln = AsyncTcpListener::bind(&ctx.cfg.bind).await.map_err(ioe)?; let bound = ln.local_addr().map_err(ioe)?.to_string();
             let (rep_ln, sem) = (if let Some(rb) = ctx.cfg.replication_bind.as_deref().filter(|s| !s.trim().is_empty() && *s != ctx.cfg.bind.as_str()) { Some(AsyncTcpListener::bind(rb).await.map_err(ioe)?) } else { None }, Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS)));
+            let writer_h = tokio::spawn(claim_write_actor_loop(Arc::clone(&ctx), write_rx));
             let mut bg = vec![tokio::spawn(accept_loop(Arc::clone(&ctx), ln, false, Arc::clone(&sem)))]; if let Some(r) = rep_ln { bg.push(tokio::spawn(accept_loop(Arc::clone(&ctx), r, true, Arc::clone(&sem)))); }
             if let Some(up) = ctx.cfg.unix_bind.as_deref().filter(|s| !s.trim().is_empty()) { let p = Path::new(up); if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) { fs::create_dir_all(parent).map_err(ioe)?; } let _ = fs::remove_file(p); let uln = UnixListener::bind(p).map_err(ioe)?; bg.push(tokio::spawn(unix_accept_loop(Arc::clone(&ctx), uln, Arc::clone(&sem)))); }
             let host_slug = fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "britton-desktop".into());
@@ -1202,7 +1202,7 @@ def_fns! {
             if ctx.cfg.max_requests == 0 && (ctx.cfg.redb_snapshot_path.is_some() || ctx.cfg.redb_db_path.is_some()) { let sctx = Arc::clone(&ctx); bg.push(tokio::spawn(async move { let mut tick = tokio::time::interval(Duration::from_mins(1)); tick.tick().await; loop { tick.tick().await; let (dirty, need_compact) = { let st = sctx.state.read().await; (st.snap_dirty && sctx.cfg.redb_snapshot_path.is_some(), st.pruned_since_compact >= 16) }; if dirty || need_compact { let _wg = sctx.write_gate.lock().await; let mut st = sctx.state.write().await; if st.snap_dirty && sctx.cfg.redb_snapshot_path.is_some() && let Ok(p) = persist_hard_state_only(&sctx.cfg, &mut st, true) && p > 0 { sctx.metrics.log_pruned.fetch_add(p, Ordering::Relaxed); }
                 if compact_redb_if_needed(&mut st, false) { sctx.metrics.redb_compactions.fetch_add(1, Ordering::Relaxed); } } } })); }
             while !*shutdown_rx.borrow() { if shutdown_rx.changed().await.is_err() { break; } }
-            for h in bg { h.abort(); } while ctx.in_flight.load(Ordering::Acquire) > 0 { let _ = tokio::time::timeout(Duration::from_millis(100), ctx.drained.notified()).await; }
+            for h in bg { h.abort(); } while ctx.in_flight.load(Ordering::Acquire) > 0 { let _ = tokio::time::timeout(Duration::from_millis(100), ctx.drained.notified()).await; } writer_h.abort();
             let mut st = ctx.state.write().await; if st.snap_dirty && ctx.cfg.redb_snapshot_path.is_some() { let _ = persist_hard_state_only(&ctx.cfg, &mut st, true); }
             Ok::<serde_json::Value, CliError>(serde_json::json!({ "bound": bound, "cluster": &ctx.cl, "served": ctx.cfg.max_requests, "role": st.role.as_str(), "current_term": st.env.hard_state.current_term, "redb_durable": st.db.is_some(), "replicated_peers_ok": st.replicated_peers_ok, "runtime_receipt": rcpt, "non_claims": rcpt.non_claims }))
         });
@@ -5149,17 +5149,18 @@ mod tests {
                 ext_digest_tail: Vec::new(), cached_projects_digest: Blake3Hex64::hash_bytes(b"{}"),
                 pruned_since_compact: 0
             } };
-            let ((sse_tx, _), (shutdown_tx, _), (read_cache_tx, read_cache_rx)) = (
+            let ((sse_tx, _), (shutdown_tx, _), (read_cache_tx, read_cache_rx), (write_tx, _write_rx)) = (
                 broadcast::channel(8),
                 watch::channel(false),
                 watch::channel(Arc::new(mk! {
                     ReadCacheSnapshot { epoch: 1, entries: BTreeMap::new() }
                 })),
+                tokio_mpsc::channel(512),
             );
             let ctx = mk! { ServeCtx {
                 cfg, cl: "wave42-fanout".into(), cap_pubkeys: Vec::new(), iroh: None,
                 state: AsyncRwLock::new(init_state), write_gate: AsyncMutex::new(()),
-                write_q: AsyncMutex::new(WriteBatchQueue::default()), sse_tx,
+                write_tx, sse_tx,
                 sse_sem: Arc::new(Semaphore::new(4)), cache_epoch: AtomicU64::new(1),
                 read_cache_tx, read_cache_rx, metrics: ServeMetrics::default(),
                 telemetry: crate::telemetry::TelemetryRegistry::default(),
@@ -5477,6 +5478,125 @@ mod tests {
             commits[1], commits[2],
             "partitioned node-c must catch up to leader commit_index after heal: {commits:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn wave43_lockfree_mpsc_claim_write_actor_batches_concurrent_enqueues() -> TestResult {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let cfg = FleetServerConfig::default();
+            let env = valid_redb_envelope("wave43-mpsc-actor", 1, 1, 1, "leader-test")?;
+            let actor = hydrate_actor_from_envelope(&env)?;
+            let multiraft = init_multiraft_host(&cfg, "leader-test")?;
+            let init_state = mk! { ServeState {
+                env, actor, multiraft, multiraft_ops: 0, mraft_outbox: Vec::new(),
+                prolly_root: String::new(), prolly_block_hashes: Vec::new(),
+                compute_state: cap_core::CapacityState::default(),
+                persisted_reservations: Vec::new(), actor_wasm_audit: None,
+                stream: Stream::new(), last_now_ms: 0, db: None, replicated_peers_ok: 0,
+                seen_deliveries: BTreeSet::new(), role: NodeRole::Leader, leader_hint: None,
+                trace_turns: Vec::new(), cas_mem: BTreeMap::new(),
+                last_leader_contact: Instant::now(), snap_dirty: false,
+                cached_projects_root: String::new(), cached_forge_root: String::new(),
+                ext_digest_tail: Vec::new(), cached_projects_digest: Blake3Hex64::hash_bytes(b"{}"),
+                pruned_since_compact: 0
+            } };
+            let ((sse_tx, _), (shutdown_tx, _), (read_cache_tx, read_cache_rx), (write_tx, write_rx)) = (
+                broadcast::channel(8),
+                watch::channel(false),
+                watch::channel(Arc::new(mk! {
+                    ReadCacheSnapshot { epoch: 1, entries: BTreeMap::new() }
+                })),
+                tokio_mpsc::channel(512),
+            );
+            let ctx = Arc::new(mk! { ServeCtx {
+                cfg, cl: "wave43-mpsc-actor".into(), cap_pubkeys: Vec::new(), iroh: None,
+                state: AsyncRwLock::new(init_state), write_gate: AsyncMutex::new(()),
+                write_tx, sse_tx,
+                sse_sem: Arc::new(Semaphore::new(4)), cache_epoch: AtomicU64::new(1),
+                read_cache_tx, read_cache_rx, metrics: ServeMetrics::default(),
+                telemetry: crate::telemetry::TelemetryRegistry::default(),
+                served: AtomicUsize::new(0), in_flight: AtomicUsize::new(0),
+                drained: Notify::new(), limit: 16, shutdown_tx
+            } });
+
+            let make_req = |idx: usize| -> Result<ParsedReq, Box<dyn Error>> {
+                let body = serde_json::to_vec(&serde_json::json!({
+                    "holder": format!("w43-actor-{idx}@britton-desktop"),
+                    "scopes": [{ "target": "OnixResearch/kiln2", "unit": format!("actor-unit-{idx}") }],
+                    "lease_secs": 300,
+                    "purpose": format!("wave43 lockfree mpsc actor batch {idx}")
+                }))?;
+                Ok(mk! { ParsedReq {
+                    method: "POST".into(),
+                    path: "/v1/claims/acquire".into(),
+                    query: String::new(),
+                    headers: BTreeMap::new(),
+                    body,
+                    iroh_verified: false,
+                    uds_peer_uid: None
+                } })
+            };
+
+            let mut burst = tokio::task::JoinSet::new();
+            for idx in 0..8usize {
+                let c = Arc::clone(&ctx);
+                let req = make_req(idx)?;
+                burst.spawn(async move { enqueue_claim_write_async(&c, req).await });
+            }
+            while ctx.write_tx.capacity() > 512 - 8 {
+                tokio::task::yield_now().await;
+            }
+            let actor_h = tokio::spawn(claim_write_actor_loop(Arc::clone(&ctx), write_rx));
+
+            let mut fences = Vec::with_capacity(12);
+            let mut seqs = Vec::with_capacity(12);
+            while let Some(res) = burst.join_next().await {
+                let (code, body) = res?;
+                assert_eq!(code, 200, "burst enqueue failed: {body}");
+                let parsed: ClaimMutationResponse = serde_json::from_str(&body)?;
+                fences.push(parsed.current_fence);
+                seqs.push(parsed.sequence);
+            }
+            assert_eq!(ctx.metrics.write_commits.load(Ordering::Relaxed), 8);
+            assert_eq!(
+                ctx.metrics.write_batches.load(Ordering::Relaxed),
+                1,
+                "pre-queued 8 concurrent writes should drain in a single actor batch"
+            );
+            assert_eq!(ctx.metrics.write_batch_max.load(Ordering::Relaxed), 8);
+
+            let mut live_wave = tokio::task::JoinSet::new();
+            for idx in 8..12usize {
+                let c = Arc::clone(&ctx);
+                let req = make_req(idx)?;
+                live_wave.spawn(async move { enqueue_claim_write_async(&c, req).await });
+            }
+            while let Some(res) = live_wave.join_next().await {
+                let (code, body) = res?;
+                assert_eq!(code, 200, "live enqueue failed: {body}");
+                let parsed: ClaimMutationResponse = serde_json::from_str(&body)?;
+                fences.push(parsed.current_fence);
+                seqs.push(parsed.sequence);
+            }
+
+            fences.sort_unstable();
+            seqs.sort_unstable();
+            assert_eq!(fences.len(), 12);
+            for w in fences.windows(2) {
+                assert!(w[1] > w[0], "fences must be strictly monotonic: {fences:?}");
+            }
+            for w in seqs.windows(2) {
+                assert!(w[1] > w[0], "sequences must be strictly monotonic: {seqs:?}");
+            }
+            assert_eq!(ctx.metrics.write_commits.load(Ordering::Relaxed), 12);
+            actor_h.abort();
+            Ok::<(), Box<dyn Error>>(())
+        })?;
         Ok(())
     }
 }

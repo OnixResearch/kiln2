@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
 use crate::capabilities::{Blake3Hex64, domain_hash_parts, update_nul_parts, update_nul_strs};
-use crate::{dto, err_enum, mk, serde_enum};
+use crate::{def_fns, dto, err_enum, mk, serde_enum};
 
 pub const OUROBOROS_CONSTITUTION_SCHEMA: &str = "kiln2.ouroboros-constitution.v1";
 pub const OUROBOROS_CHANNEL_PREFIX: &str = "ouroboros/";
@@ -64,6 +64,10 @@ dto! {
         pub out_of_footprint_paths: Vec<String>, pub reasons: Vec<String>,
         pub ouroboros_verdict: OuroborosVerdict, pub verdict_digest: Blake3Hex64,
     }
+    pub struct DifferentialOracleReceipt {
+        pub oracle_suite_id: String, pub seeds_executed: u32, pub ops_verified: u64,
+        pub multiraft_dst_passed: bool, pub replay_turns_verified: u64, pub receipt_digest: Blake3Hex64,
+    }
 }
 err_enum! {
     pub enum EvidenceReceiptError {
@@ -78,6 +82,7 @@ err_enum! {
     pub enum OuroborosError {
         #[error("channel_name must not be empty")] EmptyChannel,
         #[error("changed_files must list at least one touched path")] EmptyChangedFiles,
+        #[error("invalid differential oracle receipt: {0}")] InvalidOracleReceipt(&'static str),
     }
 }
 // r[impl kiln2.domain_authority.aspen_vault_and_evidence_proof_delegation]
@@ -438,6 +443,14 @@ pub fn evaluate_cairn_only_self_build(
         schema: CAIRN_ONLY_SELF_BUILD_SCHEMA.into(), change_id: cid.into(), admitted,
         out_of_footprint_paths, reasons, ouroboros_verdict, verdict_digest,
     } })
+}
+def_fns! {
+    fn oracle_digest(s: &str, seeds: u32, ops: u64, dst: bool, turns: u64) -> Blake3Hex64 { Blake3Hex64::hash_bytes(&domain_hash_parts(&[b"kiln2.differential-oracle-receipt.v1\0", s.as_bytes(), b"\0", &seeds.to_le_bytes(), &ops.to_le_bytes(), &[u8::from(dst)], &turns.to_le_bytes()])) }
+    impl DifferentialOracleReceipt { #[must_use] pub fn seal(oracle_suite_id: impl Into<String>, seeds_executed: u32, ops_verified: u64, multiraft_dst_passed: bool, replay_turns_verified: u64) -> Self { let oracle_suite_id = oracle_suite_id.into(); let receipt_digest = oracle_digest(&oracle_suite_id, seeds_executed, ops_verified, multiraft_dst_passed, replay_turns_verified); mk! { Self { oracle_suite_id, seeds_executed, ops_verified, multiraft_dst_passed, replay_turns_verified, receipt_digest } } } }
+    pub fn verify_differential_oracle_receipt(r: &DifferentialOracleReceipt) -> Result<(), OuroborosError> {
+        for (bad, f) in [(r.oracle_suite_id.trim().is_empty(), "oracle_suite_id"), (r.seeds_executed < 5, "seeds_executed"), (r.ops_verified < 500, "ops_verified"), (!r.multiraft_dst_passed, "multiraft_dst_passed"), (r.receipt_digest != oracle_digest(&r.oracle_suite_id, r.seeds_executed, r.ops_verified, r.multiraft_dst_passed, r.replay_turns_verified), "receipt_digest")] { if bad { return Err(OuroborosError::InvalidOracleReceipt(f)); } }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

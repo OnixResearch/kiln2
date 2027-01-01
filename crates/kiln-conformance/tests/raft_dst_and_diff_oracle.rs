@@ -2353,3 +2353,87 @@ fn dst_bit_identical_determinism_across_repeated_runs() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn differential_oracle_receipt_seals_live_run_and_rejects_forgery() -> TestResult {
+    use kiln_domain::ouroboros::{
+        DifferentialOracleReceipt, OuroborosError, verify_differential_oracle_receipt,
+    };
+
+    const RECEIPT_SEEDS: [u64; 5] = [
+        0x4301_2027_0001,
+        0x4302_2027_0002,
+        0x4303_2027_0003,
+        0x4304_2027_0004,
+        0x4305_2027_0005,
+    ];
+    const OPS_PER_SEED: usize = 120;
+
+    let mut counts: BTreeMap<OutcomeClass, usize> = BTreeMap::new();
+    for &seed in &RECEIPT_SEEDS {
+        run_differential_seed(seed, OPS_PER_SEED, &mut counts)?;
+    }
+    let ops_verified = u64::try_from(RECEIPT_SEEDS.len().saturating_mul(OPS_PER_SEED))?;
+    let dst_summary = SimCluster::run_fault_injected_scenario(3, 0x4301_A11C_E001)?;
+
+    let valid = DifferentialOracleReceipt::seal(
+        "kiln2.raft-dst-and-diff-oracle.v1",
+        u32::try_from(RECEIPT_SEEDS.len())?,
+        ops_verified,
+        true,
+        dst_summary.commit_index,
+    );
+    verify_differential_oracle_receipt(&valid)?;
+
+    let mut forged = valid.clone();
+    forged.receipt_digest = Blake3Hex64::hash_bytes(b"forged-differential-oracle-digest");
+    assert_eq!(
+        verify_differential_oracle_receipt(&forged),
+        Err(OuroborosError::InvalidOracleReceipt("receipt_digest"))
+    );
+
+    let low_ops = DifferentialOracleReceipt::seal(
+        "kiln2.raft-dst-and-diff-oracle.v1",
+        5,
+        499,
+        true,
+        dst_summary.commit_index,
+    );
+    assert_eq!(
+        verify_differential_oracle_receipt(&low_ops),
+        Err(OuroborosError::InvalidOracleReceipt("ops_verified"))
+    );
+
+    let failed_dst = DifferentialOracleReceipt::seal(
+        "kiln2.raft-dst-and-diff-oracle.v1",
+        5,
+        ops_verified,
+        false,
+        dst_summary.commit_index,
+    );
+    assert_eq!(
+        verify_differential_oracle_receipt(&failed_dst),
+        Err(OuroborosError::InvalidOracleReceipt("multiraft_dst_passed"))
+    );
+
+    let few_seeds = DifferentialOracleReceipt::seal(
+        "kiln2.raft-dst-and-diff-oracle.v1",
+        4,
+        ops_verified,
+        true,
+        dst_summary.commit_index,
+    );
+    assert_eq!(
+        verify_differential_oracle_receipt(&few_seeds),
+        Err(OuroborosError::InvalidOracleReceipt("seeds_executed"))
+    );
+
+    let empty_suite =
+        DifferentialOracleReceipt::seal("   ", 5, ops_verified, true, dst_summary.commit_index);
+    assert_eq!(
+        verify_differential_oracle_receipt(&empty_suite),
+        Err(OuroborosError::InvalidOracleReceipt("oracle_suite_id"))
+    );
+
+    Ok(())
+}

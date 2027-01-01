@@ -531,6 +531,7 @@ def build-pool-plan [
             head_sha: $item.head_sha
             rust_dispatch_route: $item.route_kind
             rust_dispatch_digest: $item.dispatch_digest
+            tcb_stage_only: (($item.route_kind == "human_ban5_approval_required") or (not ($cand.tier in ["lab-app", "ui"])))
             placement_recommended_host: $recommended_host
             placement_digest: $item.placement_digest
             aspen3_checkout_exists: $has_aspen3_checkout
@@ -554,6 +555,7 @@ def build-pool-plan [
         max_slots: $max_slots
         include_tcb: $include_tcb
         planned_count: ($slots | length)
+        tcb_slots_planned: ($slots | where {|s| $s.tcb_stage_only } | length)
         disjoint_repos_verified: (($slots | get -o repo | default [] | uniq | length) == ($slots | length))
         hosts_enabled: $hosts_enabled
         aspen3_reachable: $aspen3_info.reachable
@@ -578,6 +580,22 @@ def execute-slot-local [
     land_main: bool
     allow_tcb_stage: bool
 ]: nothing -> record {
+    let is_tcb_stage = (($slot.rust_dispatch_route? | default "") == "human_ban5_approval_required") or (not (($slot.tier? | default "") in ["lab-app", "ui"]))
+    if $is_tcb_stage and (not $allow_tcb_stage) {
+        return {
+            slot: $slot.slot
+            repo: $slot.repo
+            slug: $slot.slug
+            execution_host: "britton-desktop"
+            ok: false
+            delivery_status: "rejected_tcb_without_flag"
+            landed_main: false
+            commit_sha: ""
+            delivery_cas_hash: ""
+            change_request_submitted: false
+            error: "TCB Cairn requires --allow-tcb-stage"
+        }
+    }
     mut args = [
         ($kiln2_root | path join "scripts" "kiln2_worker_exec.nu")
         "run"
@@ -588,7 +606,7 @@ def execute-slot-local [
         "--max-timeout-secs" ($max_timeout_secs | into string)
         "--json"
     ]
-    if $land_main { $args = ($args | append "--land-main") }
+    if ($land_main and (not $is_tcb_stage)) { $args = ($args | append "--land-main") }
     if $allow_tcb_stage { $args = ($args | append "--allow-tcb-stage") }
     let res = (^nu ...$args | complete)
     let parsed = (try { $res.stdout | from json } catch { {} })
@@ -599,7 +617,7 @@ def execute-slot-local [
         execution_host: "britton-desktop"
         ok: ($res.exit_code == 0 and ($parsed.ok? | default false))
         delivery_status: ($parsed.delivery_status? | default "failed")
-        landed_main: ($parsed.landed_main? | default false)
+        landed_main: (if $is_tcb_stage { false } else { ($parsed.landed_main? | default false) })
         commit_sha: ($parsed.commit_sha? | default "")
         delivery_cas_hash: ($parsed.delivery_cas_hash? | default "")
         change_request_submitted: ($parsed.change_request_submitted? | default false)
@@ -623,7 +641,7 @@ def execute-slot-aspen3 [
     let completed_path = ($state_dir | path join "worker-completed.json")
     let quarantine_path = ($state_dir | path join "worker-quarantine.json")
 
-    let is_tcb_stage = ($slot.rust_dispatch_route == "human_ban5_approval_required")
+    let is_tcb_stage = (($slot.rust_dispatch_route? | default "") == "human_ban5_approval_required") or (not (($slot.tier? | default "") in ["lab-app", "ui"]))
     if $is_tcb_stage and (not $allow_tcb_stage) {
         return {
             slot: $slot.slot

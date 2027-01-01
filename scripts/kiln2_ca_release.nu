@@ -103,7 +103,8 @@ def discover-live-kiln2-artifacts []: nothing -> record {
 }
 
 def derive-store-dir [bin_path: string]: nothing -> string {
-    let parent = ($bin_path | path dirname)
+    let resolved = (try { $bin_path | path expand } catch { $bin_path })
+    let parent = ($resolved | path dirname)
     if ($parent | path basename) == "bin" {
         $parent | path dirname
     } else {

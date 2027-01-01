@@ -127,15 +127,39 @@ def write-auth-headers [url: string]: nothing -> record {
     {}
 }
 
+def kiln2-uds-post [url: string, payload: record]: nothing -> record {
+    if not (is-loopback-url $url) { return { used: false } }
+    if (($env.KILN2_CAPABILITY_TOKEN? | default "" | str trim) | is-not-empty) { return { used: false } }
+    let sock = ($env.KILN2_UDS_SOCKET? | default "/run/kiln2/kiln2.sock" | str trim)
+    if ($sock | is-empty) or (not ($sock | path exists)) { return { used: false } }
+    let home_bin = if ($env.HOME? | default "" | is-not-empty) { $"($env.HOME)/.local/bin/kiln2" } else { "" }
+    let path_bin = (try { (which kiln2 | get -o 0.path | default "") } catch { "" })
+    let bin = ([$home_bin $path_bin] | where {|p| ($p | is-not-empty) and ($p | path exists) } | get -o 0 | default "")
+    if ($bin | is-empty) { return { used: false } }
+    let parsed_path = ($url | parse --regex '^https?://[^/]+(/.*)$')
+    if ($parsed_path | is-empty) { return { used: false } }
+    let req_path = $parsed_path.0.capture0
+    let r = (^$bin uds-req --socket $sock --method POST --path $req_path --body ($payload | to json --raw) | complete)
+    if $r.exit_code != 0 { return { used: false } }
+    let parsed = (try { $r.stdout | from json } catch { null })
+    if $parsed == null { return { used: false } }
+    { used: true, status: ($parsed.status? | default 500 | into int), body: $parsed.body }
+}
+
 def kiln2-post [url: string, payload: record]: nothing -> any {
-    let hdrs = (write-auth-headers $url)
-    let resp = (
-        http post --full --allow-errors --max-time 10sec --redirect-mode error
-            --content-type application/json
-            --headers $hdrs
-            $url
-            ($payload | to json --raw)
-    )
+    let uds = (kiln2-uds-post $url $payload)
+    let resp = if $uds.used {
+        { status: $uds.status, body: $uds.body }
+    } else {
+        let hdrs = (write-auth-headers $url)
+        (
+            http post --full --allow-errors --max-time 10sec --redirect-mode error
+                --content-type application/json
+                --headers $hdrs
+                $url
+                ($payload | to json --raw)
+        )
+    }
     if $resp.status >= 200 and $resp.status < 300 {
         $resp.body
     } else {

@@ -99,7 +99,7 @@ dto! {
     pub RedbHardState { pub term: u64, #[serde(default, skip_serializing_if = "Option::is_none")] pub voted_for: Option<String>, pub commit_index: u64, pub applied_index: u64, pub prevote_enabled: bool, pub transfer_leadership_supported: bool, pub storage_backend: RaftStorageBackend, pub quorum: QuorumStatus, #[serde(default = "default_term_one")] pub current_term: u64, #[serde(default, skip_serializing_if = "Option::is_none")] pub leader_id: Option<String>, #[serde(default)] pub leader_lease_until_ms: u64 }
     pub EnrolledProject { pub repo: String, pub vcs: String, pub default_branch: String, #[serde(default)] pub claim_units: Vec<String>, #[serde(default)] pub cairn_enabled: bool, #[serde(default)] pub vein_octet_enabled: bool, #[serde(default)] pub mneme_enabled: bool, #[serde(default)] pub mantle_native: bool, #[serde(default, skip_serializing_if = "Option::is_none")] pub tier: Option<String> }
     pub VerifiedForgeEvent { pub delivery_id: String, pub event: String, pub repo: String, #[serde(default, skip_serializing_if = "Option::is_none")] pub action: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] pub pr_number: Option<u64>, #[serde(default, skip_serializing_if = "Option::is_none")] pub head_sha: Option<String>, pub payload_blake3: Blake3Hex64 }
-    pub RedbRaftSnapshotEnvelope { pub schema: String, pub cluster_id: String, pub generation: u64, pub leader_node_id: String, pub hard_state: RedbHardState, pub log_digest: Blake3Hex64, pub snapshot_blake3: Blake3Hex64, pub snapshot: Snap, pub non_claims: Vec<String>, #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub projects: BTreeMap<String, EnrolledProject>, #[serde(default, skip_serializing_if = "Vec::is_empty")] pub forge_events: Vec<VerifiedForgeEvent>, #[serde(default, skip_serializing_if = "Vec::is_empty")] pub compiled_workflows: Vec<lat::CompiledWorkflow>, #[serde(default)] pub ext_sequence: u64, #[serde(default)] pub max_claim_id_issued: u64, #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub state_roots: BTreeMap<String, String>, #[serde(default, skip_serializing_if = "Option::is_none")] pub last_trace_turn: Option<TraceTurnRecord> }
+    pub RedbRaftSnapshotEnvelope { pub schema: String, pub cluster_id: String, pub generation: u64, pub leader_node_id: String, pub hard_state: RedbHardState, pub log_digest: Blake3Hex64, pub snapshot_blake3: Blake3Hex64, pub snapshot: Snap, pub non_claims: Vec<String>, #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub projects: BTreeMap<String, EnrolledProject>, #[serde(default, skip_serializing_if = "Vec::is_empty")] pub forge_events: Vec<VerifiedForgeEvent>, #[serde(default, skip_serializing_if = "Vec::is_empty")] pub compiled_workflows: Vec<lat::CompiledWorkflow>, #[serde(default)] pub ext_sequence: u64, #[serde(default)] pub max_claim_id_issued: u64, #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub state_roots: BTreeMap<String, String>, #[serde(default, skip_serializing_if = "Option::is_none")] pub last_trace_turn: Option<TraceTurnRecord>, #[serde(default, skip_serializing_if = "Vec::is_empty")] pub compute_reservations: Vec<serde_json::Value> }
     pub MergeVerdictRequest { pub entry: MergeTrainEntry, #[serde(default)] pub changed_files: Vec<String>, pub octet_seams_passed: bool, #[serde(default)] pub drift_findings: Vec<VeinDriftFinding>, #[serde(default)] pub proof_receipts: Vec<ProofCertReceipt>, #[serde(default)] pub negative_deny_receipts: Vec<NegativeDenyReceipt>, pub non_claims: Vec<String> }
     pub TransferLeadershipReceipt { pub from_leader: String, pub to_leader: String, pub term: u64, pub commit_index: u64, pub generation: u64, pub non_claims: Vec<String> }
     pub MoltenFabricPeerConfig { pub protocol: PeerTransportProtocol, pub peer_uri: String, pub peer_trust_root_hex: String, pub local_node_id_hex: String }
@@ -765,7 +765,7 @@ def_fns! {
         if prepared.is_empty() { return Ok((0, None, 0)); }
         let (wrote, pruned) = { let mut batch: Vec<BatchItem<'_>> = prepared.iter_mut().map(|p| mk! { BatchItem { env: &mut p.env, trace_rec: p.new_turn.as_ref(), cas_blocks: &p.cas_blocks, projects_dirty: p.proj_dirty } }).collect(); persist_batch_atomic(st.db.as_ref(), &mut st.cas_mem, cfg, false, &mut batch).map_err(|e| http_err(500, &e.to_string()))? };
         let (applied, any_ext_dirty, mut last_snap) = (prepared.len(), prepared.iter().any(|p| p.ext_dirty), None);
-        for p in prepared { let mr_kind = p.new_turn.as_ref().map_or("replicate", |t| t.kind.as_str()).to_owned(); let mr_seq = p.snap.sequence; let mr_dig = p.snap.state_digest.to_wire(); if let Some(t) = p.new_turn { st.trace_turns.push(t); } st.last_now_ms = st.last_now_ms.max(p.env.snapshot.active_claims.iter().map(|c| c.created_at_ms).max().unwrap_or(0)); for ev in &p.env.forge_events { st.seen_deliveries.insert(ev.delivery_id.clone()); } (st.actor, st.env, last_snap) = (p.actor, p.env, Some(p.snap)); propose_multiraft_op(st, &mr_kind, mr_seq, mr_dig.as_bytes()); }
+        for p in prepared { let mr_kind = p.new_turn.as_ref().map_or("replicate", |t| t.kind.as_str()).to_owned(); let mr_seq = p.snap.sequence; let mr_dig = p.snap.state_digest.to_wire(); if let Some(t) = p.new_turn { st.trace_turns.push(t); } st.last_now_ms = st.last_now_ms.max(p.env.snapshot.active_claims.iter().map(|c| c.created_at_ms).max().unwrap_or(0)); for ev in &p.env.forge_events { st.seen_deliveries.insert(ev.delivery_id.clone()); } if !p.env.compute_reservations.is_empty() { for cr in &p.env.compute_reservations { if let Some(aid) = cr.get("allocation_id").and_then(serde_json::Value::as_str) { redb_put_compute_res(st.db.as_ref(), aid, cr); } } st.persisted_reservations.clone_from(&p.env.compute_reservations); } (st.actor, st.env, last_snap) = (p.actor, p.env, Some(p.snap)); propose_multiraft_op(st, &mr_kind, mr_seq, mr_dig.as_bytes()); }
         st.trace_turns.sort_by_key(|x| x.turn_index); (st.cached_projects_root, st.cached_forge_root, st.snap_dirty, st.last_leader_contact) = (proot, froot, !wrote, Instant::now()); st.pruned_since_compact = st.pruned_since_compact.saturating_add(pruned);
         if any_ext_dirty { let _ = refresh_ext_cache(st); }
         Ok((applied, last_snap, pruned))
@@ -1023,7 +1023,7 @@ def_fns! {
     }
     fn extract_preserves_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> { let pat = format!("<{tag} \""); let rest = text.split_once(&pat)?.1; rest.split_once('"').map(|(v, _)| v) }
     fn inspect_fabric_ticket(cfg: &Cfg) -> Option<serde_json::Value> { let path = cfg.fabric_ticket_path.as_deref().filter(|s| !s.trim().is_empty())?; let bytes = fs::read(path).ok()?; let text = std::str::from_utf8(&bytes).unwrap_or(""); Some(serde_json::json!({ "path": path, "live": true, "bytes": bytes.len(), "blake3": Blake3Hex64::hash_bytes(&bytes).to_wire(), "endpoint_id": extract_preserves_tag(text, "endpoint-id"), "topic": extract_preserves_tag(text, "topic") })) }
-    fn inspect_actor_wasm(cfg: &Cfg) -> Option<serde_json::Value> { let path = cfg.actor_wasm_path.as_deref().filter(|s| !s.trim().is_empty())?; let bytes = fs::read(path).ok()?; let a = asp::verify_wasm_zero_wasi(&bytes).ok()?; Some(serde_json::json!({ "path": path, "bytes": a.bytes_len, "blake3": format!("b3:{}", a.blake3_hex), "import_count": a.import_count, "export_count": a.export_count, "wasi_imports": a.wasi_imports, "zero_wasi_verified": true })) }
+    fn inspect_actor_wasm(cfg: &Cfg) -> Option<serde_json::Value> { let path = cfg.actor_wasm_path.as_deref().filter(|s| !s.trim().is_empty())?; let bytes = fs::read(path).ok()?; let a = asp::verify_wasm_actor_component(&bytes).ok()?; Some(serde_json::json!({ "path": path, "bytes": a.bytes_len, "blake3": format!("b3:{}", a.blake3_hex), "import_count": a.import_count, "export_count": a.export_count, "wasi_imports": a.wasi_imports, "zero_wasi_verified": true })) }
     fn build_health_json(cfg: &Cfg, iroh: Option<&IrohRuntimeHandle>, st: &ServeState) -> (u16, String) {
         let (snap, lid, sr, sums, vault_backed) = (effective_snap_state(st), st.env.hard_state.leader_id.as_deref().unwrap_or(st.env.leader_node_id.as_str()), st.env.state_roots.get("state_root").cloned().unwrap_or_default(), st.multiraft.summaries(), cfg.local_write_token_file.as_deref().is_some_and(|s| s.starts_with("vault:")));
         let (mr_groups, mr_leaders, mr_commits): (usize, usize, u64) = (sums.len(), sums.values().filter(|g| g.role == molten_raft_core::model::ReplicaRole::Leader).count(), sums.values().map(|g| g.commit_index).sum());
@@ -1041,7 +1041,7 @@ def_fns! {
             if kind.contains("tenstorrent") { tt_pools.push(pid); } } if tt_pools.len() >= 2 { views.push(mk! { cap_core::View { id: "view:tenstorrent-mesh".into(), device_id: "tenstorrent-mesh".into(), partition_id: None, granularity: cap_core::Granularity::Mesh, backing_pools: tt_pools, is_grouping_enforced: true } }); } } let qual_ref = format!("blake3:{}", Blake3Hex64::hash_bytes(format!("kiln2.compute-qual.v1:{host_id}:{mem_total}:{mem_avail}").as_bytes()).to_hex()); mk! { cap_core::Offer { schema: cap_core::OFFER_SCHEMA.into(), host_id: host_id.into(), host_incarnation: format!("inc:{host_id}"), device_incarnation: format!("dev:{host_id}"), provider_profile_ref: "blake3:1111111111111111111111111111111111111111111111111111111111111111".into(), source_profile_ref: "blake3:2222222222222222222222222222222222222222222222222222222222222222".into(), revision: rev.max(1), topology_generation: 1, observed_at: now_secs.max(1), observation_charge_cursor: Some(charge_cursor), expires_at: now_secs.saturating_add(300), health: cap_core::Health::Healthy, label_authority: molten_core::fabric_membership::LabelAuthority::Authoritative, compatibility: mk! { cap_core::Compatibility { backend: Some("aspen-in-process".into()), runtime: Some("kiln2".into()), architecture: Some("x86_64-linux".into()), topology: Some("host".into()), qualification_refs: vec![qual_ref] } }, pools, views } }
     }
     fn handle_compute_offers(cfg: &Cfg, st: &ServeState) -> (u16, String) { let (now_secs, host_id) = (SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_secs().max(1)), fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "britton-desktop".into())); let offer = build_live_compute_offer(cfg, now_secs, &host_id, st.compute_state.charge_cursor, now_secs); let pools: Vec<serde_json::Value> = offer.pools.iter().map(|p| serde_json::json!({ "id": p.id, "total": p.total, "observed_used": p.observed_used, "observed_free": p.observed_free })).collect(); let views: Vec<serde_json::Value> = offer.views.iter().map(|v| serde_json::json!({ "id": v.id, "device_id": v.device_id, "backing_pools": v.backing_pools })).collect(); (200, serde_json::json!({ "schema": "kiln2.compute-offers.v1", "compute_engine": "molten-core::compute_capacity", "host_id": host_id, "offer_path": cfg.compute_offer_path.as_deref().unwrap_or(iroh_tx::DEFAULT_COMPUTE_OFFER_PATH), "pools": pools, "views": views, "persisted_reservations": st.persisted_reservations }).to_string()) }
-    fn handle_compute_reserve_in_process(cfg: &Cfg, req: &ParsedReq, st: &mut ServeState) -> (u16, String) { if req.method != "POST" { return http_err(405, "POST required for compute reserve"); } else if cfg.shadow_readonly { return http_err(403, "shadow_readonly forbids compute reservations"); } let cr: ComputeReserveRequest = match serde_json::from_slice(&req.body) { Ok(v) => v, Err(e) => return http_err(400, &format!("invalid compute reserve request: {e}")) }; let Ok(view_id) = check_clean(&cr.view, "invalid compute view") else { return http_err(400, "invalid compute view"); }; if view_id.len() > cap_core::MAX_TEXT || cr.pools.is_empty() || cr.pools.len() > cap_core::MAX_ITEMS { return http_err(400, "compute reservation view or pool bounds violated"); } let consumer = match cr.consumer.as_deref().map_or(Ok("kiln2-operator".to_owned()), |c| check_clean(c, "invalid consumer")) { Ok(c) => c, Err(e) => return e }; let (ttl, mut claims) = (cr.ttl_secs.unwrap_or(60).clamp(1, 86_400), Vec::with_capacity(cr.pools.len())); for p in &cr.pools { let Ok(clean) = check_clean(p, "invalid pool spec") else { return http_err(400, "invalid pool spec"); }; let Some((pid, qstr)) = clean.split_once('=') else { return http_err(400, "pool must be POOL_ID=QUANTITY"); }; let Ok(qty) = qstr.trim().parse::<u64>() else { return http_err(400, "pool quantity must be positive integer"); }; if pid.trim().is_empty() || qty == 0 || clean.len() > cap_core::MAX_TEXT { return http_err(400, "pool must be POOL_ID=QUANTITY"); } claims.push(mk! { cap_core::Claim { pool_id: pid.trim().to_owned(), quantity: qty } }); } let (now_secs, host_id) = (SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_secs().max(1)), fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "britton-desktop".into())); let offer = build_live_compute_offer(cfg, now_secs, &host_id, st.compute_state.charge_cursor, st.compute_state.offers.get(&host_id).map_or(now_secs.max(1), |prev| prev.revision.saturating_add(1).max(now_secs))); let Some(view) = offer.views.iter().find(|v| v.id == view_id).cloned() else { return http_err(409, &format!("molten-core compute reserve denied: unknown compute view {view_id}")); }; match cap_core::observe(&st.compute_state, offer.clone()) { Ok(ns) => st.compute_state = ns, Err(issue) => return http_err(409, &format!("molten-core compute observe denied: {issue:?}")) } let op_id = format!("op-{consumer}-{now_secs}-{}", st.compute_state.allocations.len().saturating_add(1)); let grant_ref = format!("blake3:{}", Blake3Hex64::hash_bytes(format!("{host_id}:{consumer}:{op_id}").as_bytes()).to_hex()); let tr = cap_core::reserve(&st.compute_state, &mk! { cap_core::ReservationInput { host_id: offer.host_id.clone(), host_incarnation: offer.host_incarnation.clone(), device_incarnation: offer.device_incarnation.clone(), offer_revision: offer.revision, topology_generation: offer.topology_generation, now: now_secs, view_id: view.id.clone(), granularity: view.granularity, compatibility: mk! { cap_core::RequiredCompatibility { backend: None, runtime: None, architecture: None, topology: None } }, minimum_label_authority: molten_core::fabric_membership::LabelAuthority::Authoritative, consumer_id: consumer.clone(), operation_id: op_id, attempt_id: "attempt-1".into(), owner_generation: 1, grant_ref: grant_ref.clone(), grant: mk! { cap_core::GrantFacts { grant_ref, consumer_id: consumer, is_valid: true, is_revoked: false, expires_at: now_secs.saturating_add(ttl) } }, claims, serving_allocation_id: None, kind: cap_core::AllocationKind::Execution } }); match tr.decision { cap_core::ReservationOutcome::Reserved { allocation, .. } | cap_core::ReservationOutcome::Existing { allocation } => { st.compute_state = tr.state; let (mem_max, cg_hash) = (allocation.claims.iter().find(|c| c.pool_id == "pool:host-ram").map(|c| c.quantity), Blake3Hex64::hash_bytes(allocation.id.as_bytes()).to_hex()); let cg_name = format!("aspen-{}-{}", allocation.id, cg_hash.get(..16).unwrap_or("0")); let res_val = serde_json::json!({ "schema": cap_core::RESERVATION_SCHEMA, "allocation_id": allocation.id, "host_id": allocation.host_id, "view_id": allocation.view_id, "consumer_id": allocation.consumer_id, "valid_until": allocation.valid_until, "is_active": true, "isolation_plan": { "allocation_id": allocation.id, "host_id": allocation.host_id, "view_id": allocation.view_id, "cgroup_name": cg_name, "cgroup_memory_max_bytes": mem_max, "valid_until": allocation.valid_until } }); redb_put_compute_res(st.db.as_ref(), &allocation.id, &res_val); st.persisted_reservations.retain(|v| v.get("allocation_id").and_then(serde_json::Value::as_str) != Some(allocation.id.as_str())); st.persisted_reservations.push(res_val.clone()); (200, serde_json::json!({ "ok": true, "schema": cap_core::RESERVATION_SCHEMA, "compute_engine": "molten-core::compute_capacity", "subprocess_invocations": 0, "redb_durable": st.db.is_some(), "state_root": cfg.compute_state_root.as_deref().or(cr.state_root.as_deref()), "reservation": res_val }).to_string()) } cap_core::ReservationOutcome::Rejected(issue) => http_err(409, &format!("molten-core compute reserve denied: {issue:?}")), } }
+    fn handle_compute_reserve_in_process(cfg: &Cfg, req: &ParsedReq, st: &mut ServeState) -> Result<(serde_json::Value, PendingCommit), (u16, String)> { if req.method != "POST" { return Err(http_err(405, "POST required for compute reserve")); } else if cfg.shadow_readonly { return Err(http_err(403, "shadow_readonly forbids compute reservations")); } else if st.role != NodeRole::Leader { return Err(not_leader_err(st)); } let cr: ComputeReserveRequest = serde_json::from_slice(&req.body).map_err(|e| http_err(400, &format!("invalid compute reserve request: {e}")))?; let view_id = check_clean(&cr.view, "invalid compute view")?; if view_id.len() > cap_core::MAX_TEXT || cr.pools.is_empty() || cr.pools.len() > cap_core::MAX_ITEMS { return Err(http_err(400, "compute reservation view or pool bounds violated")); } let consumer = cr.consumer.as_deref().map_or(Ok("kiln2-operator".to_owned()), |c| check_clean(c, "invalid consumer"))?; let (ttl, mut claims) = (cr.ttl_secs.unwrap_or(60).clamp(1, 86_400), Vec::with_capacity(cr.pools.len())); for p in &cr.pools { let clean = check_clean(p, "invalid pool spec")?; let Some((pid, qstr)) = clean.split_once('=') else { return Err(http_err(400, "pool must be POOL_ID=QUANTITY")); }; let Ok(qty) = qstr.trim().parse::<u64>() else { return Err(http_err(400, "pool quantity must be positive integer")); }; if pid.trim().is_empty() || qty == 0 || clean.len() > cap_core::MAX_TEXT { return Err(http_err(400, "pool must be POOL_ID=QUANTITY")); } claims.push(mk! { cap_core::Claim { pool_id: pid.trim().to_owned(), quantity: qty } }); } let (now_secs, host_id) = (SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_secs().max(1)), fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "britton-desktop".into())); let offer = build_live_compute_offer(cfg, now_secs, &host_id, st.compute_state.charge_cursor, st.compute_state.offers.get(&host_id).map_or(now_secs.max(1), |prev| prev.revision.saturating_add(1).max(now_secs))); let Some(view) = offer.views.iter().find(|v| v.id == view_id).cloned() else { return Err(http_err(409, &format!("molten-core compute reserve denied: unknown compute view {view_id}"))); }; st.compute_state = cap_core::observe(&st.compute_state, offer.clone()).map_err(|issue| http_err(409, &format!("molten-core compute observe denied: {issue:?}")))?; let op_id = format!("op-{consumer}-{now_secs}-{}", st.compute_state.allocations.len().saturating_add(1)); let grant_ref = format!("blake3:{}", Blake3Hex64::hash_bytes(format!("{host_id}:{consumer}:{op_id}").as_bytes()).to_hex()); let tr = cap_core::reserve(&st.compute_state, &mk! { cap_core::ReservationInput { host_id: offer.host_id.clone(), host_incarnation: offer.host_incarnation.clone(), device_incarnation: offer.device_incarnation.clone(), offer_revision: offer.revision, topology_generation: offer.topology_generation, now: now_secs, view_id: view.id.clone(), granularity: view.granularity, compatibility: mk! { cap_core::RequiredCompatibility { backend: None, runtime: None, architecture: None, topology: None } }, minimum_label_authority: molten_core::fabric_membership::LabelAuthority::Authoritative, consumer_id: consumer.clone(), operation_id: op_id, attempt_id: "attempt-1".into(), owner_generation: 1, grant_ref: grant_ref.clone(), grant: mk! { cap_core::GrantFacts { grant_ref, consumer_id: consumer, is_valid: true, is_revoked: false, expires_at: now_secs.saturating_add(ttl) } }, claims, serving_allocation_id: None, kind: cap_core::AllocationKind::Execution } }); match tr.decision { cap_core::ReservationOutcome::Reserved { allocation, .. } | cap_core::ReservationOutcome::Existing { allocation } => { st.compute_state = tr.state; let (mem_max, cg_hash) = (allocation.claims.iter().find(|c| c.pool_id == "pool:host-ram").map(|c| c.quantity), Blake3Hex64::hash_bytes(allocation.id.as_bytes()).to_hex()); let cg_name = format!("aspen-{}-{}", allocation.id, cg_hash.get(..16).unwrap_or("0")); let res_val = serde_json::json!({ "schema": cap_core::RESERVATION_SCHEMA, "allocation_id": allocation.id, "host_id": allocation.host_id, "view_id": allocation.view_id, "consumer_id": allocation.consumer_id, "valid_until": allocation.valid_until, "is_active": true, "isolation_plan": { "allocation_id": allocation.id, "host_id": allocation.host_id, "view_id": allocation.view_id, "cgroup_name": cg_name, "cgroup_memory_max_bytes": mem_max, "valid_until": allocation.valid_until } }); redb_put_compute_res(st.db.as_ref(), &allocation.id, &res_val); st.persisted_reservations.retain(|v| v.get("valid_until").and_then(serde_json::Value::as_u64).is_none_or(|e| e >= now_secs) && v.get("allocation_id").and_then(serde_json::Value::as_str) != Some(allocation.id.as_str())); st.persisted_reservations.push(res_val.clone()); st.env.compute_reservations.clone_from(&st.persisted_reservations); st.env.ext_sequence = st.env.ext_sequence.saturating_add(1); let (pre_digest, ts) = (effective_snap_state(st).state_digest, wall_now_ms(&mut st.last_now_ms, None)); let (_snap, job) = commit_local_with_trace(cfg, st, "compute_reserve", pre_digest, ts, res_val.clone(), false)?; Ok((serde_json::json!({ "ok": true, "schema": cap_core::RESERVATION_SCHEMA, "compute_engine": "molten-core::compute_capacity", "subprocess_invocations": 0, "redb_durable": st.db.is_some(), "replicated_peers_ok": 0, "state_root": cfg.compute_state_root.as_deref().or(cr.state_root.as_deref()), "reservation": res_val }), job)) } cap_core::ReservationOutcome::Rejected(issue) => Err(http_err(409, &format!("molten-core compute reserve denied: {issue:?}"))), } }
     fn dispatch_read_locked(cfg: &Cfg, iroh: Option<&IrohRuntimeHandle>, st: &ServeState, req: &ParsedReq) -> (u16, &'static str, Option<String>, Vec<u8>) {
         let jr = |(c, b): (u16, String)| (c, "application/json", None, b.into_bytes());
         match req.path.as_str() {
@@ -1118,7 +1118,6 @@ def_fns! {
             "/v1/trace/replay" => return jr(handle_trace_replay(&req)),
             "/v1/multiraft/tick" => { if req.method != "POST" { return jr(http_err(405, "POST required for multiraft tick")); } let delivered = tick_multiraft_leader_async(ctx).await; let st = ctx.state.read().await; let (_, status_str) = build_multiraft_status_json(&st); return jr((200, serde_json::json!({ "ok": true, "delivered": delivered, "status": serde_json::from_str::<serde_json::Value>(&status_str).unwrap_or(serde_json::Value::Null) }).to_string())); }
             "/v1/vault/status" => { let vu = ctx.cfg.vault_url.clone().unwrap_or_else(|| "http://127.0.0.1:8443".into()); let vs = ctx.cfg.vault_socket.clone(); let ub = ctx.cfg.unix_bind.clone(); let vb = ctx.cfg.local_write_token_file.as_deref().is_some_and(|s| s.starts_with("vault:")); let cap_keys = ctx.cap_pubkeys.len(); let probed = tokio::task::spawn_blocking(move || vault::probe_live_vault_health(&vu)).await.ok().and_then(Result::ok); return jr((200, serde_json::json!({ "ok": probed.is_some(), "vault_url": ctx.cfg.vault_url.as_deref().unwrap_or("http://127.0.0.1:8443"), "vault_socket": vs, "unix_bind": ub, "vault_secrets_backed": vb, "capability_authority": "molten-capability-authority-core", "capability_pubkeys_loaded": cap_keys, "vault_health": probed }).to_string())); }
-            "/v1/compute/reserve" => { let mut st = ctx.state.write().await; return jr(handle_compute_reserve_in_process(&ctx.cfg, &req, &mut st)); }
             "/v1/fabric/invoke" => { let st = ctx.state.read().await; let (c, ct, ex, b) = handle_fabric_invoke_locked(&st, &req); return (c, ct, ex, Arc::new(b)); }
             "/v1/cockpit/steer" => return jr(run_fleet_steering_request(ctx.cfg.shadow_readonly, &ctx.cl, McpTrustDomain::Production, ctx.cfg.generation, &req.body).unwrap_or_else(|e| http_err(403, &e.to_string()))),
             "/v1/iroh/status" => return if req.method == "GET" { jr((200, ctx.iroh.as_deref().map_or_else(iroh_tx::disabled_iroh_status_json, IrohRuntimeHandle::status_json).to_string())) } else { jr(http_err(405, "GET required for iroh status")) },
@@ -1152,6 +1151,7 @@ def_fns! {
                 "/v1/projects/enroll" => handle_projects_enroll(&ctx.cfg, &req, st).map(|(v, j)| (v, Some(j))),
                 "/v1/merge-verdicts" => handle_merge_verdicts_post(&ctx.cfg, ctx.iroh.as_deref(), &req, st).map(|(v, j)| (v, Some(j))),
                 "/v1/workflows" => handle_workflows_post(&ctx.cfg, ctx.iroh.as_deref(), &req, st).map(|(v, j)| (v, Some(j))),
+                "/v1/compute/reserve" => handle_compute_reserve_in_process(&ctx.cfg, &req, st).map(|(v, j)| (v, Some(j))),
                 _ => { let snap = effective_snap_state(st); let rt = st.actor.partitions(); return jr(asp::encode_partition_transport_frame(rt, asp::SdlcPartition::Claims, snap.state_digest.as_bytes()).map_err(CliError::from).and_then(|f| run_fleet_serve_request(&req.path, rt, &f, ctx.cfg.generation, &snap, &st.env.compiled_workflows, &mut st.stream)).unwrap_or_else(|e| http_err(400, &e.to_string()))); }
             }
         };
@@ -1391,6 +1391,7 @@ mod tests {
             max_claim_id_issued: 0,
             state_roots: BTreeMap::new(),
             last_trace_turn: None,
+            compute_reservations: Vec::new(),
         })
     }
 
@@ -3788,6 +3789,7 @@ mod tests {
             max_claim_id_issued: 0,
             state_roots: BTreeMap::new(),
             last_trace_turn: None,
+            compute_reservations: Vec::new(),
         };
         fs::write(&snap_path, serde_json::to_vec(&seed_env)?)?;
 
@@ -4023,8 +4025,28 @@ mod tests {
             format!(r#"{{"ed25519_public_keys":["{pk_hex}"]}}"#),
         )?;
 
+        // Reject empty 8-byte stub; stage valid >=128-byte, >=2-export zero-WASI module.
+        assert!(
+            asp::verify_wasm_actor_component(&[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])
+                .is_err()
+        );
+        let mut valid_wasm = vec![
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // wasm header
+            7, 13, 2, 3, b'm', b'e', b'm', 2, 0, 3, b'r', b'u', b'n', 0, 0, // 2 exports
+            0, 120, 4, b'k', b'i', b'l', b'n', // custom section
+        ];
+        valid_wasm.resize(8 + 15 + 2 + 120, 0u8);
         let wasm_file = dir.join("kiln_aspen_actors.wasm");
-        fs::write(&wasm_file, [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])?;
+        fs::write(&wasm_file, &valid_wasm)?;
+
+        let my_uid = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let (a, _b) = tokio::net::UnixStream::pair()?;
+                Ok::<u32, std::io::Error>(a.peer_cred()?.uid())
+            })?;
+        let leader_uds = dir.join("leader.sock");
 
         let ticket_file = dir.join("live-ticket.preserves");
         fs::write(
@@ -4098,6 +4120,8 @@ mod tests {
             fabric_ticket_path: Some(ticket_file.display().to_string()),
             actor_wasm_path: Some(wasm_file.display().to_string()),
             compute_offer_path: Some(offer_file.display().to_string()),
+            unix_bind: Some(leader_uds.display().to_string()),
+            uds_allow_uids: vec![my_uid],
             role: NodeRole::Leader,
             ..FleetServerConfig::default()
         };
@@ -4201,6 +4225,7 @@ mod tests {
             serde_json::from_str(rr.split_once("\r\n\r\n").ok_or_else(|| te("hdr"))?.1)?;
         assert_eq!(rj["redb_durable"], true);
         assert_eq!(rj["subprocess_invocations"], 0);
+        assert_eq!(rj["replicated_peers_ok"], 1);
 
         let (oc2, ob2) = loopback_http_req(leader_addr, "GET", "/v1/compute/offers", None, None)?;
         assert_eq!(oc2, 200);
@@ -4208,6 +4233,35 @@ mod tests {
         assert_eq!(
             oj2["persisted_reservations"].as_array().map_or(0, Vec::len),
             1
+        );
+
+        // Follower must receive the replicated compute reservation in its offers & health!
+        let (foc, fob) = loopback_http_req(follower_addr, "GET", "/v1/compute/offers", None, None)?;
+        assert_eq!(foc, 200);
+        let foj: serde_json::Value = serde_json::from_str(&fob)?;
+        assert_eq!(
+            foj["persisted_reservations"].as_array().map_or(0, Vec::len),
+            1,
+            "follower must replicate persisted compute reservations: {foj}"
+        );
+
+        // 4. Verify `kiln2 uds-req` works over SO_PEERCRED UDS with ZERO Bearer/Capability token!
+        let uds_res = vault::run_uds_req(&vault::UdsReqArgs {
+            socket: leader_uds.display().to_string(),
+            method: "POST".into(),
+            path: "/v1/claims/acquire".into(),
+            body: Some(
+                r#"{"holder":{"session_id":"uds-agent","host":"w36"},"scopes":[{"target":"OnixResearch/kiln2","unit":"scripts"}],"purpose":"wave36 uds peercred test","lease_secs":60}"#
+                    .into(),
+            ),
+        })?;
+        assert_eq!(
+            uds_res["status"], 200,
+            "UDS SO_PEERCRED claim must succeed: {uds_res}"
+        );
+        assert!(
+            uds_res["body"]["lease"]["id"].is_string(),
+            "UDS claim response must include lease.id: {uds_res}"
         );
 
         let _ = fs::remove_dir_all(&dir);

@@ -92,7 +92,7 @@ pub use fabric::{
     KilnFabricRequest, PROLLY_PRESERVES_ENCODING, ProllyPreservesSnapshot, WasmFabricAudit,
     admit_aspen_capability_claim, build_dataspace_assertions_preserves,
     build_prolly_preserves_snapshot, encode_flight_recorder_preserves_evidence,
-    verify_wasm_zero_wasi,
+    verify_wasm_actor_component, verify_wasm_zero_wasi,
 };
 pub use partitions::{
     CAIRN_CHANGES_GROUP_ID, CLAIMS_FASTPATH_APP_SCHEMA, CLAIMS_FASTPATH_CMD_SCHEMA,

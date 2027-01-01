@@ -107,6 +107,11 @@ def_fns! {
         if wasi > 0 { return Err("WASI imports forbidden in aspen:fabric@1.0.0 wasm component"); }
         Ok(mk! { WasmFabricAudit { bytes_len: bytes.len(), import_count: imp_cnt, export_count: exp_cnt, wasi_imports: wasi, blake3_hex: kd::Blake3Hex64::hash_bytes(bytes).to_hex() } })
     }
+    pub fn verify_wasm_actor_component(bytes: &[u8]) -> Result<WasmFabricAudit, &'static str> {
+        let audit = verify_wasm_zero_wasi(bytes)?;
+        if audit.bytes_len < 128 || audit.export_count < 2 { return Err("wasm32 actor artifact is an empty stub (<128 bytes or <2 exports)"); }
+        Ok(audit)
+    }
     pub fn admit_aspen_capability_claim(cluster: &str, holder: &str, scope: &str, expires_at_tick: u64, now_tick: u64) -> Result<String, &'static str> {
         use molten_capability_authority_core::credential::tokens::{CapabilityProofset, CapabilityRequest, CapabilityToken, admit_capability};
         let href = |s: &str| format!("blake3:{}", kd::Blake3Hex64::hash_bytes(s.as_bytes()).to_hex());

@@ -10,6 +10,11 @@ publish.workspace = true
 [lib]
 crate-type = ["rlib", "cdylib"]
 
+[[bin]]
+name = "kiln_aspen_actors_guest"
+path = "src/bin/guest.rs"
+required-features = ["std"]
+
 [features]
 default = []
 std = ["kiln-domain/std", "serde/std", "thiserror/std"]

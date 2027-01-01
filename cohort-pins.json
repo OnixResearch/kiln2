@@ -10,7 +10,7 @@
   "siblings": {
     "aspen": {
       "path": "../aspen",
-      "head": "b7fe543c18aa1439c2104e222f71ee6fb08838ad",
+      "head": "0b37dcdfb23fbe8bd09fad5c9c8bfb6b5bdc4e50",
       "crates": [
         "aspen-sdk",
         "molten-core",

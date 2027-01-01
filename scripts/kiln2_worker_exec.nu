@@ -240,6 +240,7 @@ def "main run" [
     --endpoint: string = $DEFAULT_ENDPOINT       # kiln2 HTTP endpoint for read/placement
     --max-timeout-secs: int = 480                # Max wall time for headless agy worker
     --open-pr                                    # Push feature branch and open a real GitHub PR
+    --resume-dirty                               # Reuse existing uncommitted edits in worktree if present
     --dry-run                                    # Evaluate selection + Rust dispatch/placement gates only
     --json                                       # Emit structured JSON receipt
 ] {
@@ -394,28 +395,35 @@ def "main run" [
             error make { msg: $"worktree path missing after onix-worktree-gc new: ($wt_path)" }
         }
 
-        # Switch to deterministic feature branch anchored cleanly at base_branch
-        let br_res = (^git -C $wt_path checkout -B $branch_name $base_branch | complete)
-        if $br_res.exit_code != 0 {
-            error make { msg: $"git checkout -B ($branch_name) ($base_branch) failed: ($br_res.stderr)" }
-        }
-        let _clean = (^git -C $wt_path clean -fd | complete)
+        let already_dirty = if $resume_dirty {
+            let st0 = (^git -C $wt_path status --porcelain | complete)
+            ($st0.exit_code == 0) and ($st0.stdout | str trim | is-not-empty)
+        } else { false }
 
-        # Stage 5: Invoke headless agy worker inside the isolated worktree (delegating our exact KILN2_HOLDER claim fence!)
-        let prompt = (build-worker-prompt $cand $wt_path $target_dir)
-        let agy_res = (do {
-            cd $wt_path
-            with-env {
-                KILN2_HOLDER: $holder
-                CARGO_TARGET_DIR: $target_dir
-                CARGO_INCREMENTAL: "0"
-                TMPDIR: "/tmp"
-            } {
-                ^$agy_bin --dangerously-skip-permissions --disable-slash-commands --new-project --print-timeout $"($max_timeout_secs)s" --output-format text $"-p=($prompt)" | complete
+        if not $already_dirty {
+            # Switch to deterministic feature branch anchored cleanly at base_branch
+            let br_res = (^git -C $wt_path checkout -B $branch_name $base_branch | complete)
+            if $br_res.exit_code != 0 {
+                error make { msg: $"git checkout -B ($branch_name) ($base_branch) failed: ($br_res.stderr)" }
             }
-        })
-        if $agy_res.exit_code != 0 {
-            error make { msg: $"headless agy worker exited ($agy_res.exit_code): ($agy_res.stderr | str substring 0..500) ($agy_res.stdout | str substring 0..300)" }
+            let _clean = (^git -C $wt_path clean -fd | complete)
+
+            # Stage 5: Invoke headless agy worker inside the isolated worktree (delegating our exact KILN2_HOLDER claim fence!)
+            let prompt = (build-worker-prompt $cand $wt_path $target_dir)
+            let agy_res = (do {
+                cd $wt_path
+                with-env {
+                    KILN2_HOLDER: $holder
+                    CARGO_TARGET_DIR: $target_dir
+                    CARGO_INCREMENTAL: "0"
+                    TMPDIR: "/tmp"
+                } {
+                    ^$agy_bin --dangerously-skip-permissions --disable-slash-commands --new-project --print-timeout $"($max_timeout_secs)s" --output-format text $"-p=($prompt)" | complete
+                }
+            })
+            if $agy_res.exit_code != 0 {
+                error make { msg: $"headless agy worker exited ($agy_res.exit_code): ($agy_res.stderr | str substring 0..500) ($agy_res.stdout | str substring 0..300)" }
+            }
         }
 
         # Stage 6: Independent deterministic verification gates (never trust agent self-report!)
@@ -426,10 +434,10 @@ def "main run" [
         }
         let status_out = ($st_res.stdout | str trim)
         if ($status_out | is-empty) {
-            error make { msg: $"autonomous worker produced empty diff; agy stdout=($agy_res.stdout | str substring 0..300)" }
+            error make { msg: "autonomous worker produced empty diff" }
         }
 
-        let test_res = (do {
+        mut test_res = (do {
             cd $wt_path
             with-env { CARGO_TARGET_DIR: $target_dir, CARGO_INCREMENTAL: "0", TMPDIR: "/tmp" } {
                 ^cargo test | complete
@@ -438,9 +446,9 @@ def "main run" [
         if $test_res.exit_code != 0 {
             error make { msg: $"independent cargo test FAILED: ($test_res.stdout | str substring 0..800) ($test_res.stderr | str substring 0..800)" }
         }
-        let test_digest = (blake3-text $"($test_res.stdout)\n($test_res.stderr)")
+        mut test_digest = (blake3-text $"($test_res.stdout)\n($test_res.stderr)")
 
-        let clippy_res = (do {
+        mut clippy_res = (do {
             cd $wt_path
             with-env { CARGO_TARGET_DIR: $target_dir, CARGO_INCREMENTAL: "0", TMPDIR: "/tmp" } {
                 ^cargo clippy --all-targets -- -D warnings | complete
@@ -449,11 +457,11 @@ def "main run" [
         if $clippy_res.exit_code != 0 {
             error make { msg: $"independent cargo clippy FAILED: ($clippy_res.stderr | str substring 0..800)" }
         }
-        let clippy_digest = (blake3-text $"($clippy_res.stdout)\n($clippy_res.stderr)")
+        mut clippy_digest = (blake3-text $"($clippy_res.stdout)\n($clippy_res.stderr)")
 
-        # Stage 7: Commit on feature branch + gather exact changed_files + commit digest
+        # Stage 7: Commit on feature branch with bounded 1-turn autonomous pre-commit self-heal
         let _add = (^git -C $wt_path add -A | complete)
-        let changed_files = (^git -C $wt_path diff --cached --name-only | lines | where {|l| ($l | str trim | is-not-empty) })
+        mut changed_files = (^git -C $wt_path diff --cached --name-only | lines | where {|l| ($l | str trim | is-not-empty) })
         if ($changed_files | is-empty) {
             error make { msg: "no staged changed files after git add -A" }
         }
@@ -463,10 +471,64 @@ def "main run" [
         let _t = (^nu $claim_hook touched --claim $claim_id --fence $claim_fence ...$touched_roots | complete)
 
         let commit_title = ("feat(" + $cand.slug + "): autonomous kiln2 Cairn implementation")
-        let commit_msg = $"($commit_title)\n\nDispatched-By: kiln2-worker-exec\nDispatch-Digest: ($dispatch_digest)\nPlacement-Digest: ($placement_digest)\nTest-Receipt-Digest: ($test_digest)\nClippy-Receipt-Digest: ($clippy_digest)"
-        let cmt_res = (^git -C $wt_path commit -m $commit_msg | complete)
+        mut commit_msg = $"($commit_title)\n\nDispatched-By: kiln2-worker-exec\nDispatch-Digest: ($dispatch_digest)\nPlacement-Digest: ($placement_digest)\nTest-Receipt-Digest: ($test_digest)\nClippy-Receipt-Digest: ($clippy_digest)"
+        mut cmt_res = (^git -C $wt_path commit -m $commit_msg | complete)
         if $cmt_res.exit_code != 0 {
-            error make { msg: $"git commit failed: ($cmt_res.stderr)" }
+            let gate_err = $"($cmt_res.stderr)\n($cmt_res.stdout)"
+            let repair_prompt = $"The pre-commit gate rejected the staged changes in ($wt_path).
+Fix ALL reported Vein/Octet/pre-commit violations cleanly at the root cause without adding lint suppressions or bypassing hooks.
+Note: if a repo is zero-external-dependencies and Vein flags a standalone `&str -> bool` helper like `is_valid_sha` / `is_valid_git_sha`, replace the ad-hoc boolean validator with a typed Result-returning domain parser/newtype or inline canonical validation so zero weaker-drift `&str -> bool` clone remains.
+After fixing, run:
+  CARGO_TARGET_DIR=($target_dir) CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo test
+  CARGO_TARGET_DIR=($target_dir) CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo clippy --all-targets -- -D warnings
+  cargo fmt --all
+Do NOT run git commit or git push.
+
+--- PRE-COMMIT GATE OUTPUT ---
+($gate_err)
+"
+            let rep_res = (do {
+                cd $wt_path
+                with-env {
+                    KILN2_HOLDER: $holder
+                    CARGO_TARGET_DIR: $target_dir
+                    CARGO_INCREMENTAL: "0"
+                    TMPDIR: "/tmp"
+                } {
+                    ^$agy_bin --dangerously-skip-permissions --disable-slash-commands --new-project --print-timeout "240s" --output-format text $"-p=($repair_prompt)" | complete
+                }
+            })
+            if $rep_res.exit_code != 0 {
+                error make { msg: $"pre-commit self-heal worker exited ($rep_res.exit_code): ($rep_res.stderr | str substring 0..400); original gate error: ($gate_err | str substring 0..600)" }
+            }
+            let _fmt2 = (do { cd $wt_path; ^cargo fmt --all | complete })
+            $test_res = (do {
+                cd $wt_path
+                with-env { CARGO_TARGET_DIR: $target_dir, CARGO_INCREMENTAL: "0", TMPDIR: "/tmp" } {
+                    ^cargo test | complete
+                }
+            })
+            if $test_res.exit_code != 0 {
+                error make { msg: $"post-repair cargo test FAILED: ($test_res.stdout | str substring 0..800)" }
+            }
+            $test_digest = (blake3-text $"($test_res.stdout)\n($test_res.stderr)")
+            $clippy_res = (do {
+                cd $wt_path
+                with-env { CARGO_TARGET_DIR: $target_dir, CARGO_INCREMENTAL: "0", TMPDIR: "/tmp" } {
+                    ^cargo clippy --all-targets -- -D warnings | complete
+                }
+            })
+            if $clippy_res.exit_code != 0 {
+                error make { msg: $"post-repair cargo clippy FAILED: ($clippy_res.stderr | str substring 0..800)" }
+            }
+            $clippy_digest = (blake3-text $"($clippy_res.stdout)\n($clippy_res.stderr)")
+            let _add2 = (^git -C $wt_path add -A | complete)
+            $changed_files = (^git -C $wt_path diff --cached --name-only | lines | where {|l| ($l | str trim | is-not-empty) })
+            $commit_msg = $"($commit_title)\n\nDispatched-By: kiln2-worker-exec\nDispatch-Digest: ($dispatch_digest)\nPlacement-Digest: ($placement_digest)\nTest-Receipt-Digest: ($test_digest)\nClippy-Receipt-Digest: ($clippy_digest)"
+            $cmt_res = (^git -C $wt_path commit -m $commit_msg | complete)
+            if $cmt_res.exit_code != 0 {
+                error make { msg: $"git commit failed after pre-commit self-heal: ($cmt_res.stderr)" }
+            }
         }
         let new_head_sha = (^git -C $wt_path rev-parse HEAD | str trim)
         let commit_patch = (^git -C $wt_path show --stat HEAD)

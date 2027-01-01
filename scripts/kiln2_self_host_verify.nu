@@ -686,6 +686,7 @@ def check-f9 [ep: string, socket: string]: nothing -> record {
         ({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "kiln2_claims", arguments: {} } } | to json -r)
         ({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "kiln2_projects", arguments: {} } } | to json -r)
         ({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "kiln2_status", arguments: {} }, progressToken: 42 } | to json -r)
+        ({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "kiln2_claims", arguments: {}, progressToken: 42 } } | to json -r)
     ]
     let stdin_payload = (($reqs | str join "\n") + "\n")
 
@@ -698,8 +699,8 @@ def check-f9 [ep: string, socket: string]: nothing -> record {
 
     let lines = ($out.stdout | lines | where {|l| ($l | str trim | is-not-empty) })
     mut errs = []
-    if ($lines | length) != 6 {
-        $errs = ($errs | append $"expected 6 jsonrpc responses got ($lines | length)")
+    if ($lines | length) != 7 {
+        $errs = ($errs | append $"expected 7 jsonrpc responses got ($lines | length)")
     }
     mut ok_ids = []
     for line in $lines {
@@ -719,7 +720,7 @@ def check-f9 [ep: string, socket: string]: nothing -> record {
     }
 
     if ($errs | is-empty) {
-        { passed: true, detail: $"mcp-serve 6/6 jsonrpc ok (including progressToken=42)" }
+        { passed: true, detail: "mcp-serve 7/7 jsonrpc ok including outer+params progressToken=42" }
     } else {
         { passed: false, detail: ($errs | str join "; ") }
     }
@@ -854,7 +855,24 @@ def check-f12 [skip_slow: bool]: nothing -> record {
     mut errs = []
 
     let s1 = (^nu scripts/cairn_self_build.nu select-worker | complete)
-    if $s1.exit_code != 0 { $errs = ($errs | append $"select-worker exit=($s1.exit_code)") }
+    let s1j = (try-parse-json $s1.stdout)
+    let s1_reasons = ($s1j.requested_placement?.denial_reasons? | default [])
+    let s1_mem_backpressure = (
+        ($s1.exit_code != 0)
+        and ($s1j != null)
+        and (($s1j.schema? | default "") == "kiln2.aspen-compute-live-offers.v1")
+        and ($s1j.all_hosts_fresh? | default false)
+        and (($s1j.host_count? | default 0) >= 1)
+        and ($s1_reasons | any {|r| ($r | into string | str contains "INSUFFICIENT_MEMORY_DENIED") })
+    )
+    let select_status = if $s1.exit_code == 0 {
+        "admitted"
+    } else if $s1_mem_backpressure {
+        "backpressure_ram_guard"
+    } else {
+        $errs = ($errs | append $"select-worker exit=($s1.exit_code)")
+        "failed"
+    }
 
     let s2 = (^nu scripts/cairn_self_build.nu live-gate cairn-build-gate | complete)
     if $s2.exit_code != 0 { $errs = ($errs | append $"live-gate cairn-build-gate exit=($s2.exit_code)") }
@@ -869,7 +887,7 @@ def check-f12 [skip_slow: bool]: nothing -> record {
     if $s5.exit_code != 0 { $errs = ($errs | append $"cairn validate exit=($s5.exit_code)") }
 
     if ($errs | is-empty) {
-        { passed: true, detail: "select-worker + live-gate(cairn-build-gate,ouroboros-daemon) + cas-envelope + cairn validate ok" }
+        { passed: true, detail: $"select-worker=($select_status) + live-gate[cairn-build-gate,ouroboros-daemon] + cas-envelope + cairn validate ok" }
     } else {
         { passed: false, detail: ($errs | str join "; ") }
     }

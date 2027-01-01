@@ -663,8 +663,8 @@ def "main dispatch-ready" [
         let pipeline_digest = (blake3-text $"kiln2.speculative-dispatch-pipeline.v1\n($cand.repo)\n($cand.slug)\n($src.revision)")
         let head_b3 = (blake3-text $"kiln2.speculative-head.v1\n($cand.repo)\n($src.revision)")
         let proof_b3 = (blake3-text $"kiln2.cairn-ready-proof.v1\n($intake_digest)\n($cand.repo)\n($cand.slug)\n($proposal_txt)\n($tasks_txt)")
-        let rust_tier = match ($cand.tier | str downcase) {
-            "core-infra" | "kernel" | "factory" | "lab-app" | "ui" => ($cand.tier | str downcase)
+        let rust_tier = match ($cand.tier | str lowercase) {
+            "core-infra" | "kernel" | "factory" | "lab-app" | "ui" => ($cand.tier | str lowercase)
             _ => "core-infra"
         }
         let dispatch_req_body = ({

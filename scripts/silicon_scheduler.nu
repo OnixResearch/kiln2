@@ -992,8 +992,99 @@ def "main fleet-offers" [
     }
 }
 
+# Plan a workload placement across live fleet hosts using the compiled Rust `POST /v1/compute/place` kernel.
+def "main fleet-place" [
+    --workload-id: string                        # Workload identifier (required)
+    --priority: string = "inference"             # interactive_agent | inference | build | background_sweep
+    --vram-mib: int = 0                          # Required GPU VRAM in MiB
+    --ram-mib: int = 1024                        # Required host RAM in MiB
+    --profiles: string = $DEFAULT_PROFILES       # Path to silicon profiles Nickel contract
+    --endpoint: string = $DEFAULT_KILN2_ENDPOINT # kiln2 HTTP endpoint
+    --json                                       # Emit structured JSON output
+] {
+    let profiles_meta = (load-silicon-profiles $profiles)
+    let raw_hosts = (
+        $profiles_meta.doc.fleet_hosts
+        | each {|h| probe-host-compute-offers $h $endpoint }
+        | where reachable
+        | sort-by host_id
+    )
+    let snapshots = (
+        $raw_hosts
+        | each {|h|
+            let gpu_view = (
+                $h.views
+                | where {|v| ($v.id? | default "") | str contains "gpu" }
+                | get -o 0
+                | default { id: "view:host-cpu-ram" }
+            )
+            let view_id = if $h.vram_total_bytes > 0 { ($gpu_view.id? | default "view:host-cpu-ram") } else { "view:host-cpu-ram" }
+            let allocs = (
+                $h.host_active_leases
+                | each {|a|
+                    {
+                        allocation_id: $a.allocation_id
+                        view_id: $a.view_id
+                        priority: "build"
+                        vram_bytes: 0
+                        ram_bytes: $a.cgroup_memory_max_bytes
+                    }
+                }
+            )
+            {
+                host_id: $h.host_id
+                view_id: $view_id
+                total_vram_bytes: $h.vram_total_bytes
+                free_vram_bytes: $h.vram_free_bytes
+                total_ram_bytes: $h.ram_total_bytes
+                free_ram_bytes: $h.ram_free_bytes
+                active_allocations: $allocs
+            }
+        }
+    )
+    let req_payload = {
+        hosts: $snapshots
+        request: {
+            workload_id: $workload_id
+            priority: $priority
+            required_vram_bytes: ($vram_mib * 1048576)
+            required_ram_bytes: ($ram_mib * 1048576)
+        }
+    }
+    let ep = ($endpoint | str trim --right --char '/')
+    let resp = (
+        http post --full --allow-errors --max-time 10sec --redirect-mode error
+            --content-type application/json
+            $"($ep)/v1/compute/place"
+            ($req_payload | to json --raw)
+    )
+    let body = if ($resp.body | describe) == "string" {
+        (try { $resp.body | from json } catch { { raw: $resp.body } })
+    } else {
+        $resp.body
+    }
+    let out = {
+        schema: "kiln2.fleet-silicon-placement.v1"
+        observed_at_secs: (date now | format date "%s" | into int)
+        nix_invocations: $NIX_INVOCATIONS
+        http_status: $resp.status
+        ok: (($resp.status == 200) and ($body.ok? | default false))
+        hosts_evaluated: ($snapshots | length)
+        rust_kernel: $body
+        non_claims: $SCHEDULER_NON_CLAIMS
+    }
+    if $json {
+        print ($out | to json --indent 2)
+    } else {
+        print $out
+    }
+    if not $out.ok {
+        exit 1
+    }
+}
+
 # Local Silicon Accelerator Workload Scheduler CLI.
 def main [] {
-    print "Usage: nu scripts/silicon_scheduler.nu <inventory|place|plan-all|fleet-offers> [flags]"
+    print "Usage: nu scripts/silicon_scheduler.nu <inventory|place|plan-all|fleet-offers|fleet-place> [flags]"
     print $"Default profiles: ($DEFAULT_PROFILES)"
 }

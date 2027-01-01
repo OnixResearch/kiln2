@@ -137,6 +137,11 @@ def_fns! {
     #[derive(Clone, Debug, Deserialize)] #[serde(deny_unknown_fields)] struct EnrollBatch { #[serde(default)] schema_version: Option<String>, projects: Vec<EnrolledProject> }
     #[derive(Clone, Debug, Deserialize)] #[serde(untagged)] enum EnrollRequest { Batch(EnrollBatch), Single(EnrolledProject) }
     #[derive(Clone, Debug, Deserialize)] #[serde(deny_unknown_fields)] struct CompiledWfReq { workflow: lat::CompiledWorkflow, non_claims: Vec<String> } #[derive(Clone, Debug, Deserialize)] #[serde(deny_unknown_fields)] struct CairnWfReq { cairn: lat::CairnVerificationSpec, non_claims: Vec<String> } #[derive(Clone, Debug, Deserialize)] #[serde(deny_unknown_fields)] struct MergeWfReq { merge_train: lat::MergeTrainBatchSpec, non_claims: Vec<String> } #[derive(Clone, Debug, Deserialize)] #[serde(untagged)] enum WorkflowSubmitRequest { Compiled(Box<CompiledWfReq>), Cairn(CairnWfReq), MergeTrain(MergeWfReq) }
+    #[derive(Clone, Debug, Deserialize)] #[serde(deny_unknown_fields)] struct TrainDispatchReq { batch: lat::SpeculativeTrainBatch, #[serde(default)] policy: Option<lat::DispatchAdmissionPolicy> }
+    #[derive(Clone, Debug, Deserialize)] #[serde(deny_unknown_fields)] struct ComputePlaceReq { hosts: Vec<kiln_domain::HostSiliconSnapshot>, request: kiln_domain::PlacementRequest }
+    pub fn read_json_arg(input: &str) -> Result<Vec<u8>, CliError> { if let Some(p) = input.strip_prefix('@') { fs::read(p).map_err(|e| CliError::Transport(e.to_string())) } else { Ok(input.as_bytes().to_vec()) } }
+    pub fn eval_train_dispatch_json(body: &[u8]) -> (u16, String) { let r: TrainDispatchReq = match serde_json::from_slice(body) { Ok(v) => v, Err(e) => return http_err(400, &format!("invalid train dispatch request: {e}")) }; let policy = r.policy.unwrap_or_else(lat::DispatchAdmissionPolicy::strict_default); let route = lat::evaluate_speculative_dispatch(&r.batch, &policy); let digest = lat::speculative_dispatch_digest(&r.batch, &route); let ok = !matches!(route, lat::DispatchRoute::Rejected(_)); (if ok { 200 } else { 422 }, serde_json::json!({ "ok": ok, "schema": lat::SPECULATIVE_DISPATCH_SCHEMA, "batch_id": r.batch.batch_id, "item_count": r.batch.items.len(), "route_kind": route.as_str(), "route": route, "dispatch_digest": digest, "policy": policy, "non_claims": r.batch.non_claims }).to_string()) }
+    pub fn eval_compute_place_json(body: &[u8]) -> (u16, String) { let r: ComputePlaceReq = match serde_json::from_slice(body) { Ok(v) => v, Err(e) => return http_err(400, &format!("invalid compute place request: {e}")) }; let decision = kiln_domain::plan_fleet_placement(&r.hosts, &r.request); let ok = matches!(decision, kiln_domain::PlacementDecision::Admit { .. }); let payload = serde_json::json!({ "ok": ok, "schema": "kiln2.silicon-placement.v1", "workload_id": r.request.workload_id, "priority": r.request.priority, "host_count": r.hosts.len(), "min_vram_headroom_bytes": kiln_domain::MIN_VRAM_HEADROOM_BYTES, "decision": decision }); let digest = Blake3Hex64::hash_bytes(&serde_json::to_vec(&payload).unwrap_or_default()).to_wire(); let mut obj = payload; if let Some(m) = obj.as_object_mut() { m.insert("placement_digest".into(), serde_json::Value::String(digest)); } (if ok { 200 } else { 409 }, obj.to_string()) }
     impl NodeRole { pub const fn as_str(self) -> &'static str { map_match! { self => { Self::Leader => "leader", Self::Follower => "follower", Self::Witness => "witness" } } } }
     impl WriteAuthPolicy { pub const fn from_strict(strict: bool) -> Self { if strict { Self::UdsPeerCredAndCapabilityOnly } else { Self::AllowLegacyBearerFallback } } }
     const fn default_term_one() -> u64 { 1 }
@@ -1011,6 +1016,8 @@ def_fns! {
         match req.path.as_str() {
             "/v1/metrics" => return build_metrics_response(ctx, &req),
             "/v1/trace/replay" => return jr(handle_trace_replay(&req)),
+            "/v1/train/dispatch-plan" => return jr(if req.method == "POST" { eval_train_dispatch_json(&req.body) } else { http_err(405, "POST required for train dispatch-plan") }),
+            "/v1/compute/place" => return jr(if req.method == "POST" { eval_compute_place_json(&req.body) } else { http_err(405, "POST required for compute place") }),
             "/v1/multiraft/tick" => { if req.method != "POST" { return jr(http_err(405, "POST required for multiraft tick")); } let delivered = tick_multiraft_leader_async(ctx).await; let st = ctx.state.read().await; let (_, status_str) = build_multiraft_status_json(&st); return jr((200, serde_json::json!({ "ok": true, "delivered": delivered, "status": serde_json::from_str::<serde_json::Value>(&status_str).unwrap_or(serde_json::Value::Null) }).to_string())); }
             "/v1/vault/status" => { let vu = ctx.cfg.vault_url.clone().unwrap_or_else(|| "http://127.0.0.1:8443".into()); let vs = ctx.cfg.vault_socket.clone(); let ub = ctx.cfg.unix_bind.clone(); let vb = ctx.cfg.local_write_token_file.as_deref().is_some_and(|s| s.starts_with("vault:")); let cap_keys = ctx.cap_pubkeys.len(); let probed = tokio::task::spawn_blocking(move || vault::probe_live_vault_health(&vu)).await.ok().and_then(Result::ok); return jr((200, serde_json::json!({ "ok": probed.is_some(), "vault_url": ctx.cfg.vault_url.as_deref().unwrap_or("http://127.0.0.1:8443"), "vault_socket": vs, "unix_bind": ub, "vault_secrets_backed": vb, "capability_authority": "molten-capability-authority-core", "capability_pubkeys_loaded": cap_keys, "vault_health": probed }).to_string())); }
             "/v1/fabric/invoke" => { let st = ctx.state.read().await; let (c, ct, ex, b) = handle_fabric_invoke_locked(&st, &req); return (c, ct, ex, Arc::new(b)); }
@@ -4384,6 +4391,242 @@ mod tests {
         // POST /v1/lineage/verify must be rejected as read-only (405).
         let (pc, _) = send_tcp("POST", "/v1/lineage/verify", None, b"")?;
         assert_eq!(pc, 405);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn wave40_live_train_dispatch_and_compute_place_endpoints() -> TestResult {
+        let dir = std::env::temp_dir().join(format!("kiln2-w40-wire-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        let db_path = dir.join("state.redb");
+        let (node_a, node_b) = (
+            Blake3Hex64::hash_bytes(b"w40-node-a").to_hex(),
+            Blake3Hex64::hash_bytes(b"w40-node-b").to_hex(),
+        );
+        let snap_path = dir.join("leader.snap.json");
+        let env = valid_redb_envelope("w40-wire-cluster", 1, 1, 1, &node_a)?;
+        fs::write(&snap_path, serde_json::to_vec(&env)?)?;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        drop(listener);
+
+        let eps = LiveEndpoints {
+            aspen_endpoint: None,
+            lattice_endpoint: None,
+            fabric_peer: Some(format!("iroh://{node_b}@192.168.1.12:9444")),
+            authority_response_path: None,
+        };
+        let cfg = FleetServerConfig {
+            bind: addr.to_string(),
+            generation: 1,
+            max_requests: 0,
+            redb_snapshot_path: Some(snap_path.display().to_string()),
+            redb_db_path: Some(db_path.display().to_string()),
+            peer_trust_root: Some(node_b),
+            local_node_id: Some(node_a),
+            role: NodeRole::Leader,
+            ..FleetServerConfig::default()
+        };
+        let srv = std::thread::spawn(move || serve_fleet_http(&cfg, &eps, "w40-wire-cluster"));
+        let mut ready = false;
+        for _ in 0..80 {
+            if TcpStream::connect(addr).is_ok() {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if !ready {
+            if srv.is_finished() {
+                return Err(te(&format!("w40 server exited early: {:?}", srv.join())).into());
+            }
+            return Err(te("w40 server failed to start").into());
+        }
+
+        // (1) POST /v1/train/dispatch-plan: clean non-TCB -> 200 auto_merge_ready
+        let pol_b3 = Blake3Hex64::hash_bytes(b"w40-policy").to_wire();
+        let head_b3 = Blake3Hex64::hash_bytes(b"w40-head").to_wire();
+        let proof_b3 = Blake3Hex64::hash_bytes(b"w40-proof").to_wire();
+        let ok_batch = serde_json::json!({
+            "batch": {
+                "batch_id": "batch-w40-ok",
+                "policy_digest": pol_b3,
+                "items": [{
+                    "change_id": "feat-ui-polish",
+                    "repo": "OnixResearch/kiln-cockpit-gui",
+                    "tier": "ui",
+                    "head_digest": head_b3,
+                    "footprint_units": ["src/views"],
+                    "proof_receipts": [{ "receipt_id": "r1", "verifier": "lattice-pre-commit", "digest": proof_b3 }]
+                }],
+                "non_claims": ["speculative batch does not prove remote host boot"]
+            }
+        })
+        .to_string();
+        let (c1, b1) = loopback_http_req(
+            addr,
+            "POST",
+            "/v1/train/dispatch-plan",
+            None,
+            Some(ok_batch.as_bytes()),
+        )?;
+        assert_eq!(c1, 200, "clean non-TCB batch must return 200: {b1}");
+        let j1: serde_json::Value = serde_json::from_str(&b1)?;
+        assert_eq!(j1["ok"], true);
+        assert_eq!(j1["route_kind"], "auto_merge_ready");
+        assert!(
+            j1["dispatch_digest"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("b3:"))
+        );
+
+        // (2) POST /v1/train/dispatch-plan: core-infra TCB -> 200 human_ban5_approval_required
+        let tcb_batch = serde_json::json!({
+            "batch": {
+                "batch_id": "batch-w40-tcb",
+                "policy_digest": pol_b3,
+                "items": [{
+                    "change_id": "tcb-policy-edit",
+                    "repo": "OnixResearch/kiln2",
+                    "tier": "core-infra",
+                    "head_digest": head_b3,
+                    "footprint_units": ["crates/kiln-conformance"],
+                    "proof_receipts": [{ "receipt_id": "r1", "verifier": "cargo-test", "digest": proof_b3 }]
+                }],
+                "non_claims": ["TCB change requires Ban-5 human signoff"]
+            }
+        })
+        .to_string();
+        let (c2, b2) = loopback_http_req(
+            addr,
+            "POST",
+            "/v1/train/dispatch-plan",
+            None,
+            Some(tcb_batch.as_bytes()),
+        )?;
+        assert_eq!(c2, 200, "TCB batch must return 200 with ban5 route: {b2}");
+        let j2: serde_json::Value = serde_json::from_str(&b2)?;
+        assert_eq!(j2["route_kind"], "human_ban5_approval_required");
+
+        // (3) POST /v1/train/dispatch-plan: whole-repo '.' scope -> 422 fail-closed
+        let bad_batch = serde_json::json!({
+            "batch": {
+                "batch_id": "batch-w40-bad",
+                "policy_digest": pol_b3,
+                "items": [{
+                    "change_id": "bad-whole-repo",
+                    "repo": "OnixResearch/kiln-cockpit-gui",
+                    "tier": "ui",
+                    "head_digest": head_b3,
+                    "footprint_units": ["."],
+                    "proof_receipts": [{ "receipt_id": "r1", "verifier": "cargo-test", "digest": proof_b3 }]
+                }],
+                "non_claims": ["negative deny test"]
+            }
+        })
+        .to_string();
+        let (c3, b3) = loopback_http_req(
+            addr,
+            "POST",
+            "/v1/train/dispatch-plan",
+            None,
+            Some(bad_batch.as_bytes()),
+        )?;
+        assert_eq!(c3, 422, "whole-repo '.' must be rejected 422: {b3}");
+        let j3: serde_json::Value = serde_json::from_str(&b3)?;
+        assert_eq!(j3["ok"], false);
+        assert_eq!(j3["route_kind"], "rejected");
+
+        // GET /v1/train/dispatch-plan -> 405
+        let (c4, _) = loopback_http_req(addr, "GET", "/v1/train/dispatch-plan", None, None)?;
+        assert_eq!(c4, 405);
+
+        // (4) POST /v1/compute/place: selects aspen3 with larger free VRAM -> 200 admit
+        let gib: u64 = 1024 * 1024 * 1024;
+        let place_ok = serde_json::json!({
+            "hosts": [
+                { "host_id": "britton-desktop", "view_id": "view:nvidia-gpu-0", "total_vram_bytes": 32 * gib, "free_vram_bytes": 28 * gib, "total_ram_bytes": 64 * gib, "free_ram_bytes": 24 * gib, "active_allocations": [] },
+                { "host_id": "aspen3", "view_id": "view:amd-gpu-0", "total_vram_bytes": 64 * gib, "free_vram_bytes": 60 * gib, "total_ram_bytes": 128 * gib, "free_ram_bytes": 64 * gib, "active_allocations": [] }
+            ],
+            "request": { "workload_id": "infer-w40", "priority": "inference", "required_vram_bytes": 40 * gib, "required_ram_bytes": 8 * gib }
+        })
+        .to_string();
+        let (c5, b5) = loopback_http_req(
+            addr,
+            "POST",
+            "/v1/compute/place",
+            None,
+            Some(place_ok.as_bytes()),
+        )?;
+        assert_eq!(c5, 200, "compute place must admit aspen3: {b5}");
+        let j5: serde_json::Value = serde_json::from_str(&b5)?;
+        assert_eq!(j5["ok"], true);
+        assert_eq!(j5["decision"]["admit"]["host_id"], "aspen3");
+        assert!(
+            j5["placement_digest"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("b3:"))
+        );
+
+        // (5) POST /v1/compute/place: inference preempts background_sweep -> 200 admit with victim
+        let place_preempt = serde_json::json!({
+            "hosts": [
+                {
+                    "host_id": "britton-desktop", "view_id": "view:nvidia-gpu-0",
+                    "total_vram_bytes": 32 * gib, "free_vram_bytes": 4 * gib,
+                    "total_ram_bytes": 64 * gib, "free_ram_bytes": 24 * gib,
+                    "active_allocations": [{ "allocation_id": "bg-sweep-1", "view_id": "view:nvidia-gpu-0", "priority": "background_sweep", "vram_bytes": 20 * gib, "ram_bytes": 4 * gib }]
+                }
+            ],
+            "request": { "workload_id": "infer-urgent", "priority": "inference", "required_vram_bytes": 16 * gib, "required_ram_bytes": 4 * gib }
+        })
+        .to_string();
+        let (c6, b6) = loopback_http_req(
+            addr,
+            "POST",
+            "/v1/compute/place",
+            None,
+            Some(place_preempt.as_bytes()),
+        )?;
+        assert_eq!(c6, 200, "inference must preempt background_sweep: {b6}");
+        let j6: serde_json::Value = serde_json::from_str(&b6)?;
+        assert_eq!(
+            j6["decision"]["admit"]["preempt_allocation_ids"],
+            serde_json::json!(["bg-sweep-1"])
+        );
+
+        // (6) POST /v1/compute/place: build CANNOT preempt background_sweep -> 409 deny
+        let place_deny = serde_json::json!({
+            "hosts": [
+                {
+                    "host_id": "britton-desktop", "view_id": "view:nvidia-gpu-0",
+                    "total_vram_bytes": 32 * gib, "free_vram_bytes": 4 * gib,
+                    "total_ram_bytes": 64 * gib, "free_ram_bytes": 24 * gib,
+                    "active_allocations": [{ "allocation_id": "bg-sweep-1", "view_id": "view:nvidia-gpu-0", "priority": "background_sweep", "vram_bytes": 20 * gib, "ram_bytes": 4 * gib }]
+                }
+            ],
+            "request": { "workload_id": "build-w40", "priority": "build", "required_vram_bytes": 16 * gib, "required_ram_bytes": 4 * gib }
+        })
+        .to_string();
+        let (c7, b7) = loopback_http_req(
+            addr,
+            "POST",
+            "/v1/compute/place",
+            None,
+            Some(place_deny.as_bytes()),
+        )?;
+        assert_eq!(c7, 409, "build must be denied preemption with 409: {b7}");
+        let j7: serde_json::Value = serde_json::from_str(&b7)?;
+        assert_eq!(j7["ok"], false);
+        assert_eq!(j7["decision"]["deny"], "preemption_not_permitted");
+
+        // GET /v1/compute/place -> 405
+        let (c8, _) = loopback_http_req(addr, "GET", "/v1/compute/place", None, None)?;
+        assert_eq!(c8, 405);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

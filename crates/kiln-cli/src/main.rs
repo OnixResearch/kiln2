@@ -35,7 +35,7 @@ subcmd! {
         RisingTideCheck(cmd::RisingTideCheckArgs), OuroborosCheck(cmd::OuroborosCheckArgs), CasPlan(cmd::CasPlanArgs),
         RsiGate(cmd::RsiGateArgs), CairnBuildGate(cmd::CairnBuildGateArgs), OuroborosDaemon(ouroboros_daemon::OuroborosDaemonArgs),
         ReviewInversionGate(ouroboros_daemon::ReviewInversionGateArgs),
-        CutoverGate(cmd::CutoverGateArgs), EpistemicCockpit(cmd::EpistemicCockpitArgs), CockpitSteer(cmd::CockpitSteerArgs), TriadStatus, McpDescribe, McpServe { #[arg(long)] dev_domain: bool, #[arg(long)] shadow_readonly: bool }, FleetServe(Box<server::FleetServerConfig>), VaultVerify(vault::VaultVerifyArgs), PqcVerify(vault::PqcVerifyArgs), CapMint(vault::CapMintArgs), UdsReq(vault::UdsReqArgs), IrohRpc(iroh_transport::IrohRpcArgs), EventBus(hotpath_cli::EventBusArgs), ProllyGc(hotpath_cli::ProllyGcArgs), SiliconRoute(hotpath_cli::SiliconRouteArgs),
+        CutoverGate(cmd::CutoverGateArgs), EpistemicCockpit(cmd::EpistemicCockpitArgs), CockpitSteer(cmd::CockpitSteerArgs), TriadStatus, McpDescribe, McpServe { #[arg(long)] dev_domain: bool, #[arg(long)] shadow_readonly: bool }, FleetServe(Box<server::FleetServerConfig>), VaultVerify(vault::VaultVerifyArgs), PqcVerify(vault::PqcVerifyArgs), CapMint(vault::CapMintArgs), UdsReq(vault::UdsReqArgs), IrohRpc(iroh_transport::IrohRpcArgs), EventBus(hotpath_cli::EventBusArgs), ProllyGc(hotpath_cli::ProllyGcArgs), SiliconRoute(hotpath_cli::SiliconRouteArgs), TrainDispatch { #[arg(long)] input: String }, ComputePlace { #[arg(long)] input: String },
     }
 }
 cmd::plain_struct! { DispatchOutput { stdout: String, exit_code: ExitCode } }
@@ -64,6 +64,8 @@ cmd::def_fns! {
             Command::FleetServe(cfg) => out(&server::serve_fleet_http(&cfg, &l, &c)?, true), Command::VaultVerify(a) => out(&vault::run_vault_verify(&a)?, true), Command::PqcVerify(a) => out(&vault::run_pqc_verify(&a)?, true), Command::CapMint(a) => out(&vault::run_cap_mint(&a, &c)?, true), Command::UdsReq(a) => out(&vault::run_uds_req(&a)?, true),
             Command::IrohRpc(a) => { let (v, ok) = iroh_transport::run_iroh_rpc_cli(&a)?; out(&v, ok) },
             Command::EventBus(a) => { let (v, ok) = hotpath_cli::run_event_bus(&a)?; out(&v, ok) }, Command::ProllyGc(a) => { let (v, ok) = hotpath_cli::run_prolly_gc(&a)?; out(&v, ok) }, Command::SiliconRoute(a) => { let (v, ok) = hotpath_cli::run_silicon_route(&a)?; out(&v, ok) },
+            Command::TrainDispatch { input } => { let (c, b) = server::eval_train_dispatch_json(&server::read_json_arg(&input)?); Ok(cmd::mk! { DispatchOutput { stdout: b, exit_code: if c == 200 { ExitCode::SUCCESS } else { ExitCode::FAILURE } } }) },
+            Command::ComputePlace { input } => { let (c, b) = server::eval_compute_place_json(&server::read_json_arg(&input)?); Ok(cmd::mk! { DispatchOutput { stdout: b, exit_code: if c == 200 { ExitCode::SUCCESS } else { ExitCode::FAILURE } } }) },
         } }
     }
 }

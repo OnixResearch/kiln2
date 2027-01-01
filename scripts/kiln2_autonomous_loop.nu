@@ -661,8 +661,51 @@ def "main dispatch-ready" [
         let tasks_txt = (try { open --raw ($change_dir | path join "tasks.md") } catch { "" })
         let policy_digest = (blake3-text $"kiln2.speculative-dispatch-policy.v1\n($cand.repo)\n($cand.slug)\n($cand.route)\n($proposal_txt)\n($tasks_txt)")
         let pipeline_digest = (blake3-text $"kiln2.speculative-dispatch-pipeline.v1\n($cand.repo)\n($cand.slug)\n($src.revision)")
+        let head_b3 = (blake3-text $"kiln2.speculative-head.v1\n($cand.repo)\n($src.revision)")
+        let proof_b3 = (blake3-text $"kiln2.cairn-ready-proof.v1\n($intake_digest)\n($cand.repo)\n($cand.slug)\n($proposal_txt)\n($tasks_txt)")
+        let rust_tier = match ($cand.tier | str downcase) {
+            "core-infra" | "kernel" | "factory" | "lab-app" | "ui" => ($cand.tier | str downcase)
+            _ => "core-infra"
+        }
+        let dispatch_req_body = ({
+            batch: {
+                batch_id: $"dispatch-($cand.slug)"
+                policy_digest: $policy_digest
+                items: [{
+                    change_id: $cand.slug
+                    repo: $cand.repo
+                    tier: $rust_tier
+                    head_digest: $head_b3
+                    footprint_units: [$"cairn/($cand.slug)"]
+                    proof_receipts: [{
+                        receipt_id: $"cairn-intake-($cand.slug)"
+                        verifier: "kiln2-cairn-intake"
+                        digest: $proof_b3
+                    }]
+                }]
+                non_claims: $DISPATCH_NON_CLAIMS
+            }
+        } | to json --raw)
+        let rust_disp_res = (try {
+            ^$kiln2_bin uds-req --socket $socket --method POST --path "/v1/train/dispatch-plan" --body $dispatch_req_body | complete
+        } catch {|e|
+            { exit_code: 1, stdout: "", stderr: ($e.msg? | default "kiln2 uds-req POST /v1/train/dispatch-plan failed") }
+        })
+        if $rust_disp_res.exit_code != 0 {
+            $errors = ($errors | append $"rust dispatch-plan ($cand.repo)/($cand.slug) failed: ($rust_disp_res.stderr | str trim)")
+            continue
+        }
+        let rust_disp_parsed = (try { $rust_disp_res.stdout | from json } catch { { status: 0, body: {} } })
+        let rust_disp_status = ($rust_disp_parsed.status? | default 0 | into int)
+        let rust_disp_body = ($rust_disp_parsed.body? | default {})
+        if ($rust_disp_status != 200) or (not ($rust_disp_body.ok? | default false)) {
+            $errors = ($errors | append $"rust dispatch-plan denied ($cand.repo)/($cand.slug) HTTP ($rust_disp_status): ($rust_disp_body | to json --raw)")
+            continue
+        }
+        let rust_route_kind = ($rust_disp_body.route_kind? | default "human_ban5_approval_required")
+        let rust_dispatch_digest = ($rust_disp_body.dispatch_digest? | default "")
         let has_lean = (($repo_dir | path join "verification") | path exists)
-        let route_check = if $cand.human_ban5_required {
+        let route_check = if ($rust_route_kind == "human_ban5_approval_required") or $cand.human_ban5_required {
             "ban5-human-approval-required"
         } else {
             "speculative-auto-merge-ready"
@@ -703,7 +746,8 @@ def "main dispatch-ready" [
                 repo: $cand.repo
                 change_id: $cand.slug
                 tier: $cand.tier
-                route: $cand.route
+                route: $rust_route_kind
+                rust_dispatch_digest: $rust_dispatch_digest
                 revision: $src.revision
                 source_provider: $src.source_provider
                 request_identity: ($body.request_identity? | default "")

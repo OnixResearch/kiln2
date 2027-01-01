@@ -838,6 +838,7 @@ def_fns! {
             "github_webhook" => { let ev: VerifiedForgeEvent = serde_json::from_value(p).map_err(|_| ())?; if forge_events.len() >= 256 { forge_events.remove(0); } forge_events.push(ev); Ok(()) }
             "merge_verdict" => actor.apply(asp::SdlcCommand::RecordMergeVerdict(serde_json::from_value::<MergeGateVerdict>(p).map_err(|_| ())?)).map(|_| ()).map_err(|_| ()),
             "workflow_admit" => { upsert_workflow(workflows, serde_json::from_value::<lat::CompiledWorkflow>(p).map_err(|_| ())?); Ok(()) }
+            "compute_reserve" => Ok(()),
             _ => Err(()),
         }
     }
@@ -999,7 +1000,8 @@ def_fns! {
             let (mut content_len, mut expect_100, mut headers): (Option<usize>, bool, BTreeMap<String, String>) = (None, false, BTreeMap::new());
             for (k, v) in head.lines().skip(1).filter_map(|l| l.split_once(':')) { let (kl, vt) = (k.trim().to_ascii_lowercase(), v.trim()); if kl == "transfer-encoding" { return Some(Err(http_err(501, "Transfer-Encoding unsupported"))); } else if kl == "content-length" { let Ok(parsed) = vt.parse::<usize>() else { return Some(Err(http_err(400, "invalid Content-Length"))) }; if content_len.is_some_and(|prev| prev != parsed) { return Some(Err(http_err(400, "conflicting Content-Length headers"))); } content_len = Some(parsed); } else if kl == "expect" && vt.to_ascii_lowercase().contains("100-continue") { expect_100 = true; } headers.insert(kl, vt.to_owned()); }
             let content_len = content_len.unwrap_or(0);
-            if content_len > max { return Some(Err(http_err(413, "HTTP body exceeds MAX_FLEET_HTTP_BYTES"))); }
+            let body_max = if matches!(path.as_str(), "/v1/trace/replay" | "/v1/raft/append") { max.saturating_mul(16) } else { max };
+            if content_len > body_max { return Some(Err(http_err(413, "HTTP body exceeds MAX_FLEET_HTTP_BYTES"))); }
             if expect_100 && buf.len().saturating_sub(hdr_end) < content_len { let _ = sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await; }
             while buf.len().saturating_sub(hdr_end) < content_len { let n = match sock.read(&mut chunk).await { Ok(n) => n, Err(e) => return Some(Err(http_err(400, &e.to_string()))) }; if n == 0 { return Some(Err(http_err(400, "truncated HTTP body"))); } buf.extend_from_slice(chunk.get(..n).unwrap_or(&[])); }
             let total = hdr_end.saturating_add(content_len); let body = buf.get(hdr_end..total).unwrap_or(&[]).to_vec(); buf.drain(..total);
@@ -4263,6 +4265,46 @@ mod tests {
             uds_res["body"]["lease"]["id"].is_string(),
             "UDS claim response must include lease.id: {uds_res}"
         );
+
+        // 5. Verify MCP stdio proxy uses UDS SO_PEERCRED for live claim writes (zero Bearer token).
+        let mut mcp_st = crate::mcp::McpServerState::new(
+            "w35-cluster",
+            crate::mcp::McpTrustDomain::DevEphemeral,
+            1,
+        )?;
+        mcp_st.live_endpoint = Some(format!("http://{leader_addr}"));
+        mcp_st.live_uds_socket = Some(leader_uds.display().to_string());
+        let mcp_req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"kiln2_claim_acquire","arguments":{"holder":{"session_id":"mcp-uds-agent","host":"w37"},"scopes":[{"target":"OnixResearch/kiln2","unit":"docs"}],"purpose":"wave37 mcp uds peercred proof","lease_secs":60}}}"#;
+        let mut mcp_out = Vec::new();
+        let handled = crate::mcp::run_mcp_stdio_loop(
+            std::io::Cursor::new(format!("{mcp_req}\n")),
+            &mut mcp_out,
+            &mut mcp_st,
+        )?;
+        assert_eq!(handled, 1);
+        let mcp_val: serde_json::Value = serde_json::from_slice(&mcp_out)?;
+        assert!(
+            mcp_val["error"].is_null() && mcp_val["result"]["lease"]["id"].is_string(),
+            "MCP kiln2_claim_acquire via UDS SO_PEERCRED must succeed: {mcp_val}"
+        );
+
+        // 6. Verify full trace/export -> trace/replay succeeds deterministically including compute_reserve!
+        let (tc, tb) = loopback_http_req(leader_addr, "GET", "/v1/trace/export", None, None)?;
+        assert_eq!(tc, 200);
+        let (rc, rb) = loopback_http_req(
+            leader_addr,
+            "POST",
+            "/v1/trace/replay",
+            None,
+            Some(tb.as_bytes()),
+        )?;
+        assert_eq!(rc, 200, "trace/replay failed: {rb}");
+        let rpj: serde_json::Value = serde_json::from_str(&rb)?;
+        assert_eq!(rpj["ok"], true, "trace/replay must succeed: {rpj}");
+        assert_eq!(rpj["deterministic"], true);
+        assert_eq!(rpj["merkle_chain_valid"], true);
+        assert_eq!(rpj["preserves_evidence_valid"], true);
+        assert!(rpj["first_divergence_turn"].is_null());
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

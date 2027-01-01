@@ -130,7 +130,14 @@ def write-auth-headers [url: string]: nothing -> record {
 def kiln2-uds-post [url: string, payload: record]: nothing -> record {
     if not (is-loopback-url $url) { return { used: false } }
     if (($env.KILN2_CAPABILITY_TOKEN? | default "" | str trim) | is-not-empty) { return { used: false } }
-    let sock = ($env.KILN2_UDS_SOCKET? | default "/run/kiln2/kiln2.sock" | str trim)
+    let explicit_sock = ($env.KILN2_UDS_SOCKET? | default "" | str trim)
+    let sock = if ($explicit_sock | is-not-empty) {
+        $explicit_sock
+    } else if ($url =~ '^https?://(127\.0\.0\.1|localhost|\[::1\]):8096(/|$)') {
+        "/run/kiln2/kiln2.sock"
+    } else {
+        ""
+    }
     if ($sock | is-empty) or (not ($sock | path exists)) { return { used: false } }
     let home_bin = if ($env.HOME? | default "" | is-not-empty) { $"($env.HOME)/.local/bin/kiln2" } else { "" }
     let path_bin = (try { (which kiln2 | get -o 0.path | default "") } catch { "" })

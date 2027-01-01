@@ -14,16 +14,20 @@
 #   6. Invokes headless `agy` inside the isolated worktree to implement the Cairn tasks
 #   7. Independently runs `cargo fmt`, `cargo test`, and `cargo clippy --all-targets -- -D warnings`
 #      with isolated `CARGO_TARGET_DIR=/tmp/kiln2-worker-<pid>` (cleaned up unconditionally)
-#   8. Commits on branch `kiln2/auto/<slug>`, posts a cryptographic `POST /v1/merge-verdicts`
-#      proof receipt over UDS (replicated to `aspen3`), and optionally pushes + opens a real PR.
+#   8. Commits, posts a cryptographic `POST /v1/merge-verdicts` proof receipt over UDS
+#      (replicated to `aspen3`), stores a content-addressed `kiln2.change-delivery.v1` bundle
+#      in `kiln2` CAS (`POST /v1/cas/put` — replacing GitHub PRs), and lands `auto_merge_ready`
+#      changes via strict fast-forward to `main` (mirroring to `origin` with zero `gh` / PRs).
 
 const WORKER_SCHEMA = "kiln2.autonomous-worker-exec.v1"
+const DELIVERY_BUNDLE_SCHEMA = "kiln2.change-delivery.v1"
 const DEFAULT_SOCKET = "/run/kiln2/kiln2.sock"
 const DEFAULT_ENDPOINT = "http://127.0.0.1:8096"
+const COCKPIT_BASE_URL = "https://britton-desktop.bison-tailor.ts.net:8096"
 const WORKER_NON_CLAIMS = [
-    "autonomous worker only executes non-TCB (lab-app/ui) auto_merge_ready Cairns; Ban-5/TCB changes always require human signoff",
+    "autonomous worker only executes non-TCB (lab-app/ui) auto_merge_ready Cairns; Ban-5/TCB changes always require native kiln2 Ban-5 operator steering",
     "passing cargo test and clippy in an isolated worktree proves local compilation and unit/integration checks, not multi-host production soak",
-    "opening a pull request preserves human/CI review visibility and does not force-push main"
+    "kiln2 merge-verdicts and CAS delivery bundles are the sovereign review and landing record; git origin is a passive fast-forward mirror with zero GitHub PR dependency"
 ]
 
 def blake3-text [text: string]: nothing -> string {
@@ -201,7 +205,7 @@ HARD RULES:
    CARGO_TARGET_DIR=($target_dir) CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo test
    CARGO_TARGET_DIR=($target_dir) CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo clippy --all-targets -- -D warnings
    cargo fmt --all
-5. Do NOT run git push, gh pr, or kiln2 claim commands — the orchestrator handles commit, merge-verdict proof, push, PR, and cleanup after independently re-running all tests.
+5. Do NOT run git push, GitHub PR commands, or kiln2 claim commands — kiln2 merge-train handles commit, merge-verdict proof, CAS delivery bundle, fast-forward landing, and cleanup after independently re-running all tests.
 6. Leave the worktree with all tests and clippy passing with 0 warnings.
 
 --- REPO AGENTS.md excerpt ---
@@ -232,14 +236,14 @@ def "main status" [
     if $json { print ($doc | to json --indent 2) } else { print $doc }
 }
 
-# Autonomously implement, build, verify, record merge-verdict, and optionally open a PR for one ready non-TCB Cairn.
+# Autonomously implement, build, verify, record merge-verdict, store CAS delivery bundle, and land via kiln2 merge-train (zero GitHub PRs).
 def "main run" [
     --repo: string = ""                          # Optional explicit owner/repo filter
     --slug: string = ""                          # Optional explicit Cairn slug filter
     --socket: string = $DEFAULT_SOCKET           # kiln2 UDS socket (SO_PEERCRED)
     --endpoint: string = $DEFAULT_ENDPOINT       # kiln2 HTTP endpoint for read/placement
-    --max-timeout-secs: int = 480                # Max wall time for headless agy worker
-    --open-pr                                    # Push feature branch and open a real GitHub PR
+    --max-timeout-secs: int = 900                # Max wall time for headless agy worker
+    --land-main                                  # Fast-forward admitted change onto main and mirror to origin (no GitHub PR)
     --resume-dirty                               # Reuse existing uncommitted edits in worktree if present
     --dry-run                                    # Evaluate selection + Rust dispatch/placement gates only
     --json                                       # Emit structured JSON receipt
@@ -567,72 +571,157 @@ Do NOT run git commit or git push.
         let gate_digest = ($mv_doc.verdict.gate_digest? | default "")
         let mv_replicated = ($mv_doc.replicated_peers_ok? | default 0 | into int)
 
-        # Stage 8: Optional push + real GitHub PR creation
-        mut pr_url = ""
-        mut pushed = false
-        let do_pr = ($open_pr or (($env.KILN2_WORKER_OPEN_PR? | default "0") == "1"))
-        if $do_pr {
+        # Stage 8: Sovereign kiln2 merge-train landing (strict fast-forward to main + CAS delivery bundle; ZERO GitHub PRs!)
+        mut final_head_sha = $new_head_sha
+        mut final_commit_b3 = $commit_b3
+        mut final_gate_digest = $gate_digest
+        mut final_mv_replicated = $mv_replicated
+        mut landed_main = false
+        mut delivery_status = "staged_in_kiln2_cas"
+        mut worktree_pruned = false
+        let do_land = ($land_main or (($env.KILN2_WORKER_LAND_MAIN? | default "0") == "1"))
+        if $do_land {
+            let fetch_res = (with-env { GIT_TERMINAL_PROMPT: "0" } {
+                ^git -C $wt_path fetch origin $base_branch | complete
+            })
+            if $fetch_res.exit_code != 0 {
+                error make { msg: $"git fetch origin ($base_branch) failed: ($fetch_res.stderr)" }
+            }
+            let origin_sha = (^git -C $wt_path rev-parse $"origin/($base_branch)" | str trim)
+            let is_anc = (^git -C $wt_path merge-base --is-ancestor $origin_sha HEAD | complete)
+            if $is_anc.exit_code != 0 {
+                let reb_res = (^git -C $wt_path rebase $"origin/($base_branch)" | complete)
+                if $reb_res.exit_code != 0 {
+                    let _ab = (^git -C $wt_path rebase --abort | complete)
+                    error make { msg: $"fast-forward rebase onto origin/($base_branch) conflicted: ($reb_res.stderr)" }
+                }
+                # Re-verify independently after rebase before landing!
+                $test_res = (do {
+                    cd $wt_path
+                    with-env { CARGO_TARGET_DIR: $target_dir, CARGO_INCREMENTAL: "0", TMPDIR: "/tmp" } { ^cargo test | complete }
+                })
+                if $test_res.exit_code != 0 {
+                    error make { msg: $"post-rebase cargo test FAILED: ($test_res.stdout | str substring 0..600)" }
+                }
+                $test_digest = (blake3-text $"($test_res.stdout)\n($test_res.stderr)")
+                $clippy_res = (do {
+                    cd $wt_path
+                    with-env { CARGO_TARGET_DIR: $target_dir, CARGO_INCREMENTAL: "0", TMPDIR: "/tmp" } { ^cargo clippy --all-targets -- -D warnings | complete }
+                })
+                if $clippy_res.exit_code != 0 {
+                    error make { msg: $"post-rebase cargo clippy FAILED: ($clippy_res.stderr | str substring 0..600)" }
+                }
+                $clippy_digest = (blake3-text $"($clippy_res.stdout)\n($clippy_res.stderr)")
+                $final_head_sha = (^git -C $wt_path rev-parse HEAD | str trim)
+                let reb_stat = (^git -C $wt_path show --stat HEAD)
+                $final_commit_b3 = (blake3-text $"($cand.repo)\n($final_head_sha)\n($reb_stat)")
+                let mv2_body = ({
+                    entry: { change_id: $cand.slug, repo: $cand.repo, head_digest: $final_commit_b3, priority: 1 }
+                    changed_files: $changed_files
+                    octet_seams_passed: true
+                    drift_findings: []
+                    proof_receipts: []
+                    negative_deny_receipts: [{
+                        target_file: ($changed_files | get 0)
+                        test_name: "post_rebase_cargo_test_and_clippy_all_targets"
+                        rejected_as_expected: true
+                        receipt_digest: $test_digest
+                    }]
+                    non_claims: $WORKER_NON_CLAIMS
+                } | to json --raw)
+                let mv2_res = (^$kiln2_bin uds-req --socket $socket --method POST --path "/v1/merge-verdicts" --body $mv2_body | complete)
+                let mv2_doc = if $mv2_res.exit_code == 0 { (try { $mv2_res.stdout | from json | get -o body | default {} } catch { {} }) } else { {} }
+                if not ($mv2_doc.verdict.admitted? | default false) {
+                    error make { msg: $"post-rebase merge verdict denied: ($mv2_doc | to json --raw)" }
+                }
+                $final_gate_digest = ($mv2_doc.verdict.gate_digest? | default $final_gate_digest)
+                $final_mv_replicated = ($mv2_doc.replicated_peers_ok? | default 0 | into int)
+            }
+
+            # Strict fast-forward push directly to origin/<base_branch> (zero --force, zero GitHub PR!)
             let push_res = (with-env { GIT_TERMINAL_PROMPT: "0" } {
-                ^git -C $wt_path push -u origin $"HEAD:refs/heads/($branch_name)" --force-with-lease | complete
+                ^git -C $wt_path push origin $"HEAD:refs/heads/($base_branch)" | complete
             })
             if $push_res.exit_code != 0 {
-                error make { msg: $"git push origin ($branch_name) failed: ($push_res.stderr)" }
+                error make { msg: $"strict fast-forward push to origin/($base_branch) failed: ($push_res.stderr)" }
             }
-            $pushed = true
-            let test_summary = ($test_res.stdout | lines | where {|l| ($l | str contains "test result:") } | str join "\n")
-            let pr_body = $"## Autonomous `kiln2` Cairn Delivery
+            $landed_main = true
+            $delivery_status = "landed_fast_forward"
 
-- **Cairn:** `.cairn/changes/($cand.slug)`
-- **Dispatch Route:** `($route_kind)` — `($dispatch_digest)`
-- **Silicon Placement:** `($placement_host)` — `($placement_digest)`
-- **Merge-Train Gate Verdict:** `admitted: true` — `($gate_digest)`, replicated_peers_ok=`($mv_replicated)`
-- **Commit:** `($new_head_sha)` — `($commit_b3)`
-- **Independent Verification:**
-  - `cargo test` — `($test_digest)`
-  - `cargo clippy --all-targets -- -D warnings` — `($clippy_digest)`
-
-```text
-($test_summary)
-```
-
-*Built, independently verified, and submitted autonomously by `kiln2-worker-exec` in an isolated ephemeral worktree under narrow `kiln2` claim `($claim_id)`.*"
-
-            let pr_title = ("feat(" + $cand.slug + "): autonomous kiln2 implementation")
-            let pr_res = (^gh pr create --repo $cand.repo --head $branch_name --base $base_branch --title $pr_title --body $pr_body | complete)
-            if $pr_res.exit_code == 0 {
-                $pr_url = ($pr_res.stdout | str trim)
-            } else {
-                # If PR already exists for this branch, look up its URL.
-                let view_res = (^gh pr view $branch_name --repo $cand.repo --json url | complete)
-                if $view_res.exit_code == 0 {
-                    $pr_url = (try { $view_res.stdout | from json | get -o url | default "" } catch { "" })
-                } else {
-                    error make { msg: $"gh pr create failed: ($pr_res.stderr)" }
-                }
+            # Fast-forward canonical local checkout if it is clean on base_branch
+            let canon_branch = (try { ^git -C $cand.repo_dir branch --show-current | str trim } catch { "" })
+            let canon_dirty = (try { ^git -C $cand.repo_dir status --porcelain --untracked-files=no | str trim } catch { "dirty" })
+            if ($canon_branch == $base_branch) and ($canon_dirty | is-empty) {
+                let _ff = (with-env { GIT_TERMINAL_PROMPT: "0" } {
+                    ^git -C $cand.repo_dir pull --ff-only origin $base_branch | complete
+                })
             }
+
+            # Prune ephemeral worktree and temporary branch after clean landing
+            let rm_wt = (^git -C $cand.repo_dir worktree remove --force $wt_path | complete)
+            if $rm_wt.exit_code == 0 {
+                $worktree_pruned = true
+            }
+            let _rm_br = (^git -C $cand.repo_dir branch -D $branch_name | complete)
         }
+
+        # Store sovereign proof-carrying delivery bundle in kiln2 CAS (replaces GitHub PR page!)
+        let test_summary_lines = ($test_res.stdout | lines | where {|l| ($l | str contains "test result:") })
+        let delivery_bundle = ({
+            schema: $DELIVERY_BUNDLE_SCHEMA
+            delivered_at_secs: (date now | format date "%s" | into int)
+            delivery_status: $delivery_status
+            github_pr_used: false
+            repo: $cand.repo
+            tier: $cand.tier
+            change_id: $cand.slug
+            base_branch: $base_branch
+            commit_sha: $final_head_sha
+            commit_digest: $final_commit_b3
+            changed_files: $changed_files
+            rust_dispatch_route: $route_kind
+            rust_dispatch_digest: $dispatch_digest
+            placement_host: $placement_host
+            placement_digest: $placement_digest
+            test_digest: $test_digest
+            clippy_digest: $clippy_digest
+            test_summary: $test_summary_lines
+            merge_verdict_gate_digest: $final_gate_digest
+            merge_verdict_replicated_peers_ok: $final_mv_replicated
+            claim_id: $claim_id
+            non_claims: $WORKER_NON_CLAIMS
+        } | to json --raw)
+        let cas_res = (^$kiln2_bin uds-req --socket $socket --method POST --path "/v1/cas/put" --body $delivery_bundle | complete)
+        let cas_doc = if $cas_res.exit_code == 0 { (try { $cas_res.stdout | from json | get -o body | default {} } catch { {} }) } else { {} }
+        let cas_hash = ($cas_doc.hash? | default "")
+        let cas_hex = ($cas_doc.hex? | default "")
+        let delivery_cas_url = if ($cas_hex | is-not-empty) { $"($COCKPIT_BASE_URL)/v1/cas/block/($cas_hex)" } else { "" }
 
         {
             ok: true
             error: ""
-            worktree_path: $wt_path
-            branch: $branch_name
-            commit_sha: $new_head_sha
-            commit_digest: $commit_b3
+            worktree_path: (if $worktree_pruned { "" } else { $wt_path })
+            worktree_pruned: $worktree_pruned
+            branch: (if $landed_main { $base_branch } else { $branch_name })
+            commit_sha: $final_head_sha
+            commit_digest: $final_commit_b3
             changed_files: $changed_files
             test_digest: $test_digest
             clippy_digest: $clippy_digest
-            test_summary: ($test_res.stdout | lines | where {|l| ($l | str contains "test result:") })
-            gate_digest: $gate_digest
-            merge_verdict_replicated_peers_ok: $mv_replicated
-            pushed: $pushed
-            pr_url: $pr_url
+            test_summary: $test_summary_lines
+            gate_digest: $final_gate_digest
+            merge_verdict_replicated_peers_ok: $final_mv_replicated
+            delivery_status: $delivery_status
+            landed_main: $landed_main
+            delivery_cas_hash: $cas_hash
+            delivery_cas_url: $delivery_cas_url
         }
     } catch {|e|
         {
             ok: false
             error: ($e.rendered? | default ($e.msg? | default "autonomous worker execution failed"))
             worktree_path: ""
+            worktree_pruned: false
             branch: $branch_name
             commit_sha: ""
             commit_digest: ""
@@ -642,8 +731,10 @@ Do NOT run git commit or git push.
             test_summary: []
             gate_digest: ""
             merge_verdict_replicated_peers_ok: 0
-            pushed: false
-            pr_url: ""
+            delivery_status: "failed"
+            landed_main: false
+            delivery_cas_hash: ""
+            delivery_cas_url: ""
         }
     })
 
@@ -660,6 +751,7 @@ Do NOT run git commit or git push.
         observed_at_secs: $finished_secs
         elapsed_secs: ($finished_secs - $started_secs)
         ok: $exec_result.ok
+        github_pr_used: false
         repo: $cand.repo
         tier: $cand.tier
         slug: $cand.slug
@@ -672,6 +764,7 @@ Do NOT run git commit or git push.
         placement_host: $placement_host
         placement_digest: $placement_digest
         worktree_path: $exec_result.worktree_path
+        worktree_pruned: $exec_result.worktree_pruned
         branch: $exec_result.branch
         commit_sha: $exec_result.commit_sha
         commit_digest: $exec_result.commit_digest
@@ -681,8 +774,10 @@ Do NOT run git commit or git push.
         test_summary: $exec_result.test_summary
         merge_verdict_gate_digest: $exec_result.gate_digest
         merge_verdict_replicated_peers_ok: $exec_result.merge_verdict_replicated_peers_ok
-        pushed: $exec_result.pushed
-        pr_url: $exec_result.pr_url
+        delivery_status: $exec_result.delivery_status
+        landed_main: $exec_result.landed_main
+        delivery_cas_hash: $exec_result.delivery_cas_hash
+        delivery_cas_url: $exec_result.delivery_cas_url
         error: $exec_result.error
         nix_invocations: 0
         non_claims: $WORKER_NON_CLAIMS
@@ -695,7 +790,9 @@ Do NOT run git commit or git push.
             slug: $cand.slug
             commit_sha: $exec_result.commit_sha
             gate_digest: $exec_result.gate_digest
-            pr_url: $exec_result.pr_url
+            delivery_status: $exec_result.delivery_status
+            delivery_cas_hash: $exec_result.delivery_cas_hash
+            delivery_cas_url: $exec_result.delivery_cas_url
             completed_at_secs: $finished_secs
         }
     }

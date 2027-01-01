@@ -348,8 +348,10 @@ def "main adopt" [
                 adopted_store_path: $store_entry_path
                 adopted_binary_path: $adopted_bin
                 ca_toolchain: {
-                    rustc_bin: $ca_rustc
-                    ca_store_pinned: ($ca_rustc | str starts-with $"($CANONICAL_STORE_PREFIX)/")
+                    rustc_bin: (if $ca_rustc_supports_target { $ca_rustc } else { (which rustc | get -o 0.path | default "") })
+                    ca_store_pinned: $ca_rustc_supports_target
+                    ca_rustc_candidate: $ca_rustc
+                    fallback_reason: (if $ca_rustc_supports_target { null } else { $"CA sysroot missing lib/rustlib/($rust_target)" })
                 }
                 store_pin: $store_pin
                 blake3_digest: {

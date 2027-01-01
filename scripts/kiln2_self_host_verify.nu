@@ -903,6 +903,24 @@ def check-f12 [skip_slow: bool]: nothing -> record {
 }
 
 def discover-kiln2-store-dir []: nothing -> string {
+    let from_current_gen = (try {
+        let gen_link = "/var/lib/kiln2/current-gen"
+        if ($gen_link | path exists) {
+            let candidate = ($gen_link | path expand)
+            if ($candidate | str starts-with "/mantle/store/") and ($"($candidate)/bin/kiln2" | path exists) {
+                $candidate
+            } else {
+                ""
+            }
+        } else {
+            ""
+        }
+    } catch {
+        ""
+    })
+    if ($from_current_gen | is-not-empty) {
+        return $from_current_gen
+    }
     let from_which = (try {
         let bin_path = (which kiln2 | get 0.path | path expand)
         let candidate = ($bin_path | path dirname | path dirname)
@@ -926,20 +944,22 @@ def discover-kiln2-store-dir []: nothing -> string {
     if ($from_glob | is-not-empty) {
         $from_glob
     } else {
-        "/mantle/store/75e4df525d04d7d524cbc58fcdc4b89a-kiln2"
+        ""
     }
 }
 
 def check-f13 [ep: string, socket: string]: nothing -> record {
     mut errs = []
 
-    # 1. Sharded CAS put/get roundtrip over UDS
+    # 1. Sharded CAS put/get roundtrip over UDS + Mantle CAS (:7780) write-through & read-through
     let cas_payload = "kiln2-self-host-verify-f13-ca-store-native-v1"
     let expected_hex = (blake3-hex $cas_payload)
     let expected_hash = $"b3:($expected_hex)"
     let expected_prefix = ($expected_hex | str substring 0..<2)
     let expected_sharded = $"objects/($expected_prefix)/($expected_hex)"
+    let mantle_cas_url = "http://127.0.0.1:7780"
     mut sharded_state = "pending_w47"
+    mut mantle_cas_state = "unavailable"
 
     let put = (http-call "POST" "http://localhost/v1/cas/put" --socket $socket --body $cas_payload --content-type "application/octet-stream")
     let putj = (try-parse-json $put.body)
@@ -968,6 +988,50 @@ def check-f13 [ep: string, socket: string]: nothing -> record {
             $errs = ($errs | append $"f13 cas/block http=($blk.status)")
         } else if ($blk.body | into binary) != ($cas_payload | encode utf-8) {
             $errs = ($errs | append "f13 cas/block payload byte mismatch")
+        }
+
+        # 1b. Mantle CAS HTTP (:7780) write-through & read-through verification when listening
+        let got_mirrored = ($putj | get -o mantle_cas_mirrored)
+        let wt = (http-call "GET" $"($mantle_cas_url)/v1/cas/objects/($expected_hex)" --binary)
+        if $wt.exit_code == 0 and $wt.status > 0 {
+            mut mcas_ok = true
+            if $got_mirrored != null and $got_mirrored != true {
+                $errs = ($errs | append $"f13 cas/put mantle_cas_mirrored=($got_mirrored) while ($mantle_cas_url) reachable")
+                $mcas_ok = false
+            }
+            if $wt.status != 200 {
+                $errs = ($errs | append $"f13 mantle_cas write-through GET http=($wt.status)")
+                $mcas_ok = false
+            } else {
+                let wt_bytes = ($wt.body | into binary)
+                let wt_hex = (blake3-bin-hex $wt_bytes)
+                if $wt_bytes != ($cas_payload | encode utf-8) or $wt_hex != $expected_hex {
+                    $errs = ($errs | append $"f13 mantle_cas write-through byte/blake3 mismatch got=($wt_hex) want=($expected_hex)")
+                    $mcas_ok = false
+                }
+            }
+
+            let rt_ts = (date now | format date "%s%3f")
+            let rt_payload = $"kiln2-self-host-f13-readthrough-($rt_ts)"
+            let rt_hex = (blake3-hex $rt_payload)
+            let rt_put = (http-call "PUT" $"($mantle_cas_url)/v1/cas/objects/($rt_hex)" --body $rt_payload --content-type "application/octet-stream")
+            if $rt_put.status < 200 or $rt_put.status >= 300 {
+                $errs = ($errs | append $"f13 mantle_cas read-through PUT http=($rt_put.status)")
+                $mcas_ok = false
+            } else {
+                let rt_get = (http-call "GET" $"($ep)/v1/cas/block/($rt_hex)" --binary)
+                if $rt_get.status != 200 {
+                    $errs = ($errs | append $"f13 mantle_cas read-through GET /v1/cas/block http=($rt_get.status)")
+                    $mcas_ok = false
+                } else if ($rt_get.body | into binary) != ($rt_payload | encode utf-8) {
+                    $errs = ($errs | append "f13 mantle_cas read-through byte mismatch")
+                    $mcas_ok = false
+                }
+            }
+
+            $mantle_cas_state = if $mcas_ok { "verified" } else { "failed" }
+        } else {
+            $mantle_cas_state = "unavailable"
         }
     }
 
@@ -1039,13 +1103,20 @@ def check-f13 [ep: string, socket: string]: nothing -> record {
         }
 
         let store_dir = (discover-kiln2-store-dir)
-        let flip = (^nu scripts/kiln2_ca_release.nu flip-gen --store-dir $store_dir --dry-run --json | complete)
-        let flipj = (try-parse-json $flip.stdout)
-        if $flip.exit_code != 0 or $flipj == null {
-            $errs = ($errs | append $"ca_release flip-gen dry-run exit=($flip.exit_code)")
+        mut flip_ok = false
+        if ($store_dir | is-empty) {
+            $errs = ($errs | append "ca_release flip-gen: failed to discover live /mantle/store kiln2 dir")
+        } else {
+            let flip = (^nu scripts/kiln2_ca_release.nu flip-gen --store-dir $store_dir --dry-run --json | complete)
+            let flipj = (try-parse-json $flip.stdout)
+            if $flip.exit_code != 0 or $flipj == null {
+                $errs = ($errs | append $"ca_release flip-gen dry-run exit=($flip.exit_code)")
+            } else {
+                $flip_ok = true
+            }
         }
 
-        if $seal.exit_code == 0 and $sealj != null and $flip.exit_code == 0 and $flipj != null {
+        if $seal.exit_code == 0 and $sealj != null and $flip_ok {
             $release_state = "ok"
         } else {
             $release_state = "failed"
@@ -1053,7 +1124,7 @@ def check-f13 [ep: string, socket: string]: nothing -> record {
     }
 
     if ($errs | is-empty) {
-        { passed: true, detail: $"cas_roundtrip=ok sharded=($sharded_state) toolchain=($toolchain_state) release=($release_state)" }
+        { passed: true, detail: $"cas_roundtrip=ok sharded=($sharded_state) mantle_cas=($mantle_cas_state) toolchain=($toolchain_state) release=($release_state)" }
     } else {
         { passed: false, detail: ($errs | str join "; ") }
     }

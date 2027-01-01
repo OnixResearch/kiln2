@@ -458,7 +458,14 @@ def "main deploy-quic" [
     if ($resolved_bin | is-empty) or (not ($resolved_bin | path exists)) {
         error make { msg: $"source binary does not exist \(pass --bin\): ($resolved_bin)" }
     }
-    let resolved_dest = if ($dest | str trim | is-not-empty) { $dest | str trim } else { $resolved_bin }
+    let resolved_dest = if ($dest | str trim | is-not-empty) {
+        $dest | str trim
+    } else if ($resolved_bin | str starts-with "/mantle/store/") {
+        let store_entry_name = (derive-store-dir $resolved_bin | path basename)
+        $"/var/lib/kiln2/cas/staging/($store_entry_name)/bin/kiln2"
+    } else {
+        $resolved_bin
+    }
     let resolved_basis = ($basis | str trim)
 
     # 1. Publish binary into both flat + sharded CAS layout via mantle_quic_delta.nu.
@@ -471,6 +478,32 @@ def "main deploy-quic" [
     } catch {
         error make { msg: $"failed to parse mantle_quic_delta publish JSON: ($pub_out.stdout | str trim)" }
     })
+
+    # 1b. Pre-publish local basis binary into CAS when present so FastCDC VerifiedDelta
+    #     has the basis blob available on the sender instead of falling back with BaseUnavailable.
+    let basis_info = if ($resolved_basis | is-not-empty) and ($resolved_basis | path exists) {
+        let basis_pub_out = (^nu $delta_script publish --file $resolved_basis --cas-dir $cas_dir --json | complete)
+        if $basis_pub_out.exit_code != 0 {
+            error make { msg: $"mantle_quic_delta publish basis failed \(exit=($basis_pub_out.exit_code)\): ($basis_pub_out.stderr | str trim) ($basis_pub_out.stdout | str trim)" }
+        }
+        let basis_pub_json = (try {
+            $basis_pub_out.stdout | str trim | from json
+        } catch {
+            error make { msg: $"failed to parse mantle_quic_delta basis publish JSON: ($basis_pub_out.stdout | str trim)" }
+        })
+        let basis_hex = (normalize-hex64 ($basis_pub_json.hex? | default ($basis_pub_json.blake3? | default "")) "basis publish BLAKE3")
+        {
+            published: true
+            blake3: $"b3:($basis_hex)"
+            sharded_cas_path: ($basis_pub_json.sharded_cas_path? | default null)
+        }
+    } else {
+        {
+            published: false
+            blake3: null
+            sharded_cas_path: null
+        }
+    }
 
     # 2. Trigger FastCDC QUIC delta deploy (zero tar|ssh / scp payload bytes).
     mut deploy_args = [
@@ -516,6 +549,9 @@ def "main deploy-quic" [
         remote_host: $remote_host
         bin: $resolved_bin
         basis: $resolved_basis
+        basis_published: $basis_info.published
+        basis_blake3: $basis_info.blake3
+        basis_sharded_cas_path: $basis_info.sharded_cas_path
         dest: $resolved_dest
         cas_dir: $cas_dir
         verified_blake3: $"b3:($dep_hex)"

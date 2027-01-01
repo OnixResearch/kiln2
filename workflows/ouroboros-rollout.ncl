@@ -13,7 +13,7 @@ let contracts = import "../contracts/ouroboros-contracts.ncl" in
 {
   meta = {
     name = "kiln2-ouroboros-rollout",
-    description = "Ouroboros Loop 3: non-substitutable Rising-Tide multi-host gate, Bao CAS envelope verification, autonomous daemon gate, rolling host drain plan, Cockpit projection, triad attestation, and autonomous speculative dispatch DAG.",
+    description = "Ouroboros Loop 3: non-substitutable Rising-Tide multi-host gate, Bao CAS envelope verification, autonomous daemon gate, rolling host drain plan, Cockpit projection, triad attestation, autonomous speculative dispatch, and merge-train batch-plan DAG.",
     created = "2026-12-28T00:00:00Z",
     modified = "2027-01-01T00:00:00Z",
   },
@@ -27,7 +27,8 @@ let contracts = import "../contracts/ouroboros-contracts.ncl" in
     prelude.shell_node 7 "emit-cockpit-projection" 1560 80,
     prelude.shell_node 8 "triad-status-attestation" 1560 180,
     prelude.shell_node 10 "autonomous-speculative-dispatch" 1560 280,
-    prelude.merge_node 9 "merge-rollout-settled" 1820 180 ["cockpit_projection", "triad_status", "speculative_dispatch"],
+    prelude.shell_node 11 "merge_train_batch_plan" 1560 380,
+    prelude.merge_node 9 "merge-rollout-settled" 1820 180 ["cockpit_projection", "triad_status", "speculative_dispatch", "merge_train_batch_plan"],
   ],
   edges = [
     { source = 11, target = 20 },
@@ -38,9 +39,11 @@ let contracts = import "../contracts/ouroboros-contracts.ncl" in
     { source = 61, target = 70 },
     { source = 61, target = 80 },
     { source = 61, target = 100 },
+    { source = 61, target = 110 },
     { source = 71, target = 90 },
     { source = 81, target = 91 },
     { source = 101, target = 92 },
+    { source = 111, target = 93 },
   ],
   configs = [
     prelude.shell_cfg 1 60 "kiln2 rising-tide-check --profile fleet-multi-host --min-hosts 2 --stage-provenance fresh_physical_host --host aspen1=192.168.1.239:7781 --host aspen2=192.168.1.240:7781 --non-claim observation-not-external-proof --executable /mantle/store/0123456789abcdfghijklmnpqrsvwxyz-kiln2",
@@ -52,6 +55,7 @@ let contracts = import "../contracts/ouroboros-contracts.ncl" in
     prelude.shell_cfg 7 60 "kiln2 cockpit-contract",
     prelude.shell_cfg 8 60 "kiln2 triad-status",
     prelude.shell_cfg 10 90 "nu scripts/kiln2_autonomous_loop.nu dispatch-ready --max 3 --json",
-    prelude.merge_cfg 9 "settled" ["cockpit_projection", "triad_status", "speculative_dispatch"],
+    prelude.shell_cfg 11 60 "nu scripts/kiln2_merge_train.nu batch-plan --max-batch 8 --json",
+    prelude.merge_cfg 9 "settled" ["cockpit_projection", "triad_status", "speculative_dispatch", "merge_train_batch_plan"],
   ],
 } | contracts.OuroborosWorkflow

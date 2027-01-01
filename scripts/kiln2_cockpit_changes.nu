@@ -1,0 +1,515 @@
+#!/usr/bin/env nu
+# Sovereign kiln2 Cockpit Change Request Review CLI.
+#
+# Replaces hosted pull-request CLIs with sovereign kiln2 Change Request review
+# over Tailscale HTTPS (read-only) and local UDS SO_PEERCRED (fail-closed writes):
+#   - list    : GET /v1/changes (graceful fallback to /v1/merge-verdicts + worker-completed.json)
+#   - show    : GET /v1/cas/block/<hex> with fail-closed BLAKE3 proof-bundle verification
+#   - approve : POST /v1/changes/decide (decision: "approve_ban5") over UDS SO_PEERCRED
+#   - reject  : POST /v1/changes/decide (decision: "reject") over UDS SO_PEERCRED
+#
+# Zero Python/POSIX, zero Nix invocations, zero static Bearer tokens,
+# zero hardcoded user home paths, and mandatory non-empty non_claims.
+
+const DEFAULT_ENDPOINT = "https://britton-desktop.bison-tailor.ts.net:8096"
+const DEFAULT_SOCKET = "/run/kiln2/kiln2.sock"
+const NIX_INVOCATIONS = 0
+
+const COCKPIT_CHANGES_NON_CLAIMS = [
+    "listing or viewing sovereign kiln2 CAS delivery bundles verifies content-addressed BLAKE3 integrity and recorded gate receipts only; it does not re-execute test suites or prove production soak"
+    "approve and reject decisions record Ban-5 operator steering over UDS SO_PEERCRED bound to expected_head_digest and never push or rewrite git history by themselves"
+]
+
+def trim-slash [url: string]: nothing -> string {
+    $url | str trim | str trim --right --char '/'
+}
+
+def worker-completed-path []: nothing -> string {
+    $env.HOME | path join ".local" "state" "kiln2" "worker-completed.json"
+}
+
+def resolve-kiln2-bin []: nothing -> string {
+    let home_bin = ($env.HOME | path join ".local" "bin" "kiln2")
+    if ($home_bin | path exists) {
+        return $home_bin
+    }
+    let from_path = (try { which kiln2 | get -o 0.path | default "" } catch { "" })
+    if ($from_path | is-not-empty) and ($from_path | path exists) {
+        return $from_path
+    }
+    error make { msg: "kiln2 binary not found in ~/.local/bin/kiln2 or PATH" }
+    ""
+}
+
+def normalize-b3-digest [raw: string, label: string]: nothing -> record<hash: string, hex: string> {
+    let trimmed = ($raw | str trim | str lowercase)
+    let hex = if ($trimmed | str starts-with "b3:") {
+        $trimmed | str substring 3..
+    } else {
+        $trimmed
+    }
+    if not ($hex =~ '^[0-9a-f]{64}$') {
+        error make { msg: $"invalid ($label): expected b3:<64-hex> or 64-hex BLAKE3 digest" }
+    }
+    {
+        hash: $"b3:($hex)"
+        hex: $hex
+    }
+}
+
+def short-sha [val: string]: nothing -> string {
+    let s = ($val | str trim)
+    if ($s | str length) > 12 {
+        $s | str substring 0..12
+    } else {
+        $s
+    }
+}
+
+def short-digest [val: string]: nothing -> string {
+    let s = ($val | str trim)
+    if ($s | str length) > 19 {
+        $s | str substring 0..19
+    } else {
+        $s
+    }
+}
+
+def load-worker-history []: nothing -> list<record> {
+    let p = (worker-completed-path)
+    if not ($p | path exists) {
+        return []
+    }
+    try {
+        let doc = (open $p)
+        $doc.history? | default []
+    } catch {
+        []
+    }
+}
+
+def http-get-json-safe [url: string]: nothing -> record<status: int, ok: bool, body: any, error: string> {
+    try {
+        let resp = (http get --full --allow-errors --max-time 15sec --redirect-mode error $url)
+        let st = ($resp.status | into int)
+        {
+            status: $st
+            ok: ($st >= 200 and $st < 300)
+            body: $resp.body
+            error: ""
+        }
+    } catch {|e|
+        {
+            status: 0
+            ok: false
+            body: {}
+            error: ($e.msg? | default "http request failed")
+        }
+    }
+}
+
+def normalize-live-change [c: record]: nothing -> record {
+    let st = ($c.status? | default "open" | into string | str lowercase)
+    {
+        change_id: ($c.change_id? | default "" | into string)
+        repo: ($c.repo? | default "" | into string)
+        tier: ($c.tier? | default "" | into string)
+        base_branch: ($c.base_branch? | default "main" | into string)
+        status: $st
+        admitted: ($st in ["open", "approved_ban5", "landed"])
+        commit_sha: ($c.head_sha? | default "" | into string)
+        head_digest: ($c.head_digest? | default "" | into string)
+        route_kind: ($c.route_kind? | default "" | into string)
+        gate_digest: ($c.gate_digest? | default "" | into string)
+        cas_bundle_hash: ($c.cas_bundle_hash? | default "" | into string)
+        decided_by: ($c.decided_by? | default null)
+        decision_note: ($c.decision_note? | default null)
+        updated_at_ms: ($c.updated_at_ms? | default 0 | into int)
+    }
+}
+
+def merge-fallback-records [verdicts: list<record>, history: list<record>]: nothing -> list<record> {
+    mut rows = []
+    mut seen_ids = []
+
+    for h in $history {
+        let cid = ($h.slug? | default ($h.change_id? | default "") | into string)
+        if ($cid | is-empty) { continue }
+        let matched = ($verdicts | where {|v| ($v.change_id? | default "") == $cid } | get -o 0 | default null)
+        let admitted = if $matched != null {
+            $matched.admitted? | default false
+        } else {
+            true
+        }
+        let delivery_status = ($h.delivery_status? | default "landed_fast_forward" | into string | str lowercase)
+        let st = if ($delivery_status | str starts-with "landed") {
+            "landed"
+        } else if ($delivery_status | str starts-with "staged") {
+            "open"
+        } else {
+            $delivery_status
+        }
+        let gate_dig = if $matched != null {
+            $matched.gate_digest? | default ($h.gate_digest? | default "")
+        } else {
+            $h.gate_digest? | default ""
+        }
+        $seen_ids = ($seen_ids | append $cid)
+        $rows = ($rows | append {
+            change_id: $cid
+            repo: ($h.repo? | default "" | into string)
+            tier: "lab-app"
+            base_branch: "main"
+            status: $st
+            admitted: $admitted
+            commit_sha: ($h.commit_sha? | default "" | into string)
+            head_digest: ""
+            route_kind: "auto_merge_ready"
+            gate_digest: ($gate_dig | into string)
+            cas_bundle_hash: ($h.delivery_cas_hash? | default "" | into string)
+            decided_by: null
+            decision_note: null
+            updated_at_ms: (($h.completed_at_secs? | default 0 | into int) * 1000)
+        })
+    }
+
+    for v in $verdicts {
+        let cid = ($v.change_id? | default "" | into string)
+        if ($cid | is-empty) or ($cid in $seen_ids) { continue }
+        let admitted = ($v.admitted? | default false)
+        $rows = ($rows | append {
+            change_id: $cid
+            repo: ""
+            tier: ""
+            base_branch: "main"
+            status: (if $admitted { "admitted" } else { "rejected" })
+            admitted: $admitted
+            commit_sha: ""
+            head_digest: ""
+            route_kind: ""
+            gate_digest: ($v.gate_digest? | default "" | into string)
+            cas_bundle_hash: ""
+            decided_by: null
+            decision_note: null
+            updated_at_ms: 0
+        })
+    }
+
+    $rows
+}
+
+def submit-decision [
+    decision: string
+    change_id: string
+    expected_head_digest: string
+    operator: string
+    note: string
+    socket: string
+    as_json: bool
+]: nothing -> nothing {
+    let cid = ($change_id | str trim)
+    if ($cid | is-empty) {
+        error make { msg: "--change-id must not be empty" }
+    }
+    let op = ($operator | str trim)
+    if ($op | is-empty) {
+        error make { msg: "--operator must not be empty" }
+    }
+    let norm = (normalize-b3-digest $expected_head_digest "expected-head-digest")
+    let trimmed_note = ($note | str trim)
+    if ($decision == "reject") and ($trimmed_note | is-empty) {
+        error make { msg: "reject requires a non-empty --note explaining the decision" }
+    }
+    let sock = ($socket | str trim)
+    if ($sock | is-empty) or (not ($sock | path exists)) {
+        error make { msg: $"kiln2 UDS socket not found: ($sock)" }
+    }
+    let kiln2_bin = (resolve-kiln2-bin)
+
+    let payload = {
+        change_id: $cid
+        decision: $decision
+        operator_id: $op
+        expected_head_digest: $norm.hash
+        note: (if ($trimmed_note | is-not-empty) { $trimmed_note } else { null })
+    }
+    let raw_body = ($payload | to json --raw)
+    let res = (^$kiln2_bin uds-req --socket $sock --method POST --path "/v1/changes/decide" --body $raw_body | complete)
+    if $res.exit_code != 0 {
+        let err_msg = ($res.stderr | str trim)
+        if $as_json {
+            print ({
+                schema: "kiln2.cockpit-change-decide.v1"
+                ok: false
+                decision: $decision
+                change_id: $cid
+                expected_head_digest: $norm.hash
+                operator_id: $op
+                socket: $sock
+                http_status: 0
+                error: $err_msg
+                nix_invocations: $NIX_INVOCATIONS
+                non_claims: $COCKPIT_CHANGES_NON_CLAIMS
+            } | to json --indent 2)
+        } else {
+            print -e $"POST /v1/changes/decide failed via UDS ($sock): ($err_msg)"
+        }
+        exit 1
+    }
+
+    let parsed = (try { $res.stdout | from json } catch { { status: 500, body: { error: "malformed uds-req output" } } })
+    let status = ($parsed.status? | default 500 | into int)
+    let body = ($parsed.body? | default {})
+    let ok = ($status >= 200 and $status < 300)
+
+    let report = {
+        schema: "kiln2.cockpit-change-decide.v1"
+        ok: $ok
+        auth_transport: "uds_so_peercred"
+        socket: $sock
+        http_status: $status
+        change_id: $cid
+        decision: $decision
+        operator_id: $op
+        expected_head_digest: $norm.hash
+        note: (if ($trimmed_note | is-not-empty) { $trimmed_note } else { null })
+        response: $body
+        nix_invocations: $NIX_INVOCATIONS
+        non_claims: $COCKPIT_CHANGES_NON_CLAIMS
+    }
+
+    if $as_json {
+        print ($report | to json --indent 2)
+    } else if $ok {
+        let repl = ($body.replicated_peers_ok? | default 0)
+        print $"OK decision=($decision) change_id=($cid) operator=($op) head=($norm.hash) replicated_peers_ok=($repl)"
+    } else {
+        let err_detail = ($body.error? | default ($body | to json --raw))
+        print -e $"DENIED HTTP ($status) decision=($decision) change_id=($cid): ($err_detail)"
+    }
+
+    if not $ok {
+        if $status == 409 {
+            exit 2
+        } else if ($status == 401) or ($status == 403) {
+            exit 3
+        } else {
+            exit 1
+        }
+    }
+}
+
+# List sovereign kiln2 Change Requests (with pre-cutover fallback to /v1/merge-verdicts + worker history).
+def "main list" [
+    --endpoint: string = $DEFAULT_ENDPOINT # kiln2 HTTPS/HTTP endpoint
+    --json                                 # Emit structured JSON output
+] {
+    let base = (trim-slash $endpoint)
+    let live_url = $"($base)/v1/changes"
+    let live = (http-get-json-safe $live_url)
+
+    let live_changes = if $live.ok {
+        try { $live.body.changes? | default null } catch { null }
+    } else {
+        null
+    }
+
+    mut source = "kiln2_v1_changes"
+    mut rows = []
+    mut state_digest = ""
+    mut sequence = 0
+
+    if $live.ok and ($live_changes != null) {
+        $rows = ($live_changes | each {|c| normalize-live-change $c })
+        $state_digest = ($live.body.state_digest? | default "" | into string)
+        $sequence = ($live.body.sequence? | default 0 | into int)
+    } else {
+        $source = "fallback_merge_verdicts_and_worker_history"
+        let mv_url = $"($base)/v1/merge-verdicts"
+        let mv = (http-get-json-safe $mv_url)
+        let verdicts = if $mv.ok {
+            $mv.body.verdicts? | default []
+        } else {
+            []
+        }
+        $state_digest = if $mv.ok { $mv.body.state_digest? | default "" | into string } else { "" }
+        let history = (load-worker-history)
+        $rows = (merge-fallback-records $verdicts $history)
+    }
+
+    let open_count = ($rows | where {|r| $r.status == "open" } | length)
+    let approved_count = ($rows | where {|r| $r.status == "approved_ban5" } | length)
+    let landed_count = ($rows | where {|r| $r.status == "landed" } | length)
+    let rejected_count = ($rows | where {|r| $r.status == "rejected" } | length)
+
+    let report = {
+        schema: "kiln2.cockpit-changes-list.v1"
+        ok: true
+        endpoint: $base
+        source: $source
+        v1_changes_http_status: $live.status
+        sequence: $sequence
+        state_digest: $state_digest
+        count: ($rows | length)
+        open_count: $open_count
+        approved_count: $approved_count
+        landed_count: $landed_count
+        rejected_count: $rejected_count
+        changes: $rows
+        nix_invocations: $NIX_INVOCATIONS
+        non_claims: $COCKPIT_CHANGES_NON_CLAIMS
+    }
+
+    if $json {
+        print ($report | to json --indent 2)
+    } else {
+        print $"kiln2 sovereign changes endpoint=($base) source=($source) total=($report.count) open=($open_count) approved=($approved_count) landed=($landed_count)"
+        if ($rows | is-empty) {
+            print "No sovereign changes recorded."
+        } else {
+            let table_rows = ($rows | each {|r|
+                {
+                    change_id: $r.change_id
+                    repo: (if ($r.repo | is-not-empty) { $r.repo } else { "-" })
+                    status: $r.status
+                    admitted: $r.admitted
+                    commit: (if ($r.commit_sha | is-not-empty) { short-sha $r.commit_sha } else { "-" })
+                    cas_hash: (if ($r.cas_bundle_hash | is-not-empty) { short-digest $r.cas_bundle_hash } else { "-" })
+                    gate_digest: (if ($r.gate_digest | is-not-empty) { short-digest $r.gate_digest } else { "-" })
+                }
+            })
+            print ($table_rows | table --index false)
+        }
+    }
+}
+
+# Show and cryptographically verify a sovereign kiln2.change-delivery.v1 proof bundle from CAS.
+def "main show" [
+    --cas-hash: string                     # Content-addressed BLAKE3 hash b3:<64-hex> or <64-hex>
+    --endpoint: string = $DEFAULT_ENDPOINT # kiln2 HTTPS/HTTP endpoint
+    --json                                 # Emit structured JSON output
+] {
+    let norm = (normalize-b3-digest $cas_hash "cas-hash")
+    let base = (trim-slash $endpoint)
+    let cas_url = $"($base)/v1/cas/block/($norm.hex)"
+
+    let resp = (http get --full --raw --allow-errors --max-time 15sec --redirect-mode error $cas_url)
+    let status = ($resp.status | into int)
+    if $status != 200 {
+        let err_report = {
+            schema: "kiln2.cockpit-change-show.v1"
+            ok: false
+            endpoint: $base
+            cas_hash: $norm.hash
+            cas_hex: $norm.hex
+            cas_url: $cas_url
+            http_status: $status
+            cas_verified: false
+            error: $"CAS block fetch failed with HTTP ($status)"
+            nix_invocations: $NIX_INVOCATIONS
+            non_claims: $COCKPIT_CHANGES_NON_CLAIMS
+        }
+        if $json {
+            print ($err_report | to json --indent 2)
+        } else {
+            print -e $"ERROR: CAS block ($norm.hash) fetch failed at ($cas_url) with HTTP ($status)"
+        }
+        exit 1
+    }
+
+    let raw_body = $resp.body
+    let body_type = ($raw_body | describe)
+    let byte_len = if $body_type == "binary" {
+        $raw_body | bytes length
+    } else {
+        $raw_body | str length
+    }
+    let computed_hex = ($raw_body | ^b3sum --no-names | str trim | str lowercase)
+    if $computed_hex != $norm.hex {
+        error make { msg: $"fail-closed CAS integrity mismatch: expected ($norm.hex), got ($computed_hex)" }
+    }
+
+    let json_text = if $body_type == "binary" {
+        $raw_body | decode utf-8
+    } else {
+        $raw_body | into string
+    }
+    let bundle = ($json_text | from json)
+    let bundle_schema = ($bundle.schema? | default "" | into string)
+
+    let report = {
+        schema: "kiln2.cockpit-change-show.v1"
+        ok: true
+        endpoint: $base
+        cas_hash: $norm.hash
+        cas_hex: $norm.hex
+        cas_url: $cas_url
+        http_status: $status
+        cas_verified: true
+        bytes: $byte_len
+        bundle_schema: $bundle_schema
+        bundle: $bundle
+        nix_invocations: $NIX_INVOCATIONS
+        non_claims: $COCKPIT_CHANGES_NON_CLAIMS
+    }
+
+    if $json {
+        print ($report | to json --indent 2)
+    } else {
+        let changed = ($bundle.changed_files? | default [])
+        let tests = ($bundle.test_summary? | default [])
+        print $"Sovereign Change Proof Bundle: ($norm.hash)"
+        print $"  CAS URL      : ($cas_url)"
+        print $"  CAS Verified : true | bytes=($byte_len) | schema=($bundle_schema)"
+        print $"  Repo / Tier  : ($bundle.repo? | default '-') | ($bundle.tier? | default '-')"
+        print $"  Change ID    : ($bundle.change_id? | default '-')"
+        print $"  Status       : ($bundle.delivery_status? | default '-') | github_pr_used=($bundle.github_pr_used? | default false)"
+        print $"  Commit SHA   : ($bundle.commit_sha? | default '-')"
+        print $"  Commit B3    : ($bundle.commit_digest? | default '-')"
+        print $"  Dispatch     : ($bundle.rust_dispatch_route? | default '-') | ($bundle.rust_dispatch_digest? | default '-')"
+        print $"  Placement    : ($bundle.placement_host? | default '-') | ($bundle.placement_digest? | default '-')"
+        print $"  Merge Gate   : ($bundle.merge_verdict_gate_digest? | default '-') | replicated_peers_ok=($bundle.merge_verdict_replicated_peers_ok? | default 0)"
+        print $"  Test Digest  : ($bundle.test_digest? | default '-')"
+        print $"  Clippy Digest: ($bundle.clippy_digest? | default '-')"
+        print $"  Changed Files: ($changed | length)"
+        for f in $changed {
+            print $"    - ($f)"
+        }
+        if ($tests | is-not-empty) {
+            print $"  Test Suites  : ($tests | length)"
+        }
+    }
+}
+
+# Record a Ban-5 operator approval for a sovereign Change Request over UDS SO_PEERCRED.
+def "main approve" [
+    --change-id: string                 # Sovereign Change Request ID
+    --expected-head-digest: string      # Expected commit/head BLAKE3 digest b3:<64-hex>
+    --operator: string                  # Approving operator identifier
+    --note: string = ""                 # Optional approval note
+    --socket: string = $DEFAULT_SOCKET  # Local kiln2 UDS socket for SO_PEERCRED auth
+    --json                              # Emit structured JSON output
+] {
+    submit-decision "approve_ban5" $change_id $expected_head_digest $operator $note $socket $json
+}
+
+# Record an operator rejection for a sovereign Change Request over UDS SO_PEERCRED.
+def "main reject" [
+    --change-id: string                 # Sovereign Change Request ID
+    --expected-head-digest: string      # Expected commit/head BLAKE3 digest b3:<64-hex>
+    --operator: string                  # Rejecting operator identifier
+    --note: string                      # Required rejection reason
+    --socket: string = $DEFAULT_SOCKET  # Local kiln2 UDS socket for SO_PEERCRED auth
+    --json                              # Emit structured JSON output
+] {
+    submit-decision "reject" $change_id $expected_head_digest $operator $note $socket $json
+}
+
+# Sovereign kiln2 Cockpit Change Request Review CLI.
+def main [] {
+    print "Usage: nu scripts/kiln2_cockpit_changes.nu <list|show|approve|reject> [options]"
+    print "  list    [--endpoint https://britton-desktop.bison-tailor.ts.net:8096] [--json]"
+    print "  show    --cas-hash <b3:...> [--endpoint https://britton-desktop.bison-tailor.ts.net:8096] [--json]"
+    print "  approve --change-id <ID> --expected-head-digest <b3:...> --operator <NAME> [--note \"...\"] [--socket /run/kiln2/kiln2.sock] [--json]"
+    print "  reject  --change-id <ID> --expected-head-digest <b3:...> --operator <NAME> --note \"...\" [--socket /run/kiln2/kiln2.sock] [--json]"
+}

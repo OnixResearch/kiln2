@@ -2,32 +2,47 @@
 # Autonomous Cairn Worker Executor (`kiln2_worker_exec.nu`).
 #
 # Closes the final mile between `kiln2` workflow admission and real autonomous code delivery:
-#   1. Selects a ready non-TCB (`lab-app` / `ui`) Cairn with unchecked `- [ ]` tasks
-#   2. Evaluates it through live compiled Rust `POST /v1/train/dispatch-plan` over UDS
-#      (`/run/kiln2/kiln2.sock`, `SO_PEERCRED`, zero Bearer tokens) and fails closed unless
-#      `route_kind == "auto_merge_ready"`
-#   3. Plans placement via live dual-host Rust `POST /v1/compute/place` and reserves live
+#   1. Selects a ready Cairn with unchecked `- [ ]` tasks, skipping quarantined/backed-off
+#      keys (`~/.local/state/kiln2/worker-quarantine.json`) and live-claimed repositories
+#   2. Runs deterministic pre-flight executability checks on `tasks.md` + `proposal.md` to
+#      immediately quarantine poison pills requiring external hosted runners or Nix builds
+#   3. Evaluates the candidate through live compiled Rust `POST /v1/train/dispatch-plan` over UDS
+#      (`/run/kiln2/kiln2.sock`, `SO_PEERCRED`, zero Bearer tokens); fails closed unless
+#      `route_kind == "auto_merge_ready"` or (`--allow-tcb-stage` and `human_ban5_approval_required`)
+#   4. Plans placement via live dual-host Rust `POST /v1/compute/place` and reserves live
 #      `molten-core::compute_capacity` execution headroom over UDS `POST /v1/compute/reserve`
-#   4. Acquires a narrow `kiln2` claim (never `.`) with unconditional release on exit
-#   5. Creates an isolated ephemeral worktree under `~/.local/state/worktrees/<org>/<repo>/...`
+#   5. Acquires a narrow `kiln2` claim (never `.`) with unconditional release on exit
+#   6. Creates an isolated ephemeral worktree under `~/.local/state/worktrees/<org>/<repo>/...`
 #      via `onix-worktree-gc new` (never mutates canonical `~/git/OnixResearch/<repo>`)
-#   6. Invokes headless `agy` inside the isolated worktree to implement the Cairn tasks
-#   7. Independently runs `cargo fmt`, `cargo test`, and `cargo clippy --all-targets -- -D warnings`
+#   7. Invokes headless `agy` inside the isolated worktree with hard non-Nix, foreground-only guardrails
+#   8. Independently runs `cargo fmt`, `cargo test`, and `cargo clippy --all-targets -- -D warnings`
 #      with isolated `CARGO_TARGET_DIR=/tmp/kiln2-worker-<pid>` (cleaned up unconditionally)
-#   8. Commits, posts a cryptographic `POST /v1/merge-verdicts` proof receipt over UDS
+#   9. Commits, posts a cryptographic `POST /v1/merge-verdicts` proof receipt over UDS
 #      (replicated to `aspen3`), stores a content-addressed `kiln2.change-delivery.v1` bundle
-#      in `kiln2` CAS (`POST /v1/cas/put` — replacing GitHub PRs), and lands `auto_merge_ready`
-#      changes via strict fast-forward to `main` (mirroring to `origin` with zero `gh` / PRs).
+#      in `kiln2` CAS (`POST /v1/cas/put`), lands `auto_merge_ready` via strict fast-forward to
+#      `main` (or stages TCB Cairns via `POST /v1/changes` awaiting Ban-5 operator steering), and
+#      runs best-effort post-land `mneme lab ingest` on `*-lab` repositories.
 
 const WORKER_SCHEMA = "kiln2.autonomous-worker-exec.v1"
 const DELIVERY_BUNDLE_SCHEMA = "kiln2.change-delivery.v1"
+const QUARANTINE_SCHEMA = "kiln2.worker-quarantine.v1"
 const DEFAULT_SOCKET = "/run/kiln2/kiln2.sock"
 const DEFAULT_ENDPOINT = "http://127.0.0.1:8096"
 const COCKPIT_BASE_URL = "https://britton-desktop.bison-tailor.ts.net:8096"
+const POISON_PILL_PATTERNS = [
+    "nix build"
+    "nix develop"
+    "macos-15"
+    "ubuntu-24.04"
+    "both native runners"
+    "hosted runner"
+    "hosted package job"
+]
+const BACKOFF_SCHEDULE_SECS = [1800, 7200, 28800]
 const WORKER_NON_CLAIMS = [
-    "autonomous worker only executes non-TCB (lab-app/ui) auto_merge_ready Cairns; Ban-5/TCB changes always require native kiln2 Ban-5 operator steering",
+    "autonomous worker lands only non-TCB auto_merge_ready Cairns; Ban-5/TCB changes staged via --allow-tcb-stage never push to main and require native kiln2 Ban-5 operator steering",
     "passing cargo test and clippy in an isolated worktree proves local compilation and unit/integration checks, not multi-host production soak",
-    "kiln2 merge-verdicts and CAS delivery bundles are the sovereign review and landing record; git origin is a passive fast-forward mirror with zero GitHub PR dependency"
+    "kiln2 merge-verdicts, Change Requests, and CAS delivery bundles are the sovereign review and landing record; git origin is a passive fast-forward mirror with zero GitHub pull-request dependency"
 ]
 
 def blake3-text [text: string]: nothing -> string {
@@ -40,8 +55,7 @@ def resolve-kiln2-bin []: nothing -> string {
     if ($home_bin | path exists) {
         return $home_bin
     }
-    let from_path = (which kiln2 | get -o 0.path | default "")
-    $from_path
+    (which kiln2 | get -o 0.path | default "")
 }
 
 def resolve-agy-bin []: nothing -> string {
@@ -54,6 +68,14 @@ def resolve-agy-bin []: nothing -> string {
         }
     }
     (which agy | get -o 0.path | default "")
+}
+
+def resolve-mneme-bin []: nothing -> string {
+    let home_bin = ($env.HOME | path join ".local" "bin" "mneme")
+    if ($home_bin | path exists) {
+        return $home_bin
+    }
+    (which mneme | get -o 0.path | default "")
 }
 
 def resolve-repo-dir [repo: string]: nothing -> string {
@@ -99,6 +121,222 @@ def record-completed-key [path: string, key: string, entry: record]: nothing -> 
     }
 }
 
+def load-quarantine [path: string]: nothing -> record {
+    if not ($path | path exists) {
+        return {
+            schema: $QUARANTINE_SCHEMA
+            updated_at_secs: 0
+            quarantined_keys: []
+            entries: {}
+        }
+    }
+    try {
+        let doc = (open $path)
+        let entries = ($doc.entries? | default {})
+        {
+            schema: $QUARANTINE_SCHEMA
+            updated_at_secs: ($doc.updated_at_secs? | default 0 | into int)
+            quarantined_keys: ($doc.quarantined_keys? | default [])
+            entries: $entries
+        }
+    } catch {
+        {
+            schema: $QUARANTINE_SCHEMA
+            updated_at_secs: 0
+            quarantined_keys: []
+            entries: {}
+        }
+    }
+}
+
+def save-quarantine [path: string, entries: record]: nothing -> record {
+    let now_secs = (date now | format date "%s" | into int)
+    let qkeys = (
+        $entries
+        | items {|k, v| if ($v.quarantined? | default false) { $k } else { "" } }
+        | where {|k| $k | is-not-empty }
+        | sort
+    )
+    let doc = {
+        schema: $QUARANTINE_SCHEMA
+        updated_at_secs: $now_secs
+        quarantined_keys: $qkeys
+        entries: $entries
+    }
+    write-json-atomic $path $doc
+    $doc
+}
+
+def is-quarantined-or-backed-off [qdoc: record, key: string, now_secs: int]: nothing -> bool {
+    let entries = ($qdoc.entries? | default {})
+    let entry = ($entries | get -o $key)
+    if ($entry == null) {
+        return false
+    }
+    if ($entry.quarantined? | default false) {
+        return true
+    }
+    let retry_after = ($entry.retry_after_secs? | default 0 | into int)
+    $retry_after > $now_secs
+}
+
+def check-cairn-executability [tasks_path: string, prop_path: string]: nothing -> record {
+    if not ($tasks_path | path exists) {
+        return {
+            executable: false
+            reason: "empty_spec"
+            matched_patterns: []
+            unchecked_count: 0
+        }
+    }
+    let tasks_raw = (try { open --raw $tasks_path } catch { "" })
+    if ($tasks_raw | str trim | is-empty) {
+        return {
+            executable: false
+            reason: "empty_spec"
+            matched_patterns: []
+            unchecked_count: 0
+        }
+    }
+    let unchecked_lines = (
+        $tasks_raw
+        | lines
+        | where {|l| ($l | str trim | str starts-with "- [ ]") }
+    )
+    let unchecked_count = ($unchecked_lines | length)
+    if $unchecked_count == 0 {
+        return {
+            executable: false
+            reason: "no_unchecked_tasks"
+            matched_patterns: []
+            unchecked_count: 0
+        }
+    }
+    let prop_raw = (try { open --raw $prop_path } catch { "" })
+    let body_lower = (($tasks_raw + "\n" + $prop_raw) | str lowercase)
+    let matched = (
+        $POISON_PILL_PATTERNS
+        | where {|pat| $body_lower | str contains $pat }
+    )
+    if ($matched | is-not-empty) {
+        return {
+            executable: false
+            reason: "external_runner_or_nix_required"
+            matched_patterns: $matched
+            unchecked_count: $unchecked_count
+        }
+    }
+    {
+        executable: true
+        reason: ""
+        matched_patterns: []
+        unchecked_count: $unchecked_count
+    }
+}
+
+def record-quarantine-preflight [
+    path: string
+    repo: string
+    slug: string
+    reason: string
+    matched_patterns: list<string>
+]: nothing -> record {
+    let now_secs = (date now | format date "%s" | into int)
+    let key = $"($repo):($slug)"
+    let qdoc = (load-quarantine $path)
+    let entries = ($qdoc.entries? | default {})
+    let prev = ($entries | get -o $key)
+    let prev_count = if ($prev == null) { 0 } else { ($prev.failure_count? | default 0 | into int) }
+    let entry = {
+        key: $key
+        repo: $repo
+        slug: $slug
+        quarantined: true
+        reason: $reason
+        matched_patterns: $matched_patterns
+        failure_count: (if $prev_count > 0 { $prev_count } else { 1 })
+        backoff_secs: 0
+        retry_after_secs: 0
+        last_error: $reason
+        updated_at_secs: $now_secs
+    }
+    let next_entries = ($entries | upsert $key $entry)
+    let _saved = (save-quarantine $path $next_entries)
+    $entry
+}
+
+def record-quarantine-failure [
+    path: string
+    repo: string
+    slug: string
+    err_msg: string
+]: nothing -> record {
+    let now_secs = (date now | format date "%s" | into int)
+    let key = $"($repo):($slug)"
+    let qdoc = (load-quarantine $path)
+    let entries = ($qdoc.entries? | default {})
+    let prev = ($entries | get -o $key)
+    let prev_count = if ($prev == null) { 0 } else { ($prev.failure_count? | default 0 | into int) }
+    let next_count = ($prev_count + 1)
+    let backoff_secs = if $next_count == 1 {
+        ($BACKOFF_SCHEDULE_SECS | get 0)
+    } else if $next_count == 2 {
+        ($BACKOFF_SCHEDULE_SECS | get 1)
+    } else {
+        ($BACKOFF_SCHEDULE_SECS | get 2)
+    }
+    let is_quarantined = ($next_count >= 3)
+    let reason = if $is_quarantined {
+        "repeated_execution_failure_quarantined"
+    } else {
+        "execution_failure_backoff"
+    }
+    let entry = {
+        key: $key
+        repo: $repo
+        slug: $slug
+        quarantined: $is_quarantined
+        reason: $reason
+        matched_patterns: []
+        failure_count: $next_count
+        backoff_secs: $backoff_secs
+        retry_after_secs: ($now_secs + $backoff_secs)
+        last_error: ($err_msg | str substring 0..400)
+        updated_at_secs: $now_secs
+    }
+    let next_entries = ($entries | upsert $key $entry)
+    let _saved = (save-quarantine $path $next_entries)
+    $entry
+}
+
+def clear-quarantine-key [path: string, key: string]: nothing -> nothing {
+    if not ($path | path exists) { return }
+    let qdoc = (load-quarantine $path)
+    let entries = ($qdoc.entries? | default {})
+    if (($entries | get -o $key) == null) { return }
+    let next_entries = ($entries | reject $key)
+    let _saved = (save-quarantine $path $next_entries)
+}
+
+def fetch-claimed-repos [endpoint: string]: nothing -> list<string> {
+    try {
+        let doc = (http get --max-time 4sec $"($endpoint)/v1/claims")
+        (
+            $doc.claims?
+            | default []
+            | each {|c|
+                ($c.scopes? | default [])
+                | each {|s| ($s | split row " " | get -o 0 | default "") }
+            }
+            | flatten
+            | where {|r| $r | is-not-empty }
+            | uniq
+        )
+    } catch {
+        []
+    }
+}
+
 def has-unchecked-tasks [tasks_path: string]: nothing -> bool {
     if not ($tasks_path | path exists) { return false }
     let txt = (try { open --raw $tasks_path } catch { "" })
@@ -108,8 +346,11 @@ def has-unchecked-tasks [tasks_path: string]: nothing -> bool {
 def select-candidate [
     intake_path: string
     completed_keys: list<string>
+    quarantine_path: string
+    claimed_repos: list<string>
     want_repo: string
     want_slug: string
+    allow_tcb_stage: bool
 ]: nothing -> record {
     if not ($intake_path | path exists) {
         error make { msg: $"cairn intake receipt missing: ($intake_path)" }
@@ -119,13 +360,17 @@ def select-candidate [
         error make { msg: $"unexpected intake schema: ($intake.schema? | default '')" }
     }
     let intake_digest = ($intake.intake_digest? | default "")
+    let now_secs = (date now | format date "%s" | into int)
+    mut qdoc = (load-quarantine $quarantine_path)
 
-    mut candidates = []
+    mut raw_candidates = []
     for r in ($intake.repos? | default []) {
         let repo = ($r.repo? | default "")
         let tier = ($r.tier? | default "core-infra" | str lowercase)
         let checkout_ok = ($r.checkout_exists? | default false)
-        if (not $checkout_ok) or (not ($tier in ["lab-app", "ui"])) { continue }
+        if not $checkout_ok { continue }
+        let is_non_tcb = ($tier in ["lab-app", "ui"])
+        if (not $allow_tcb_stage) and (not $is_non_tcb) { continue }
         if ($want_repo | is-not-empty) and ($repo != $want_repo) { continue }
         let repo_dir = (resolve-repo-dir $repo)
         if ($repo_dir | is-empty) { continue }
@@ -142,9 +387,11 @@ def select-candidate [
             if not (has-unchecked-tasks $tasks_path) { continue }
             let src_files = (try { (glob ($repo_dir | path join "src" "**" "*.rs") | length) + (glob ($repo_dir | path join "crates" "**" "*.rs") | length) } catch { 999 })
             let tasks_total = ($c.tasks_total? | default 99 | into int)
-            $candidates = ($candidates | append {
+            let tier_rank = if $is_non_tcb { 0 } else { 1 }
+            $raw_candidates = ($raw_candidates | append {
                 repo: $repo
                 tier: $tier
+                tier_rank: $tier_rank
                 slug: $slug
                 key: $key
                 repo_dir: $repo_dir
@@ -156,12 +403,48 @@ def select-candidate [
         }
     }
 
-    if ($candidates | is-empty) {
-        return { found: false, intake_digest: $intake_digest }
+    let sorted = ($raw_candidates | sort-by tier_rank tasks_total src_files repo slug)
+    mut newly_quarantined = []
+    mut skipped_quarantined = []
+    mut skipped_claimed = []
+
+    for cand in $sorted {
+        if ($want_slug | is-empty) and (is-quarantined-or-backed-off $qdoc $cand.key $now_secs) {
+            $skipped_quarantined = ($skipped_quarantined | append $cand.key)
+            continue
+        }
+        let tasks_path = ($cand.change_dir | path join "tasks.md")
+        let prop_path = ($cand.change_dir | path join "proposal.md")
+        let exec_check = (check-cairn-executability $tasks_path $prop_path)
+        if not $exec_check.executable {
+            if $exec_check.reason == "external_runner_or_nix_required" {
+                let qentry = (record-quarantine-preflight $quarantine_path $cand.repo $cand.slug $exec_check.reason $exec_check.matched_patterns)
+                $newly_quarantined = ($newly_quarantined | append $qentry)
+                $qdoc = (load-quarantine $quarantine_path)
+            }
+            continue
+        }
+        if ($want_repo | is-empty) and ($cand.repo in $claimed_repos) {
+            $skipped_claimed = ($skipped_claimed | append $cand.repo)
+            continue
+        }
+        return (
+            $cand
+            | upsert found true
+            | upsert unchecked_tasks $exec_check.unchecked_count
+            | upsert newly_quarantined $newly_quarantined
+            | upsert skipped_quarantined $skipped_quarantined
+            | upsert skipped_claimed ($skipped_claimed | uniq)
+        )
     }
-    # Prefer smallest task count + smallest self-contained Rust crate for deterministic fast turnaround.
-    let picked = ($candidates | sort-by tasks_total src_files repo slug | get 0)
-    $picked | upsert found true
+
+    {
+        found: false
+        intake_digest: $intake_digest
+        newly_quarantined: $newly_quarantined
+        skipped_quarantined: $skipped_quarantined
+        skipped_claimed: ($skipped_claimed | uniq)
+    }
 }
 
 def narrow-scopes-for-repo [repo: string, repo_dir: string]: nothing -> list<string> {
@@ -192,34 +475,174 @@ def build-worker-prompt [cand: record, wt_path: string, target_dir: string]: not
     )
     let agents_txt = (try { open --raw $agents_path | str substring 0..3000 } catch { "" })
 
-    $"You are an autonomous kiln2 Cairn worker operating inside an isolated git worktree.
-Worktree root: ($wt_path)
-Repository: ($cand.repo)
-Cairn slug: ($cand.slug)
+    (
+        "You are an autonomous kiln2 Cairn worker operating inside an isolated git worktree.\n"
+        + "Worktree root: " + $wt_path + "\n"
+        + "Repository: " + $cand.repo + "\n"
+        + "Cairn slug: " + $cand.slug + "\n\n"
+        + "HARD RULES:\n"
+        + "1. Edit files ONLY inside " + $wt_path + ". Never modify any file outside " + $wt_path + ".\n"
+        + "2. Implement ALL unchecked tasks in .cairn/changes/" + $cand.slug + "/tasks.md cleanly in idiomatic Rust with zero unsafe, zero .py/.sh files, and thorough positive + negative-deny unit/integration tests.\n"
+        + "3. Update .cairn/changes/" + $cand.slug + "/tasks.md to check off completed tasks using `- [x]`.\n"
+        + "4. FORBIDDEN COMMANDS: NEVER run `nix build`, `nix develop`, `nix shell`, `nix flake`, or any `nix` command. NEVER spawn background processes, daemons, or detached tasks that outlive this turn.\n"
+        + "5. FOREGROUND VERIFICATION ONLY: Run ONLY foreground Cargo verification using isolated target dir:\n"
+        + "   CARGO_TARGET_DIR=" + $target_dir + " CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo test\n"
+        + "   CARGO_TARGET_DIR=" + $target_dir + " CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo clippy --all-targets -- -D warnings\n"
+        + "   cargo fmt --all\n"
+        + "6. Do NOT run git push, pull-request CLI commands, or kiln2 claim commands -- kiln2 merge-train handles commit, merge-verdict proof, CAS delivery bundle, fast-forward landing or Ban-5 staging, and cleanup after independently re-running all tests.\n"
+        + "7. Leave the worktree with all tests and clippy passing with 0 warnings.\n\n"
+        + "--- REPO AGENTS.md excerpt ---\n"
+        + $agents_txt + "\n\n"
+        + "--- CAIRN proposal.md ---\n"
+        + $prop_txt + "\n\n"
+        + "--- CAIRN tasks.md ---\n"
+        + $tasks_txt + "\n\n"
+        + "--- CAIRN specs ---\n"
+        + $spec_txt + "\n"
+    )
+}
 
-HARD RULES:
-1. Edit files ONLY inside ($wt_path). Never modify any file outside ($wt_path).
-2. Implement ALL unchecked tasks in .cairn/changes/($cand.slug)/tasks.md cleanly in idiomatic Rust with zero unsafe, zero .py/.sh files, and thorough positive + negative-deny unit/integration tests.
-3. Update .cairn/changes/($cand.slug)/tasks.md to check off completed tasks using `- [x]`.
-4. Run all verification checks using isolated target dir:
-   CARGO_TARGET_DIR=($target_dir) CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo test
-   CARGO_TARGET_DIR=($target_dir) CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo clippy --all-targets -- -D warnings
-   cargo fmt --all
-5. Do NOT run git push, GitHub PR commands, or kiln2 claim commands — kiln2 merge-train handles commit, merge-verdict proof, CAS delivery bundle, fast-forward landing, and cleanup after independently re-running all tests.
-6. Leave the worktree with all tests and clippy passing with 0 warnings.
+def submit-change-request-uds [
+    kiln2_bin: string
+    socket: string
+    cand: record
+    base_branch: string
+    head_sha: string
+    head_digest: string
+    route_kind: string
+    gate_digest: string
+    cas_bundle_hash: string
+    changed_files: list<string>
+]: nothing -> record {
+    let now_ms = ((date now | format date "%s" | into int) * 1000)
+    let cr_body = ({
+        change_id: $cand.slug
+        repo: $cand.repo
+        tier: $cand.tier
+        base_branch: $base_branch
+        head_sha: $head_sha
+        head_digest: $head_digest
+        route_kind: $route_kind
+        gate_digest: $gate_digest
+        cas_bundle_hash: $cas_bundle_hash
+        changed_files: $changed_files
+        status: "open"
+        decided_by: null
+        decision_note: "staged via build-first TCB worker; awaiting native kiln2 Ban-5 operator steering"
+        updated_at_ms: $now_ms
+    } | to json --raw)
+    let cr_res = (try {
+        ^$kiln2_bin uds-req --socket $socket --method POST --path "/v1/changes" --body $cr_body | complete
+    } catch {
+        { exit_code: 1, stdout: "", stderr: "uds-req invocation failed" }
+    })
+    if $cr_res.exit_code != 0 {
+        return {
+            change_request_submitted: false
+            change_request_status: 0
+            change_request_note: ($cr_res.stderr | str substring 0..240)
+        }
+    }
+    let parsed = (try { $cr_res.stdout | from json } catch { { status: 0, body: {} } })
+    let st = ($parsed.status? | default 0 | into int)
+    let body = ($parsed.body? | default {})
+    let ok = (($st == 200) and ($body.ok? | default true))
+    {
+        change_request_submitted: $ok
+        change_request_status: $st
+        change_request_note: (if $ok { "submitted_to_kiln2_v1_changes" } else { ($body.error? | default "endpoint_unavailable_or_rejected") })
+    }
+}
 
---- REPO AGENTS.md excerpt ---
-($agents_txt)
+def post-land-mneme-lab-ingest [
+    repo: string
+    repo_dir: string
+    commit_sha: string
+]: nothing -> record {
+    if not ($repo | str ends-with "-lab") {
+        return {
+            attempted: false
+            reason: "not_a_lab_repo"
+            ingested_count: 0
+            frontier_ok: false
+        }
+    }
+    let lab_name = ($repo | split row "/" | last)
+    let mneme_bin = (resolve-mneme-bin)
+    if ($mneme_bin | is-empty) {
+        return {
+            attempted: true
+            lab_name: $lab_name
+            mneme_bin_found: false
+            ingested_count: 0
+            frontier_ok: false
+            status: "mneme_binary_not_found"
+        }
+    }
+    let vault_root = ($env.HOME | path join ".local" "share" "mneme" "britton-desktop")
+    let vault_exists = ($vault_root | path exists)
+    if not $vault_exists {
+        return {
+            attempted: true
+            lab_name: $lab_name
+            mneme_bin_found: true
+            vault_exists: false
+            ingested_count: 0
+            frontier_ok: false
+            status: "mneme_vault_missing"
+        }
+    }
 
---- CAIRN proposal.md ---
-($prop_txt)
+    let search_roots = [
+        ($repo_dir | path join "runs")
+        ($repo_dir | path join "artifacts")
+        ($repo_dir | path join "evidence")
+        ($repo_dir | path join "receipts")
+        ($env.HOME | path join ".local" "state" "onix-labs" $lab_name)
+    ]
+    mut run_dirs = []
+    for root in $search_roots {
+        if ($root | path exists) {
+            let markers = (try { glob ($root | path join "**" "COMPLETE") } catch { [] })
+            for m in $markers {
+                $run_dirs = ($run_dirs | append ($m | path dirname))
+            }
+        }
+    }
+    let uniq_runs = ($run_dirs | uniq | last 3)
+    mut ingested_count = 0
+    mut ingest_errors = []
+    for rdir in $uniq_runs {
+        let res = (try {
+            ^$mneme_bin lab ingest --lab $lab_name --target-repo $repo --target-rev $commit_sha $vault_root $rdir | complete
+        } catch {
+            { exit_code: 1, stdout: "", stderr: "mneme lab ingest invocation failed" }
+        })
+        if $res.exit_code == 0 {
+            $ingested_count = ($ingested_count + 1)
+        } else {
+            $ingest_errors = ($ingest_errors | append ($res.stderr | str substring 0..200))
+        }
+    }
 
---- CAIRN tasks.md ---
-($tasks_txt)
+    let frontier_res = (try {
+        ^$mneme_bin lab frontier $vault_root --limit 20 | complete
+    } catch {
+        { exit_code: 1, stdout: "", stderr: "mneme lab frontier failed" }
+    })
+    let frontier_ok = ($frontier_res.exit_code == 0)
 
---- CAIRN specs ---
-($spec_txt)
-"
+    {
+        attempted: true
+        lab_name: $lab_name
+        mneme_bin_found: true
+        vault_exists: true
+        run_dirs_found: ($uniq_runs | length)
+        ingested_count: $ingested_count
+        frontier_ok: $frontier_ok
+        status: (if $ingested_count > 0 { "ingested_and_frontier_checked" } else if $frontier_ok { "no_completed_lab_runs_frontier_checked" } else { "best_effort_incomplete" })
+        errors: $ingest_errors
+    }
 }
 
 # Report the latest autonomous worker execution receipt.
@@ -236,16 +659,26 @@ def "main status" [
     if $json { print ($doc | to json --indent 2) } else { print $doc }
 }
 
-# Autonomously implement, build, verify, record merge-verdict, store CAS delivery bundle, and land via kiln2 merge-train (zero GitHub PRs).
+# Inspect the persistent poison-pill and backoff quarantine table.
+def "main quarantine" [
+    --json
+] {
+    let p = ($env.HOME | path join ".local" "state" "kiln2" "worker-quarantine.json")
+    let doc = (load-quarantine $p)
+    if $json { print ($doc | to json --indent 2) } else { print $doc }
+}
+
+# Autonomously implement, build, verify, record merge-verdict, store CAS delivery bundle, and land via kiln2 merge-train.
 def "main run" [
     --repo: string = ""                          # Optional explicit owner/repo filter
     --slug: string = ""                          # Optional explicit Cairn slug filter
     --socket: string = $DEFAULT_SOCKET           # kiln2 UDS socket (SO_PEERCRED)
     --endpoint: string = $DEFAULT_ENDPOINT       # kiln2 HTTP endpoint for read/placement
     --max-timeout-secs: int = 900                # Max wall time for headless agy worker
-    --land-main                                  # Fast-forward admitted change onto main and mirror to origin (no GitHub PR)
+    --land-main                                  # Fast-forward admitted auto_merge_ready change onto main and mirror to origin
+    --allow-tcb-stage                            # Build-first TCB mode: implement, verify, CAS bundle + POST /v1/changes without pushing main
     --resume-dirty                               # Reuse existing uncommitted edits in worktree if present
-    --dry-run                                    # Evaluate selection + Rust dispatch/placement gates only
+    --dry-run                                    # Evaluate selection, preflight quarantine, and Rust dispatch/placement gates only
     --json                                       # Emit structured JSON receipt
 ] {
     let kiln2_root = ($env.HOME | path join "git" "OnixResearch" "kiln2")
@@ -257,17 +690,22 @@ def "main run" [
     let state_dir = ($env.HOME | path join ".local" "state" "kiln2")
     let intake_path = ($state_dir | path join "cairn-intake-latest.json")
     let completed_path = ($state_dir | path join "worker-completed.json")
+    let quarantine_path = ($state_dir | path join "worker-quarantine.json")
     let receipt_path = ($state_dir | path join "worker-exec-latest.json")
     let completed_keys = (load-completed-keys $completed_path)
+    let claimed_repos = (fetch-claimed-repos $endpoint)
 
-    let cand = (select-candidate $intake_path $completed_keys $repo $slug)
+    let cand = (select-candidate $intake_path $completed_keys $quarantine_path $claimed_repos $repo $slug $allow_tcb_stage)
     if not ($cand.found? | default false) {
         let idle = {
             schema: $WORKER_SCHEMA
             observed_at_secs: (date now | format date "%s" | into int)
             ok: true
-            status: "idle_no_ready_non_tcb_cairns"
+            status: "idle_no_ready_executable_cairns"
             completed_count: ($completed_keys | length)
+            newly_quarantined: ($cand.newly_quarantined? | default [])
+            skipped_quarantined: ($cand.skipped_quarantined? | default [])
+            skipped_claimed: ($cand.skipped_claimed? | default [])
             nix_invocations: 0
             non_claims: $WORKER_NON_CLAIMS
         }
@@ -317,8 +755,10 @@ def "main run" [
     let disp_body = ($disp_parsed.body? | default {})
     let route_kind = ($disp_body.route_kind? | default "rejected")
     let dispatch_digest = ($disp_body.dispatch_digest? | default "")
-    if ($disp_status != 200) or ($route_kind != "auto_merge_ready") {
-        error make { msg: $"fail-closed: Rust dispatch-plan returned HTTP ($disp_status) route=($route_kind); only auto_merge_ready is permitted for autonomous execution" }
+    let is_tcb_stage = (($disp_status == 200) and ($route_kind == "human_ban5_approval_required") and $allow_tcb_stage)
+    let is_auto_merge = (($disp_status == 200) and ($route_kind == "auto_merge_ready"))
+    if (not $is_auto_merge) and (not $is_tcb_stage) {
+        error make { msg: ("fail-closed: Rust dispatch-plan returned HTTP " + ($disp_status | into string) + " route=" + $route_kind + "; requires auto_merge_ready or --allow-tcb-stage for human_ban5_approval_required") }
     }
 
     # Stage 2: Live dual-host silicon placement via Rust POST /v1/compute/place
@@ -339,12 +779,18 @@ def "main run" [
             repo: $cand.repo
             tier: $cand.tier
             slug: $cand.slug
+            unchecked_tasks: ($cand.unchecked_tasks? | default 0)
             base_branch: $base_branch
             base_head_sha: $head_sha
             rust_dispatch_route: $route_kind
             rust_dispatch_digest: $dispatch_digest
+            tcb_stage_mode: $is_tcb_stage
             placement_host: $placement_host
             placement_digest: $placement_digest
+            newly_quarantined: ($cand.newly_quarantined? | default [])
+            skipped_quarantined: ($cand.skipped_quarantined? | default [])
+            skipped_claimed: ($cand.skipped_claimed? | default [])
+            quarantine_path: $quarantine_path
             nix_invocations: 0
             non_claims: $WORKER_NON_CLAIMS
         }
@@ -412,7 +858,7 @@ def "main run" [
             }
             let _clean = (^git -C $wt_path clean -fd | complete)
 
-            # Stage 5: Invoke headless agy worker inside the isolated worktree (delegating our exact KILN2_HOLDER claim fence!)
+            # Stage 5: Invoke headless agy worker inside the isolated worktree
             let prompt = (build-worker-prompt $cand $wt_path $target_dir)
             let agy_res = (do {
                 cd $wt_path
@@ -479,18 +925,18 @@ def "main run" [
         mut cmt_res = (^git -C $wt_path commit -m $commit_msg | complete)
         if $cmt_res.exit_code != 0 {
             let gate_err = $"($cmt_res.stderr)\n($cmt_res.stdout)"
-            let repair_prompt = $"The pre-commit gate rejected the staged changes in ($wt_path).
-Fix ALL reported Vein/Octet/pre-commit violations cleanly at the root cause without adding lint suppressions or bypassing hooks.
-Note: if a repo is zero-external-dependencies and Vein flags a standalone `&str -> bool` helper like `is_valid_sha` / `is_valid_git_sha`, replace the ad-hoc boolean validator with a typed Result-returning domain parser/newtype or inline canonical validation so zero weaker-drift `&str -> bool` clone remains.
-After fixing, run:
-  CARGO_TARGET_DIR=($target_dir) CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo test
-  CARGO_TARGET_DIR=($target_dir) CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo clippy --all-targets -- -D warnings
-  cargo fmt --all
-Do NOT run git commit or git push.
-
---- PRE-COMMIT GATE OUTPUT ---
-($gate_err)
-"
+            let repair_prompt = (
+                "The pre-commit gate rejected the staged changes in " + $wt_path + ".\n"
+                + "Fix ALL reported Vein/Octet/pre-commit violations cleanly at the root cause without adding lint suppressions or bypassing hooks.\n"
+                + "NEVER run nix build, nix develop, or spawn background tasks.\n"
+                + "After fixing, run in foreground:\n"
+                + "  CARGO_TARGET_DIR=" + $target_dir + " CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo test\n"
+                + "  CARGO_TARGET_DIR=" + $target_dir + " CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo clippy --all-targets -- -D warnings\n"
+                + "  cargo fmt --all\n"
+                + "Do NOT run git commit or git push.\n\n"
+                + "--- PRE-COMMIT GATE OUTPUT ---\n"
+                + $gate_err + "\n"
+            )
             let rep_res = (do {
                 cd $wt_path
                 with-env {
@@ -538,7 +984,7 @@ Do NOT run git commit or git push.
         let commit_patch = (^git -C $wt_path show --stat HEAD)
         let commit_b3 = (blake3-text $"($cand.repo)\n($new_head_sha)\n($commit_patch)")
 
-        # Post real cryptographic proof receipt to LIVE POST /v1/merge-verdicts over UDS (replicated to aspen3!)
+        # Post cryptographic proof receipt to LIVE POST /v1/merge-verdicts over UDS (replicated to aspen3!)
         let mv_body = ({
             entry: {
                 change_id: $cand.slug
@@ -571,15 +1017,16 @@ Do NOT run git commit or git push.
         let gate_digest = ($mv_doc.verdict.gate_digest? | default "")
         let mv_replicated = ($mv_doc.replicated_peers_ok? | default 0 | into int)
 
-        # Stage 8: Sovereign kiln2 merge-train landing (strict fast-forward to main + CAS delivery bundle; ZERO GitHub PRs!)
+        # Stage 8: Sovereign kiln2 merge-train landing (strict fast-forward to main for auto_merge_ready;
+        # build-first Ban-5 staging for TCB Cairns -- NEVER push main for TCB!)
         mut final_head_sha = $new_head_sha
         mut final_commit_b3 = $commit_b3
         mut final_gate_digest = $gate_digest
         mut final_mv_replicated = $mv_replicated
         mut landed_main = false
-        mut delivery_status = "staged_in_kiln2_cas"
+        mut delivery_status = (if $is_tcb_stage { "staged_awaiting_ban5_approval" } else { "staged_in_kiln2_cas" })
         mut worktree_pruned = false
-        let do_land = ($land_main or (($env.KILN2_WORKER_LAND_MAIN? | default "0") == "1"))
+        let do_land = ((not $is_tcb_stage) and ($land_main or (($env.KILN2_WORKER_LAND_MAIN? | default "0") == "1")))
         if $do_land {
             let fetch_res = (with-env { GIT_TERMINAL_PROMPT: "0" } {
                 ^git -C $wt_path fetch origin $base_branch | complete
@@ -638,7 +1085,7 @@ Do NOT run git commit or git push.
                 $final_mv_replicated = ($mv2_doc.replicated_peers_ok? | default 0 | into int)
             }
 
-            # Strict fast-forward push directly to origin/<base_branch> (zero --force, zero GitHub PR!)
+            # Strict fast-forward push directly to origin/<base_branch> (zero --force!)
             let push_res = (with-env { GIT_TERMINAL_PROMPT: "0" } {
                 ^git -C $wt_path push origin $"HEAD:refs/heads/($base_branch)" | complete
             })
@@ -665,7 +1112,7 @@ Do NOT run git commit or git push.
             let _rm_br = (^git -C $cand.repo_dir branch -D $branch_name | complete)
         }
 
-        # Store sovereign proof-carrying delivery bundle in kiln2 CAS (replaces GitHub PR page!)
+        # Store sovereign proof-carrying delivery bundle in kiln2 CAS
         let test_summary_lines = ($test_res.stdout | lines | where {|l| ($l | str contains "test result:") })
         let delivery_bundle = ({
             schema: $DELIVERY_BUNDLE_SCHEMA
@@ -697,6 +1144,20 @@ Do NOT run git commit or git push.
         let cas_hex = ($cas_doc.hex? | default "")
         let delivery_cas_url = if ($cas_hex | is-not-empty) { $"($COCKPIT_BASE_URL)/v1/cas/block/($cas_hex)" } else { "" }
 
+        # Submit sovereign Change Request for TCB staged changes (gracefully records boolean when endpoint unavailable)
+        let cr_out = if $is_tcb_stage {
+            submit-change-request-uds $kiln2_bin $socket $cand $base_branch $final_head_sha $final_commit_b3 $route_kind $final_gate_digest $cas_hash $changed_files
+        } else {
+            { change_request_submitted: false, change_request_status: 0, change_request_note: "not_tcb_stage" }
+        }
+
+        # Pillar 5: Best-effort post-land mneme lab ingest for *-lab repositories (non-blocking)
+        let mneme_ingest = if $landed_main {
+            post-land-mneme-lab-ingest $cand.repo $cand.repo_dir $final_head_sha
+        } else {
+            { attempted: false, reason: "not_landed_main", ingested_count: 0, frontier_ok: false }
+        }
+
         {
             ok: true
             error: ""
@@ -715,6 +1176,10 @@ Do NOT run git commit or git push.
             landed_main: $landed_main
             delivery_cas_hash: $cas_hash
             delivery_cas_url: $delivery_cas_url
+            change_request_submitted: $cr_out.change_request_submitted
+            change_request_status: $cr_out.change_request_status
+            change_request_note: $cr_out.change_request_note
+            mneme_lab_ingest: $mneme_ingest
         }
     } catch {|e|
         {
@@ -735,6 +1200,10 @@ Do NOT run git commit or git push.
             landed_main: false
             delivery_cas_hash: ""
             delivery_cas_url: ""
+            change_request_submitted: false
+            change_request_status: 0
+            change_request_note: "execution_failed"
+            mneme_lab_ingest: { attempted: false, reason: "execution_failed", ingested_count: 0, frontier_ok: false }
         }
     })
 
@@ -744,6 +1213,14 @@ Do NOT run git commit or git push.
     }
     let rel_res = (^nu $claim_hook release --claim $claim_id --fence $claim_fence | complete)
     let claim_released = ($rel_res.exit_code == 0)
+
+    # Record exponential backoff / quarantine on failure, or clear transient failure on success
+    let quarantine_update = if $exec_result.ok {
+        clear-quarantine-key $quarantine_path $cand.key
+        null
+    } else {
+        record-quarantine-failure $quarantine_path $cand.repo $cand.slug $exec_result.error
+    }
 
     let finished_secs = (date now | format date "%s" | into int)
     let receipt = {
@@ -755,6 +1232,7 @@ Do NOT run git commit or git push.
         repo: $cand.repo
         tier: $cand.tier
         slug: $cand.slug
+        tcb_stage_mode: $is_tcb_stage
         claim_id: $claim_id
         claim_fence: $claim_fence
         claim_released: $claim_released
@@ -778,6 +1256,12 @@ Do NOT run git commit or git push.
         landed_main: $exec_result.landed_main
         delivery_cas_hash: $exec_result.delivery_cas_hash
         delivery_cas_url: $exec_result.delivery_cas_url
+        change_request_submitted: $exec_result.change_request_submitted
+        change_request_status: $exec_result.change_request_status
+        change_request_note: $exec_result.change_request_note
+        mneme_lab_ingest: $exec_result.mneme_lab_ingest
+        newly_quarantined: ($cand.newly_quarantined? | default [])
+        quarantine_update: $quarantine_update
         error: $exec_result.error
         nix_invocations: 0
         non_claims: $WORKER_NON_CLAIMS
@@ -793,6 +1277,7 @@ Do NOT run git commit or git push.
             delivery_status: $exec_result.delivery_status
             delivery_cas_hash: $exec_result.delivery_cas_hash
             delivery_cas_url: $exec_result.delivery_cas_url
+            change_request_submitted: $exec_result.change_request_submitted
             completed_at_secs: $finished_secs
         }
     }

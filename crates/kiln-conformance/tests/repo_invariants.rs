@@ -849,11 +849,50 @@ fn pqc_ml_dsa_87_and_hybrid_signature_conformance_fails_closed() -> Result<(), C
     Ok(())
 }
 
+fn sample_silicon_offers() -> (kiln_domain::HostSiliconOffer, kiln_domain::HostSiliconOffer) {
+    use kiln_domain::{AcceleratorOffer, HostSiliconOffer};
+    let cpu_host = HostSiliconOffer {
+        host_id: "cpu-only".into(),
+        role: "local".into(),
+        ok: true,
+        age_secs: 2,
+        source: "local".into(),
+        topology: "numa".into(),
+        backend: "linux".into(),
+        cpu_model_name: "EPYC".into(),
+        cpu_architecture: "x86_64".into(),
+        physical_cores: 16,
+        logical_cores: 32,
+        total_bytes: 137_438_953_472,
+        available_bytes: 100_000_000_000,
+        free_bytes: 90_000_000_000,
+        unified_gpu_total_bytes: 0,
+        unified_gpu_headroom_bytes: 0,
+        accelerators: Vec::new(),
+        views: vec!["view:host-cpu-ram".into()],
+        pools: vec!["pool:host-ram".into()],
+    };
+    let mut gpu_host = cpu_host.clone();
+    gpu_host.host_id = "aspen3".into();
+    gpu_host.accelerators = vec![AcceleratorOffer {
+        device_id: "npu-0".into(),
+        kind: "amd_xdna_npu".into(),
+        label: "AMD XDNA 2".into(),
+        hotplug_state: "attached".into(),
+        unified_memory_pool: true,
+        vram_total_mib: 0,
+        vram_used_mib: 0,
+        vram_free_mib: 0,
+        compute_util_permille: 0,
+    }];
+    (cpu_host, gpu_host)
+}
+
 #[test]
 fn hotpath_rust_kernels_and_thin_nu_wrapper_ratchet_hold() -> Result<(), ConformanceError> {
     use kiln_domain::{
-        AcceleratorOffer, CasBlobEntry, EVENT_DEDUP_RING_CAPACITY, EventKind, HostSiliconOffer,
-        HotpathError, SiliconWorkload, plan_event_dispatch, plan_prolly_gc, route_silicon_workload,
+        CasBlobEntry, EVENT_DEDUP_RING_CAPACITY, EventKind, HotpathError, SiliconWorkload,
+        plan_event_dispatch, plan_prolly_gc, route_silicon_workload,
     };
 
     // 1. Hot-path Nushell wrappers MUST stay thin (< 50 LOC) and delegate to native `kiln2` subcommands.
@@ -936,40 +975,7 @@ fn hotpath_rust_kernels_and_thin_nu_wrapper_ratchet_hold() -> Result<(), Conform
     assert_eq!(plan.retained_by_grace_count, 1);
 
     // 4. Silicon router pure kernel: heterogeneous routing + fail-closed without accelerator.
-    let cpu_host = HostSiliconOffer {
-        host_id: "cpu-only".into(),
-        role: "local".into(),
-        ok: true,
-        age_secs: 2,
-        source: "local".into(),
-        topology: "numa".into(),
-        backend: "linux".into(),
-        cpu_model_name: "EPYC".into(),
-        cpu_architecture: "x86_64".into(),
-        physical_cores: 16,
-        logical_cores: 32,
-        total_bytes: 137_438_953_472,
-        available_bytes: 100_000_000_000,
-        free_bytes: 90_000_000_000,
-        unified_gpu_total_bytes: 0,
-        unified_gpu_headroom_bytes: 0,
-        accelerators: Vec::new(),
-        views: vec!["view:host-cpu-ram".into()],
-        pools: vec!["pool:host-ram".into()],
-    };
-    let mut gpu_host = cpu_host.clone();
-    gpu_host.host_id = "aspen3".into();
-    gpu_host.accelerators = vec![AcceleratorOffer {
-        device_id: "npu-0".into(),
-        kind: "amd_xdna_npu".into(),
-        label: "AMD XDNA 2".into(),
-        hotplug_state: "attached".into(),
-        unified_memory_pool: true,
-        vram_total_mib: 0,
-        vram_used_mib: 0,
-        vram_free_mib: 0,
-        compute_util_permille: 0,
-    }];
+    let (cpu_host, gpu_host) = sample_silicon_offers();
     assert_eq!(
         route_silicon_workload(std::slice::from_ref(&cpu_host), SiliconWorkload::VeinEmbed),
         Err(HotpathError::NoSuitableAccelerator("vein-embed"))
@@ -1143,6 +1149,69 @@ fn wasm_actor_verifier_rejects_empty_stubs() -> Result<(), ConformanceError> {
     assert!(
         kiln_aspen_actors::verify_wasm_actor_component(&one_export_stub).is_err(),
         "verify_wasm_actor_component must reject stub with < 2 exports"
+    );
+    Ok(())
+}
+
+#[test]
+fn sovereign_worker_forbids_github_pr_creation() -> Result<(), ConformanceError> {
+    use kiln_lattice_compiler::{
+        ExecutabilityVerdict, QuarantineReason, evaluate_cairn_executability,
+    };
+
+    let worker_rel = "scripts/kiln2_worker_exec.nu";
+    let worker_path = workspace_root()?.join(worker_rel);
+    assert!(
+        worker_path.is_file(),
+        "sovereign worker script must exist at {worker_rel}"
+    );
+    let worker_src = read_repo_file(worker_rel)?;
+    assert!(
+        !worker_src.contains("^gh "),
+        "{worker_rel} must contain ZERO `^gh ` external CLI invocations"
+    );
+    assert!(
+        !worker_src.contains("gh pr"),
+        "{worker_rel} must contain ZERO `gh pr` GitHub PR creation calls"
+    );
+    for required_route in [
+        "/v1/train/dispatch-plan",
+        "/v1/merge-verdicts",
+        "/v1/cas/put",
+    ] {
+        assert!(
+            worker_src.contains(required_route),
+            "{worker_rel} must route sovereign delivery through {required_route}"
+        );
+    }
+
+    // Shift-left pre-flight executability gate MUST fail closed on Nix-only and hosted-runner Cairns.
+    let nix_only_tasks = "\
+# Tasks
+- [ ] Run `nix build .#compiler-lab --no-link` and verify derivation output.
+";
+    assert_eq!(
+        evaluate_cairn_executability(nix_only_tasks, "Package build via flake.nix derivation."),
+        ExecutabilityVerdict::Quarantined(QuarantineReason::NixBuildRequired)
+    );
+
+    let hosted_runner_tasks = "\
+# Tasks
+- [ ] Run the package job on both native runners (`ubuntu-24.04` and `macos-15`) in GitHub Actions.
+";
+    assert_eq!(
+        evaluate_cairn_executability(hosted_runner_tasks, "Hosted package job verification."),
+        ExecutabilityVerdict::Quarantined(QuarantineReason::ExternalHostedRunnerRequired)
+    );
+
+    let clean_rust_tasks = "\
+# Tasks
+- [ ] Implement bounded pure-core classifier in `src/lib.rs`.
+- [ ] Pass `cargo test` and `cargo clippy --all-targets -- -D warnings`.
+";
+    assert_eq!(
+        evaluate_cairn_executability(clean_rust_tasks, "Pure Rust Cairn without Nix or GH CI."),
+        ExecutabilityVerdict::Executable { unchecked_tasks: 2 }
     );
     Ok(())
 }

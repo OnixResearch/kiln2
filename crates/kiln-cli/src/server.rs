@@ -80,6 +80,7 @@ copy_enum! {
     pub PeerTransportProtocol { IrohQuicMutualAuth, RawTcp, Unauthenticated }
     pub ApprovalDecision { Approve, Reject }
     pub WriteAuthPolicy { UdsPeerCredAndCapabilityOnly, AllowLegacyBearerFallback }
+    pub ChangeRequestStatus { Open, ApprovedBan5, Landed, Rejected } pub ChangeDecision { ApproveBan5, Reject, MarkLanded }
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -100,7 +101,7 @@ dto! {
     pub RedbHardState { pub term: u64, #[serde(default, skip_serializing_if = "Option::is_none")] pub voted_for: Option<String>, pub commit_index: u64, pub applied_index: u64, pub prevote_enabled: bool, pub transfer_leadership_supported: bool, pub storage_backend: RaftStorageBackend, pub quorum: QuorumStatus, #[serde(default = "default_term_one")] pub current_term: u64, #[serde(default, skip_serializing_if = "Option::is_none")] pub leader_id: Option<String>, #[serde(default)] pub leader_lease_until_ms: u64 }
     pub EnrolledProject { pub repo: String, pub vcs: String, pub default_branch: String, #[serde(default)] pub claim_units: Vec<String>, #[serde(default)] pub cairn_enabled: bool, #[serde(default)] pub vein_octet_enabled: bool, #[serde(default)] pub mneme_enabled: bool, #[serde(default)] pub mantle_native: bool, #[serde(default, skip_serializing_if = "Option::is_none")] pub tier: Option<String> }
     pub VerifiedForgeEvent { pub delivery_id: String, pub event: String, pub repo: String, #[serde(default, skip_serializing_if = "Option::is_none")] pub action: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] pub pr_number: Option<u64>, #[serde(default, skip_serializing_if = "Option::is_none")] pub head_sha: Option<String>, pub payload_blake3: Blake3Hex64 }
-    pub RedbRaftSnapshotEnvelope { pub schema: String, pub cluster_id: String, pub generation: u64, pub leader_node_id: String, pub hard_state: RedbHardState, pub log_digest: Blake3Hex64, pub snapshot_blake3: Blake3Hex64, pub snapshot: Snap, pub non_claims: Vec<String>, #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub projects: BTreeMap<String, EnrolledProject>, #[serde(default, skip_serializing_if = "Vec::is_empty")] pub forge_events: Vec<VerifiedForgeEvent>, #[serde(default, skip_serializing_if = "Vec::is_empty")] pub compiled_workflows: Vec<lat::CompiledWorkflow>, #[serde(default)] pub ext_sequence: u64, #[serde(default)] pub max_claim_id_issued: u64, #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub state_roots: BTreeMap<String, String>, #[serde(default, skip_serializing_if = "Option::is_none")] pub last_trace_turn: Option<TraceTurnRecord>, #[serde(default, skip_serializing_if = "Vec::is_empty")] pub compute_reservations: Vec<serde_json::Value> }
+    pub RedbRaftSnapshotEnvelope { pub schema: String, pub cluster_id: String, pub generation: u64, pub leader_node_id: String, pub hard_state: RedbHardState, pub log_digest: Blake3Hex64, pub snapshot_blake3: Blake3Hex64, pub snapshot: Snap, pub non_claims: Vec<String>, #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub projects: BTreeMap<String, EnrolledProject>, #[serde(default, skip_serializing_if = "Vec::is_empty")] pub forge_events: Vec<VerifiedForgeEvent>, #[serde(default, skip_serializing_if = "Vec::is_empty")] pub compiled_workflows: Vec<lat::CompiledWorkflow>, #[serde(default)] pub ext_sequence: u64, #[serde(default)] pub max_claim_id_issued: u64, #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub state_roots: BTreeMap<String, String>, #[serde(default, skip_serializing_if = "Option::is_none")] pub last_trace_turn: Option<TraceTurnRecord>, #[serde(default, skip_serializing_if = "Vec::is_empty")] pub compute_reservations: Vec<serde_json::Value>, #[serde(default, skip_serializing_if = "Vec::is_empty")] pub change_requests: Vec<ChangeRequestRecord> }
     pub MergeVerdictRequest { pub entry: MergeTrainEntry, #[serde(default)] pub changed_files: Vec<String>, pub octet_seams_passed: bool, #[serde(default)] pub drift_findings: Vec<VeinDriftFinding>, #[serde(default)] pub proof_receipts: Vec<ProofCertReceipt>, #[serde(default)] pub negative_deny_receipts: Vec<NegativeDenyReceipt>, pub non_claims: Vec<String> }
     pub TransferLeadershipReceipt { pub from_leader: String, pub to_leader: String, pub term: u64, pub commit_index: u64, pub generation: u64, pub non_claims: Vec<String> }
     pub MoltenFabricPeerConfig { pub protocol: PeerTransportProtocol, pub peer_uri: String, pub peer_trust_root_hex: String, pub local_node_id_hex: String }
@@ -121,6 +122,8 @@ dto! {
     pub TraceTurnRecord { pub turn_index: u64, pub commit_index: u64, pub term: u64, pub kind: String, pub pre_state_digest: Blake3Hex64, pub post_state_digest: Blake3Hex64, pub timestamp_ms: u64, pub payload_json: serde_json::Value, #[serde(default, skip_serializing_if = "String::is_empty")] pub prev_turn_hash: String, #[serde(default, skip_serializing_if = "String::is_empty")] pub turn_hash: String }
     pub FlightRecorderCapsule { pub schema: String, pub cluster: String, #[serde(default, skip_serializing_if = "Option::is_none")] pub actor_id: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] pub base_envelope: Option<Env>, pub turn_count: u64, pub final_state_digest: Blake3Hex64, #[serde(default)] pub capsule_digest: String, #[serde(default, skip_serializing_if = "String::is_empty")] pub evidence_schema: String, #[serde(default, skip_serializing_if = "String::is_empty")] pub preserves_evidence_digest: String, pub turns: Vec<TraceTurnRecord> }
     pub ComputeReserveRequest { pub view: String, pub pools: Vec<String>, #[serde(default)] pub consumer: Option<String>, #[serde(default)] pub ttl_secs: Option<u64>, #[serde(default)] pub state_root: Option<String> }
+    pub ChangeRequestRecord { pub change_id: String, pub repo: String, pub tier: String, pub base_branch: String, pub head_sha: String, pub head_digest: Blake3Hex64, pub route_kind: String, pub gate_digest: String, pub cas_bundle_hash: String, #[serde(default)] pub changed_files: Vec<String>, #[serde(default = "default_cr_open")] pub status: ChangeRequestStatus, #[serde(default, skip_serializing_if = "Option::is_none")] pub decided_by: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] pub decision_note: Option<String>, #[serde(default)] pub updated_at_ms: u64 }
+    pub ChangeDecideRequest { pub change_id: String, pub decision: ChangeDecision, pub operator_id: String, pub expected_head_digest: Blake3Hex64, #[serde(default, skip_serializing_if = "Option::is_none")] pub note: Option<String> }
 }
 plain_struct! {
     pub MoltenRaftRuntimeEdge { cluster_id: String, min_generation: u64, last_term: u64, last_commit_index: u64, leader_node_id: Option<String>, fabric_peers: Vec<DirectLanIrohUri> }
@@ -144,7 +147,7 @@ def_fns! {
     pub fn eval_compute_place_json(body: &[u8]) -> (u16, String) { let r: ComputePlaceReq = match serde_json::from_slice(body) { Ok(v) => v, Err(e) => return http_err(400, &format!("invalid compute place request: {e}")) }; let decision = kiln_domain::plan_fleet_placement(&r.hosts, &r.request); let ok = matches!(decision, kiln_domain::PlacementDecision::Admit { .. }); let payload = serde_json::json!({ "ok": ok, "schema": "kiln2.silicon-placement.v1", "workload_id": r.request.workload_id, "priority": r.request.priority, "host_count": r.hosts.len(), "min_vram_headroom_bytes": kiln_domain::MIN_VRAM_HEADROOM_BYTES, "decision": decision }); let digest = Blake3Hex64::hash_bytes(&serde_json::to_vec(&payload).unwrap_or_default()).to_wire(); let mut obj = payload; if let Some(m) = obj.as_object_mut() { m.insert("placement_digest".into(), serde_json::Value::String(digest)); } (if ok { 200 } else { 409 }, obj.to_string()) }
     impl NodeRole { pub const fn as_str(self) -> &'static str { map_match! { self => { Self::Leader => "leader", Self::Follower => "follower", Self::Witness => "witness" } } } }
     impl WriteAuthPolicy { pub const fn from_strict(strict: bool) -> Self { if strict { Self::UdsPeerCredAndCapabilityOnly } else { Self::AllowLegacyBearerFallback } } }
-    const fn default_term_one() -> u64 { 1 }
+    const fn default_term_one() -> u64 { 1 } const fn default_cr_open() -> ChangeRequestStatus { ChangeRequestStatus::Open }
     fn sync_hard_state(env: &mut Env) {
         let t = env.hard_state.term.max(env.hard_state.current_term).max(1);
         (env.hard_state.term, env.hard_state.current_term) = (t, t);
@@ -175,16 +178,17 @@ def_fns! {
     fn check_nc(nc: &[String]) -> Res<()> { guard_all! { te; (!nc.is_empty() && nc.iter().all(|s| !s.trim().is_empty() && !has_secret(s)), "non_claims missing or secret-bearing") }; Ok(()) }
     pub fn compute_redb_snapshot_blake3(snap: &Snap) -> Res<Blake3Hex64> { Ok(Blake3Hex64::hash_bytes(&serde_json::to_vec(snap)?)) }
     fn projects_digest(projects: &BTreeMap<String, EnrolledProject>) -> Res<Blake3Hex64> { Ok(Blake3Hex64::hash_bytes(&serde_json::to_vec(projects)?)) }
-    fn build_ext_digest_tail(projects: &BTreeMap<String, EnrolledProject>, forge_events: &[VerifiedForgeEvent], workflows: &[lat::CompiledWorkflow]) -> Res<Vec<u8>> {
-        if projects.is_empty() && forge_events.is_empty() && workflows.is_empty() { return Ok(Vec::new()); }
+    fn build_ext_digest_tail(projects: &BTreeMap<String, EnrolledProject>, forge_events: &[VerifiedForgeEvent], workflows: &[lat::CompiledWorkflow], changes: &[ChangeRequestRecord]) -> Res<Vec<u8>> {
+        if projects.is_empty() && forge_events.is_empty() && workflows.is_empty() && changes.is_empty() { return Ok(Vec::new()); }
         let (pj, fj) = (serde_json::to_vec(projects)?, serde_json::to_vec(forge_events)?);
         let mut out = Vec::with_capacity(pj.len() + fj.len() + 64); out.push(b','); out.extend_from_slice(&pj); out.push(b','); out.extend_from_slice(&fj);
         if !workflows.is_empty() { out.push(b','); out.extend_from_slice(&serde_json::to_vec(workflows)?); }
+        if !changes.is_empty() { out.extend_from_slice(b",\"cr\","); out.extend_from_slice(&serde_json::to_vec(changes)?); }
         out.push(b']'); Ok(out)
     }
     fn effective_digest_with_tail(base: Blake3Hex64, ext_tail: &[u8]) -> Blake3Hex64 { if ext_tail.is_empty() { base } else { let w = base.to_wire(); Blake3Hex64::hash_slices(&[b"[\"", w.as_bytes(), b"\"", ext_tail]) } }
-    fn refresh_ext_cache(st: &mut ServeState) -> Res<()> { st.ext_digest_tail = build_ext_digest_tail(&st.env.projects, &st.env.forge_events, &st.env.compiled_workflows)?; st.cached_projects_digest = projects_digest(&st.env.projects)?; Ok(()) }
-    fn effective_digest_for(actor: &asp::SdlcDataspaceActor, projects: &BTreeMap<String, EnrolledProject>, forge_events: &[VerifiedForgeEvent], workflows: &[lat::CompiledWorkflow]) -> Res<Blake3Hex64> { Ok(effective_digest_with_tail(actor.snapshot().state_digest, &build_ext_digest_tail(projects, forge_events, workflows)?)) }
+    fn refresh_ext_cache(st: &mut ServeState) -> Res<()> { st.ext_digest_tail = build_ext_digest_tail(&st.env.projects, &st.env.forge_events, &st.env.compiled_workflows, &st.env.change_requests)?; st.cached_projects_digest = projects_digest(&st.env.projects)?; Ok(()) }
+    fn effective_digest_for(actor: &asp::SdlcDataspaceActor, projects: &BTreeMap<String, EnrolledProject>, forge_events: &[VerifiedForgeEvent], workflows: &[lat::CompiledWorkflow], changes: &[ChangeRequestRecord]) -> Res<Blake3Hex64> { Ok(effective_digest_with_tail(actor.snapshot().state_digest, &build_ext_digest_tail(projects, forge_events, workflows, changes)?)) }
     fn effective_snap_state(st: &ServeState) -> Snap { let mut s = st.actor.snapshot(); s.sequence = s.sequence.saturating_add(st.env.ext_sequence); s.state_digest = effective_digest_with_tail(s.state_digest, &st.ext_digest_tail); s }
     fn http_tok(h: &str) -> Option<&str> { h.lines().next()?.split_whitespace().nth(1) }
     fn has_forbidden_cmd(s: &str) -> bool { let l = s.to_ascii_lowercase(); matches!(l.trim(), "nix" | "sh" | "bash" | "python" | "python3") || ["nix-env", "nix-build", "nixos-rebuild", "switch-to-configuration", "/nix/store", "sqlite", "rusqlite", "libsqlite", "/bin/sh", "bash", "python3"].iter().any(|p| l.contains(p)) }
@@ -365,7 +369,7 @@ def_fns! {
             WriteAuthPolicy::AllowLegacyBearerFallback => { let Some(path) = cfg.local_write_token_file.as_deref().map(str::trim).filter(|s| !s.is_empty()) else { return Ok(()); }; let raw = resolve_secret_spec(cfg, path)?; let exp = raw.trim(); if exp.is_empty() { Err(http_err(503, "local write token empty")) } else if req.hdr("authorization").and_then(|v| v.split_once(' ')).filter(|(s, _)| s.eq_ignore_ascii_case("bearer")).map(|(_, t)| t.trim()).is_some_and(|t| ct_eq(exp, t)) { Ok(()) } else { Err(http_err(401, "missing or invalid Authorization Bearer or Capability token")) } }
         } }
     }
-    fn partition_for_kind(kind: &str) -> asp::SdlcPartition { match kind { "merge_verdict" => asp::SdlcPartition::MergeTrain, "workflow_admit" | "project_enroll" | "github_webhook" => asp::SdlcPartition::CairnChanges, k if k.contains("drain") => asp::SdlcPartition::HostDrains, _ => asp::SdlcPartition::Claims } }
+    fn partition_for_kind(kind: &str) -> asp::SdlcPartition { match kind { "merge_verdict" => asp::SdlcPartition::MergeTrain, "workflow_admit" | "project_enroll" | "github_webhook" | "change_submit" | "change_decide" => asp::SdlcPartition::CairnChanges, k if k.contains("drain") => asp::SdlcPartition::HostDrains, _ => asp::SdlcPartition::Claims } }
     fn multiraft_cluster_key(cl: &str) -> Res<ClusterKey> { ClusterKey::from_secret(Blake3Hex64::hash_bytes(format!("kiln2-mraft-v1:{cl}").as_bytes()).as_bytes()).map_err(|e| te(&format!("multiraft key: {e}"))) }
     fn parse_group_label(lbl: &str) -> Option<molten_raft_core::multiraft::MultiRaftGroupId> { match lbl { "kiln-fleet" => Some(molten_raft_core::multiraft::MultiRaftGroupId::KilnFleet), s => s.strip_prefix("custom:").and_then(|n| n.parse::<u64>().ok()).map(molten_raft_core::multiraft::MultiRaftGroupId::Custom) } }
     fn encode_scoped_frame(key: &ClusterKey, f: &ScopedWireFrame) -> Option<serde_json::Value> { let rf = mk! { RuntimeFrame { envelope: f.envelope.clone(), command_payloads: f.command_payloads.clone(), snapshot_bytes: f.snapshot_bytes.clone(), sender_seeded: false, bootstrap_seed: false, genesis_seed: None } }; let wire = encode_frame(key, &rf).ok()?; Some(serde_json::json!({ "group": f.routing_key.group_id.as_label(), "gen": f.routing_key.generation, "wire_b64": vault::encode_b64_standard(&wire) })) }
@@ -537,7 +541,7 @@ def_fns! {
     fn prepare_redb_envelope(env: &mut Env, snap: Snap) -> Res<()> { let sb3 = compute_redb_snapshot_blake3(&snap)?; env.hard_state.commit_index = env.hard_state.commit_index.saturating_add(1); env.hard_state.applied_index = env.hard_state.commit_index; env.log_digest = Blake3Hex64::hash_bytes(&serde_json::to_vec(&(&env.log_digest, &sb3, env.hard_state.commit_index))?); env.snapshot_blake3 = sb3; env.snapshot = snap; Ok(()) }
     fn commit_local_with_trace(cfg: &Cfg, st: &mut ServeState, kind: &str, pre_digest: Blake3Hex64, ts: u64, payload_json: serde_json::Value, projects_dirty: bool) -> Result<(Snap, PendingCommit), (u16, String)> {
         let (started, prev_commit, forge_dirty) = (Instant::now(), st.env.hard_state.commit_index, kind == "github_webhook");
-        if projects_dirty || forge_dirty || kind == "workflow_admit" { refresh_ext_cache(st).map_err(|e| http_err(500, &e.to_string()))?; }
+        if projects_dirty || forge_dirty || matches!(kind, "workflow_admit" | "change_submit" | "change_decide") { refresh_ext_cache(st).map_err(|e| http_err(500, &e.to_string()))?; }
         sync_hard_state(&mut st.env); let snap = effective_snap_state(st);
         let (rec, trace_blk) = build_trace_turn(st, kind, (pre_digest, snap.state_digest), ts, payload_json).map_err(|e| http_err(500, &e.to_string()))?;
         prepare_redb_envelope(&mut st.env, snap.clone()).map_err(|e| http_err(500, &e.to_string()))?; st.env.last_trace_turn = Some(rec.clone());
@@ -757,9 +761,9 @@ def_fns! {
             edge.replay_verified_redb_snapshot(&incoming).map_err(|e| http_err(400, &e.to_string()))?;
             if strict && incoming.snapshot.sequence <= prev_seq { return Err(http_err(400, "catch-up entry commit_index or sequence not strictly monotonic")); } else if !strict && incoming.snapshot.sequence < prev_seq { return Err(http_err(400, "replicated snapshot sequence regressed")); }
             let (next_actor, prev_env_ref) = (hydrate_actor_from_envelope(&incoming).map_err(|e| http_err(400, &e.to_string()))?, prepared.last().map_or(&st.env, |p: &PreparedIncoming| &p.env));
-            let (proj_dirty, forge_dirty, wf_dirty) = (!projects_elided && incoming.projects != prev_env_ref.projects, incoming.forge_events != prev_env_ref.forge_events, incoming.compiled_workflows != prev_env_ref.compiled_workflows);
-            let ext_dirty = proj_dirty || forge_dirty || wf_dirty;
-            if ext_dirty { ext_tail = build_ext_digest_tail(&incoming.projects, &incoming.forge_events, &incoming.compiled_workflows).map_err(|e| http_err(400, &e.to_string()))?; }
+            let (proj_dirty, forge_dirty, wf_dirty, cr_dirty) = (!projects_elided && incoming.projects != prev_env_ref.projects, incoming.forge_events != prev_env_ref.forge_events, incoming.compiled_workflows != prev_env_ref.compiled_workflows, incoming.change_requests != prev_env_ref.change_requests);
+            let ext_dirty = proj_dirty || forge_dirty || wf_dirty || cr_dirty;
+            if ext_dirty { ext_tail = build_ext_digest_tail(&incoming.projects, &incoming.forge_events, &incoming.compiled_workflows, &incoming.change_requests).map_err(|e| http_err(400, &e.to_string()))?; }
             let mut next_snap = next_actor.snapshot(); next_snap.sequence = next_snap.sequence.saturating_add(incoming.ext_sequence); next_snap.state_digest = effective_digest_with_tail(next_snap.state_digest, &ext_tail);
             if next_snap.state_digest != incoming.snapshot.state_digest { return Err(http_err(400, "replicated state_digest verification failed")); }
             let (mut new_turn, mut extra_blk) = (None, None);
@@ -804,7 +808,9 @@ def_fns! {
     async fn run_raft_catchup_async(ctx: &ServeCtx) -> (usize, usize, usize) { let (pid, since_q) = { let st = ctx.state.read().await; (ctx.cfg.local_node_id.as_deref().unwrap_or("").to_owned(), format!("since={}", st.env.hard_state.commit_index)) }; let (mut ok_peers, mut applied, mut responses) = (0usize, 0usize, Vec::new()); let queried = if let Some(h) = ctx.iroh.as_deref() && !h.peers().is_empty() { for p in h.peers() { if let Some((200, b)) = h.raft_rpc_async(p, "GET", "/v1/raft/log", &since_q, Vec::new(), iroh_tx::RAFT_RPC_TIMEOUT).await { responses.push(b); } } h.peers().len() } else { for raw in &ctx.cfg.replication_peers { if let Some((200, b)) = peer_http_async(raw, "GET", &format!("/v1/raft/log?{since_q}"), &pid, None, MAX_FLEET_HTTP_BYTES.saturating_mul(8)).await { responses.push(b); } } ctx.cfg.replication_peers.len() }; let mut st = ctx.state.write().await; for body in responses { let Ok(mut page) = serde_json::from_str::<RaftLogPage>(&body) else { continue; }; ok_peers = ok_peers.saturating_add(1); page.entries.sort_by_key(|e| e.hard_state.commit_index); if let Ok((n, _, p)) = apply_incoming_batch(&ctx.cfg, &ctx.cl, &mut st, page.entries, BatchMode::Catchup) { if p > 0 { ctx.metrics.log_pruned.fetch_add(p, Ordering::Relaxed); } applied = applied.saturating_add(n); } } if applied > 0 { ctx.bump_cache(); emit_sse_if_subscribed(ctx, &st); } (queried, ok_peers, applied) }
     fn handle_trace_export(req: &ParsedReq, st: &ServeState) -> (u16, String) { if req.method != "GET" { return http_err(405, "GET required for trace export"); } let since = match parse_since(&req.query) { Ok(v) => v, Err(e) => return e }; let turns: Vec<TraceTurnRecord> = st.trace_turns.iter().filter(|t| t.turn_index > since).cloned().collect(); let snap = effective_snap_state(st); let (turn_count, actor_id) = (u64::try_from(turns.len()).unwrap_or(u64::MAX), Some(snap.actor_id.clone())); let base_envelope = turns.first().and_then(|first| { let empty_matches = asp::SdlcDataspaceActor::new(&snap.cluster_id, &snap.actor_id, 1).ok().is_some_and(|e| e.snapshot().state_digest == first.pre_state_digest); if empty_matches { None } else { redb_read_log_since(st.db.as_ref(), &st.env, 0).ok().and_then(|entries| entries.into_iter().rfind(|e| e.hard_state.commit_index < first.commit_index)) } }); let capsule_digest = match serde_json::to_vec(&(FLIGHT_RECORDER_CAPSULE_SCHEMA, &snap.cluster_id, &actor_id, &base_envelope, turn_count, &snap.state_digest, &turns)) { Ok(b) => Blake3Hex64::hash_bytes(&b).to_wire(), Err(e) => return http_err(500, &e.to_string()) }; let ths: Vec<&str> = turns.iter().map(|t| t.turn_hash.as_str()).collect(); let (preserves_evidence_digest, _) = asp::encode_flight_recorder_preserves_evidence(&snap.cluster_id, &snap.state_digest.to_wire(), turn_count, &ths); let cap = mk! { FlightRecorderCapsule { schema: FLIGHT_RECORDER_CAPSULE_SCHEMA.into(), cluster: snap.cluster_id, actor_id, base_envelope, turn_count, final_state_digest: snap.state_digest, capsule_digest, evidence_schema: asp::ASPEN_EVIDENCE_SCHEMA.into(), preserves_evidence_digest, turns } }; serde_json::to_string(&cap).map_or_else(|e| http_err(500, &e.to_string()), |b| (200, b)) }
     fn upsert_workflow(workflows: &mut Vec<lat::CompiledWorkflow>, wf: lat::CompiledWorkflow) { if let Some(slot) = workflows.iter_mut().find(|x| x.request_identity == wf.request_identity) { *slot = wf; } else { if workflows.len() >= 256 { workflows.remove(0); } workflows.push(wf); } }
-    fn replay_one_turn(actor: &mut asp::SdlcDataspaceActor, projects: &mut BTreeMap<String, EnrolledProject>, forge_events: &mut Vec<VerifiedForgeEvent>, workflows: &mut Vec<lat::CompiledWorkflow>, turn: &TraceTurnRecord) -> Result<(), ()> {
+    fn upsert_change(changes: &mut Vec<ChangeRequestRecord>, cr: ChangeRequestRecord) { if let Some(slot) = changes.iter_mut().find(|x| x.change_id == cr.change_id) { *slot = cr; } else { if changes.len() >= 256 { changes.remove(0); } changes.push(cr); } }
+    fn apply_change_decide(changes: &mut [ChangeRequestRecord], dr: &ChangeDecideRequest, ts: u64) -> Result<ChangeRequestRecord, (u16, String)> { let (cid, op, note) = (check_clean(&dr.change_id, "invalid change_id")?, check_clean(&dr.operator_id, "invalid operator_id")?, dr.note.as_deref().map(|n| check_clean(n, "invalid decision note")).transpose()?); let Some(slot) = changes.iter_mut().find(|c| c.change_id == cid) else { return Err(http_err(404, &format!("change_id not found: {cid}"))); }; if slot.head_digest != dr.expected_head_digest { return Err(http_err(409, "expected_head_digest mismatch")); } slot.status = map_match! { dr.decision => { ChangeDecision::ApproveBan5 => ChangeRequestStatus::ApprovedBan5, ChangeDecision::Reject => ChangeRequestStatus::Rejected, ChangeDecision::MarkLanded => ChangeRequestStatus::Landed } }; (slot.decided_by, slot.decision_note, slot.updated_at_ms) = (Some(op), note, ts); Ok(slot.clone()) }
+    fn replay_one_turn(actor: &mut asp::SdlcDataspaceActor, projects: &mut BTreeMap<String, EnrolledProject>, forge_events: &mut Vec<VerifiedForgeEvent>, workflows: &mut Vec<lat::CompiledWorkflow>, changes: &mut Vec<ChangeRequestRecord>, turn: &TraceTurnRecord) -> Result<(), ()> {
         let p = turn.payload_json.clone();
         match turn.kind.as_str() {
             "claim_acquire" => apply_claim_acquire_at(actor, turn.timestamp_ms, serde_json::from_value(p).map_err(|_| ())?).map(|_| ()).map_err(|_| ()),
@@ -817,6 +823,8 @@ def_fns! {
             "github_webhook" => { let ev: VerifiedForgeEvent = serde_json::from_value(p).map_err(|_| ())?; if forge_events.len() >= 256 { forge_events.remove(0); } forge_events.push(ev); Ok(()) }
             "merge_verdict" => actor.apply(asp::SdlcCommand::RecordMergeVerdict(serde_json::from_value::<MergeGateVerdict>(p).map_err(|_| ())?)).map(|_| ()).map_err(|_| ()),
             "workflow_admit" => { upsert_workflow(workflows, serde_json::from_value::<lat::CompiledWorkflow>(p).map_err(|_| ())?); Ok(()) }
+            "change_submit" => { upsert_change(changes, serde_json::from_value::<ChangeRequestRecord>(p).map_err(|_| ())?); Ok(()) }
+            "change_decide" => apply_change_decide(changes, &serde_json::from_value::<ChangeDecideRequest>(p).map_err(|_| ())?, turn.timestamp_ms).map(|_| ()).map_err(|_| ()),
             "compute_reserve" => Ok(()),
             _ => Err(()),
         }
@@ -825,7 +833,7 @@ def_fns! {
     fn handle_cas_block(cfg: &Cfg, req: &ParsedReq, st: &ServeState, raw_hex: &str, require_turn: bool) -> (u16, &'static str, Option<String>, Vec<u8>) { let jr = |(c, b): (u16, String)| (c, "application/json", None, b.into_bytes()); if req.method != "GET" { return jr(http_err(405, "GET required for CAS block")); } let hex = match parse_strict_hex64(raw_hex) { Ok(h) => h, Err(e) => return jr(e) }; match cas_get_state(st, cfg.cas_dir.as_deref(), &hex) { Ok(Some(bytes)) if require_turn && serde_json::from_slice::<TraceTurnRecord>(&bytes).is_err() => jr(http_err(404, "trace turn not found")), Ok(Some(bytes)) => (200, if require_turn { "application/json" } else { "application/octet-stream" }, Some(format!("X-Kiln2-Blake3: b3:{hex}\r\n")), bytes), Ok(None) => jr(http_err(404, if require_turn { "trace turn not found" } else { "CAS block not found" })), Err(e) => jr(http_err(500, &e.to_string())) } }
     fn handle_cas_put(cfg: &Cfg, req: &ParsedReq, st: &mut ServeState) -> (u16, String) { if req.method != "POST" { return http_err(405, "POST required for CAS put"); } else if cfg.shadow_readonly { return http_err(403, "shadow_readonly forbids CAS writes"); } else if u64::try_from(req.body.len()).unwrap_or(u64::MAX) > MAX_FLEET_HTTP_BYTES { return http_err(413, "CAS block exceeds MAX_FLEET_HTTP_BYTES"); } cas_put_state(st.db.as_ref(), &mut st.cas_mem, cfg.cas_dir.as_deref(), &req.body).map_or_else(|e| http_err(500, &e.to_string()), |(hex, already_present)| (200, serde_json::json!({ "ok": true, "hash": format!("b3:{hex}"), "hex": hex, "bytes": req.body.len(), "already_present": already_present }).to_string())) }
     fn handle_raft_sync_root(cfg: &Cfg, req: &ParsedReq, st: &mut ServeState) -> (u16, String) { if req.method != "POST" { return http_err(405, "POST required for raft sync-root"); } else if let Err(e) = require_peer_auth(cfg, req, 503, 401) { return e; } let sr: RaftSyncRootRequest = match serde_json::from_slice(&req.body) { Ok(v) => v, Err(e) => return http_err(400, &format!("invalid raft sync-root request: {e}")) }; if let Err(e) = check_clean(&sr.leader_id, "invalid leader_id") { return e; } else if Blake3Hex64::parse(&sr.state_root).is_err() { return http_err(400, "invalid state_root digest"); } let cur_term = st.env.hard_state.current_term.max(st.env.hard_state.term); if sr.term < cur_term { return (409, serde_json::json!({ "ok": false, "term": cur_term, "reason": "stale_term" }).to_string()); } else if let Some(blocks) = sr.blocks { for (k, bytes) in blocks { let Ok(expected) = Blake3Hex64::parse(&k) else { return http_err(400, "invalid supplied block hash key"); }; if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_FLEET_HTTP_BYTES { return http_err(413, "supplied CAS block exceeds MAX_FLEET_HTTP_BYTES"); } else if Blake3Hex64::hash_bytes(&bytes) != expected { return http_err(400, "CAS block BLAKE3 hash mismatch"); } else if let Err(e) = cas_put_state(st.db.as_ref(), &mut st.cas_mem, cfg.cas_dir.as_deref(), &bytes) { return http_err(500, &e.to_string()); } } } let (mut seen, mut present_count, mut missing_hashes) = (BTreeSet::new(), 0usize, Vec::new()); for raw in &sr.block_hashes { let Ok(parsed) = Blake3Hex64::parse(raw) else { return http_err(400, "invalid block_hashes entry"); }; let hex = parsed.to_hex(); if !seen.insert(hex.clone()) { continue; } match cas_get_state(st, cfg.cas_dir.as_deref(), &hex) { Ok(Some(_)) => present_count = present_count.saturating_add(1), Ok(None) => missing_hashes.push(hex), Err(e) => return http_err(500, &e.to_string()) } } if sr.term > cur_term { (st.env.hard_state.current_term, st.env.hard_state.term, st.env.hard_state.voted_for) = (sr.term, sr.term, None); if st.role == NodeRole::Leader && cfg.local_node_id.as_deref() != Some(sr.leader_id.as_str()) { st.role = NodeRole::Follower; } let _ = persist_hard_state_only(cfg, st, false); } (200, serde_json::json!({ "ok": true, "term": st.env.hard_state.current_term, "have_all": missing_hashes.is_empty(), "present_count": present_count, "missing_hashes": missing_hashes }).to_string()) }
-    fn handle_trace_replay(req: &ParsedReq) -> (u16, String) { if req.method != "POST" { return http_err(405, "POST required for trace replay"); } let cap: FlightRecorderCapsule = match serde_json::from_slice(&req.body) { Ok(v) => v, Err(e) => return http_err(400, &format!("invalid flight-recorder capsule: {e}")) }; if cap.schema != FLIGHT_RECORDER_CAPSULE_SCHEMA { return http_err(400, "invalid flight-recorder capsule schema"); } let aid = cap.actor_id.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("kiln2-fleet-serve"); let (mut actor, mut projects, mut forge_events, mut workflows) = match cap.base_envelope.as_ref() { Some(base) => match hydrate_actor_from_envelope(base) { Ok(a) => (a, base.projects.clone(), base.forge_events.clone(), base.compiled_workflows.clone()), Err(e) => return http_err(400, &e.to_string()) }, None => match asp::SdlcDataspaceActor::new(&cap.cluster, aid, 1) { Ok(a) => (a, BTreeMap::new(), Vec::new(), Vec::new()), Err(e) => return http_err(400, &e.to_string()) } }; let (mut replayed, mut first_div, mut merkle_ok, mut prev_hash, mut saw_hashed): (u64, Option<u64>, bool, Option<&str>, bool) = (0, None, true, None, false); for (idx, turn) in cap.turns.iter().enumerate() { let chain_ok = if turn.turn_hash.is_empty() { !saw_hashed } else { saw_hashed = true; let link_ok = match prev_hash { Some(ph) => turn.prev_turn_hash == ph, None if idx == 0 && turn.turn_index > 1 => turn.prev_turn_hash == "genesis" || (turn.prev_turn_hash.starts_with("b3:") && Blake3Hex64::parse(&turn.prev_turn_hash).is_ok()), None => turn.prev_turn_hash == "genesis" }; link_ok && canonical_turn_bytes(turn).is_ok_and(|b| Blake3Hex64::hash_bytes(&b).to_wire() == turn.turn_hash) }; if !chain_ok { merkle_ok = false; first_div = Some(turn.turn_index); break; } else if !turn.turn_hash.is_empty() { prev_hash = Some(turn.turn_hash.as_str()); } let ok_step = effective_digest_for(&actor, &projects, &forge_events, &workflows).is_ok_and(|d| d == turn.pre_state_digest) && replay_one_turn(&mut actor, &mut projects, &mut forge_events, &mut workflows, turn).is_ok() && effective_digest_for(&actor, &projects, &forge_events, &workflows).is_ok_and(|d| d == turn.post_state_digest); if !ok_step { first_div = Some(turn.turn_index); break; } replayed = replayed.saturating_add(1); } let final_digest = match effective_digest_for(&actor, &projects, &forge_events, &workflows) { Ok(d) => d, Err(e) => return http_err(500, &e.to_string()) }; let ths: Vec<&str> = cap.turns.iter().map(|t| t.turn_hash.as_str()).collect(); let (exp_ev, _) = asp::encode_flight_recorder_preserves_evidence(&cap.cluster, &final_digest.to_wire(), replayed, &ths); let ev_ok = cap.preserves_evidence_digest.is_empty() || !saw_hashed || cap.preserves_evidence_digest == exp_ev; let ok = merkle_ok && ev_ok && first_div.is_none() && final_digest == cap.final_state_digest && replayed == u64::try_from(cap.turns.len()).unwrap_or(u64::MAX); (200, serde_json::json!({ "schema": FLIGHT_RECORDER_REPLAY_SCHEMA, "evidence_schema": asp::ASPEN_EVIDENCE_SCHEMA, "preserves_evidence_digest": exp_ev, "preserves_evidence_valid": ev_ok, "ok": ok, "deterministic": ok, "merkle_chain_valid": merkle_ok, "replayed_turns": replayed, "first_divergence_turn": first_div, "final_state_digest": final_digest, "expected_final_state_digest": cap.final_state_digest }).to_string()) }
+    fn handle_trace_replay(req: &ParsedReq) -> (u16, String) { if req.method != "POST" { return http_err(405, "POST required for trace replay"); } let cap: FlightRecorderCapsule = match serde_json::from_slice(&req.body) { Ok(v) => v, Err(e) => return http_err(400, &format!("invalid flight-recorder capsule: {e}")) }; if cap.schema != FLIGHT_RECORDER_CAPSULE_SCHEMA { return http_err(400, "invalid flight-recorder capsule schema"); } let aid = cap.actor_id.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("kiln2-fleet-serve"); let (mut actor, mut projects, mut forge_events, mut workflows, mut changes) = match cap.base_envelope.as_ref() { Some(base) => match hydrate_actor_from_envelope(base) { Ok(a) => (a, base.projects.clone(), base.forge_events.clone(), base.compiled_workflows.clone(), base.change_requests.clone()), Err(e) => return http_err(400, &e.to_string()) }, None => match asp::SdlcDataspaceActor::new(&cap.cluster, aid, 1) { Ok(a) => (a, BTreeMap::new(), Vec::new(), Vec::new(), Vec::new()), Err(e) => return http_err(400, &e.to_string()) } }; let (mut replayed, mut first_div, mut merkle_ok, mut prev_hash, mut saw_hashed): (u64, Option<u64>, bool, Option<&str>, bool) = (0, None, true, None, false); for (idx, turn) in cap.turns.iter().enumerate() { let chain_ok = if turn.turn_hash.is_empty() { !saw_hashed } else { saw_hashed = true; let link_ok = match prev_hash { Some(ph) => turn.prev_turn_hash == ph, None if idx == 0 && turn.turn_index > 1 => turn.prev_turn_hash == "genesis" || (turn.prev_turn_hash.starts_with("b3:") && Blake3Hex64::parse(&turn.prev_turn_hash).is_ok()), None => turn.prev_turn_hash == "genesis" }; link_ok && canonical_turn_bytes(turn).is_ok_and(|b| Blake3Hex64::hash_bytes(&b).to_wire() == turn.turn_hash) }; if !chain_ok { merkle_ok = false; first_div = Some(turn.turn_index); break; } else if !turn.turn_hash.is_empty() { prev_hash = Some(turn.turn_hash.as_str()); } let ok_step = effective_digest_for(&actor, &projects, &forge_events, &workflows, &changes).is_ok_and(|d| d == turn.pre_state_digest) && replay_one_turn(&mut actor, &mut projects, &mut forge_events, &mut workflows, &mut changes, turn).is_ok() && effective_digest_for(&actor, &projects, &forge_events, &workflows, &changes).is_ok_and(|d| d == turn.post_state_digest); if !ok_step { first_div = Some(turn.turn_index); break; } replayed = replayed.saturating_add(1); } let final_digest = match effective_digest_for(&actor, &projects, &forge_events, &workflows, &changes) { Ok(d) => d, Err(e) => return http_err(500, &e.to_string()) }; let ths: Vec<&str> = cap.turns.iter().map(|t| t.turn_hash.as_str()).collect(); let (exp_ev, _) = asp::encode_flight_recorder_preserves_evidence(&cap.cluster, &final_digest.to_wire(), replayed, &ths); let ev_ok = cap.preserves_evidence_digest.is_empty() || !saw_hashed || cap.preserves_evidence_digest == exp_ev; let ok = merkle_ok && ev_ok && first_div.is_none() && final_digest == cap.final_state_digest && replayed == u64::try_from(cap.turns.len()).unwrap_or(u64::MAX); (200, serde_json::json!({ "schema": FLIGHT_RECORDER_REPLAY_SCHEMA, "evidence_schema": asp::ASPEN_EVIDENCE_SCHEMA, "preserves_evidence_digest": exp_ev, "preserves_evidence_valid": ev_ok, "ok": ok, "deterministic": ok, "merkle_chain_valid": merkle_ok, "replayed_turns": replayed, "first_divergence_turn": first_div, "final_state_digest": final_digest, "expected_final_state_digest": cap.final_state_digest }).to_string()) }
     fn static_content_type(path: &Path) -> Option<&'static str> { match path.extension().and_then(|e| e.to_str()) { Some("html") => Some("text/html; charset=utf-8"), Some("js") => Some("application/javascript; charset=utf-8"), Some("wasm") => Some("application/wasm"), Some("css") => Some("text/css; charset=utf-8"), Some("svg") => Some("image/svg+xml"), Some("json") => Some("application/json"), _ => None } }
     fn handle_static_asset(web_dir: &str, req: &ParsedReq) -> (u16, &'static str, Vec<u8>) { let j = |(c, b): (u16, String)| (c, "application/json", b.into_bytes()); if req.method != "GET" { return j(http_err(405, "GET required for static cockpit asset")); } let raw = req.path.as_str(); let rel = if raw == "/" || raw.is_empty() { "index.html" } else { raw.trim_start_matches('/') }; let rel_path = Path::new(rel); if raw.contains('\0') || raw.contains('\\') || raw.contains("..") || raw.contains('%') || rel.is_empty() || !rel_path.components().all(|c| matches!(c, Component::Normal(_))) { return j(http_err(404, "asset not found")); } let Some(ctype) = static_content_type(rel_path) else { return j(http_err(404, "unsupported static asset type")); }; let (Ok(root), Ok(target)) = (fs::canonicalize(web_dir), fs::canonicalize(Path::new(web_dir).join(rel_path))) else { return j(http_err(404, "asset not found")); }; if !target.starts_with(&root) || !target.is_file() { return j(http_err(404, "asset not found")); } else if fs::metadata(&target).map_or(true, |m| m.len() > MAX_STATIC_ASSET_BYTES) { return j(http_err(413, "static asset exceeds size bound")); } fs::read(&target).map_or_else(|_| j(http_err(404, "asset not found")), |bytes| (200, ctype, bytes)) }
     fn handle_github_webhook(cfg: &Cfg, req: &ParsedReq, st: &mut ServeState) -> Result<(serde_json::Value, Option<PendingCommit>), (u16, String)> {
@@ -880,6 +888,9 @@ def_fns! {
         let (snap, job) = commit_local_with_trace(cfg, st, "workflow_admit", pre_digest, ts, payload_val, false)?;
         Ok((serde_json::json!({ "ok": true, "request_identity": req_id, "kind": kind, "dag_digest": dag.summary.dag_digest, "compiled_workflow_count": st.env.compiled_workflows.len(), "sequence": snap.sequence, "commit_index": st.env.hard_state.commit_index, "state_digest": snap.state_digest, "redb_durable": st.db.is_some(), "replicated_peers_ok": 0, "replication_peer_count": total_replication_peers(cfg, iroh), "non_claims": non_claims }), job))
     }
+    fn handle_changes_list(st: &ServeState) -> (u16, String) { let (snap, cs) = (effective_snap_state(st), &st.env.change_requests); let cnt = |s| cs.iter().filter(|c| c.status == s).count(); (200, serde_json::json!({ "schema": "kiln2.change-requests.v1", "count": cs.len(), "open_count": cnt(ChangeRequestStatus::Open), "approved_count": cnt(ChangeRequestStatus::ApprovedBan5), "landed_count": cnt(ChangeRequestStatus::Landed), "rejected_count": cnt(ChangeRequestStatus::Rejected), "changes": cs, "sequence": snap.sequence, "state_digest": snap.state_digest }).to_string()) }
+    fn handle_changes_post(cfg: &Cfg, iroh: Option<&IrohRuntimeHandle>, req: &ParsedReq, st: &mut ServeState) -> Result<(serde_json::Value, PendingCommit), (u16, String)> { check_leader_post(cfg, req, st, "change requests")?; let mut cr: ChangeRequestRecord = serde_json::from_slice(&req.body).map_err(|e| http_err(400, &format!("invalid change request: {e}")))?; cr.change_id = check_clean(&cr.change_id, "invalid change_id")?; cr.repo = validate_repo_slug(&cr.repo)?; cr.tier = check_clean(&cr.tier, "invalid tier")?; cr.base_branch = check_clean(&cr.base_branch, "invalid base_branch")?; cr.head_sha = check_clean(&cr.head_sha, "invalid head_sha")?; if cr.head_digest.is_repeated_byte_placeholder() { return Err(http_err(400, "placeholder head_digest forbidden")); } cr.route_kind = check_clean(&cr.route_kind, "invalid route_kind")?; cr.gate_digest = check_clean(&cr.gate_digest, "invalid gate_digest")?; cr.cas_bundle_hash = check_clean(&cr.cas_bundle_hash, "invalid cas_bundle_hash")?; if cr.changed_files.len() > 256 { return Err(http_err(400, "too many changed_files")); } for f in &mut cr.changed_files { *f = check_clean(f, "invalid changed_file")?; } let (pre_digest, ts) = (effective_snap_state(st).state_digest, wall_now_ms(&mut st.last_now_ms, None)); (cr.status, cr.decided_by, cr.decision_note, cr.updated_at_ms) = (ChangeRequestStatus::Open, None, None, ts); let payload_val = serde_json::to_value(&cr).map_err(|e| http_err(500, &e.to_string()))?; upsert_change(&mut st.env.change_requests, cr.clone()); st.env.ext_sequence = st.env.ext_sequence.saturating_add(1); let (snap, job) = commit_local_with_trace(cfg, st, "change_submit", pre_digest, ts, payload_val, false)?; Ok((serde_json::json!({ "ok": true, "change": cr, "count": st.env.change_requests.len(), "sequence": snap.sequence, "commit_index": st.env.hard_state.commit_index, "state_digest": snap.state_digest, "redb_durable": st.db.is_some(), "replicated_peers_ok": 0, "replication_peer_count": total_replication_peers(cfg, iroh) }), job)) }
+    fn handle_changes_decide(cfg: &Cfg, iroh: Option<&IrohRuntimeHandle>, req: &ParsedReq, st: &mut ServeState) -> Result<(serde_json::Value, PendingCommit), (u16, String)> { check_leader_post(cfg, req, st, "change decisions")?; let dr: ChangeDecideRequest = serde_json::from_slice(&req.body).map_err(|e| http_err(400, &format!("invalid change decision: {e}")))?; let (pre_digest, ts, payload_val) = (effective_snap_state(st).state_digest, wall_now_ms(&mut st.last_now_ms, None), serde_json::to_value(&dr).map_err(|e| http_err(500, &e.to_string()))?); let updated = apply_change_decide(&mut st.env.change_requests, &dr, ts)?; st.env.ext_sequence = st.env.ext_sequence.saturating_add(1); let (snap, job) = commit_local_with_trace(cfg, st, "change_decide", pre_digest, ts, payload_val, false)?; Ok((serde_json::json!({ "ok": true, "change": updated, "sequence": snap.sequence, "commit_index": st.env.hard_state.commit_index, "state_digest": snap.state_digest, "redb_durable": st.db.is_some(), "replicated_peers_ok": 0, "replication_peer_count": total_replication_peers(cfg, iroh) }), job)) }
     fn build_cockpit_sse(st: &ServeState) -> Result<String, (u16, String)> { let snap = effective_snap_state(st); let ef = proj::project_epistemic_cockpit_frame(None, proj::StreamResumeMode::FullResync, &snap, &st.env.compiled_workflows, &[], &[], &proj::default_factory_epistemic_input(&snap)).map_err(|e| http_err(400, &e.to_string()))?; proj::verify_epistemic_cockpit_frame(&ef, None).map_err(|e| http_err(400, &e.to_string()))?; let (ef_json, pa_json) = (serde_json::to_string(&ef).map_err(|e| http_err(500, &e.to_string()))?, serde_json::json!({ "schema": PRESERVES_ASSERTION_EVENT_SCHEMA, "cluster": snap.cluster_id, "sequence": snap.sequence, "current_fence": snap.current_fence, "dataspace_snapshot_ref": snap.dataspace_snapshot_ref, "state_digest": snap.state_digest, "redb_durable": st.db.is_some(), "replicated_peers_ok": st.replicated_peers_ok }).to_string()); let sse = format!("event: epistemic_cockpit_frame\nid: {}\ndata: {ef_json}\n\nevent: preserves_assertion\nid: {}\ndata: {pa_json}\n\n", snap.sequence, snap.sequence); if u64::try_from(sse.len()).unwrap_or(u64::MAX) > MAX_FLEET_HTTP_BYTES { return Err(http_err(500, "cockpit SSE frame exceeds MAX_FLEET_HTTP_BYTES")); } Ok(sse) }
     async fn read_http_request_async<S: AsyncRead + AsyncWrite + Unpin>(sock: &mut S, buf: &mut Vec<u8>, timeout: Duration, uds_peer_uid: Option<u32>) -> Option<HttpReq> {
         tokio::time::timeout(timeout, async {
@@ -900,8 +911,8 @@ def_fns! {
         }).await.unwrap_or_else(|_| if buf.is_empty() { None } else { Some(Err(http_err(400, "HTTP request read timed out"))) })
     }
     fn is_live_sse(req: &ParsedReq) -> bool { req.method == "GET" && (req.path == "/v1/events/stream" || (req.path == "/v1/cockpit/events" && req.query.split('&').any(|p| matches!(p, "live=1" | "stream=1")))) }
-    fn is_cacheable_get(req: &ParsedReq) -> bool { req.method == "GET" && req.query.is_empty() && matches!(req.path.as_str(), "/v1/health" | "/v1/status" | "/v1/claims" | "/v1/projects" | "/v1/cas/roots" | "/v1/lineage/verify" | "/v1/merge-verdicts" | "/v1/workflows" | "/v1/cockpit/contract" | "/v1/cockpit/factory" | "/v1/cockpit/events") }
-    fn is_read_only_req(req: &ParsedReq) -> bool { let p = req.path.as_str(); matches!(p, "/v1/health" | "/v1/metrics" | "/v1/status" | "/v1/claims" | "/v1/projects" | "/v1/iroh/status" | "/v1/iroh/offers" | "/v1/compute/offers" | "/v1/cas/roots" | "/v1/lineage/verify" | "/v1/state/preserves" | "/v1/prolly/diff" | "/v1/multiraft/status" | "/v1/fabric/descriptor" | "/v1/fabric/assertions" | "/v1/vault/status" | "/v1/trace/export" | "/v1/trace/replay" | "/v1/raft/log" | "/v1/cockpit/contract" | "/v1/cockpit/factory" | "/v1/cockpit/events" | "/v1/cockpit/steer" | "/v1/snapshot") || (req.method == "GET" && matches!(p, "/v1/workflows" | "/v1/merge-verdicts")) || p.starts_with("/v1/cas/block") || p.starts_with("/v1/trace/turn") || !p.starts_with("/v1/") }
+    fn is_cacheable_get(req: &ParsedReq) -> bool { req.method == "GET" && req.query.is_empty() && matches!(req.path.as_str(), "/v1/health" | "/v1/status" | "/v1/claims" | "/v1/projects" | "/v1/cas/roots" | "/v1/lineage/verify" | "/v1/merge-verdicts" | "/v1/workflows" | "/v1/changes" | "/v1/cockpit/contract" | "/v1/cockpit/factory" | "/v1/cockpit/events") }
+    fn is_read_only_req(req: &ParsedReq) -> bool { let p = req.path.as_str(); matches!(p, "/v1/health" | "/v1/metrics" | "/v1/status" | "/v1/claims" | "/v1/projects" | "/v1/iroh/status" | "/v1/iroh/offers" | "/v1/compute/offers" | "/v1/cas/roots" | "/v1/lineage/verify" | "/v1/state/preserves" | "/v1/prolly/diff" | "/v1/multiraft/status" | "/v1/fabric/descriptor" | "/v1/fabric/assertions" | "/v1/vault/status" | "/v1/trace/export" | "/v1/trace/replay" | "/v1/raft/log" | "/v1/cockpit/contract" | "/v1/cockpit/factory" | "/v1/cockpit/events" | "/v1/cockpit/steer" | "/v1/snapshot") || (req.method == "GET" && matches!(p, "/v1/workflows" | "/v1/merge-verdicts" | "/v1/changes")) || p.starts_with("/v1/cas/block") || p.starts_with("/v1/trace/turn") || !p.starts_with("/v1/") }
     fn build_metrics_response(ctx: &ServeCtx, req: &ParsedReq) -> (u16, &'static str, Option<String>, Arc<Vec<u8>>) {
         if req.method != "GET" { return (405, "application/json", None, Arc::new(http_err(405, "GET required for metrics").1.into_bytes())); }
         let m = &ctx.metrics;
@@ -957,7 +968,7 @@ def_fns! {
             p if p.starts_with("/v1/cas/block/") => return handle_cas_block(cfg, req, st, p.strip_prefix("/v1/cas/block/").unwrap_or(""), false),
             p if p.starts_with("/v1/trace/turn/") => return handle_cas_block(cfg, req, st, p.strip_prefix("/v1/trace/turn/").unwrap_or(""), true),
             "/v1/trace/export" => return jr(handle_trace_export(req, st)), "/v1/projects" => return jr(handle_projects_list(req, st)),
-            "/v1/merge-verdicts" => return jr(serde_json::to_string(&proj::project_merge_train(&effective_snap_state(st))).map_or_else(|e| http_err(500, &e.to_string()), |b| (200, b))),
+            "/v1/merge-verdicts" => return jr(serde_json::to_string(&proj::project_merge_train(&effective_snap_state(st))).map_or_else(|e| http_err(500, &e.to_string()), |b| (200, b))), "/v1/changes" => return jr(handle_changes_list(st)),
             "/v1/workflows" => { let snap = effective_snap_state(st); let ids: Vec<&str> = st.env.compiled_workflows.iter().map(|w| w.request_identity.as_str()).collect(); return jr((200, serde_json::json!({ "count": ids.len(), "compiled_workflow_count": ids.len(), "workflow_identities": ids, "workflows": st.env.compiled_workflows, "commit_index": st.env.hard_state.commit_index, "sequence": snap.sequence, "state_digest": snap.state_digest }).to_string())); }
             "/v1/cockpit/events" => return if req.method == "GET" { build_cockpit_sse(st).map_or_else(jr, |b| (200, "text/event-stream", None, b.into_bytes())) } else { jr(http_err(405, "GET required for cockpit events")) },
             "/v1/health" => return jr(build_health_json(cfg, iroh, st)),
@@ -1012,7 +1023,7 @@ def_fns! {
         let jr = |(c, b): (u16, String)| (c, "application/json", None, Arc::new(b.into_bytes()));
         let req = match req { Ok(v) => v, Err(e) => return jr(e) };
         ctx.metrics.http_reqs.fetch_add(1, Ordering::Relaxed);
-        if (is_claim_write_route(&req.path) || matches!(req.path.as_str(), "/v1/projects/enroll" | "/v1/cas/put" | "/v1/raft/elect" | "/v1/multiraft/tick" | "/v1/cockpit/steer" | "/v1/fabric/invoke" | "/v1/compute/reserve") || (req.method == "POST" && matches!(req.path.as_str(), "/v1/merge-verdicts" | "/v1/workflows"))) && let Err(e) = require_local_write_auth(&ctx.cfg, &ctx.cl, &ctx.cap_pubkeys, &req) { return jr(e); }
+        if (is_claim_write_route(&req.path) || matches!(req.path.as_str(), "/v1/projects/enroll" | "/v1/cas/put" | "/v1/raft/elect" | "/v1/multiraft/tick" | "/v1/cockpit/steer" | "/v1/fabric/invoke" | "/v1/compute/reserve" | "/v1/changes/decide") || (req.method == "POST" && matches!(req.path.as_str(), "/v1/merge-verdicts" | "/v1/workflows" | "/v1/changes"))) && let Err(e) = require_local_write_auth(&ctx.cfg, &ctx.cl, &ctx.cap_pubkeys, &req) { return jr(e); }
         match req.path.as_str() {
             "/v1/metrics" => return build_metrics_response(ctx, &req),
             "/v1/trace/replay" => return jr(handle_trace_replay(&req)),
@@ -1054,6 +1065,8 @@ def_fns! {
                 "/v1/merge-verdicts" => handle_merge_verdicts_post(&ctx.cfg, ctx.iroh.as_deref(), &req, st).map(|(v, j)| (v, Some(j))),
                 "/v1/workflows" => handle_workflows_post(&ctx.cfg, ctx.iroh.as_deref(), &req, st).map(|(v, j)| (v, Some(j))),
                 "/v1/compute/reserve" => handle_compute_reserve_in_process(&ctx.cfg, &req, st).map(|(v, j)| (v, Some(j))),
+                "/v1/changes" => handle_changes_post(&ctx.cfg, ctx.iroh.as_deref(), &req, st).map(|(v, j)| (v, Some(j))),
+                "/v1/changes/decide" => handle_changes_decide(&ctx.cfg, ctx.iroh.as_deref(), &req, st).map(|(v, j)| (v, Some(j))),
                 _ => { let snap = effective_snap_state(st); let rt = st.actor.partitions(); return jr(asp::encode_partition_transport_frame(rt, asp::SdlcPartition::Claims, snap.state_digest.as_bytes()).map_err(CliError::from).and_then(|f| run_fleet_serve_request(&req.path, rt, &f, ctx.cfg.generation, &snap, &st.env.compiled_workflows, &mut st.stream)).unwrap_or_else(|e| http_err(400, &e.to_string()))); }
             }
         };
@@ -1120,7 +1133,7 @@ def_fns! {
         let (ioe, (env, rcpt, db)) = (|e: std::io::Error| CliError::Transport(e.to_string()), load_verified_redb_envelope(cfg, eps, cl)?);
         let (iroh_handle, iroh_rx): (Option<Arc<IrohRuntimeHandle>>, Option<tokio_mpsc::UnboundedReceiver<InboundIrohCall>>) = if let Some(key_file) = cfg.iroh_secret_key_file.as_deref() { let (h, rx) = IrohRuntimeHandle::start(key_file, cfg.iroh_bind.as_deref(), &cfg.iroh_peers, cfg.iroh_tls_kex_policy.into_domain())?; (Some(Arc::new(h)), Some(rx)) } else { (None, None) };
         let (actor, last_now_ms, seen_deliveries) = (hydrate_actor_from_envelope(&env)?, env.snapshot.active_claims.iter().map(|c| c.created_at_ms).max().unwrap_or(0), env.forge_events.iter().map(|e| e.delivery_id.clone()).collect());
-        let (trace_turns, leader_hint, ext_digest_tail, cached_projects_digest) = (redb_read_traces(db.as_ref())?, cfg.replication_peers.first().cloned().or_else(|| cfg.iroh_peers.first().cloned()), build_ext_digest_tail(&env.projects, &env.forge_events, &env.compiled_workflows)?, projects_digest(&env.projects)?);
+        let (trace_turns, leader_hint, ext_digest_tail, cached_projects_digest) = (redb_read_traces(db.as_ref())?, cfg.replication_peers.first().cloned().or_else(|| cfg.iroh_peers.first().cloned()), build_ext_digest_tail(&env.projects, &env.forge_events, &env.compiled_workflows, &env.change_requests)?, projects_digest(&env.projects)?);
         let (multiraft, cap_pubkeys, persisted_reservations, actor_wasm_audit) = (init_multiraft_host(cfg, cfg.local_node_id.as_deref().unwrap_or(&env.leader_node_id))?, cfg.capability_pubkey_file.as_deref().map(vault::load_capability_pubkeys).unwrap_or_default(), redb_read_compute_res(db.as_ref()), inspect_actor_wasm(cfg));
         let mut init_state = mk! { ServeState { env, actor, multiraft, multiraft_ops: 0, mraft_outbox: Vec::new(), prolly_root: String::new(), prolly_block_hashes: Vec::new(), compute_state: cap_core::CapacityState::default(), persisted_reservations, actor_wasm_audit, stream: Stream::new(), last_now_ms, db, replicated_peers_ok: 0, seen_deliveries, role: cfg.role, leader_hint, trace_turns, cas_mem: BTreeMap::new(), last_leader_contact: Instant::now(), snap_dirty: false, cached_projects_root: String::new(), cached_forge_root: String::new(), ext_digest_tail, cached_projects_digest, pruned_since_compact: 0 } };
         let (init_snap, init_th) = (effective_snap_state(&init_state), current_trace_head(&init_state.trace_turns, &init_state.env).to_owned());
@@ -1239,6 +1252,7 @@ mod tests {
             state_roots: BTreeMap::new(),
             last_trace_turn: None,
             compute_reservations: Vec::new(),
+            change_requests: Vec::new(),
         })
     }
 
@@ -3041,11 +3055,11 @@ mod tests {
         })?
         .lattice_workflow;
         let empty_p = BTreeMap::new();
-        let tail0 = build_ext_digest_tail(&empty_p, &[], &[])?;
+        let tail0 = build_ext_digest_tail(&empty_p, &[], &[], &[])?;
         assert!(tail0.is_empty());
         assert_eq!(effective_digest_with_tail(base, &tail0), base);
 
-        let tail1 = build_ext_digest_tail(&projects, &[], &[])?;
+        let tail1 = build_ext_digest_tail(&projects, &[], &[], &[])?;
         let exp1 = Blake3Hex64::hash_bytes(&serde_json::to_vec(&(
             &base,
             &projects,
@@ -3053,12 +3067,12 @@ mod tests {
         ))?);
         assert_eq!(effective_digest_with_tail(base, &tail1), exp1);
 
-        let tail2 = build_ext_digest_tail(&projects, &forge, &[])?;
+        let tail2 = build_ext_digest_tail(&projects, &forge, &[], &[])?;
         let exp2 = Blake3Hex64::hash_bytes(&serde_json::to_vec(&(&base, &projects, &forge))?);
         assert_eq!(effective_digest_with_tail(base, &tail2), exp2);
 
         let wfs = vec![wf];
-        let tail3 = build_ext_digest_tail(&projects, &forge, &wfs)?;
+        let tail3 = build_ext_digest_tail(&projects, &forge, &wfs, &[])?;
         let exp3 = Blake3Hex64::hash_bytes(&serde_json::to_vec(&(&base, &projects, &forge, &wfs))?);
         assert_eq!(effective_digest_with_tail(base, &tail3), exp3);
 
@@ -3229,6 +3243,7 @@ mod tests {
             &seed.projects,
             &seed.forge_events,
             &seed.compiled_workflows,
+            &seed.change_requests,
         )?;
         seed.snapshot = seed_eff;
         seed.snapshot_blake3 = compute_redb_snapshot_blake3(&seed.snapshot)?;
@@ -3637,6 +3652,7 @@ mod tests {
             state_roots: BTreeMap::new(),
             last_trace_turn: None,
             compute_reservations: Vec::new(),
+            change_requests: Vec::new(),
         };
         fs::write(&snap_path, serde_json::to_vec(&seed_env)?)?;
 
@@ -4627,6 +4643,334 @@ mod tests {
         // GET /v1/compute/place -> 405
         let (c8, _) = loopback_http_req(addr, "GET", "/v1/compute/place", None, None)?;
         assert_eq!(c8, 405);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn wave41_sovereign_change_requests_lifecycle_and_ban5_decision() -> TestResult {
+        use std::io::{Read, Write};
+
+        let dir = std::env::temp_dir().join(format!(
+            "kiln2-w41-changes-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        fs::create_dir_all(&dir)?;
+
+        let seed_path = dir.join("cap-signer.key");
+        fs::write(&seed_path, [0x41u8; 32])?;
+        let minted = vault::run_cap_mint(
+            &vault::CapMintArgs {
+                signing_key_file: seed_path.display().to_string(),
+                holder: "w41-operator".into(),
+                scope: "kiln2:write".into(),
+                ttl_secs: 300,
+                nonce: Some("w41-nonce-1".into()),
+            },
+            "w41-changes-cluster",
+        )?;
+        let cap_tok = minted["token"]
+            .as_str()
+            .ok_or_else(|| te("missing minted token"))?
+            .to_owned();
+        let pk_hex = minted["verifying_key_hex"]
+            .as_str()
+            .ok_or_else(|| te("missing pk"))?;
+        let pubkeys_file = dir.join("pubkeys.json");
+        fs::write(
+            &pubkeys_file,
+            format!(r#"{{"ed25519_public_keys":["{pk_hex}"]}}"#),
+        )?;
+
+        let my_uid = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let (a, _b) = tokio::net::UnixStream::pair()?;
+                Ok::<u32, std::io::Error>(a.peer_cred()?.uid())
+            })?;
+        let uds_path = dir.join("changes.sock");
+        let tok_file = dir.join("write.token");
+        fs::write(&tok_file, "w41-legacy-bearer-secret-0123456789")?;
+
+        let (node_a, node_b) = (
+            Blake3Hex64::hash_bytes(b"w41-node-a").to_hex(),
+            Blake3Hex64::hash_bytes(b"w41-node-b").to_hex(),
+        );
+        let snap_path = dir.join("leader.snap.json");
+        let env = valid_redb_envelope("w41-changes-cluster", 1, 1, 1, &node_a)?;
+        // Backward compatibility: envelope without change_requests serializes cleanly without the field and deserializes empty.
+        let env_json = serde_json::to_string(&env)?;
+        assert!(!env_json.contains("change_requests"));
+        let decoded_legacy: RedbRaftSnapshotEnvelope = serde_json::from_str(&env_json)?;
+        assert!(decoded_legacy.change_requests.is_empty());
+        fs::write(&snap_path, env_json)?;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        drop(listener);
+
+        let eps = LiveEndpoints {
+            aspen_endpoint: None,
+            lattice_endpoint: None,
+            fabric_peer: Some(format!("iroh://{node_b}@192.168.1.12:9444")),
+            authority_response_path: None,
+        };
+        let cfg = FleetServerConfig {
+            bind: addr.to_string(),
+            generation: 1,
+            max_requests: 0,
+            redb_snapshot_path: Some(snap_path.display().to_string()),
+            redb_db_path: Some(dir.join("leader.redb").display().to_string()),
+            peer_trust_root: Some(node_b),
+            local_node_id: Some(node_a),
+            local_write_token_file: Some(tok_file.display().to_string()),
+            capability_pubkey_file: Some(pubkeys_file.display().to_string()),
+            unix_bind: Some(uds_path.display().to_string()),
+            uds_allow_uids: vec![my_uid],
+            strict_uds_cap_auth: true,
+            role: NodeRole::Leader,
+            ..FleetServerConfig::default()
+        };
+
+        let srv = std::thread::spawn(move || serve_fleet_http(&cfg, &eps, "w41-changes-cluster"));
+        let mut ready = false;
+        for _ in 0..80 {
+            if TcpStream::connect(addr).is_ok() {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if !ready {
+            if srv.is_finished() {
+                return Err(te(&format!("w41 server exited early: {:?}", srv.join())).into());
+            }
+            return Err(te("w41 server failed to start").into());
+        }
+
+        let send_tcp = |method: &str,
+                        path: &str,
+                        auth_hdr: Option<&str>,
+                        body: &[u8]|
+         -> Result<(u16, String), Box<dyn Error>> {
+            let mut s = TcpStream::connect(addr)?;
+            let auth = auth_hdr.map_or_else(String::new, |h| format!("Authorization: {h}\r\n"));
+            s.write_all(
+                format!(
+                    "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .as_bytes(),
+            )?;
+            s.write_all(body)?;
+            let mut raw = String::new();
+            s.read_to_string(&mut raw)?;
+            let code = raw
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u16>().ok())
+                .ok_or_else(|| te(&format!("bad HTTP response: {raw}")))?;
+            let resp_body = raw
+                .split_once("\r\n\r\n")
+                .map_or_else(String::new, |(_, b)| b.to_owned());
+            Ok((code, resp_body))
+        };
+
+        let head_b3 = Blake3Hex64::hash_bytes(b"w41-cr-head-v1").to_wire();
+        let wrong_b3 = Blake3Hex64::hash_bytes(b"w41-cr-head-wrong").to_wire();
+        let gate_b3 = Blake3Hex64::hash_bytes(b"w41-cr-gate-v1").to_wire();
+        let cas_b3 = Blake3Hex64::hash_bytes(b"w41-cr-cas-bundle-v1").to_wire();
+        let submit_body = serde_json::json!({
+            "change_id": "cr-w41-tcb",
+            "repo": "OnixResearch/kiln2",
+            "tier": "core-infra",
+            "base_branch": "main",
+            "head_sha": "deadbeef1234567890",
+            "head_digest": head_b3,
+            "route_kind": "human_ban5_approval_required",
+            "gate_digest": gate_b3,
+            "cas_bundle_hash": cas_b3,
+            "changed_files": ["crates/kiln-cli/src/server.rs", "crates/kiln-cli/src/main.rs"]
+        })
+        .to_string();
+
+        // (1) Negative-deny: unauthenticated TCP POST /v1/changes and /v1/changes/decide MUST return 401 under strict_uds_cap_auth.
+        let (u1, b_u1) = send_tcp("POST", "/v1/changes", None, submit_body.as_bytes())?;
+        assert_eq!(
+            u1, 401,
+            "unauthenticated TCP POST /v1/changes must be 401: {b_u1}"
+        );
+        let decide_wrong = serde_json::json!({
+            "change_id": "cr-w41-tcb",
+            "decision": "approve_ban5",
+            "operator_id": "brittonr",
+            "expected_head_digest": wrong_b3,
+            "note": "TOCTOU mismatch test"
+        })
+        .to_string();
+        let (u2, b_u2) = send_tcp("POST", "/v1/changes/decide", None, decide_wrong.as_bytes())?;
+        assert_eq!(
+            u2, 401,
+            "unauthenticated TCP POST /v1/changes/decide must be 401: {b_u2}"
+        );
+
+        // (2) Negative-deny: placeholder head_digest via UDS MUST fail closed 400.
+        let bad_placeholder = serde_json::json!({
+            "change_id": "cr-w41-bad",
+            "repo": "OnixResearch/kiln2",
+            "tier": "core-infra",
+            "base_branch": "main",
+            "head_sha": "deadbeef",
+            "head_digest": format!("b3:{}", "1".repeat(64)),
+            "route_kind": "human_ban5_approval_required",
+            "gate_digest": gate_b3,
+            "cas_bundle_hash": cas_b3,
+            "changed_files": []
+        })
+        .to_string();
+        let ph_res = vault::run_uds_req(&vault::UdsReqArgs {
+            socket: uds_path.display().to_string(),
+            method: "POST".into(),
+            path: "/v1/changes".into(),
+            body: Some(bad_placeholder),
+        })?;
+        assert_eq!(
+            ph_res["status"], 400,
+            "placeholder head_digest must be 400: {ph_res}"
+        );
+
+        // (3) Submit change request via UDS SO_PEERCRED -> 200 Open.
+        let sub_res = vault::run_uds_req(&vault::UdsReqArgs {
+            socket: uds_path.display().to_string(),
+            method: "POST".into(),
+            path: "/v1/changes".into(),
+            body: Some(submit_body),
+        })?;
+        assert_eq!(
+            sub_res["status"], 200,
+            "UDS POST /v1/changes failed: {sub_res}"
+        );
+        assert_eq!(sub_res["body"]["ok"], true);
+        assert_eq!(sub_res["body"]["change"]["change_id"], "cr-w41-tcb");
+        assert_eq!(sub_res["body"]["change"]["status"], "open");
+        assert_eq!(sub_res["body"]["replicated_peers_ok"], 0);
+
+        // (4) GET /v1/changes (read-only cacheable) -> count=1, open_count=1.
+        let (gc1, gb1) = loopback_http_req(addr, "GET", "/v1/changes", None, None)?;
+        assert_eq!(gc1, 200, "GET /v1/changes failed: {gb1}");
+        let gj1: serde_json::Value = serde_json::from_str(&gb1)?;
+        assert_eq!(gj1["schema"], "kiln2.change-requests.v1");
+        assert_eq!(gj1["count"], 1);
+        assert_eq!(gj1["open_count"], 1);
+        assert_eq!(gj1["approved_count"], 0);
+        assert_eq!(gj1["landed_count"], 0);
+        assert_eq!(gj1["changes"][0]["change_id"], "cr-w41-tcb");
+
+        // (5) Negative-deny: unknown change_id -> 404; wrong expected_head_digest -> 409 (TOCTOU guard).
+        let missing_body = serde_json::json!({
+            "change_id": "cr-does-not-exist",
+            "decision": "approve_ban5",
+            "operator_id": "brittonr",
+            "expected_head_digest": head_b3
+        })
+        .to_string();
+        let miss_res = vault::run_uds_req(&vault::UdsReqArgs {
+            socket: uds_path.display().to_string(),
+            method: "POST".into(),
+            path: "/v1/changes/decide".into(),
+            body: Some(missing_body),
+        })?;
+        assert_eq!(
+            miss_res["status"], 404,
+            "unknown change_id must be 404: {miss_res}"
+        );
+
+        let wrong_res = vault::run_uds_req(&vault::UdsReqArgs {
+            socket: uds_path.display().to_string(),
+            method: "POST".into(),
+            path: "/v1/changes/decide".into(),
+            body: Some(decide_wrong),
+        })?;
+        assert_eq!(
+            wrong_res["status"], 409,
+            "wrong expected_head_digest must be 409: {wrong_res}"
+        );
+
+        // (6) Ban-5 Approve via Ed25519 aspen.cap.v1 capability over TCP -> 200 approved_ban5.
+        let approve_body = serde_json::json!({
+            "change_id": "cr-w41-tcb",
+            "decision": "approve_ban5",
+            "operator_id": "brittonr",
+            "expected_head_digest": head_b3,
+            "note": "Ban-5 negative-deny verified"
+        })
+        .to_string();
+        let (ac, ab) = send_tcp(
+            "POST",
+            "/v1/changes/decide",
+            Some(&format!("Capability {cap_tok}")),
+            approve_body.as_bytes(),
+        )?;
+        assert_eq!(ac, 200, "Capability approve_ban5 failed: {ab}");
+        let aj: serde_json::Value = serde_json::from_str(&ab)?;
+        assert_eq!(aj["ok"], true);
+        assert_eq!(aj["change"]["status"], "approved_ban5");
+        assert_eq!(aj["change"]["decided_by"], "brittonr");
+        assert_eq!(
+            aj["change"]["decision_note"],
+            "Ban-5 negative-deny verified"
+        );
+
+        let (gc2, gb2) = loopback_http_req(addr, "GET", "/v1/changes", None, None)?;
+        assert_eq!(gc2, 200);
+        let gj2: serde_json::Value = serde_json::from_str(&gb2)?;
+        assert_eq!(gj2["open_count"], 0);
+        assert_eq!(gj2["approved_count"], 1);
+        assert_eq!(gj2["landed_count"], 0);
+
+        // (7) Mark Landed via UDS -> 200 landed, GET counts updated.
+        let land_body = serde_json::json!({
+            "change_id": "cr-w41-tcb",
+            "decision": "mark_landed",
+            "operator_id": "merge-train",
+            "expected_head_digest": head_b3,
+            "note": "landed on main"
+        })
+        .to_string();
+        let land_res = vault::run_uds_req(&vault::UdsReqArgs {
+            socket: uds_path.display().to_string(),
+            method: "POST".into(),
+            path: "/v1/changes/decide".into(),
+            body: Some(land_body),
+        })?;
+        assert_eq!(land_res["status"], 200, "mark_landed failed: {land_res}");
+        assert_eq!(land_res["body"]["change"]["status"], "landed");
+
+        let (gc3, gb3) = loopback_http_req(addr, "GET", "/v1/changes", None, None)?;
+        assert_eq!(gc3, 200);
+        let gj3: serde_json::Value = serde_json::from_str(&gb3)?;
+        assert_eq!(gj3["count"], 1);
+        assert_eq!(gj3["open_count"], 0);
+        assert_eq!(gj3["approved_count"], 0);
+        assert_eq!(gj3["landed_count"], 1);
+
+        // (8) Flight-Recorder trace export + deterministic replay must succeed for change_submit & change_decide!
+        let (tc, tb) = loopback_http_req(addr, "GET", "/v1/trace/export", None, None)?;
+        assert_eq!(tc, 200, "GET /v1/trace/export failed: {tb}");
+        let (rc, rb) =
+            loopback_http_req(addr, "POST", "/v1/trace/replay", None, Some(tb.as_bytes()))?;
+        assert_eq!(rc, 200, "POST /v1/trace/replay failed: {rb}");
+        let rj: serde_json::Value = serde_json::from_str(&rb)?;
+        assert_eq!(rj["ok"], true, "change request trace replay diverged: {rb}");
+        assert_eq!(rj["deterministic"], true);
+        assert_eq!(rj["merkle_chain_valid"], true);
+        assert_eq!(rj["replayed_turns"], 3);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

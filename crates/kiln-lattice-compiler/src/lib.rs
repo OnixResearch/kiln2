@@ -76,9 +76,10 @@ pub use rising_tide_mandate::{
     required_non_claims,
 };
 pub use speculative_dispatch::{
-    DispatchAdmissionPolicy, DispatchRejectReason, DispatchRoute, MAX_SPECULATIVE_BATCH_SIZE,
-    ProofReceiptRef, RepoTier, SPECULATIVE_DISPATCH_SCHEMA, SpeculativeTrainBatch,
-    SpeculativeTrainItem, evaluate_speculative_dispatch, speculative_dispatch_digest,
+    DispatchAdmissionPolicy, DispatchRejectReason, DispatchRoute, ExecutabilityVerdict,
+    MAX_SPECULATIVE_BATCH_SIZE, ProofReceiptRef, QuarantineReason, RepoTier,
+    SPECULATIVE_DISPATCH_SCHEMA, SpeculativeTrainBatch, SpeculativeTrainItem,
+    evaluate_cairn_executability, evaluate_speculative_dispatch, speculative_dispatch_digest,
 };
 pub use wave_dispatch::{
     CAP_ASPEN_CORE, CAP_AUTONOMOUS_NON_TCB, CAP_MANTLE_NO_NIX, CAP_TCB_HUMAN_BAN5,

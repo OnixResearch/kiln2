@@ -53,6 +53,17 @@ def_fns! {
         for item in &batch.items { h_put! { h, b"\x1e", item.change_id.trim().as_bytes(), b"|", item.repo.trim().as_bytes(), b"|", item.tier.as_str().as_bytes(), b"|", item.head_digest.trim().as_bytes() }; for u in &item.footprint_units { h_put! { h, b"\x1f", u.trim().as_bytes() }; } for p in &item.proof_receipts { h_put! { h, b"\x1d", p.receipt_id.trim().as_bytes(), b":", p.verifier.trim().as_bytes(), b":", p.digest.trim().as_bytes() }; } }
         for nc in &batch.non_claims { h_put! { h, b"\x1c", nc.trim().as_bytes() }; } crate::b3_done(&h)
     }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "snake_case")] pub enum QuarantineReason { EmptySpec, NoUncheckedTasks, NixBuildRequired, ExternalHostedRunnerRequired }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "snake_case")] pub enum ExecutabilityVerdict { Executable { unchecked_tasks: usize }, Quarantined(QuarantineReason) }
+    #[must_use] pub fn evaluate_cairn_executability(tasks_md: &str, proposal_md: &str) -> ExecutabilityVerdict {
+        if tasks_md.trim().is_empty() { return ExecutabilityVerdict::Quarantined(QuarantineReason::EmptySpec); }
+        let unchecked_tasks = tasks_md.lines().filter(|l| l.trim_start().starts_with("- [ ]")).count();
+        if unchecked_tasks == 0 { return ExecutabilityVerdict::Quarantined(QuarantineReason::NoUncheckedTasks); }
+        let body = format!("{tasks_md}\n{proposal_md}").to_ascii_lowercase();
+        if ["macos-15", "ubuntu-24.04", "both native runners", "hosted runner", "hosted package job", "github actions"].iter().any(|p| body.contains(p)) { ExecutabilityVerdict::Quarantined(QuarantineReason::ExternalHostedRunnerRequired) }
+        else if body.contains("nix build") || body.contains("nix develop") || (body.contains("flake.nix") && body.contains("derivation")) { ExecutabilityVerdict::Quarantined(QuarantineReason::NixBuildRequired) }
+        else { ExecutabilityVerdict::Executable { unchecked_tasks } }
+    }
 }
 
 #[cfg(test)]
@@ -284,5 +295,147 @@ mod tests {
             evaluate_speculative_dispatch(&valid_batch(Vec::new()), &policy),
             DispatchRoute::Rejected(DispatchRejectReason::EmptyBatch)
         );
+    }
+
+    #[test]
+    fn cairn_executability_quarantines_poison_pills_and_hosted_runners() {
+        // Real poison pill pattern: compiler-lab:fix-package-ci-selector (hosted runners + nix build).
+        let compiler_lab_poison_tasks = "\
+# Tasks
+## Phase 1: Implementation
+- [x] [serial] Replace the selector in the package job.
+## Phase 2: Verification
+- [ ] [serial] Run the package job on both native runners. Confirm that the job uses the Nix build exit status.
+## Later verification
+```sh
+nix build .#compiler-lab --no-link --print-out-paths
+```
+The matrix holds `ubuntu-24.04` and `macos-15`. The hosted package job remains the acceptance check.
+";
+        let compiler_lab_poison_proposal = "\
+# Build the exported package in CI
+The pull request check reaches the derivation that `flake.nix` exports as `packages.<system>.compiler-lab`.
+";
+        assert_eq!(
+            evaluate_cairn_executability(compiler_lab_poison_tasks, compiler_lab_poison_proposal),
+            ExecutabilityVerdict::Quarantined(QuarantineReason::ExternalHostedRunnerRequired)
+        );
+
+        // Hosted-runner markers individually trigger ExternalHostedRunnerRequired.
+        for marker in [
+            "macos-15",
+            "ubuntu-24.04",
+            "both native runners",
+            "hosted runner",
+            "hosted package job",
+            "GitHub Actions",
+        ] {
+            let tasks = format!("- [ ] Verify artifact on {marker}\n");
+            assert_eq!(
+                evaluate_cairn_executability(&tasks, ""),
+                ExecutabilityVerdict::Quarantined(QuarantineReason::ExternalHostedRunnerRequired),
+                "expected hosted-runner quarantine for marker `{marker}`"
+            );
+        }
+
+        // Nix-only poison pills (without hosted runners) trigger NixBuildRequired.
+        assert_eq!(
+            evaluate_cairn_executability(
+                "- [ ] Run `nix build .#compiler-lab --no-link` and confirm exit 0.\n",
+                "Local verification only."
+            ),
+            ExecutabilityVerdict::Quarantined(QuarantineReason::NixBuildRequired)
+        );
+        assert_eq!(
+            evaluate_cairn_executability(
+                "- [ ] Enter `nix develop` shell and execute package check.\n",
+                ""
+            ),
+            ExecutabilityVerdict::Quarantined(QuarantineReason::NixBuildRequired)
+        );
+        assert_eq!(
+            evaluate_cairn_executability(
+                "- [ ] Verify package output.\n",
+                "Builds the derivation exported by `flake.nix`."
+            ),
+            ExecutabilityVerdict::Quarantined(QuarantineReason::NixBuildRequired)
+        );
+    }
+
+    #[test]
+    fn cairn_executability_admits_clean_rust_cairns_and_rejects_empty_or_completed() -> TestResult {
+        // Clean Rust Cairns (security-lab / inference-lab) with 3 unchecked Rust tasks are executable.
+        let security_lab_tasks = "\
+# Tasks
+## Phase 1 — Target Pinning
+- [ ] [serial] Pin `source_repo`, `source_revision`, and `target_repo` on receipts.
+- [ ] [serial] Add `arm:framed-exact-binding` adversarial cases.
+## Phase 2 — Verification
+- [ ] [serial] Pass `cargo test` and `cargo clippy --all-targets -- -D warnings`.
+";
+        assert_eq!(
+            evaluate_cairn_executability(
+                security_lab_tasks,
+                "Extend security-lab adversarial suite in pure Rust."
+            ),
+            ExecutabilityVerdict::Executable { unchecked_tasks: 3 }
+        );
+
+        let inference_lab_tasks = "\
+# Tasks
+- [ ] Add `DualParityGate` and `KernelAssumptionManifest` in `src/decode_megakernels.rs`.
+- [ ] Emit pinned `mneme.lab-run.v1` receipts from `src/deepseek_spark.rs`.
+- [ ] Add regression tests and pass `cargo test` and `cargo clippy --all-targets -- -D warnings`.
+";
+        assert_eq!(
+            evaluate_cairn_executability(
+                inference_lab_tasks,
+                "Add dual-parity gate and assumption audit in inference-lab."
+            ),
+            ExecutabilityVerdict::Executable { unchecked_tasks: 3 }
+        );
+
+        // Completed Cairn (all tasks checked) -> NoUncheckedTasks.
+        let completed_tasks = "\
+# Tasks
+- [x] Implement parser.
+- [x] Pass `cargo test`.
+";
+        assert_eq!(
+            evaluate_cairn_executability(completed_tasks, "Completed pure Rust Cairn."),
+            ExecutabilityVerdict::Quarantined(QuarantineReason::NoUncheckedTasks)
+        );
+
+        // Empty or whitespace-only spec -> EmptySpec.
+        assert_eq!(
+            evaluate_cairn_executability("", "Proposal without tasks."),
+            ExecutabilityVerdict::Quarantined(QuarantineReason::EmptySpec)
+        );
+        assert_eq!(
+            evaluate_cairn_executability("   \n\t  \n", ""),
+            ExecutabilityVerdict::Quarantined(QuarantineReason::EmptySpec)
+        );
+
+        // Snake-case serde round-trip for ExecutabilityVerdict and QuarantineReason.
+        let exec = ExecutabilityVerdict::Executable { unchecked_tasks: 3 };
+        let exec_json = serde_json::to_string(&exec)?;
+        assert_eq!(exec_json, r#"{"executable":{"unchecked_tasks":3}}"#);
+        assert_eq!(
+            serde_json::from_str::<ExecutabilityVerdict>(&exec_json)?,
+            exec
+        );
+
+        let quar =
+            ExecutabilityVerdict::Quarantined(QuarantineReason::ExternalHostedRunnerRequired);
+        let quar_json = serde_json::to_string(&quar)?;
+        assert_eq!(
+            quar_json,
+            r#"{"quarantined":"external_hosted_runner_required"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ExecutabilityVerdict>(&quar_json)?,
+            quar
+        );
+        Ok(())
     }
 }

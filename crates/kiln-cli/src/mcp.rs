@@ -20,10 +20,8 @@ consts! {
 }
 copy_enum! { pub McpTrustDomain { Production, DevEphemeral } pub McpWriteMode { ReadWrite, ShadowReadOnly } }
 dto! {
-    pub McpRequest { pub jsonrpc: String, #[serde(default)] pub id: Value, pub method: String, #[serde(default)] pub params: Value }
     pub McpErrorBody { pub code: i32, pub message: String }
     pub McpResponse { pub jsonrpc: String, pub id: Value, #[serde(skip_serializing_if = "Option::is_none")] pub result: Option<Value>, #[serde(skip_serializing_if = "Option::is_none")] pub error: Option<McpErrorBody> }
-    ToolCallParams { name: String, #[serde(default)] arguments: Value, #[serde(default, rename = "_meta")] _meta: Option<Value> }
     ApplyCommandArgs { capability_token: String, group_id: String, profile: String, generation: u64, group_binding_ref: String, command: SdlcCommand }
 }
 plain_struct! {
@@ -31,6 +29,8 @@ plain_struct! {
 }
 type RpcRes<T = Value> = Result<T, (i32, String)>;
 def_fns! {
+    #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)] pub struct McpRequest { pub jsonrpc: String, #[serde(default)] pub id: Value, pub method: String, #[serde(default)] pub params: Value }
+    #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)] struct ToolCallParams { name: String, #[serde(default)] arguments: Value, #[serde(default, rename = "_meta")] _meta: Option<Value> }
     pub(crate) fn has_secret(s: &str) -> bool { is_secret_value(s) || contains_secret_token(s) }
     fn chk(ok: bool, code: i32, msg: &str) -> RpcRes<()> { map_match! { ok => { true => Ok(()), false => Err((code, msg.into())) } } }
     fn resp(id: Value, r: RpcRes) -> McpResponse { map_match! { r => { Ok(v) => mk! { McpResponse { jsonrpc: "2.0".into(), id, result: Some(v), error: None } }, Err((code, msg)) => mk! { McpResponse { jsonrpc: "2.0".into(), id, result: None, error: Some(McpErrorBody { code, message: if has_secret(&msg) { "redacted error".into() } else { msg } }) } } } } }
@@ -337,10 +337,13 @@ mod tests {
         assert_eq!(unknown_tool.error.as_ref().map(|e| e.code), Some(-32601));
 
         let unknown_field = handle_mcp_jsonrpc_line(
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{},"rogue":true}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"kiln2_status","arguments":{"rogue":true}}}"#,
             &mut state,
         );
-        assert_eq!(unknown_field.error.as_ref().map(|e| e.code), Some(-32700));
+        assert_eq!(unknown_field.error.as_ref().map(|e| e.code), Some(-32602));
+
+        let malformed = handle_mcp_jsonrpc_line(r#"{"jsonrpc":"2.0""#, &mut state);
+        assert_eq!(malformed.error.as_ref().map(|e| e.code), Some(-32700));
 
         let oversized = "x".repeat(MAX_MCP_FRAME_BYTES + 1);
         let over_resp = handle_mcp_jsonrpc_line(&oversized, &mut state);
@@ -592,6 +595,72 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_2025_envelope_extra_fields_succeed_and_secret_args_rejected() -> TestResult {
+        let mut st = McpServerState::new("onix-prod", McpTrustDomain::Production, 1_000)?;
+        for name in ["kiln2_status", "kiln2_claims"] {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "clientTraceId": "mcp-2025-ext",
+                "params": {
+                    "name": name,
+                    "arguments": {},
+                    "_meta": { "progressToken": 1 },
+                    "progressToken": 1,
+                    "task": {}
+                }
+            });
+            let resp = handle_mcp_jsonrpc_line(&req.to_string(), &mut st);
+            assert!(resp.error.is_none(), "{name} failed: {:?}", resp.error);
+        }
+
+        let acq = json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "tools/call",
+            "params": {
+                "name": "kiln2_claim_acquire",
+                "arguments": {
+                    "holder": { "session_id": "sess-mcp-2025", "host": "aspen1" },
+                    "scopes": [{ "target": "OnixResearch/kiln2", "unit": "crates/kiln-cli" }],
+                    "lease_secs": 60,
+                    "purpose": "mcp 2025 envelope compatibility test",
+                    "now_secs": 1_000
+                },
+                "_meta": { "progressToken": "p-2" },
+                "progressToken": 2,
+                "task": { "ttl": 30 }
+            }
+        });
+        let acq_resp = handle_mcp_jsonrpc_line(&acq.to_string(), &mut st);
+        assert!(
+            acq_resp.error.is_none(),
+            "acquire failed: {:?}",
+            acq_resp.error
+        );
+
+        let secret = "ghp_1234567890abcdef1234567890abcdef1234";
+        let secret_req = json!({
+            "jsonrpc": "2.0",
+            "id": 103,
+            "method": "tools/call",
+            "params": {
+                "name": "kiln2_status",
+                "arguments": { "cluster": secret },
+                "_meta": { "progressToken": 3 },
+                "progressToken": 3,
+                "task": {}
+            }
+        });
+        let secret_resp = handle_mcp_jsonrpc_line(&secret_req.to_string(), &mut st);
+        let err = secret_resp.error.ok_or("expected secret rejection")?;
+        assert_eq!(err.code, -32003);
+        assert!(!err.message.contains(secret));
         Ok(())
     }
 }

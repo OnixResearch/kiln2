@@ -87,6 +87,7 @@ err_enum! { pub ActorError {
     Claim(#[from] kd::ClaimError) => "claim FSM error: {0}", Drain(#[from] kd::DrainError) => "host drain FSM error: {0}",
     MergeTrain(#[from] kd::MergeTrainError) => "merge-train gate error: {0}", Dataspace(#[from] DataspaceError) => "Aspen dataspace kernel error: {0}",
     Partition(#[from] PartitionError) => "Multi-Raft partition error: {0}", ServiceFsm(#[from] ServiceFsmError) => "Aspen service FSM error: {0}",
+    ProllyBuild(String) => "prolly snapshot build failed: {0}",
 } }
 
 fn encode_scopes(s: &BTreeSet<kd::ClaimScope>) -> PackedValue {

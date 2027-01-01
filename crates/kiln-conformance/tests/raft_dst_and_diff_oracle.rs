@@ -191,7 +191,8 @@ const fn classify_actor_result(res: &Result<SdlcTransitionReceipt, ActorError>) 
             | ActorError::MergeTrain(_)
             | ActorError::Dataspace(_)
             | ActorError::Partition(_)
-            | ActorError::ServiceFsm(_) => OutcomeClass::ErrOther,
+            | ActorError::ServiceFsm(_)
+            | ActorError::ProllyBuild(_) => OutcomeClass::ErrOther,
         },
     }
 }

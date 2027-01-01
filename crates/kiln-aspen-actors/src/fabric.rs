@@ -60,17 +60,19 @@ def_fns! {
             Ok(mk! { Self { kind: str_f(&r.fields, 0, "kiln.fabric.reply")?, cluster: str_f(&r.fields, 1, "kiln.fabric.reply")?, sequence: u64_f(&r.fields, 2, "kiln.fabric.reply")?, current_fence: u64_f(&r.fields, 3, "kiln.fabric.reply")?, active_claims: u64_f(&r.fields, 4, "kiln.fabric.reply")?, state_digest: str_f(&r.fields, 5, "kiln.fabric.reply")?, prolly_root: str_f(&r.fields, 6, "kiln.fabric.reply")?, checkpoint_ref: str_f(&r.fields, 7, "kiln.fabric.reply")?, blob_ref: str_f(&r.fields, 8, "kiln.fabric.reply")?, logical_now_ms: u64_f(&r.fields, 9, "kiln.fabric.reply")? } })
         }
     }
+    fn bounded_prolly_key(prefix: &str, raw: &str) -> Vec<u8> { if prefix.len().saturating_add(raw.len()) <= 64 { format!("{prefix}{raw}").into_bytes() } else { let h = kd::Blake3Hex64::hash_bytes(raw.as_bytes()).to_hex(); format!("{prefix}b3:{}", h.get(..32).unwrap_or(&h)).into_bytes() } }
+    fn bounded_prolly_value(encoded: Vec<u8>) -> Vec<u8> { if encoded.len() <= 1_024 { encoded } else { encode_canonical_bytes(&rec!["kiln2.aspen.value-digest.v1"; pb::string(kd::Blake3Hex64::hash_bytes(&encoded).to_wire())]) } }
     pub fn build_prolly_preserves_snapshot(snap: &SdlcDataspaceSnapshot, extra_kv: &[(&str, &[u8])]) -> Result<ProllyPreservesSnapshot, ActorError> {
-        let profile = standard_prolly_profile().map_err(|_| ActorError::EmptyActorId)?;
+        let profile = standard_prolly_profile().map_err(|e| ActorError::ProllyBuild(format!("{e:?}")))?;
         let mut kvs: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-        for (k, v) in [("meta/cluster", pb::string(&snap.cluster_id)), ("meta/sequence", pb::u64_value(snap.sequence)), ("meta/fence", pb::u64_value(snap.current_fence)), ("meta/digest", pb::string(snap.state_digest.to_wire()))] { kvs.insert(k.as_bytes().to_vec(), encode_canonical_bytes(&v)); }
+        for (k, v) in [("meta/cluster", pb::string(&snap.cluster_id)), ("meta/sequence", pb::u64_value(snap.sequence)), ("meta/fence", pb::u64_value(snap.current_fence)), ("meta/digest", pb::string(snap.state_digest.to_wire()))] { kvs.insert(k.as_bytes().to_vec(), bounded_prolly_value(encode_canonical_bytes(&v))); }
         let mut claim_vals = Vec::with_capacity(snap.active_claims.len());
-        for c in &snap.active_claims { let pv = encode_claim_assertion(c); kvs.insert(format!("claims/{}", c.id.0).into_bytes(), encode_canonical_bytes(&pv)); claim_vals.push(pv); }
-        for (h, d) in &snap.host_drains { kvs.insert(format!("drains/{h}").into_bytes(), encode_canonical_bytes(&encode_drain_assertion(d))); }
-        for (id, v) in &snap.merge_verdicts { kvs.insert(format!("verdicts/{id}").into_bytes(), encode_canonical_bytes(&encode_merge_verdict_assertion(v))); }
-        for (k, v) in extra_kv { kvs.insert(k.as_bytes().to_vec(), (*v).to_vec()); }
+        for c in &snap.active_claims { let pv = encode_claim_assertion(c); kvs.insert(bounded_prolly_key("claims/", &c.id.0), bounded_prolly_value(encode_canonical_bytes(&pv))); claim_vals.push(pv); }
+        for (h, d) in &snap.host_drains { kvs.insert(bounded_prolly_key("drains/", h), bounded_prolly_value(encode_canonical_bytes(&encode_drain_assertion(d)))); }
+        for (id, v) in &snap.merge_verdicts { kvs.insert(bounded_prolly_key("verdicts/", id), bounded_prolly_value(encode_canonical_bytes(&encode_merge_verdict_assertion(v)))); }
+        for (k, v) in extra_kv { kvs.insert(bounded_prolly_key("", k), bounded_prolly_value((*v).to_vec())); }
         let entries: Vec<SemanticEntry> = kvs.into_iter().map(|(key, value)| mk! { SemanticEntry { key, value } }).collect();
-        let root = build_map(&profile, &entries).map_err(|_| ActorError::EmptyActorId)?;
+        let root = build_map(&profile, &entries).map_err(|e| ActorError::ProllyBuild(format!("{e:?}")))?;
         let (r, blks) = (root.snapshot.root, root.snapshot.blocks.into_iter().map(|b| (b.node_ref.as_str().strip_prefix("blake3:").unwrap_or(b.node_ref.as_str()).to_string(), b.bytes)).collect());
         let doc = rec!["kiln2.aspen.state-snapshot.v1"; pb::string(PROLLY_PRESERVES_ENCODING), pb::string(&snap.cluster_id), pb::u64_value(snap.sequence), pb::u64_value(snap.current_fence), pb::string(snap.state_digest.to_wire()), pb::string(r.root_ref.as_str()), pb::sequence(claim_vals)];
         Ok(mk! { ProllyPreservesSnapshot { root_ref: r.root_ref.as_str().to_string(), top_node_ref: r.top_node_ref.as_str().to_string(), height: r.height, entry_count: r.entry_count, blocks: blks, canonical_preserves: encode_canonical_bytes(&doc) } })
@@ -145,4 +147,118 @@ def_fns! {
         }
     }
     impl ServiceHandler for KilnFabricComponent { fn service_descriptor(&self) -> ComponentDescriptor { Self::DESCRIPTOR } }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{collections::BTreeSet, string::ToString, vec};
+
+    use super::*;
+    use crate::actor::SdlcTransitionOutcome;
+
+    #[test]
+    fn prolly_snapshot_bounds_oversized_keys_and_values_deterministically() -> Result<(), ActorError>
+    {
+        let mut actor = SdlcDataspaceActor::new("kiln-prod", "sdlc-actor", 99)?;
+
+        // Claim whose canonical Preserves encoding exceeds 1,500 bytes.
+        let mut scopes = BTreeSet::new();
+        for idx in 0..24 {
+            scopes.insert(kd::ClaimScope {
+                target: "OnixResearch/kiln2".to_string(),
+                unit: format!("crates/kiln-aspen-actors/src/unit_{idx:02}_subsystem"),
+            });
+        }
+        let long_purpose = "oversized-claim-purpose-".repeat(40);
+        let claim_rcpt = actor.apply(SdlcCommand::AcquireClaim(kd::ClaimRequest {
+            holder: kd::HolderId {
+                session_id: "sess-oversized".to_string(),
+                host: "aspen1".to_string(),
+            },
+            scopes,
+            purpose: long_purpose,
+            lease_ms: 60_000,
+            now_ms: 1_000,
+            force_whole: false,
+            whole_reason: None,
+        }))?;
+        let SdlcTransitionOutcome::ClaimAcquired(lease) = claim_rcpt.outcome else {
+            return Err(ActorError::ProllyBuild(
+                "expected ClaimAcquired outcome".to_string(),
+            ));
+        };
+        assert!(
+            encode_canonical_bytes(&encode_claim_assertion(&lease)).len() > 1_500,
+            "test claim encoding must exceed 1,500 bytes"
+        );
+
+        // 100-byte host drain ID (> 64 bytes with `drains/` prefix).
+        let long_host = format!("host-{}", "a".repeat(95));
+        assert_eq!(long_host.len(), 100);
+        actor.apply(SdlcCommand::StartDrain(kd::HostDrainRequest {
+            host: long_host,
+            destination_host: "aspen2".to_string(),
+            reason: "rolling maintenance".to_string(),
+            budget: kd::FleetDisruptionBudget {
+                total_hosts: 3,
+                currently_unavailable: 0,
+                max_unavailable: 1,
+                min_available: 2,
+            },
+            raft_voters_total: 3,
+            raft_voters_healthy_after_drain: 2,
+            movable_guest_ids: vec!["guest-1".to_string()],
+            pinned_workload_ids: Vec::new(),
+            allow_pinned_stop: false,
+            now_ms: 2_000,
+        }))?;
+
+        // Production 67-byte verdict key + 120-byte merge-verdict change_id.
+        let prod_change_id =
+            "hardened-wasmtime-runtime--add-named-component-byte-method".to_string();
+        assert!("verdicts/".len() + prod_change_id.len() > 64);
+        let long_change_id = format!("{prod_change_id}--{}", "x".repeat(60));
+        assert_eq!(long_change_id.len(), 120);
+        for cid in [prod_change_id, long_change_id] {
+            actor.apply(SdlcCommand::RecordMergeVerdict(kd::MergeGateVerdict {
+                change_id: cid,
+                admitted: true,
+                gate_digest: kd::Blake3Hex64::hash_bytes(b"gate-ok"),
+                reasons: vec!["ok".to_string()],
+            }))?;
+        }
+
+        let snap = actor.snapshot();
+        let extra_key = format!("extra/{}", "k".repeat(80));
+        let extra_val = vec![0x5au8; 2_048];
+        let extra = [(extra_key.as_str(), extra_val.as_slice())];
+
+        let prolly_a = build_prolly_preserves_snapshot(&snap, &extra)?;
+        let prolly_b = build_prolly_preserves_snapshot(&snap, &extra)?;
+
+        assert_eq!(prolly_a, prolly_b);
+        assert_eq!(prolly_a.root_ref, prolly_b.root_ref);
+        assert!(prolly_a.root_ref.starts_with("blake3:"));
+        assert!(!prolly_a.blocks.is_empty());
+        // 4 meta + 1 claim + 1 drain + 2 verdicts + 1 extra = 9 entries
+        assert_eq!(prolly_a.entry_count, 9);
+
+        // Direct helper invariants.
+        assert_eq!(bounded_prolly_key("verdicts/", "short"), b"verdicts/short");
+        let hashed_key = bounded_prolly_key("verdicts/", &"z".repeat(120));
+        assert!(hashed_key.len() <= 64);
+        assert!(hashed_key.starts_with(b"verdicts/b3:"));
+
+        let small_val = b"small".to_vec();
+        assert_eq!(bounded_prolly_value(small_val.clone()), small_val);
+        let digest_val = bounded_prolly_value(vec![0xabu8; 1_500]);
+        assert!(digest_val.len() < 128);
+
+        let err = ActorError::ProllyBuild("KeyLimitExceeded".to_string());
+        assert_eq!(
+            err.to_string(),
+            "prolly snapshot build failed: KeyLimitExceeded"
+        );
+        Ok(())
+    }
 }

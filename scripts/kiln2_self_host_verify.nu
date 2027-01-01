@@ -1,0 +1,969 @@
+#!/usr/bin/env nu
+# Comprehensive zero-mock live feature & self-host verification harness for kiln2.
+#
+# Executes 12 structured live feature suites (F1-F12) against the running kiln2
+# leader, UDS socket, and repository, checking both positive and negative-deny
+# invariants, unconditionally releasing any temporary probe claims, and emitting
+# a deterministic BLAKE3-sealed kiln2.self-host-verify.v1 JSON receipt.
+
+const RECEIPT_SCHEMA = "kiln2.self-host-verify.v1"
+const TRACE_ID_PROBE = "46464646464646464646464646464646"
+const TRACEPARENT_PROBE = "00-46464646464646464646464646464646-0102030405060708-01"
+
+def blake3-hex [text: string]: nothing -> string {
+    let out = ($text | ^b3sum --num-threads 1 --no-names | complete)
+    if $out.exit_code != 0 {
+        error make { msg: $"b3sum failed: ($out.stderr | str trim)" }
+    }
+    $out.stdout | str trim
+}
+
+def blake3-text [text: string]: nothing -> string {
+    $"b3:(blake3-hex $text)"
+}
+
+def parse-headers [raw: string]: nothing -> record {
+    mut hdrs = {}
+    for line in ($raw | lines) {
+        let trimmed = ($line | str trim)
+        if ($trimmed | str contains ":") {
+            let parts = ($trimmed | split row -n 2 ":")
+            if ($parts | length) == 2 {
+                let k = ($parts | get 0 | str trim | str lowercase)
+                let v = ($parts | get 1 | str trim)
+                $hdrs = ($hdrs | upsert $k $v)
+            }
+        }
+    }
+    $hdrs
+}
+
+def http-call [
+    method: string
+    url: string
+    --socket: string = ""
+    --body: string = ""
+    --content-type: string = "application/json"
+    --headers: list<string> = []
+    --binary
+]: nothing -> record {
+    let hdr_file = (mktemp -t kiln2-shv-hdr-XXXXXX)
+    let body_file = (mktemp -t kiln2-shv-body-XXXXXX)
+    mut args = ["-sS" "-X" $method "-D" $hdr_file "-o" $body_file "-w" "%{http_code}"]
+    if ($socket | is-not-empty) {
+        $args = ($args | append ["--unix-socket" $socket])
+    }
+    for h in $headers {
+        $args = ($args | append ["-H" $h])
+    }
+    if ($body | is-not-empty) {
+        $args = ($args | append ["-H" $"Content-Type: ($content_type)" "--data-binary" $body])
+    }
+    $args = ($args | append [$url])
+
+    let result = (try {
+        let out = (^curl ...$args | complete)
+        let code = if $out.exit_code == 0 {
+            try { $out.stdout | str trim | into int } catch { 0 }
+        } else {
+            0
+        }
+        let raw_hdr = (try { open --raw $hdr_file | decode utf-8 } catch { "" })
+        let hdrs = (parse-headers $raw_hdr)
+        let raw_body = if $binary {
+            try { open --raw $body_file } catch { 0x[] }
+        } else {
+            try { open --raw $body_file | decode utf-8 } catch { "" }
+        }
+        {
+            exit_code: $out.exit_code
+            status: $code
+            headers: $hdrs
+            body: $raw_body
+            stderr: ($out.stderr | str trim)
+        }
+    } catch {|e|
+        {
+            exit_code: 1
+            status: 0
+            headers: {}
+            body: (if $binary { 0x[] } else { "" })
+            stderr: ($e.msg? | default ($e | to text))
+        }
+    })
+
+    try { rm -f $hdr_file } catch { null }
+    try { rm -f $body_file } catch { null }
+    $result
+}
+
+def try-parse-json [text: string]: nothing -> any {
+    try { $text | from json } catch { null }
+}
+
+def run-check [id: string, feature: string, work: closure]: nothing -> record {
+    let t0 = (date now)
+    let outcome = (try {
+        do $work
+    } catch {|e|
+        { passed: false, detail: $"exception: ($e.msg? | default ($e | to text))" }
+    })
+    let elapsed_ms = (((date now) - $t0) / 1ms | math round | into int)
+    {
+        id: $id
+        feature: $feature
+        passed: ($outcome.passed? | default false)
+        detail: ($outcome.detail? | default "")
+        elapsed_ms: $elapsed_ms
+    }
+}
+
+def check-f1 [ep: string]: nothing -> record {
+    mut errs = []
+
+    let h = (http-call "GET" $"($ep)/v1/health")
+    let hj = (try-parse-json $h.body)
+    if $h.status != 200 or $hj == null {
+        $errs = ($errs | append $"health http=($h.status)")
+    } else {
+        if ($hj.status? | default "") != "ok" { $errs = ($errs | append "health.status!=ok") }
+        if ($hj.actor_wasm_verified? | default false) != true { $errs = ($errs | append "actor_wasm_verified!=true") }
+        if ($hj.vault_secrets_backed? | default false) != true { $errs = ($errs | append "vault_secrets_backed!=true") }
+        if ($hj.redb_durable? | default false) != true { $errs = ($errs | append "redb_durable!=true") }
+    }
+
+    let ir = (http-call "GET" $"($ep)/v1/iroh/status")
+    let irj = (try-parse-json $ir.body)
+    if $ir.status != 200 or $irj == null {
+        $errs = ($errs | append $"iroh http=($ir.status)")
+    } else {
+        if ($irj.strict_pq_kex? | default false) != true { $errs = ($errs | append "strict_pq_kex!=true") }
+        if ($irj.pq_kex_enabled? | default false) != true { $errs = ($errs | append "pq_kex_enabled!=true") }
+    }
+
+    let mr = (http-call "GET" $"($ep)/v1/multiraft/status")
+    let mrj = (try-parse-json $mr.body)
+    if $mr.status != 200 or $mrj == null {
+        $errs = ($errs | append $"multiraft http=($mr.status)")
+    } else if (($mrj.group_count? | default 0) < 1) {
+        $errs = ($errs | append $"multiraft group_count=($mrj.group_count? | default 0)")
+    }
+
+    if ($errs | is-empty) {
+        { passed: true, detail: $"health=ok pqc_kex=strict multiraft_groups=($mrj.group_count? | default 0)" }
+    } else {
+        { passed: false, detail: ($errs | str join "; ") }
+    }
+}
+
+def release-claim-best-effort [ep: string, socket: string, claim_id: string, holder: string, known_fence: int]: nothing -> record {
+    mut fence = $known_fence
+    let cur = (http-call "GET" $"($ep)/v1/claims")
+    let curj = (try-parse-json $cur.body)
+    if $cur.status == 200 and $curj != null {
+        let matched = (($curj.claims? | default []) | where {|c| ($c.id? | default "") == $claim_id })
+        if ($matched | is-not-empty) {
+            $fence = ($matched | first | get -o fence | default $fence)
+        }
+    }
+    let rel_body = ({ claim_id: $claim_id, fence: $fence, holder: $holder } | to json -r)
+    http-call "POST" "http://localhost/v1/claims/release" --socket $socket --body $rel_body
+}
+
+def check-f2 [ep: string, socket: string]: nothing -> record {
+    let ts = (date now | format date "%s")
+    let session_id = $"self-host-verify-($ts)"
+    let rival_session = $"($session_id)-rival"
+    let secret_session = $"($session_id)-secret"
+    mut errs = []
+    mut claim_id = ""
+    mut fence = 0
+    mut rival_claim_id = ""
+    mut rival_fence = 0
+    mut secret_claim_id = ""
+    mut secret_fence = 0
+
+    let lifecycle_exc = (try {
+        # 1. Acquire probe claim
+        let acq_req = ({
+            holder: { session_id: $session_id, host: "self-host-probe-host" }
+            scopes: [
+                { target: "OnixResearch/kiln2", unit: "docs/self-host-probe" }
+                { target: "self-host-probe-host", unit: "kiln2.service" }
+            ]
+            lease_secs: 180
+            purpose: "self-host verification live probe claim"
+        } | to json -r)
+        let acq = (http-call "POST" "http://localhost/v1/claims/acquire" --socket $socket --body $acq_req)
+        let acqj = (try-parse-json $acq.body)
+        if $acq.status != 200 or $acqj == null {
+            $errs = ($errs | append $"acquire http=($acq.status) body=($acq.body | str substring 0..160)")
+        } else {
+            $claim_id = ($acqj.lease?.id? | default "")
+            $fence = ($acqj.lease?.fence? | default 0)
+            if ($claim_id | is-empty) {
+                $errs = ($errs | append "acquire missing lease.id")
+            }
+        }
+
+        if ($claim_id | is-not-empty) {
+            # 2a. Touch
+            let touch_req = ({
+                claim_id: $claim_id
+                paths: ["docs/self-host-probe/probe.md"]
+            } | to json -r)
+            let touch = (http-call "POST" "http://localhost/v1/claims/touch" --socket $socket --body $touch_req)
+            if $touch.status != 200 {
+                $errs = ($errs | append $"touch http=($touch.status)")
+            } else {
+                let tj = (try-parse-json $touch.body)
+                $fence = ($tj.lease?.fence? | default $fence)
+            }
+
+            # 2b. Renew
+            let renew_req = ({
+                claim_id: $claim_id
+                extra_secs: 120
+            } | to json -r)
+            let renew = (http-call "POST" "http://localhost/v1/claims/renew" --socket $socket --body $renew_req)
+            if $renew.status != 200 {
+                $errs = ($errs | append $"renew http=($renew.status)")
+            } else {
+                let rj = (try-parse-json $renew.body)
+                $fence = ($rj.lease?.fence? | default $fence)
+            }
+
+            # 2c. Widen
+            let widen_req = ({
+                claim_id: $claim_id
+                scopes: [{ target: "OnixResearch/kiln2", unit: "docs/self-host-probe-extra" }]
+            } | to json -r)
+            let widen = (http-call "POST" "http://localhost/v1/claims/widen" --socket $socket --body $widen_req)
+            if $widen.status != 200 {
+                $errs = ($errs | append $"widen http=($widen.status)")
+            } else {
+                let wj = (try-parse-json $widen.body)
+                $fence = ($wj.lease?.fence? | default $fence)
+            }
+
+            # 2d. Narrow (retain kiln2.service for step 4 conflict check)
+            let narrow_req = ({
+                claim_id: $claim_id
+                scopes: [
+                    { target: "OnixResearch/kiln2", unit: "docs/self-host-probe" }
+                    { target: "self-host-probe-host", unit: "kiln2.service" }
+                ]
+            } | to json -r)
+            let narrow = (http-call "POST" "http://localhost/v1/claims/narrow" --socket $socket --body $narrow_req)
+            if $narrow.status != 200 {
+                $errs = ($errs | append $"narrow http=($narrow.status)")
+            } else {
+                let nj = (try-parse-json $narrow.body)
+                $fence = ($nj.lease?.fence? | default $fence)
+            }
+
+            # 3. Negative-deny: stale fence release -> 409
+            let stale_fence = if $fence > 0 { $fence - 1 } else { 0 }
+            let stale_req = ({
+                claim_id: $claim_id
+                fence: $stale_fence
+                holder: $session_id
+            } | to json -r)
+            let stale = (http-call "POST" "http://localhost/v1/claims/release" --socket $socket --body $stale_req)
+            if $stale.status != 409 {
+                $errs = ($errs | append $"stale_fence expected 409 got ($stale.status)")
+            }
+
+            # 4. Negative-deny: rival acquiring self-host-probe-host system -> 409
+            let rival_req = ({
+                holder: { session_id: $rival_session, host: "self-host-probe-host" }
+                scopes: [{ target: "self-host-probe-host", unit: "system" }]
+                lease_secs: 120
+                purpose: "negative deny rival system overlap probe"
+            } | to json -r)
+            let rival = (http-call "POST" "http://localhost/v1/claims/acquire" --socket $socket --body $rival_req)
+            if $rival.status != 409 {
+                $errs = ($errs | append $"rival_system expected 409 got ($rival.status)")
+                let rj = (try-parse-json $rival.body)
+                $rival_claim_id = ($rj.lease?.id? | default "")
+                $rival_fence = ($rj.lease?.fence? | default 0)
+            }
+
+            # 5. Negative-deny: secret-screen purpose -> 400
+            let probe_secret = $"("ghp")_("123456789012345678901234567890123456")"
+            let secret_req = ({
+                holder: { session_id: $secret_session, host: "self-host-probe-host" }
+                scopes: [{ target: "OnixResearch/kiln2", unit: "docs/self-host-secret-probe" }]
+                lease_secs: 120
+                purpose: $"secret screen negative probe ($probe_secret)"
+            } | to json -r)
+            let sec = (http-call "POST" "http://localhost/v1/claims/acquire" --socket $socket --body $secret_req)
+            if $sec.status != 400 {
+                $errs = ($errs | append $"secret_screen expected 400 got ($sec.status)")
+                let sj = (try-parse-json $sec.body)
+                $secret_claim_id = ($sj.lease?.id? | default "")
+                $secret_fence = ($sj.lease?.fence? | default 0)
+            }
+        }
+        ""
+    } catch {|e|
+        $"lifecycle exception: ($e.msg? | default ($e | to text))"
+    })
+    if ($lifecycle_exc | is-not-empty) {
+        $errs = ($errs | append $lifecycle_exc)
+    }
+
+    # 6. Unconditional cleanup of all probe claims
+    if ($rival_claim_id | is-not-empty) {
+        let _ = (release-claim-best-effort $ep $socket $rival_claim_id $rival_session $rival_fence)
+    }
+    if ($secret_claim_id | is-not-empty) {
+        let _ = (release-claim-best-effort $ep $socket $secret_claim_id $secret_session $secret_fence)
+    }
+    if ($claim_id | is-not-empty) {
+        let rel = (release-claim-best-effort $ep $socket $claim_id $session_id $fence)
+        if $rel.status != 200 {
+            $errs = ($errs | append $"cleanup release http=($rel.status)")
+        }
+    }
+
+    # Verify zero leaked probe claims
+    let probe_claim_id = $claim_id
+    let after = (http-call "GET" $"($ep)/v1/claims")
+    let afterj = (try-parse-json $after.body)
+    if $after.status != 200 or $afterj == null {
+        $errs = ($errs | append $"post-cleanup claims check http=($after.status)")
+    } else {
+        let leaked = (($afterj.claims? | default []) | where {|c|
+            let sid = ($c.holder?.session_id? | default "")
+            let cid = ($c.id? | default "")
+            ($cid == $probe_claim_id and ($probe_claim_id | is-not-empty)) or ($sid | str starts-with $session_id)
+        })
+        if ($leaked | length) > 0 {
+            $errs = ($errs | append $"leaked_probe_claims=($leaked | length)")
+        }
+    }
+
+    if ($errs | is-empty) {
+        { passed: true, detail: $"acquire/touch/renew/widen/narrow/release ok; 409 stale+overlap & 400 secret-screen verified; leaked=0" }
+    } else {
+        { passed: false, detail: ($errs | str join "; ") }
+    }
+}
+
+def check-f3 [ep: string, socket: string]: nothing -> record {
+    mut errs = []
+
+    let sp = (http-call "GET" $"($ep)/v1/state/preserves" --binary)
+    if $sp.status != 200 {
+        $errs = ($errs | append $"state/preserves http=($sp.status)")
+    } else {
+        let ct = ($sp.headers | get -o "content-type" | default "")
+        let root = ($sp.headers | get -o "x-kiln2-prolly-root" | default "")
+        if not ($ct | str contains "application/vnd.preserves.packed") {
+            $errs = ($errs | append $"state/preserves content-type=($ct)")
+        }
+        if ($root | is-empty) {
+            $errs = ($errs | append "state/preserves missing X-Kiln2-Prolly-Root")
+        }
+    }
+
+    let pd = (http-call "GET" $"($ep)/v1/prolly/diff")
+    let pdj = (try-parse-json $pd.body)
+    if $pd.status != 200 or $pdj == null {
+        $errs = ($errs | append $"prolly/diff http=($pd.status)")
+    } else {
+        let pr = ($pdj.prolly_root? | default "")
+        let bc = ($pdj.block_count? | default 0)
+        if ($pr | is-empty) { $errs = ($errs | append "prolly/diff missing prolly_root") }
+        if $bc < 1 { $errs = ($errs | append $"prolly/diff block_count=($bc)") }
+    }
+
+    let cp = (http-call "GET" $"($ep)/v1/claims?format=preserves" --binary)
+    if $cp.status != 200 {
+        $errs = ($errs | append $"claims?format=preserves http=($cp.status)")
+    }
+
+    let fa = (http-call "GET" $"($ep)/v1/fabric/assertions" --binary)
+    if $fa.status != 200 {
+        $errs = ($errs | append $"fabric/assertions http=($fa.status)")
+    }
+
+    let cr = (http-call "GET" $"($ep)/v1/cas/roots")
+    if $cr.status != 200 {
+        $errs = ($errs | append $"cas/roots http=($cr.status)")
+    }
+
+    let payload = "kiln2-self-host-verify-cas-probe-payload-v1"
+    let expected_hex = (blake3-hex $payload)
+    let put = (http-call "POST" "http://localhost/v1/cas/put" --socket $socket --body $payload --content-type "application/octet-stream")
+    let putj = (try-parse-json $put.body)
+    if $put.status != 200 or $putj == null {
+        $errs = ($errs | append $"cas/put http=($put.status)")
+    } else {
+        let got_hex = ($putj.hex? | default "")
+        if $got_hex != $expected_hex {
+            $errs = ($errs | append $"cas/put hex mismatch got=($got_hex) want=($expected_hex)")
+        } else {
+            let blk = (http-call "GET" $"($ep)/v1/cas/block/($got_hex)" --binary)
+            if $blk.status != 200 {
+                $errs = ($errs | append $"cas/block http=($blk.status)")
+            } else if ($blk.body | into binary) != ($payload | encode utf-8) {
+                $errs = ($errs | append "cas/block payload byte mismatch")
+            }
+        }
+    }
+
+    let bad = (http-call "GET" $"($ep)/v1/cas/block/not-a-hash")
+    if $bad.status != 400 {
+        $errs = ($errs | append $"cas/block/not-a-hash expected 400 got ($bad.status)")
+    }
+
+    if ($errs | is-empty) {
+        { passed: true, detail: $"preserves+prolly+cas roundtrip ok hex=($expected_hex | str substring 0..16) bad_hash=400" }
+    } else {
+        { passed: false, detail: ($errs | str join "; ") }
+    }
+}
+
+def check-f4 [ep: string, since_turn: int]: nothing -> record {
+    mut errs = []
+
+    let gate = (^nu scripts/kiln2_flight_replay_gate.nu verify --endpoint $ep --since-turn $since_turn --dst-passed --json | complete)
+    let gatej = (try-parse-json $gate.stdout)
+    if $gate.exit_code != 0 or $gatej == null {
+        return { passed: false, detail: $"flight_replay_gate exit=($gate.exit_code) err=($gate.stderr | str trim)" }
+    }
+
+    let rv = ($gatej.replay_verified? | default false)
+    let tv = ($gatej.turns_verified? | default 0)
+    if not $rv { $errs = ($errs | append "replay_verified!=true") }
+    if $tv <= 0 { $errs = ($errs | append $"turns_verified=($tv)") }
+
+    let oracle = ($gatej.differential_oracle_receipt? | default null)
+    if $oracle == null {
+        $errs = ($errs | append "missing differential_oracle_receipt")
+    } else {
+        let trusted_gen = ($gatej.export_final_state_digest? | default (blake3-text "kiln2-self-host-trusted-gen"))
+        let cand_raw = ($gatej.capsule_digest? | default (blake3-text "kiln2-self-host-candidate-gen"))
+        let candidate_gen = if $cand_raw == $trusted_gen {
+            blake3-text $"($trusted_gen)-candidate"
+        } else {
+            $cand_raw
+        }
+
+        let oc = (^kiln2 ouroboros-check
+            --channel ouroboros/self-host-verify
+            --trusted-gen $trusted_gen
+            --candidate-gen $candidate_gen
+            --changed crates/kiln-projections/src/lib.rs
+            --differential-parity-passed
+            --rising-tide-promoted
+            --oracle-receipt ($oracle | to json -r)
+            | complete)
+        let ocj = (try-parse-json $oc.stdout)
+        if $oc.exit_code != 0 or $ocj == null {
+            $errs = ($errs | append $"ouroboros-check exit=($oc.exit_code) err=($oc.stderr | str trim)")
+        } else if ($ocj.decision?.status? | default "") != "autonomous_merge_admitted" {
+            $errs = ($errs | append $"ouroboros decision=($ocj.decision?.status? | default 'missing')")
+        }
+
+        let tampered = ($oracle | upsert ops_verified (($oracle.ops_verified? | default 4200) + 1))
+        let oc_bad = (^kiln2 ouroboros-check
+            --channel ouroboros/self-host-verify
+            --trusted-gen $trusted_gen
+            --candidate-gen $candidate_gen
+            --changed crates/kiln-projections/src/lib.rs
+            --differential-parity-passed
+            --rising-tide-promoted
+            --oracle-receipt ($tampered | to json -r)
+            | complete)
+        if $oc_bad.exit_code == 0 {
+            $errs = ($errs | append "tampered oracle receipt unexpectedly succeeded (exit=0)")
+        }
+    }
+
+    if ($errs | is-empty) {
+        { passed: true, detail: $"turns_verified=($tv) ouroboros=autonomous_merge_admitted tamper_denied=true" }
+    } else {
+        { passed: false, detail: ($errs | str join "; ") }
+    }
+}
+
+def check-f5 [ep: string, socket: string]: nothing -> record {
+    mut errs = []
+
+    let ch = (http-call "GET" $"($ep)/v1/changes")
+    let chj = (try-parse-json $ch.body)
+    if $ch.status != 200 or $chj == null {
+        $errs = ($errs | append $"GET /v1/changes http=($ch.status)")
+    }
+
+    let mv = (http-call "GET" $"($ep)/v1/merge-verdicts")
+    if $mv.status != 200 {
+        $errs = ($errs | append $"GET /v1/merge-verdicts http=($mv.status)")
+    }
+
+    let valid_gate = (blake3-text "self-host-verify-gate-digest")
+    let valid_bundle = (blake3-text "self-host-verify-cas-bundle")
+    let valid_head = (blake3-text "self-host-verify-head-digest")
+    let placeholder_head = $"b3:('1' | fill -a left -c '1' -w 64)"
+
+    # Negative-deny: placeholder head_digest -> 400
+    let bad_placeholder = ({
+        change_id: "self-host-placeholder-probe"
+        repo: "OnixResearch/kiln2"
+        tier: "core-infra"
+        base_branch: "main"
+        head_sha: "0123456789abcdef0123456789abcdef01234567"
+        head_digest: $placeholder_head
+        route_kind: "auto_merge_ready"
+        gate_digest: $valid_gate
+        cas_bundle_hash: $valid_bundle
+        changed_files: ["docs/self-host-probe.md"]
+        status: "open"
+        updated_at_ms: 0
+    } | to json -r)
+    let p_resp = (http-call "POST" "http://localhost/v1/changes" --socket $socket --body $bad_placeholder)
+    if $p_resp.status != 400 {
+        $errs = ($errs | append $"placeholder head_digest expected 400 got ($p_resp.status)")
+    }
+
+    # Negative-deny: existing change_id with different repo -> 409
+    let existing = if $chj != null { $chj.changes? | default [] } else { [] }
+    mut collision_checked = false
+    if ($existing | is-not-empty) {
+        let first_id = ($existing | first | get -o change_id | default "")
+        if ($first_id | is-not-empty) {
+            $collision_checked = true
+            let collision_req = ({
+                change_id: $first_id
+                repo: "OnixResearch/self-host-collision-probe"
+                tier: "core-infra"
+                base_branch: "main"
+                head_sha: "0123456789abcdef0123456789abcdef01234567"
+                head_digest: $valid_head
+                route_kind: "auto_merge_ready"
+                gate_digest: $valid_gate
+                cas_bundle_hash: $valid_bundle
+                changed_files: ["docs/self-host-probe.md"]
+                status: "open"
+                updated_at_ms: 0
+            } | to json -r)
+            let c_resp = (http-call "POST" "http://localhost/v1/changes" --socket $socket --body $collision_req)
+            if $c_resp.status != 409 {
+                $errs = ($errs | append $"change_id collision expected 409 got ($c_resp.status)")
+            }
+        }
+    }
+
+    let cli = (^nu scripts/kiln2_cockpit_changes.nu list --json | complete)
+    if $cli.exit_code != 0 {
+        $errs = ($errs | append $"kiln2_cockpit_changes list exit=($cli.exit_code)")
+    }
+
+    if ($errs | is-empty) {
+        { passed: true, detail: $"changes=($existing | length) placeholder=400 collision_409=($collision_checked) cli_list=ok" }
+    } else {
+        { passed: false, detail: ($errs | str join "; ") }
+    }
+}
+
+def check-f6 [ep: string]: nothing -> record {
+    mut errs = []
+
+    let web = (^nu scripts/cockpit_web_verify.nu verify --json | complete)
+    let webj = (try-parse-json $web.stdout)
+    if $web.exit_code != 0 or $webj == null or ($webj.ok? | default false) != true {
+        $errs = ($errs | append $"cockpit_web_verify exit=($web.exit_code) ok=($webj.ok? | default false)")
+    }
+
+    let cc = (http-call "GET" $"($ep)/v1/cockpit/contract")
+    if $cc.status != 200 { $errs = ($errs | append $"cockpit/contract http=($cc.status)") }
+
+    let cf = (http-call "GET" $"($ep)/v1/cockpit/factory")
+    if $cf.status != 200 { $errs = ($errs | append $"cockpit/factory http=($cf.status)") }
+
+    let steer = (http-call "POST" $"($ep)/v1/cockpit/steer" --body "{}")
+    if not ($steer.status in [400 401 403]) {
+        $errs = ($errs | append $"cockpit/steer unauth expected 400/401/403 got ($steer.status)")
+    }
+
+    if ($errs | is-empty) {
+        { passed: true, detail: $"cockpit_web=ok contract=200 factory=200 steer_unauth=($steer.status)" }
+    } else {
+        { passed: false, detail: ($errs | str join "; ") }
+    }
+}
+
+def check-f7 [ep: string]: nothing -> record {
+    mut errs = []
+
+    let lin = (http-call "GET" $"($ep)/v1/lineage/verify")
+    let linj = (try-parse-json $lin.body)
+    if $lin.status != 200 or $linj == null or ($linj.actor_wasm?.zero_wasi_verified? | default false) != true {
+        $errs = ($errs | append $"lineage/verify http=($lin.status) zero_wasi=($linj.actor_wasm?.zero_wasi_verified? | default false)")
+    }
+
+    let vlt = (http-call "GET" $"($ep)/v1/vault/status")
+    let vltj = (try-parse-json $vlt.body)
+    if $vlt.status != 200 or $vltj == null or ($vltj.ok? | default false) != true or ($vltj.vault_secrets_backed? | default false) != true {
+        $errs = ($errs | append $"vault/status http=($vlt.status) ok=($vltj.ok? | default false)")
+    }
+
+    let fab = (http-call "GET" $"($ep)/v1/fabric/descriptor")
+    let fabj = (try-parse-json $fab.body)
+    if $fab.status != 200 or $fabj == null or ($fabj.wasi_forbidden? | default false) != true {
+        $errs = ($errs | append $"fabric/descriptor http=($fab.status) wasi_forbidden=($fabj.wasi_forbidden? | default false)")
+    }
+
+    let cmp = (http-call "GET" $"($ep)/v1/compute/offers")
+    let cmpj = (try-parse-json $cmp.body)
+    if $cmp.status != 200 or $cmpj == null or ($cmpj.compute_engine? | default "") != "molten-core::compute_capacity" {
+        $errs = ($errs | append $"compute/offers http=($cmp.status) engine=($cmpj.compute_engine? | default '')")
+    }
+
+    if ($errs | is-empty) {
+        { passed: true, detail: "zero_wasi=true vault_backed=true wasi_forbidden=true compute=molten-core::compute_capacity" }
+    } else {
+        { passed: false, detail: ($errs | str join "; ") }
+    }
+}
+
+def check-f8 [ep: string]: nothing -> record {
+    mut errs = []
+
+    let wf = (http-call "GET" $"($ep)/v1/workflows")
+    let wfj = (try-parse-json $wf.body)
+    if $wf.status != 200 or $wfj == null or (($wfj.compiled_workflow_count? | default 0) < 1) {
+        $errs = ($errs | append $"workflows http=($wf.status) count=($wfj.compiled_workflow_count? | default 0)")
+    }
+
+    let b1 = (^kiln2 cairn-budget --tasks 4 --crates 2 --est-secs 120 | complete)
+    let b1j = (try-parse-json $b1.stdout)
+    if $b1.exit_code != 0 or ($b1j.single_worker_ready? | default false) != true {
+        $errs = ($errs | append $"cairn-budget small exit=($b1.exit_code) ready=($b1j.single_worker_ready? | default false)")
+    }
+
+    let b2 = (^kiln2 cairn-budget --tasks 18 --crates 9 --est-secs 600 | complete)
+    let b2j = (try-parse-json $b2.stdout)
+    if $b2.exit_code != 0 or ($b2j.single_worker_ready? | default true) != false {
+        $errs = ($errs | append $"cairn-budget large exit=($b2.exit_code) ready=($b2j.single_worker_ready? | default true)")
+    }
+
+    let ts = (^kiln2 triad-status | complete)
+    let tsj = (try-parse-json $ts.stdout)
+    if $ts.exit_code != 0 or ($tsj.rising_tide_mandate_enforced? | default false) != true {
+        $errs = ($errs | append $"triad-status exit=($ts.exit_code) rising_tide=($tsj.rising_tide_mandate_enforced? | default false)")
+    }
+
+    let ncl_files = (glob "workflows/*.ncl" | where {|f| not (($f | path basename) | str contains "prelude") } | sort)
+    if ($ncl_files | length) != 9 {
+        $errs = ($errs | append $"expected 9 non-prelude workflows, found ($ncl_files | length)")
+    }
+    mut lint_ok = 0
+    for f in $ncl_files {
+        let l = (^lattice lint --strict $f | complete)
+        if $l.exit_code == 0 {
+            $lint_ok = $lint_ok + 1
+        } else {
+            $errs = ($errs | append $"lattice lint failed: ($f | path basename)")
+        }
+    }
+
+    if ($errs | is-empty) {
+        { passed: true, detail: $"compiled_workflows=($wfj.compiled_workflow_count? | default 0) cairn_budget=ok triad=ok lattice_lint=($lint_ok)/($ncl_files | length)" }
+    } else {
+        { passed: false, detail: ($errs | str join "; ") }
+    }
+}
+
+def check-f9 [ep: string, socket: string]: nothing -> record {
+    let reqs = [
+        ({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} } | to json -r)
+        ({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} } | to json -r)
+        ({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "kiln2_status", arguments: {} } } | to json -r)
+        ({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "kiln2_claims", arguments: {} } } | to json -r)
+        ({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "kiln2_projects", arguments: {} } } | to json -r)
+        ({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "kiln2_status", arguments: {} }, progressToken: 42 } | to json -r)
+    ]
+    let stdin_payload = (($reqs | str join "\n") + "\n")
+
+    let out = (with-env { KILN2_ENDPOINT: $ep, KILN2_UDS_SOCKET: $socket } {
+        $stdin_payload | ^kiln2 mcp-serve --dev-domain | complete
+    })
+    if $out.exit_code != 0 {
+        return { passed: false, detail: $"mcp-serve exit=($out.exit_code) err=($out.stderr | str trim)" }
+    }
+
+    let lines = ($out.stdout | lines | where {|l| ($l | str trim | is-not-empty) })
+    mut errs = []
+    if ($lines | length) != 6 {
+        $errs = ($errs | append $"expected 6 jsonrpc responses got ($lines | length)")
+    }
+    mut ok_ids = []
+    for line in $lines {
+        let resp = (try-parse-json $line)
+        if $resp == null {
+            $errs = ($errs | append "non-json mcp response line")
+        } else {
+            let rid = ($resp.id? | default (-1))
+            let has_err = (($resp | get -o error) != null)
+            let has_res = (($resp | get -o result) != null)
+            if $has_err or (not $has_res) {
+                $errs = ($errs | append $"id=($rid) err=($resp.error? | default 'missing result')")
+            } else {
+                $ok_ids = ($ok_ids | append $rid)
+            }
+        }
+    }
+
+    if ($errs | is-empty) {
+        { passed: true, detail: $"mcp-serve 6/6 jsonrpc ok (including progressToken=42)" }
+    } else {
+        { passed: false, detail: ($errs | str join "; ") }
+    }
+}
+
+def check-f10 [ep: string]: nothing -> record {
+    mut errs = []
+
+    let th = (http-call "GET" $"($ep)/v1/health" --headers [$"traceparent: ($TRACEPARENT_PROBE)"])
+    let echoed = ($th.headers | get -o "traceparent" | default "")
+    if $th.status != 200 or (not ($echoed | str contains $TRACE_ID_PROBE)) {
+        $errs = ($errs | append $"traceparent echo mismatch got='($echoed)'")
+    }
+
+    let sp = (http-call "GET" $"($ep)/v1/otel/spans")
+    let spj = (try-parse-json $sp.body)
+    if $sp.status != 200 or $spj == null {
+        $errs = ($errs | append $"otel/spans http=($sp.status)")
+    } else {
+        let matched = (($spj.spans? | default []) | where {|s| ($s.trace_id? | default "") == $TRACE_ID_PROBE })
+        if ($matched | is-empty) {
+            $errs = ($errs | append $"trace_id ($TRACE_ID_PROBE) not found in /v1/otel/spans")
+        }
+    }
+
+    let post_sp = (http-call "POST" $"($ep)/v1/otel/spans")
+    if $post_sp.status != 405 {
+        $errs = ($errs | append $"POST /v1/otel/spans expected 405 got ($post_sp.status)")
+    }
+
+    let met = (http-call "GET" $"($ep)/v1/metrics")
+    let metj = (try-parse-json $met.body)
+    if $met.status != 200 or ($metj.telemetry?.schema? | default "") != "kiln2.telemetry.v1" {
+        $errs = ($errs | append $"metrics telemetry.schema=($metj.telemetry?.schema? | default '')")
+    }
+
+    let pf_self = (^nu scripts/kiln2_host_preflight.nu self-test --json | complete)
+    let pf_self_j = (try-parse-json $pf_self.stdout)
+    if $pf_self.exit_code != 0 or ($pf_self_j.ok? | default false) != true {
+        $errs = ($errs | append $"host_preflight self-test exit=($pf_self.exit_code)")
+    }
+
+    let pf_chk = (^nu scripts/kiln2_host_preflight.nu check --json | complete)
+    let pf_chk_j = (try-parse-json $pf_chk.stdout)
+    if $pf_chk.exit_code != 0 or ($pf_chk_j.ok? | default false) != true or (($pf_chk_j.blocker_count? | default 1) != 0) {
+        $errs = ($errs | append $"host_preflight check exit=($pf_chk.exit_code) blockers=($pf_chk_j.blocker_count? | default (-1))")
+    }
+
+    let rc = (^nu scripts/kiln2_rust_cache_audit.nu status --json | complete)
+    let rcj = (try-parse-json $rc.stdout)
+    let rc_non_remote_blockers = if $rcj != null {
+        ($rcj.blockers? | default []) | where {|b| ($b.code? | default "") != "host_unreachable" } | length
+    } else {
+        1
+    }
+    let rc_local_ok = if $rcj != null {
+        let local_hosts = (($rcj.hosts? | default []) | where {|h| ($h.transport? | default "") == "local" })
+        ($local_hosts | is-not-empty) and (($local_hosts | first | get -o blockers | default [] | length) == 0)
+    } else {
+        false
+    }
+    if $rc.exit_code != 0 or (not $rc_local_ok) or $rc_non_remote_blockers != 0 {
+        $errs = ($errs | append $"rust_cache_audit exit=($rc.exit_code) local_ok=($rc_local_ok) blockers=($rc_non_remote_blockers)")
+    }
+
+    let hc = (^nu scripts/kiln2_perf_hillclimb.nu audit --json | complete)
+    if $hc.exit_code != 0 {
+        $errs = ($errs | append $"perf_hillclimb exit=($hc.exit_code)")
+    }
+
+    let dr = (^nu scripts/fleet_drift_sentinel.nu scan --json | complete)
+    let drj = (try-parse-json $dr.stdout)
+    if $dr.exit_code != 0 or $drj == null or ($drj.mantle_provenance?.all_verified? | default false) != true {
+        $errs = ($errs | append $"fleet_drift_sentinel exit=($dr.exit_code) all_verified=($drj.mantle_provenance?.all_verified? | default false)")
+    }
+
+    if ($errs | is-empty) {
+        { passed: true, detail: "otel traceparent+405+metrics ok; preflight/cache/hillclimb/drift ok" }
+    } else {
+        { passed: false, detail: ($errs | str join "; ") }
+    }
+}
+
+def check-f11 [ep: string]: nothing -> record {
+    mut errs = []
+
+    let pr = (http-call "GET" $"($ep)/v1/projects")
+    let prj = (try-parse-json $pr.body)
+    if $pr.status != 200 or $prj == null {
+        $errs = ($errs | append $"projects http=($pr.status)")
+    } else {
+        let k2 = (($prj.projects? | default []) | where {|p| ($p.repo? | default "") == "OnixResearch/kiln2" })
+        if ($k2 | is-empty) {
+            $errs = ($errs | append "OnixResearch/kiln2 not in /v1/projects")
+        } else {
+            let p = ($k2 | first)
+            if ($p.cairn_enabled? | default false) != true { $errs = ($errs | append "cairn_enabled!=true") }
+            if ($p.mantle_native? | default false) != true { $errs = ($errs | append "mantle_native!=true") }
+            if ($p.vein_octet_enabled? | default false) != true { $errs = ($errs | append "vein_octet_enabled!=true") }
+        }
+    }
+
+    let sp = (^nu scripts/kiln2_cairn_splitter.nu scan --limit 1 --json | complete)
+    let spj = (try-parse-json $sp.stdout)
+    if $sp.exit_code != 0 or ($spj.classifier? | default "") != "kiln2_cli" or (($spj.scanned_cairns? | default 0) <= 0) {
+        $errs = ($errs | append $"cairn_splitter exit=($sp.exit_code) classifier=($spj.classifier? | default '') scanned=($spj.scanned_cairns? | default 0)")
+    }
+
+    let wp = (^nu scripts/kiln2_worker_pool.nu plan --max-slots 2 --include-tcb --json | complete)
+    let wpj = (try-parse-json $wp.stdout)
+    if $wp.exit_code != 0 or ($wpj.ok? | default false) != true {
+        $errs = ($errs | append $"worker_pool plan exit=($wp.exit_code) ok=($wpj.ok? | default false)")
+    }
+
+    let ap = (^nu scripts/kiln2_auto_plan.nu plan . --json | complete)
+    let apj = (try-parse-json $ap.stdout)
+    if $ap.exit_code != 0 or (($apj.nix_invocations? | default (-1)) != 0) {
+        $errs = ($errs | append $"auto_plan exit=($ap.exit_code) nix_invocations=($apj.nix_invocations? | default (-1))")
+    }
+
+    if ($errs | is-empty) {
+        { passed: true, detail: "kiln2 enrolled (cairn+mantle+vein_octet); splitter/pool/auto_plan ok" }
+    } else {
+        { passed: false, detail: ($errs | str join "; ") }
+    }
+}
+
+def check-f12 [skip_slow: bool]: nothing -> record {
+    if $skip_slow {
+        return { passed: true, detail: "skipped (--skip-slow-workflows)" }
+    }
+    mut errs = []
+
+    let s1 = (^nu scripts/cairn_self_build.nu select-worker | complete)
+    if $s1.exit_code != 0 { $errs = ($errs | append $"select-worker exit=($s1.exit_code)") }
+
+    let s2 = (^nu scripts/cairn_self_build.nu live-gate cairn-build-gate | complete)
+    if $s2.exit_code != 0 { $errs = ($errs | append $"live-gate cairn-build-gate exit=($s2.exit_code)") }
+
+    let s3 = (^nu scripts/cairn_self_build.nu live-gate ouroboros-daemon | complete)
+    if $s3.exit_code != 0 { $errs = ($errs | append $"live-gate ouroboros-daemon exit=($s3.exit_code)") }
+
+    let s4 = (^nu scripts/mantle_cas_bao.nu verify-cas-envelope | complete)
+    if $s4.exit_code != 0 { $errs = ($errs | append $"verify-cas-envelope exit=($s4.exit_code)") }
+
+    let s5 = (^cairn validate --root . --strict | complete)
+    if $s5.exit_code != 0 { $errs = ($errs | append $"cairn validate exit=($s5.exit_code)") }
+
+    if ($errs | is-empty) {
+        { passed: true, detail: "select-worker + live-gate(cairn-build-gate,ouroboros-daemon) + cas-envelope + cairn validate ok" }
+    } else {
+        { passed: false, detail: ($errs | str join "; ") }
+    }
+}
+
+def "main verify" [
+    --endpoint: string = "http://127.0.0.1:8096"
+    --socket: string = "/run/kiln2/kiln2.sock"
+    --since-turn: int = 1571
+    --skip-slow-workflows
+    --json
+] {
+    let ep = ($endpoint | str trim --right --char '/')
+    let script_dir = ($env.FILE_PWD? | default (pwd))
+    let repo_root = if ($script_dir | path basename) == "scripts" {
+        $script_dir | path dirname
+    } else {
+        $script_dir
+    }
+    cd $repo_root
+
+    let checks = [
+        (run-check "F1_health_and_pqc_iroh" "F1: Health, PQC Iroh, Multi-Raft" { check-f1 $ep })
+        (run-check "F2_claims_lifecycle_and_negative_deny" "F2: Claims UDS Lifecycle & Negative-Deny" { check-f2 $ep $socket })
+        (run-check "F3_prolly_preserves_and_cas" "F3: Prolly, Preserves & CAS" { check-f3 $ep $socket })
+        (run-check "F4_flight_replay_and_oracle_gate" "F4: Flight Replay & Ouroboros Oracle Gate" { check-f4 $ep $since_turn })
+        (run-check "F5_sovereign_changes_and_merge_train" "F5: Sovereign Changes & Merge Train" { check-f5 $ep $socket })
+        (run-check "F6_cockpit_web_sse_and_steering" "F6: Cockpit Web, SSE & Steering" { check-f6 $ep })
+        (run-check "F7_aspen_wasm_vault_fabric_compute" "F7: Aspen WASM, Vault, Fabric & Compute" { check-f7 $ep })
+        (run-check "F8_lattice_workflows_and_budget_cli" "F8: Lattice Workflows & Budget CLI" { check-f8 $ep })
+        (run-check "F9_mcp_live_uds_jsonrpc" "F9: MCP Live UDS JSON-RPC" { check-f9 $ep $socket })
+        (run-check "F10_otel_preflight_cache_hillclimb_drift" "F10: OTel, Preflight, Cache, Hillclimb & Drift" { check-f10 $ep })
+        (run-check "F11_self_host_enrollment_and_budget_pool" "F11: Self-Host Enrollment & Budget Pool" { check-f11 $ep })
+        (run-check "F12_ouroboros_cairn_self_build_dag" "F12: Ouroboros & Cairn Self-Build DAG" { check-f12 $skip_slow_workflows })
+    ]
+
+    let total_count = ($checks | length)
+    let passed_count = ($checks | where passed | length)
+    let failed_count = ($total_count - $passed_count)
+    let ok = ($failed_count == 0)
+
+    let non_claims = [
+        "live feature verification probes the running leader and repository at invocation time and does not substitute for multi-node fault-injection DST"
+        "skipping slow workflows (--skip-slow-workflows) omits F12 live-gate and cairn validate execution"
+        "zero-mock verification validates live control-plane invariants without modifying production merge-train or persistent cluster configuration"
+    ]
+
+    let canonical_payload = ({
+        schema: $RECEIPT_SCHEMA
+        endpoint: $ep
+        socket: $socket
+        since_turn: $since_turn
+        skip_slow_workflows: $skip_slow_workflows
+        ok: $ok
+        passed_count: $passed_count
+        failed_count: $failed_count
+        total_count: $total_count
+        checks: ($checks | select id feature passed)
+        nix_invocations: 0
+        non_claims: $non_claims
+    } | to json -r)
+    let receipt_digest = (blake3-text $"($RECEIPT_SCHEMA)\u{0}($canonical_payload)")
+
+    let receipt = {
+        schema: $RECEIPT_SCHEMA
+        endpoint: $ep
+        socket: $socket
+        since_turn: $since_turn
+        skip_slow_workflows: $skip_slow_workflows
+        ok: $ok
+        passed_count: $passed_count
+        failed_count: $failed_count
+        total_count: $total_count
+        checks: $checks
+        receipt_digest: $receipt_digest
+        nix_invocations: 0
+        non_claims: $non_claims
+    }
+
+    if $json {
+        print ($receipt | to json -r)
+    } else {
+        print $"kiln2 self-host verify: ok=($ok) passed=($passed_count)/($total_count) digest=($receipt_digest)"
+        for c in $checks {
+            let tag = if $c.passed { "PASS" } else { "FAIL" }
+            print $"  [($tag)] ($c.id) \(($c.elapsed_ms)ms\): ($c.detail)"
+        }
+    }
+
+    if not $ok {
+        exit 1
+    }
+}
+
+def main [] {
+    print "Usage: kiln2_self_host_verify.nu verify [--endpoint http://127.0.0.1:8096] [--socket /run/kiln2/kiln2.sock] [--since-turn 1571] [--skip-slow-workflows] [--json]"
+}

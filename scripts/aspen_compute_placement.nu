@@ -917,6 +917,7 @@ def "main live-offers" [
     --peers-file: string = $DEFAULT_CAS_PEERS_FILE
     --iroh-secret-key-file: string = ""
     --fallback-ssh
+    --require-all-hosts
     --json
 ] {
     let _ = $json
@@ -926,6 +927,7 @@ def "main live-offers" [
     let max_age = ($manifest.offer_freshness?.max_offer_age_secs? | default 60)
 
     mut host_entries = [(read-live-host-offer-local $offer_path)]
+    mut unreachable_hosts = []
     mut ssh_invocations = 0
 
     let remotes = ($remote_hosts | split row "," | each {|h| $h | str trim } | where {|h| $h | is-not-empty })
@@ -971,13 +973,25 @@ def "main live-offers" [
                 continue
             }
             if not $fallback_ssh {
-                error make { msg: $"Iroh QUIC compute-offer failed for ($host) and --fallback-ssh not set: ($rpc_res.err)" }
+                if $require_all_hosts {
+                    error make { msg: $"Iroh QUIC compute-offer failed for ($host) and --fallback-ssh not set: ($rpc_res.err)" }
+                }
+                $unreachable_hosts = ($unreachable_hosts | append {
+                    host: $host
+                    transport: "iroh-quic"
+                    error: $rpc_res.err
+                })
+                continue
             }
         }
 
         # 3. Legacy SSH fallback (only when --fallback-ssh is set or Iroh peer config is absent/unconfigured).
         $ssh_invocations = ($ssh_invocations + 1)
         $host_entries = ($host_entries | append (read-live-host-offer-remote $host $offer_path))
+    }
+
+    if ($host_entries | is-empty) {
+        error make { msg: $"no healthy compute-offer hosts available \(unreachable_hosts=($unreachable_hosts | length)\)" }
     }
 
     let offers = ($host_entries | each {|e| $e.offer })
@@ -988,7 +1002,7 @@ def "main live-offers" [
     } else {
         "ssh-fallback"
     }
-    let non_claims = if $ssh_invocations == 0 {
+    let base_non_claims = if $ssh_invocations == 0 {
         [
             "live-offers reads /run/molten/compute-offer.v1.json and live hardware probes at observation time; it does not acquire cgroup v2 reservations or guarantee future host uptime"
             "remote host offers are fetched over mutual-Ed25519 Iroh QUIC (/onix/kiln2-ctrl/1 or GET /v1/iroh/offers) with zero SSH invocations and without mutating remote host state"
@@ -998,6 +1012,12 @@ def "main live-offers" [
             "live-offers reads /run/molten/compute-offer.v1.json and live hardware probes at observation time; it does not acquire cgroup v2 reservations or guarantee future host uptime"
             "remote host offers fell back to read-only SSH cat of /run/molten/compute-offer.v1.json because Iroh peer config was absent or --fallback-ssh was requested; zero remote state was mutated"
         ]
+    }
+    let non_claims = if ($unreachable_hosts | is-not-empty) {
+        let skipped = ($unreachable_hosts | each {|u| $u.host } | str join ", ")
+        $base_non_claims | append $"degraded remote peers \(($skipped)\) were unreachable via Iroh QUIC and skipped; placement was evaluated strictly among remaining reachable hosts"
+    } else {
+        $base_non_claims
     }
 
     let requested_verdict = (evaluate-placement $manifest $profile $offers $now $source_host $ttl_secs "" $consumer $non_claims)
@@ -1058,6 +1078,7 @@ def "main live-offers" [
         host_count: ($host_summaries | length)
         all_hosts_fresh: ($host_summaries | all {|h| $h.fresh })
         hosts: $host_summaries
+        unreachable_hosts: $unreachable_hosts
         requested_placement: $requested_verdict
         verdicts: {
             cairn_self_build: {

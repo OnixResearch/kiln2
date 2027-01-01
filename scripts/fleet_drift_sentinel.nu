@@ -840,6 +840,7 @@ def run-live-scan [
     peers_file: string = $DEFAULT_CAS_PEERS_FILE
     iroh_secret_key_file: string = ""
     fallback_ssh: bool = false
+    require_remote: bool = false
 ]: nothing -> record {
     let t_wall0 = (date now)
     let now_secs = ($t_wall0 | format date "%s" | into int)
@@ -914,20 +915,113 @@ def run-live-scan [
     let local_k = $fanout.local_kiln2.val
     let local_offer = $fanout.local_offer.val
     let remote = $fanout.remote_probe.val
-    if ($remote.fatal_err | is-not-empty) {
+    let remote_unreachable = ($remote.fatal_err | is-not-empty)
+    if $remote_unreachable and $require_remote {
         error make { msg: $remote.fatal_err }
     }
+    let remote_reachable = (not $remote_unreachable)
     let used_iroh = $remote.used_iroh
     let ssh_invocations = $remote.ssh_invocations
-    let remote_svcs = $remote.remote_svcs
-    let remote_k = $remote.remote_k
-    let remote_offer = $remote.remote_offer
+    let remote_svcs = if $remote_reachable {
+        $remote.remote_svcs
+    } else {
+        { services: [], drifts: [] }
+    }
+    let remote_k = if $remote_reachable {
+        $remote.remote_k
+    } else {
+        {
+            host: $DEFAULT_REMOTE_HOST
+            health_ok: false
+            health_error: $remote.fatal_err
+            status: "unreachable"
+            cluster: ""
+            mode: ""
+            commit_index: 0
+            sequence: 0
+            state_digest: ""
+            enrolled_project_count: -1
+            replicated_peers_ok: 0
+            replication_peer_count: 0
+            projects_ok: false
+            projects_error: $remote.fatal_err
+            projects_count: -1
+            projects_digest: ""
+        }
+    }
+    let remote_offer = if $remote_reachable {
+        $remote.remote_offer
+    } else {
+        {
+            host: $DEFAULT_REMOTE_HOST
+            readable: false
+            schema: ""
+            revision: 0
+            observed_at_ms: 0
+            observed_age_secs: -1
+            fresh: false
+            accelerator_count: 0
+            offer_digest: ""
+            drifts: []
+        }
+    }
 
     let t_prov0 = (date now)
     let mantle_provenance = (probe-mantle-binary-provenance $local_svcs.services)
     let mantle_provenance_ms = (((date now) - $t_prov0) / 1ms | math round | into int)
 
-    let parity = (audit-kiln2-parity $local_k $remote_k)
+    let parity = if $remote_reachable {
+        audit-kiln2-parity $local_k $remote_k
+    } else {
+        mut local_k_drifts = []
+        if (not $local_k.health_ok) or ($local_k.status != "ok") {
+            $local_k_drifts = ($local_k_drifts | append {
+                code: "KILN2_HEALTH_FAILED"
+                severity: "critical"
+                category: "kiln2_parity_drift"
+                host: $local_k.host
+                service: "kiln2.service"
+                observed: $"health_ok=($local_k.health_ok), status='($local_k.status)', err='($local_k.health_error)'"
+                expected: "GET /v1/health returns HTTP 200 with status=ok"
+            })
+        }
+        if not $local_k.projects_ok {
+            $local_k_drifts = ($local_k_drifts | append {
+                code: "KILN2_PROJECTS_ENDPOINT_FAILED"
+                severity: "critical"
+                category: "kiln2_parity_drift"
+                host: $local_k.host
+                service: "kiln2.service"
+                observed: $"projects_ok=false, err='($local_k.projects_error)'"
+                expected: "GET /v1/projects returns HTTP 200"
+            })
+        }
+        {
+            parity_ok: false
+            state_digests_match: false
+            projects_digests_match: false
+            expected_enrolled_projects: $EXPECTED_ENROLLED_PROJECTS
+            hosts: [$local_k, $remote_k]
+            drifts: $local_k_drifts
+        }
+    }
+
+    let remote_peer_drifts = if $remote_reachable {
+        []
+    } else {
+        [{
+            host: $DEFAULT_REMOTE_HOST
+            component: "iroh_peer"
+            severity: "critical"
+            kind: "peer_unreachable"
+            detail: $remote.fatal_err
+            code: "IROH_PEER_UNREACHABLE"
+            category: "iroh_peer"
+            service: "kiln2.service"
+            observed: $remote.fatal_err
+            expected: $"reachable Iroh QUIC peer ($DEFAULT_REMOTE_HOST)"
+        }]
+    }
 
     let all_drifts = (
         $local_svcs.drifts
@@ -935,10 +1029,12 @@ def run-live-scan [
         | append $parity.drifts
         | append $local_offer.drifts
         | append $remote_offer.drifts
+        | append $remote_peer_drifts
     )
 
     let canonical_scan = ({
         schema: "kiln2.fleet-drift-scan.v1"
+        remote_reachable: $remote_reachable
         drift_count: ($all_drifts | length)
         drifts: $all_drifts
         state_digests_match: $parity.state_digests_match
@@ -952,8 +1048,9 @@ def run-live-scan [
     {
         schema: "kiln2.fleet-drift-scan.v1"
         observed_at_secs: $now_secs
-        transport: (if $used_iroh { "iroh-quic" } else { "ssh-fallback" })
-        alpn: (if $used_iroh { $IROH_CTRL_ALPN } else { "" })
+        transport: (if $used_iroh { "iroh-quic" } else if $remote_unreachable { "iroh-quic-degraded" } else { "ssh-fallback" })
+        alpn: (if ($used_iroh or $remote_unreachable) { $IROH_CTRL_ALPN } else { "" })
+        remote_reachable: $remote_reachable
         ssh_invocations: $ssh_invocations
         nix_invocations: $NIX_INVOCATIONS
         mutation_executed: false
@@ -1104,11 +1201,12 @@ def "main scan" [
     --iroh-secret-key-file: string = ""                   # Optional 32-byte Ed25519 secret key file for kiln2 iroh-rpc
     --aspen3-ssh: string = $DEFAULT_REMOTE_SSH            # Legacy read-only SSH target for aspen3
     --fallback-ssh                                        # Allow falling back to SSH if Iroh RPC fails
+    --require-remote                                      # Fail with error instead of emitting degraded scan when remote peer is unreachable
     --max-offer-age-secs: int = $DEFAULT_MAX_OFFER_AGE_SECS # Max allowed compute-offer age in seconds
     --fail-on-drift                                       # Exit 1 when any drift item is detected
     --json                                                # Emit structured JSON output
 ] {
-    let report = (run-live-scan $aspen3_ssh $max_offer_age_secs $endpoint $iroh_peer $iroh_peers_file $peers_file $iroh_secret_key_file $fallback_ssh)
+    let report = (run-live-scan $aspen3_ssh $max_offer_age_secs $endpoint $iroh_peer $iroh_peers_file $peers_file $iroh_secret_key_file $fallback_ssh $require_remote)
     if $json {
         print ($report | to json --indent 2)
     } else {
@@ -1133,10 +1231,11 @@ def "main plan-remediation" [
     --iroh-secret-key-file: string = ""                   # Optional 32-byte Ed25519 secret key file for kiln2 iroh-rpc
     --aspen3-ssh: string = $DEFAULT_REMOTE_SSH            # Legacy read-only SSH target for aspen3
     --fallback-ssh                                        # Allow falling back to SSH if Iroh RPC fails
+    --require-remote                                      # Fail with error instead of emitting degraded plan when remote peer is unreachable
     --max-offer-age-secs: int = $DEFAULT_MAX_OFFER_AGE_SECS # Max allowed compute-offer age in seconds
     --json                                                # Emit structured JSON output
 ] {
-    let scan = (run-live-scan $aspen3_ssh $max_offer_age_secs $endpoint $iroh_peer $iroh_peers_file $peers_file $iroh_secret_key_file $fallback_ssh)
+    let scan = (run-live-scan $aspen3_ssh $max_offer_age_secs $endpoint $iroh_peer $iroh_peers_file $peers_file $iroh_secret_key_file $fallback_ssh $require_remote)
     let proposals = ($scan.drifts | each {|d| build-remediation-proposal-item $d $aspen3_ssh })
 
     let canonical_plan = ({

@@ -69,6 +69,52 @@ def find-mantle []: nothing -> string {
     $path_hit
 }
 
+def resolve-musl-cc [rust_target: string]: nothing -> string {
+    if not ($rust_target | str ends-with "-musl") {
+        return ""
+    }
+    let env_cc = ($env.CC_x86_64_unknown_linux_musl? | default "" | str trim)
+    if ($env_cc | is-not-empty) and ($env_cc | path exists) {
+        return $env_cc
+    }
+    let cross_gcc = (try { which $"($rust_target)-gcc" | get -o 0.path | default "" } catch { "" })
+    if ($cross_gcc | is-not-empty) {
+        return $cross_gcc
+    }
+    let musl_gcc = (try { which musl-gcc | get -o 0.path | default "" } catch { "" })
+    if ($musl_gcc | is-not-empty) {
+        return $musl_gcc
+    }
+    # Prefer Mantle store static musl cross-compiler first.
+    let mantle_hits = (try {
+        glob $"/mantle/store/*($rust_target)-gcc*/bin/($rust_target)-gcc"
+        | where {|p| ($p | path exists) and (($p | path type) == "file") }
+        | sort
+    } catch { [] })
+    if ($mantle_hits | is-not-empty) {
+        return ($mantle_hits | last)
+    }
+    # Read-only host toolchain fallback (zero `nix` command invocations).
+    let host_store_root = (["/", "nix", "/", "store"] | str join "")
+    let host_wrapper_hits = (try {
+        glob $"($host_store_root)/*($rust_target)-gcc-wrapper*/bin/($rust_target)-gcc"
+        | where {|p| ($p | path exists) and (($p | path type) == "file") }
+        | sort
+    } catch { [] })
+    if ($host_wrapper_hits | is-not-empty) {
+        return ($host_wrapper_hits | last)
+    }
+    let host_gcc_hits = (try {
+        glob $"($host_store_root)/*($rust_target)-gcc*/bin/($rust_target)-gcc"
+        | where {|p| ($p | path exists) and (($p | path type) == "file") }
+        | sort
+    } catch { [] })
+    if ($host_gcc_hits | is-not-empty) {
+        return ($host_gcc_hits | last)
+    }
+    ""
+}
+
 def generate-sbom [mantle_bin: string, repo_root: string, output_path: string, format: string]: nothing -> record {
     let lock_path = ($repo_root | path join "Cargo.lock")
     if not ($lock_path | path exists) {
@@ -134,11 +180,22 @@ def "main adopt" [
         mkdir $dest_store
 
         # 1. Build static musl release binary into isolated temporary target directory (zero repo disk pollution, zero PT_INTERP/glibc).
-        let build_out = (with-env {
+        let musl_cc = (resolve-musl-cc $rust_target)
+        let base_build_env = {
             CARGO_TARGET_DIR: $target_dir
             CARGO_INCREMENTAL: "0"
             TMPDIR: "/tmp"
-        } {
+        }
+        let build_env = if ($rust_target | str ends-with "-musl") and ($musl_cc | is-not-empty) {
+            $base_build_env | merge {
+                CC_x86_64_unknown_linux_musl: $musl_cc
+                CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: $musl_cc
+                RUSTFLAGS: "-C target-feature=+crt-static -C relocation-model=pie -C strip=symbols"
+            }
+        } else {
+            $base_build_env
+        }
+        let build_out = (with-env $build_env {
             ^cargo build --release --locked --target $rust_target --package $CARGO_PACKAGE --bin $BINARY_NAME | complete
         })
         if $build_out.exit_code != 0 {

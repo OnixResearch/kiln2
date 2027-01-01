@@ -46,9 +46,83 @@ def now-ms []: nothing -> int {
 }
 
 def resolve-kiln2-bin []: nothing -> string {
+    let env_bin = ($env.KILN2_BIN? | default "")
+    if ($env_bin | is-not-empty) and ($env_bin | path exists) { return $env_bin }
     let home_bin = ($env.HOME | path join ".local" "bin" "kiln2")
     if ($home_bin | path exists) { return $home_bin }
     (which kiln2 | get -o 0.path | default "")
+}
+
+def qualified-change-id [repo: string, slug: string]: nothing -> string {
+    let repo_name = ($repo | split row "/" | last | str replace --all --regex '[^a-zA-Z0-9._-]' '-')
+    let clean_slug = ($slug | str replace --all --regex '[^a-zA-Z0-9._-]' '-')
+    $"($repo_name)--($clean_slug)"
+}
+
+def count-workspace-crates [repo_dir: string]: nothing -> int {
+    let cargo_path = ($repo_dir | path join "Cargo.toml")
+    if not ($cargo_path | path exists) { return 0 }
+    let doc = (try { open $cargo_path } catch { {} })
+    let members = ($doc.workspace?.members? | default [])
+    if ($members | is-empty) {
+        return (if ($doc.package? != null) { 1 } else { 0 })
+    }
+    mut expanded = []
+    for m in $members {
+        let m_str = ($m | into string | str trim)
+        if ($m_str | is-empty) { continue }
+        if ($m_str | str contains "*") {
+            let hits = (try { glob ($repo_dir | path join $m_str "Cargo.toml") } catch { [] })
+            for h in $hits { $expanded = ($expanded | append ($h | path dirname)) }
+        } else {
+            let cand = ($repo_dir | path join $m_str)
+            if (($cand | path join "Cargo.toml") | path exists) { $expanded = ($expanded | append $cand) }
+        }
+    }
+    let unique_count = ($expanded | uniq | length)
+    if $unique_count > 0 { $unique_count } else { ($members | length) }
+}
+
+def probe-kiln2-cairn-budget [kiln2_bin: string]: nothing -> bool {
+    if ($kiln2_bin | is-empty) { return false }
+    let res = (try { ^$kiln2_bin cairn-budget --tasks 1 --crates 1 --est-secs 1 | complete } catch { { exit_code: 1, stdout: "", stderr: "" } })
+    if $res.exit_code != 0 { return false }
+    let doc = (try { $res.stdout | from json } catch { {} })
+    (($doc.schema? | default "") == "kiln2.cairn-budget.v1")
+}
+
+def classify-cairn-budget [
+    unchecked_tasks: int
+    crate_count: int
+    est_compile_secs: int
+    kiln2_bin: string = ""
+]: nothing -> record {
+    if ($kiln2_bin | is-not-empty) {
+        let res = (try {
+            ^$kiln2_bin cairn-budget --tasks ($unchecked_tasks | into string) --crates ($crate_count | into string) --est-secs ($est_compile_secs | into string) | complete
+        } catch { { exit_code: 1, stdout: "", stderr: "" } })
+        if $res.exit_code == 0 {
+            let doc = (try { $res.stdout | from json } catch { {} })
+            if ($doc.schema? | default "") == "kiln2.cairn-budget.v1" {
+                if ($doc.single_worker_ready? | default false) {
+                    return { verdict: "single_worker_ready", split_recommended: false, suggested_slices: (if $unchecked_tasks > 0 { 1 } else { 0 }), reason: "within_single_worker_budget", classifier: "kiln2_cli" }
+                }
+                let sr = ($doc.verdict?.split_recommended? | default {})
+                return { verdict: "split_recommended", split_recommended: true, suggested_slices: ($sr.suggested_slices? | default 2 | into int), reason: ($sr.reason? | default "budget_exceeded"), classifier: "kiln2_cli" }
+            }
+        }
+    }
+    if ($unchecked_tasks <= 10) and ($crate_count <= 6) and ($est_compile_secs <= 420) {
+        return { verdict: "single_worker_ready", split_recommended: false, suggested_slices: (if $unchecked_tasks > 0 { 1 } else { 0 }), reason: "within_single_worker_budget", classifier: "nushell_fallback" }
+    }
+    let by_tasks = (if $unchecked_tasks <= 0 { 0 } else { (($unchecked_tasks + 3) // 4) })
+    let by_crates = (if $crate_count <= 0 { 0 } else { (($crate_count + 3) // 4) })
+    let by_compile = (if $est_compile_secs <= 0 { 0 } else { (($est_compile_secs + 239) // 240) })
+    let max_ab = if $by_tasks > $by_crates { $by_tasks } else { $by_crates }
+    let max_all = if $max_ab > $by_compile { $max_ab } else { $by_compile }
+    let suggested = if $max_all < 2 { 2 } else if $max_all > 6 { 6 } else { $max_all }
+    let reason = if $unchecked_tasks > 10 { "unchecked_tasks_exceeds_budget" } else if $crate_count > 6 { "crate_count_exceeds_budget" } else { "est_compile_secs_exceeds_budget" }
+    { verdict: "split_recommended", split_recommended: true, suggested_slices: $suggested, reason: $reason, classifier: "nushell_fallback" }
 }
 
 def resolve-repo-dir [repo: string]: nothing -> string {
@@ -280,10 +354,12 @@ def build-pool-plan [
     endpoint: string
     socket: string
     aspen3_ssh: string
+    allow_oversized: bool = false
 ]: nothing -> record {
     let plan_t0 = (now-ms)
     let kiln2_root = ($env.HOME | path join "git" "OnixResearch" "kiln2")
     let kiln2_bin = (resolve-kiln2-bin)
+    let kiln2_budget_bin = if (probe-kiln2-cairn-budget $kiln2_bin) { $kiln2_bin } else { "" }
     let state_dir = ($env.HOME | path join ".local" "state" "kiln2")
     let intake_path = ($state_dir | path join "cairn-intake-latest.json")
     let completed_path = ($state_dir | path join "worker-completed.json")
@@ -377,6 +453,7 @@ def build-pool-plan [
     mut newly_quarantined = []
     mut skipped_quarantined = []
     mut skipped_claimed = []
+    mut skipped_oversized_budget = []
 
     for cand in $sorted {
         if ($selected_cands | length) >= $max_slots { break }
@@ -395,6 +472,24 @@ def build-pool-plan [
             }
             continue
         }
+        let crate_count = (count-workspace-crates $cand.repo_dir)
+        let est_compile_secs = (($crate_count * 45) + ($cand.src_files * 2))
+        let budget = (classify-cairn-budget $exec_check.unchecked_count $crate_count $est_compile_secs $kiln2_budget_bin)
+        if (not $allow_oversized) and $budget.split_recommended {
+            $skipped_oversized_budget = ($skipped_oversized_budget | append {
+                key: $cand.key
+                repo: $cand.repo
+                slug: $cand.slug
+                unchecked_tasks: $exec_check.unchecked_count
+                crate_count: $crate_count
+                est_compile_secs: $est_compile_secs
+                verdict: $budget.verdict
+                suggested_slices: $budget.suggested_slices
+                reason: $budget.reason
+                classifier: $budget.classifier
+            })
+            continue
+        }
         if ($cand.repo in $claimed_repos) {
             $skipped_claimed = ($skipped_claimed | append $cand.repo)
             continue
@@ -408,6 +503,9 @@ def build-pool-plan [
             $cand
             | upsert slot_idx $slot_idx
             | upsert unchecked_count $exec_check.unchecked_count
+            | upsert crate_count $crate_count
+            | upsert est_compile_secs $est_compile_secs
+            | upsert budget_verdict $budget.verdict
             | upsert tasks_path $tasks_path
             | upsert prop_path $prop_path
         ))
@@ -434,12 +532,13 @@ def build-pool-plan [
             let policy_b3 = (blake3-text $"kiln2.worker-policy.v1\n($cand.repo)\n($cand.slug)\n($prop_txt)\n($tasks_txt)")
             let head_b3 = (blake3-text $"kiln2.worker-head.v1\n($cand.repo)\n($head_sha)")
             let proof_b3 = (blake3-text $"kiln2.worker-intake-proof.v1\n($intake_digest)\n($cand.repo)\n($cand.slug)")
+            let change_id = (qualified-change-id $cand.repo $cand.slug)
             let disp_body = ({
                 batch: {
                     batch_id: $wl_id
                     policy_digest: $policy_b3
                     items: [{
-                        change_id: $cand.slug
+                        change_id: $change_id
                         repo: $cand.repo
                         tier: $cand.tier
                         head_digest: $head_b3
@@ -527,6 +626,9 @@ def build-pool-plan [
             key: $cand.key
             tasks_total: $cand.tasks_total
             unchecked_tasks: $cand.unchecked_count
+            crate_count: $cand.crate_count
+            est_compile_secs: $cand.est_compile_secs
+            budget_verdict: $cand.budget_verdict
             src_files: $cand.src_files
             head_sha: $item.head_sha
             rust_dispatch_route: $item.route_kind
@@ -554,6 +656,7 @@ def build-pool-plan [
         github_pr_used: false
         max_slots: $max_slots
         include_tcb: $include_tcb
+        allow_oversized: $allow_oversized
         planned_count: ($slots | length)
         tcb_slots_planned: ($slots | where {|s| $s.tcb_stage_only } | length)
         disjoint_repos_verified: (($slots | get -o repo | default [] | uniq | length) == ($slots | length))
@@ -564,6 +667,7 @@ def build-pool-plan [
         newly_quarantined: $newly_quarantined
         skipped_quarantined: ($skipped_quarantined | uniq)
         skipped_claimed: ($skipped_claimed | uniq)
+        skipped_oversized_budget: $skipped_oversized_budget
         slots: $slots
         pool_timings_ms: $pool_timings_ms
         nix_invocations: 0
@@ -769,8 +873,9 @@ def execute-slot-aspen3 [
             "staged_in_kiln2_cas"
         }
 
+        let change_id = (qualified-change-id $slot.repo $slot.slug)
         let mv_body = ({
-            entry: { change_id: $slot.slug, repo: $slot.repo, head_digest: $commit_b3, priority: 1 }
+            entry: { change_id: $change_id, repo: $slot.repo, head_digest: $commit_b3, priority: 1 }
             changed_files: $changed
             octet_seams_passed: true
             drift_findings: []
@@ -795,7 +900,7 @@ def execute-slot-aspen3 [
             github_pr_used: false
             repo: $slot.repo
             tier: $slot.tier
-            change_id: $slot.slug
+            change_id: $change_id
             base_branch: ($remote_doc.base_branch? | default "main")
             commit_sha: $sha
             commit_digest: $commit_b3
@@ -816,7 +921,7 @@ def execute-slot-aspen3 [
 
         if $is_tcb_stage {
             let cr_body = ({
-                change_id: $slot.slug
+                change_id: $change_id
                 repo: $slot.repo
                 tier: $slot.tier
                 base_branch: ($remote_doc.base_branch? | default "main")
@@ -873,13 +978,14 @@ def execute-slot-aspen3 [
 def "main plan" [
     --max-slots: int = 4
     --include-tcb
+    --allow-oversized
     --hosts: string = "britton-desktop,aspen3"
     --endpoint: string = $DEFAULT_ENDPOINT
     --socket: string = $DEFAULT_SOCKET
     --aspen3-host: string = $DEFAULT_ASPEN3_SSH
     --json
 ] {
-    let plan = (build-pool-plan $max_slots $include_tcb $hosts $endpoint $socket $aspen3_host)
+    let plan = (build-pool-plan $max_slots $include_tcb $hosts $endpoint $socket $aspen3_host $allow_oversized)
     if $json { print ($plan | to json --indent 2) } else { print $plan }
 }
 
@@ -889,6 +995,7 @@ def "main run" [
     --hosts: string = "britton-desktop,aspen3"
     --land-main
     --allow-tcb-stage
+    --allow-oversized
     --max-timeout-secs: int = 900
     --endpoint: string = $DEFAULT_ENDPOINT
     --socket: string = $DEFAULT_SOCKET
@@ -901,7 +1008,7 @@ def "main run" [
     let receipt_path = ($state_dir | path join "worker-pool-latest.json")
     let started_secs = (date now | format date "%s" | into int)
 
-    let plan = (build-pool-plan $max_slots $allow_tcb_stage $hosts $endpoint $socket $aspen3_host)
+    let plan = (build-pool-plan $max_slots $allow_tcb_stage $hosts $endpoint $socket $aspen3_host $allow_oversized)
     if $dry_run or ($plan.planned_count == 0) {
         let dry_out = {
             schema: $POOL_EXEC_SCHEMA
@@ -913,6 +1020,7 @@ def "main run" [
             slots_planned: $plan.planned_count
             slots_succeeded: 0
             slots_failed: 0
+            skipped_oversized_budget: $plan.skipped_oversized_budget
             pool_timings_ms: $plan.pool_timings_ms
             plan: $plan
             results: []
@@ -949,6 +1057,7 @@ def "main run" [
         slots_succeeded: $succeeded
         slots_failed: $failed
         hosts_enabled: $plan.hosts_enabled
+        skipped_oversized_budget: $plan.skipped_oversized_budget
         pool_timings_ms: $plan.pool_timings_ms
         results: $results
         nix_invocations: 0

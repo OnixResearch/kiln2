@@ -34,7 +34,7 @@ subcmd! {
     Command {
         Status, Claims, DrainPlan(cmd::DrainPlanArgs), TrainCompile(cmd::TrainCompileArgs), CockpitContract,
         RisingTideCheck(cmd::RisingTideCheckArgs), OuroborosCheck(cmd::OuroborosCheckArgs), CasPlan(cmd::CasPlanArgs),
-        RsiGate(cmd::RsiGateArgs), CairnBuildGate(cmd::CairnBuildGateArgs), OuroborosDaemon(ouroboros_daemon::OuroborosDaemonArgs),
+        RsiGate(cmd::RsiGateArgs), CairnBuildGate(cmd::CairnBuildGateArgs), CairnBudget(cmd::CairnBudgetArgs), OuroborosDaemon(ouroboros_daemon::OuroborosDaemonArgs),
         ReviewInversionGate(ouroboros_daemon::ReviewInversionGateArgs),
         CutoverGate(cmd::CutoverGateArgs), EpistemicCockpit(cmd::EpistemicCockpitArgs), CockpitSteer(cmd::CockpitSteerArgs), TriadStatus, McpDescribe, McpServe { #[arg(long)] dev_domain: bool, #[arg(long)] shadow_readonly: bool }, FleetServe(Box<server::FleetServerConfig>), VaultVerify(vault::VaultVerifyArgs), PqcVerify(vault::PqcVerifyArgs), CapMint(vault::CapMintArgs), UdsReq(vault::UdsReqArgs), IrohRpc(iroh_transport::IrohRpcArgs), EventBus(hotpath_cli::EventBusArgs), ProllyGc(hotpath_cli::ProllyGcArgs), SiliconRoute(hotpath_cli::SiliconRouteArgs), TrainDispatch { #[arg(long)] input: String }, ComputePlace { #[arg(long)] input: String }, ChangeList { #[arg(long, default_value = "/run/kiln2/kiln2.sock")] socket: String }, ChangeDecide { #[arg(long)] change_id: String, #[arg(long)] decision: String, #[arg(long)] operator_id: String, #[arg(long)] expected_head_digest: String, #[arg(long)] note: Option<String>, #[arg(long, default_value = "/run/kiln2/kiln2.sock")] socket: String },
     }
@@ -55,6 +55,7 @@ cmd::def_fns! {
             Command::OuroborosCheck(a) => { let v = cmd::run_ouroboros_check(a)?; out(&v, v.decision.is_autonomous_admitted()) },
             Command::CasPlan(a) => out(&cmd::run_cas_plan(a)?, true), Command::RsiGate(a) => { let v = cmd::run_rsi_gate(a)?; out(&v, v.promoted) },
             Command::CairnBuildGate(a) => { let v = cmd::run_cairn_build_gate(a)?; out(&v, v.admitted) },
+            Command::CairnBudget(a) => out(&cmd::run_cairn_budget(&a), true),
             Command::OuroborosDaemon(a) => { let r = ouroboros_daemon::run_ouroboros_daemon_cycle(a)?; out(&r, r.admitted()) },
             Command::ReviewInversionGate(a) => { let r = ouroboros_daemon::run_review_inversion_gate(a)?; out(&r, r.admitted()) },
             Command::CutoverGate(a) => { let v = cmd::run_cutover_gate(a); out(&v, v.admitted) },

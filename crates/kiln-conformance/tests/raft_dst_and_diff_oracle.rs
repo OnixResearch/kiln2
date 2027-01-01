@@ -232,7 +232,13 @@ impl ReferenceSdlcOracle {
         if a.target != b.target {
             return false;
         }
-        if a.unit == "." || b.unit == "." || a.unit == b.unit {
+        let is_whole_machine = |s: &ClaimScope| s.unit == "system" && !s.target.contains('/');
+        if a.unit == "."
+            || b.unit == "."
+            || is_whole_machine(a)
+            || is_whole_machine(b)
+            || a.unit == b.unit
+        {
             return true;
         }
         b.unit
@@ -2435,5 +2441,88 @@ fn differential_oracle_receipt_seals_live_run_and_rejects_forgery() -> TestResul
         Err(OuroborosError::InvalidOracleReceipt("oracle_suite_id"))
     );
 
+    Ok(())
+}
+
+#[test]
+fn differential_oracle_machine_system_scope_overlap_parity() -> TestResult {
+    let mk_cmd = |session: &str, host: &str, target: &str, unit: &str, now_ms: u64| {
+        let mut scopes = BTreeSet::new();
+        scopes.insert(make_scope(target, unit));
+        SdlcCommand::AcquireClaim(ClaimRequest {
+            holder: HolderId {
+                session_id: session.to_string(),
+                host: host.to_string(),
+            },
+            scopes,
+            purpose: "machine system wildcard overlap parity".to_string(),
+            lease_ms: 60_000,
+            now_ms,
+            force_whole: false,
+            whole_reason: None,
+        })
+    };
+
+    let mut actor = SdlcDataspaceActor::new("oracle-cluster", "oracle-machine-scope", 0x4401)?;
+    let mut oracle = ReferenceSdlcOracle::new();
+
+    // aspen3 system acquired first -> aspen3 kiln2.service by another session conflicts.
+    let c1 = mk_cmd("sess-alpha", "aspen3", "aspen3", "system", 1_000);
+    let r1 = actor.apply(c1.clone());
+    assert_eq!(classify_actor_result(&r1), OutcomeClass::OkClaimAcquired);
+    assert_eq!(oracle.apply(&c1), OutcomeClass::OkClaimAcquired);
+    let (sys_id, sys_fence) = match r1?.outcome {
+        SdlcTransitionOutcome::ClaimAcquired(lease) => (lease.id, lease.fence),
+        other => return Err(err_msg(format!("unexpected outcome: {other:?}"))),
+    };
+
+    let c2 = mk_cmd("sess-beta", "aspen3", "aspen3", "kiln2.service", 1_001);
+    assert_eq!(
+        classify_actor_result(&actor.apply(c2.clone())),
+        OutcomeClass::ErrScopeConflict
+    );
+    assert_eq!(oracle.apply(&c2), OutcomeClass::ErrScopeConflict);
+
+    let rel1 = SdlcCommand::ReleaseClaim {
+        claim_id: sys_id,
+        expected_fence: sys_fence,
+    };
+    assert_eq!(
+        classify_actor_result(&actor.apply(rel1.clone())),
+        OutcomeClass::OkClaimReleased
+    );
+    assert_eq!(oracle.apply(&rel1), OutcomeClass::OkClaimReleased);
+
+    // Reverse direction: aspen3 kiln2.service first -> aspen3 system conflicts.
+    let c3 = mk_cmd("sess-beta", "aspen3", "aspen3", "kiln2.service", 1_002);
+    assert_eq!(
+        classify_actor_result(&actor.apply(c3.clone())),
+        OutcomeClass::OkClaimAcquired
+    );
+    assert_eq!(oracle.apply(&c3), OutcomeClass::OkClaimAcquired);
+
+    let c4 = mk_cmd("sess-alpha", "aspen3", "aspen3", "system", 1_003);
+    assert_eq!(
+        classify_actor_result(&actor.apply(c4.clone())),
+        OutcomeClass::ErrScopeConflict
+    );
+    assert_eq!(oracle.apply(&c4), OutcomeClass::ErrScopeConflict);
+
+    // Repo target with '/' does NOT treat `system` as whole-target wildcard.
+    let c5 = mk_cmd("sess-alpha", "aspen3", "OnixResearch/repo", "system", 1_004);
+    assert_eq!(
+        classify_actor_result(&actor.apply(c5.clone())),
+        OutcomeClass::OkClaimAcquired
+    );
+    assert_eq!(oracle.apply(&c5), OutcomeClass::OkClaimAcquired);
+
+    let c6 = mk_cmd("sess-beta", "aspen3", "OnixResearch/repo", "crates", 1_005);
+    assert_eq!(
+        classify_actor_result(&actor.apply(c6.clone())),
+        OutcomeClass::OkClaimAcquired
+    );
+    assert_eq!(oracle.apply(&c6), OutcomeClass::OkClaimAcquired);
+
+    assert_oracle_actor_parity(&oracle, &actor, 0, 6)?;
     Ok(())
 }

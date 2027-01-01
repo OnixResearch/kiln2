@@ -1,8 +1,8 @@
 #!/usr/bin/env nu
 # Pre-Activation Host & Systemd Contract Gate (`kiln2_host_preflight.nu`).
 #
-# Wave 43 Pillar #1:
-#   - `check [--units "..."] [--fail-on-blocker] [--json]`:
+# Wave 43 Pillar #1 + Wave 44 Fail-Closed Hardening:
+#   - `check [--units "..."] [--fail-on-blocker] [--advisory|--allow-blockers] [--json]`:
 #       Statically inspects live systemd units, `/etc/passwd`, `/etc/group`,
 #       `ExecStart=` binaries (existence, executable bit, zero `/nix/store/` for
 #       Mantle services, `mantle elf verify-provenance` for `/mantle/store/*`),
@@ -10,10 +10,13 @@
 #       `/etc/mantle/rust-cache-policy.json` `publication.signing_key_path`, and
 #       `result_sources[].endpoint` host:port vs live listening sockets (`ss -tln`).
 #       Emits deterministic `kiln2.host-preflight.v1` JSON with BLAKE3 `receipt_digest`.
+#       Fail-closed by default: exits 1 whenever `blocker_count > 0` (`ok == false`)
+#       unless `--advisory` / `--allow-blockers` is explicitly passed.
 #   - `self-test [--json]`:
 #       Runs pure negative-deny checks over synthetic unit/policy/socket specs proving
-#       `MISSING_USER_217`, `MASKED_SIGNING_KEY_PATH`, and `CAS_ENDPOINT_BIND_MISMATCH`
-#       are rejected with `ok: false` and specific codes.
+#       `MISSING_USER_217`, `MASKED_SIGNING_KEY_PATH`, `CAS_ENDPOINT_BIND_MISMATCH`,
+#       and fail-closed default enforcement (`NIX_STORE_EXEC_PATH`) are rejected with
+#       `ok: false` and specific codes.
 
 const PREFLIGHT_SCHEMA = "kiln2.host-preflight.v1"
 const SELF_TEST_SCHEMA = "kiln2.host-preflight-self-test.v1"
@@ -431,6 +434,21 @@ def build-preflight-report [
     $base | insert receipt_digest $digest
 }
 
+def should-fail-closed [
+    report_ok: bool
+    advisory: bool
+    allow_blockers: bool
+    fail_on_blocker: bool
+]: nothing -> bool {
+    if $report_ok {
+        return false
+    }
+    if $fail_on_blocker {
+        return true
+    }
+    not ($advisory or $allow_blockers)
+}
+
 # ============================================================================
 # Imperative Shell (Host Inspection Adapters)
 # ============================================================================
@@ -671,6 +689,48 @@ def run-self-test []: nothing -> record {
     let c4_report = (build-preflight-report ["mantle-rust-cache.service"] $c4_findings)
     let c4_passed = ($c4_report.ok and ($c4_report.blocker_count == 0))
 
+    # Case 5: FAIL_CLOSED_DEFAULT_ENFORCEMENT (blocker_count > 0 => ok == false and default exits non-zero)
+    let nix_bin = "/nix/store/00000000000000000000000000000000-kiln2/bin/kiln2"
+    let c5_spec = {
+        id: "kiln2.service"
+        load_state: "loaded"
+        active_state: "active"
+        user: "molten"
+        group: "molten"
+        exec_starts: [$"\{ path=($nix_bin) ; argv[]=($nix_bin) \}"]
+        exec_bins: [$nix_bin]
+        inaccessible_paths: []
+        read_write_paths: ["/var/lib/kiln2"]
+        load_credential: ""
+        fragment_path: "/usr/local/lib/systemd/system/kiln2.service"
+    }
+    let c5_probes = {
+        "/nix/store/00000000000000000000000000000000-kiln2/bin/kiln2": {
+            exists: true
+            executable: true
+            mode: "rwxr-xr-x"
+            provenance_ok: true
+            provenance_detail: "not_mantle_store_binary"
+        }
+    }
+    let c5_report = (build-preflight-report ["kiln2.service"] (evaluate-unit-contracts $c5_spec $synth_passwd $synth_group $c5_probes))
+    let c5_codes = ($c5_report.findings | get code)
+    let c5_fail_default = (should-fail-closed $c5_report.ok false false false)
+    let c5_fail_explicit = (should-fail-closed $c5_report.ok false false true)
+    let c5_advisory_ok = (not (should-fail-closed $c5_report.ok true false false))
+    let c5_allow_blockers_ok = (not (should-fail-closed $c5_report.ok false true false))
+    let c5_clean_ok = (not (should-fail-closed $c4_report.ok false false false))
+    let c5_passed = (
+        ($c5_report.blocker_count > 0)
+        and (not $c5_report.ok)
+        and ("NIX_STORE_EXEC_PATH" in $c5_codes)
+        and $c5_fail_default
+        and $c5_fail_explicit
+        and $c5_advisory_ok
+        and $c5_allow_blockers_ok
+        and $c5_clean_ok
+    )
+
     let cases = [
         {
             name: "negative_deny_missing_user_217"
@@ -704,6 +764,14 @@ def run-self-test []: nothing -> record {
             observed_codes: ($c4_report.findings | get code)
             passed: $c4_passed
         }
+        {
+            name: "negative_deny_fail_closed_default_enforcement"
+            expected_code: "NIX_STORE_EXEC_PATH"
+            expected_ok: false
+            observed_ok: $c5_report.ok
+            observed_codes: $c5_codes
+            passed: $c5_passed
+        }
     ]
     let cases_passed = ($cases | where {|c| $c.passed } | length)
     let cases_total = ($cases | length)
@@ -732,7 +800,9 @@ def main [] {
 # Inspect live systemd unit contracts, ELF provenance, signing-key masking, and CAS socket bindings.
 def "main check" [
     --units: string = $DEFAULT_UNITS # Comma-separated list of systemd units to verify
-    --fail-on-blocker                # Exit 1 when one or more blockers are detected
+    --fail-on-blocker                # Backwards-compatible flag; fail-closed is now the default
+    --advisory                       # Advisory mode: exit 0 even when blockers are detected
+    --allow-blockers                 # Alias for --advisory: exit 0 even when blockers are detected
     --json                           # Emit deterministic kiln2.host-preflight.v1 JSON
 ] {
     let report = (run-live-check $units)
@@ -744,7 +814,7 @@ def "main check" [
             print ($report.findings | select severity code unit detail)
         }
     }
-    if $fail_on_blocker and (not $report.ok) {
+    if (should-fail-closed $report.ok $advisory $allow_blockers $fail_on_blocker) {
         exit 1
     }
 }

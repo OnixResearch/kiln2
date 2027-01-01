@@ -54,10 +54,15 @@ impl ClaimScope {
     pub fn is_whole_target(&self) -> bool {
         self.unit == "."
     }
+    pub fn is_whole_machine(&self) -> bool {
+        self.unit == "system" && !self.target.contains('/')
+    }
     pub fn overlaps(&self, other: &Self) -> bool {
         self.target == other.target
             && (self.is_whole_target()
                 || other.is_whole_target()
+                || self.is_whole_machine()
+                || other.is_whole_machine()
                 || self.unit == other.unit
                 || is_path_prefix(&self.unit, &other.unit)
                 || is_path_prefix(&other.unit, &self.unit))
@@ -530,6 +535,84 @@ mod tests {
             ClaimRegistry::from_snapshot(vec![empty_holder], 10, 10),
             Err(ClaimError::InvalidField(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn machine_system_scope_overlaps_units_but_repo_system_does_not() -> Result<(), ClaimError> {
+        let mk_req = |session: &str, host: &str, target: &str, unit: &str, now_ms: u64| {
+            let mut scopes = BTreeSet::new();
+            scopes.insert(ClaimScope {
+                target: target.to_string(),
+                unit: unit.to_string(),
+            });
+            ClaimRequest {
+                holder: HolderId {
+                    session_id: session.to_string(),
+                    host: host.to_string(),
+                },
+                scopes,
+                purpose: "machine system overlap check".to_string(),
+                lease_ms: 60_000,
+                now_ms,
+                force_whole: false,
+                whole_reason: None,
+            }
+        };
+
+        let sys = ClaimScope {
+            target: "aspen3".to_string(),
+            unit: "system".to_string(),
+        };
+        let svc = ClaimScope {
+            target: "aspen3".to_string(),
+            unit: "kiln2.service".to_string(),
+        };
+        assert!(sys.is_whole_machine());
+        assert!(!sys.is_whole_target());
+        assert!(sys.overlaps(&svc));
+        assert!(svc.overlaps(&sys));
+
+        let mut reg = ClaimRegistry::new();
+        let sys_lease = reg.claim(mk_req("sess-a", "aspen3", "aspen3", "system", 1_000))?;
+        assert!(matches!(
+            reg.claim(mk_req("sess-b", "aspen3", "aspen3", "kiln2.service", 1_001)),
+            Err(ClaimError::ScopeConflict { .. })
+        ));
+        reg.release(&sys_lease.id, sys_lease.fence)?;
+
+        let svc_lease = reg.claim(mk_req("sess-b", "aspen3", "aspen3", "kiln2.service", 1_002))?;
+        assert!(matches!(
+            reg.claim(mk_req("sess-a", "aspen3", "aspen3", "system", 1_003)),
+            Err(ClaimError::ScopeConflict { .. })
+        ));
+        reg.release(&svc_lease.id, svc_lease.fence)?;
+
+        let repo_sys = ClaimScope {
+            target: "OnixResearch/repo".to_string(),
+            unit: "system".to_string(),
+        };
+        let repo_crates = ClaimScope {
+            target: "OnixResearch/repo".to_string(),
+            unit: "crates".to_string(),
+        };
+        assert!(!repo_sys.is_whole_machine());
+        assert!(!repo_sys.overlaps(&repo_crates));
+        assert!(!repo_crates.overlaps(&repo_sys));
+        reg.claim(mk_req(
+            "sess-a",
+            "aspen3",
+            "OnixResearch/repo",
+            "system",
+            1_004,
+        ))?;
+        reg.claim(mk_req(
+            "sess-b",
+            "aspen3",
+            "OnixResearch/repo",
+            "crates",
+            1_005,
+        ))?;
         Ok(())
     }
 }

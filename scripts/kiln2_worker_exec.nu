@@ -580,6 +580,12 @@ def build-worker-prompt [cand: record, wt_path: string, target_dir: string]: not
     )
 }
 
+def qualified-change-id [repo: string, slug: string]: nothing -> string {
+    let repo_name = ($repo | split row "/" | last | str replace --all --regex '[^a-zA-Z0-9._-]' '-')
+    let clean_slug = ($slug | str replace --all --regex '[^a-zA-Z0-9._-]' '-')
+    $"($repo_name)--($clean_slug)"
+}
+
 def submit-change-request-uds [
     kiln2_bin: string
     socket: string
@@ -593,8 +599,9 @@ def submit-change-request-uds [
     changed_files: list<string>
 ]: nothing -> record {
     let now_ms = ((date now | format date "%s" | into int) * 1000)
+    let change_id = (qualified-change-id $cand.repo $cand.slug)
     let cr_body = ({
-        change_id: $cand.slug
+        change_id: $change_id
         repo: $cand.repo
         tier: $cand.tier
         base_branch: $base_branch
@@ -860,12 +867,13 @@ def "main run" [
     let head_b3 = (blake3-text $"kiln2.worker-head.v1\n($cand.repo)\n($head_sha)")
     let proof_b3 = (blake3-text $"kiln2.worker-intake-proof.v1\n($cand.intake_digest)\n($cand.repo)\n($cand.slug)")
 
+    let change_id = (qualified-change-id $cand.repo $cand.slug)
     let dispatch_body = ({
         batch: {
             batch_id: $"worker-($cand.slug)"
             policy_digest: $policy_b3
             items: [{
-                change_id: $cand.slug
+                change_id: $change_id
                 repo: $cand.repo
                 tier: $cand.tier
                 head_digest: $head_b3
@@ -1153,7 +1161,7 @@ def "main run" [
         let mv_t0 = (now-ms)
         let mv_body = ({
             entry: {
-                change_id: $cand.slug
+                change_id: $change_id
                 repo: $cand.repo
                 head_digest: $commit_b3
                 priority: 1
@@ -1235,7 +1243,7 @@ def "main run" [
                 let reb_stat = (^git -C $wt_path show --stat HEAD)
                 $final_commit_b3 = (blake3-text $"($cand.repo)\n($final_head_sha)\n($reb_stat)")
                 let mv2_body = ({
-                    entry: { change_id: $cand.slug, repo: $cand.repo, head_digest: $final_commit_b3, priority: 1 }
+                    entry: { change_id: $change_id, repo: $cand.repo, head_digest: $final_commit_b3, priority: 1 }
                     changed_files: $changed_files
                     octet_seams_passed: true
                     drift_findings: []
@@ -1307,7 +1315,7 @@ def "main run" [
             github_pr_used: false
             repo: $cand.repo
             tier: $cand.tier
-            change_id: $cand.slug
+            change_id: $change_id
             base_branch: $base_branch
             commit_sha: $final_head_sha
             commit_digest: $final_commit_b3
@@ -1363,6 +1371,7 @@ def "main run" [
             landed_main: $landed_main
             delivery_cas_hash: $cas_hash
             delivery_cas_url: $delivery_cas_url
+            change_id: $change_id
             change_request_submitted: $cr_out.change_request_submitted
             change_request_status: $cr_out.change_request_status
             change_request_note: $cr_out.change_request_note

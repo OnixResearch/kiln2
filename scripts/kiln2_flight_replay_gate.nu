@@ -132,6 +132,26 @@ def "main verify" [
     } | to json -r)
     let receipt_digest = (blake3-text $"($RECEIPT_SCHEMA)\u{0}($canonical_payload)")
 
+    let oracle_gate_passed = ($replay_verified and ($replayed_turns > 0))
+    let oracle_payload = ({
+        oracle_suite_id: $RECEIPT_SCHEMA
+        replay_verified: $replay_verified
+        replay_turns_verified: $replayed_turns
+        replay_final_state_digest: $replay_final_digest
+        capsule_digest: ($capsule.capsule_digest? | default "")
+        gate_passed: $oracle_gate_passed
+    } | to json -r)
+    let oracle_receipt_digest = (blake3-text $"kiln2.differential-oracle-receipt.v1\u{0}($oracle_payload)")
+    let differential_oracle_receipt = {
+        oracle_suite_id: $RECEIPT_SCHEMA
+        replay_verified: $replay_verified
+        replay_turns_verified: $replayed_turns
+        replay_final_state_digest: $replay_final_digest
+        capsule_digest: ($capsule.capsule_digest? | default "")
+        gate_passed: $oracle_gate_passed
+        receipt_digest: $oracle_receipt_digest
+    }
+
     let receipt = {
         schema: $RECEIPT_SCHEMA
         endpoint: $ep
@@ -150,6 +170,7 @@ def "main verify" [
         first_divergence_turn: $first_divergence_turn
         replay_verified: $replay_verified
         receipt_digest: $receipt_digest
+        differential_oracle_receipt: $differential_oracle_receipt
         nix_invocations: 0
         non_claims: $non_claims
     }
@@ -162,6 +183,9 @@ def "main verify" [
 
     if not $replay_verified {
         error make { msg: $"flight-recorder replay verification failed: first_divergence_turn=($first_divergence_turn)" }
+    }
+    if $replayed_turns <= 0 {
+        error make { msg: $"flight-recorder replay verification failed: expected turns_verified > 0, got ($replayed_turns)" }
     }
 }
 

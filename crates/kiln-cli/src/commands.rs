@@ -75,6 +75,7 @@ cli_args! {
     CutoverGateArgs { #[command(flatten)] qual: CutoverQualificationArgs, #[command(flatten)] auth: CutoverAuthorityArgs, #[command(flatten)] deploy: CutoverDeployArgs, #[command(flatten)] archival: CutoverArchivalArgs, #[arg(long = "rollback-step")] rollback_drill_steps: Vec<String>, #[arg(long = "non-claim")] non_claims: Vec<String> }
     EpistemicCockpitArgs { #[arg(long)] factory_json: Option<String>, #[arg(long)] factory_path: Option<String> }
     CockpitSteerArgs { #[arg(long)] request_json: Option<String>, #[arg(long)] request_path: Option<String>, #[arg(long)] shadow_readonly: bool, #[arg(long)] dev_domain: bool, #[arg(long, default_value_t = 1)] now_secs: u64 }
+    CairnBudgetArgs { #[arg(long)] tasks: usize, #[arg(long)] crates: usize, #[arg(long)] est_secs: u64 }
 }
 def_fns! {
     pub(crate) fn b3(bytes: &[u8]) -> Blake3Hex64 { Blake3Hex64::hash_bytes(bytes) }
@@ -116,6 +117,8 @@ def_fns! {
     pub fn run_ouroboros_check(a: OuroborosCheckArgs) -> Res<dom::OuroborosVerdict> { let me = |e: dom::CapabilityError| CliError::InvalidOuroborosArg(e.to_string()); let def = || Ok(b3(b"kiln2.ouroboros.no-incident")); let fp = a.incident_fingerprint.as_deref().map_or_else(def, |r| parse_b3(r).map_err(me))?; Ok(dom::evaluate_ouroboros_proposal(&a.common.into_cand(fp, a.prior_attempts, map_tcb(a.tcb_approval)).map_err(me)?)?) }
     pub fn run_cas_plan(a: CasPlanArgs) -> Res<dom::BaoCasPlan> { let p = a.store_path.map(|s| dom::StorePath::parse(&s)).transpose()?; let spec = mk! { dom::BaoCasObjectSpec { bao_root: parse_b3(&a.bao_root)?, total_bytes: a.total_bytes, mantle_store_path: p, aspen_lease_ttl_secs: a.ttl_secs, require_signed_pull: !a.allow_unsigned_pull } }; Ok(dom::plan_bao_cas_object(&spec, &a.pull_source)?) }
     pub fn run_cairn_build_gate(a: CairnBuildGateArgs) -> Res<dom::CairnSelfBuildVerdict> { let cand = a.common.into_cand(b3(a.change_id.as_bytes()), a.prior_attempts, dom::TcbApprovalAttestation::None)?; let auth = mk! { dom::CairnChangeAuthorization { change_id: a.change_id, cairn_receipt_hash: parse_b3(&a.cairn_receipt)?, declared_footprint: a.footprint, merge_safety_passed: a.merge_safety_passed, contracts_verified: a.contracts_verified } }; Ok(dom::evaluate_cairn_only_self_build(&cand, &auth)?) }
+    #[derive(Clone, Debug, Eq, PartialEq, Serialize)] pub struct CairnBudgetReport { pub schema: &'static str, pub unchecked_tasks: usize, pub crate_count: usize, pub est_compile_secs: u64, pub single_worker_ready: bool, pub verdict: lat::speculative_dispatch::CairnBudgetVerdict }
+    pub fn run_cairn_budget(a: &CairnBudgetArgs) -> CairnBudgetReport { let verdict = lat::speculative_dispatch::classify_cairn_budget(a.tasks, a.crates, a.est_secs); mk! { CairnBudgetReport { schema: "kiln2.cairn-budget.v1", unchecked_tasks: a.tasks, crate_count: a.crates, est_compile_secs: a.est_secs, single_worker_ready: matches!(verdict, lat::speculative_dispatch::CairnBudgetVerdict::SingleWorkerReady), verdict } } }
     pub fn triad_status_from_snap(s: &SdlcDataspaceSnapshot) -> TriadStatusReport { let (n, p, wfs) = (NativeLayerStatus::Native, "claims host-drains merge-train cairn-changes", "pre-commit ci-verify host-drain-evacuate ouroboros-bootstrap ouroboros-self-heal ouroboros-rollout mantle-cas-bao rsi-campaign cairn-self-build"); mk! { TriadStatusReport { schema: "kiln2.triad-native-status.v1".into(), cluster_id: s.cluster_id.clone(), mantle: n, lattice: n, aspen_molten: n, bao_cas: n, cairn: n, kamacite: n, mneme: n, bao_chunk_bytes: BAO_CHUNK_BYTES, store_prefix: "/mantle/store".into(), aspen_partitions: p.split_whitespace().map(str::to_owned).collect(), lattice_workflows: wfs.split_whitespace().map(|w| format!("workflows/{w}.ncl")).collect(), rising_tide_mandate_enforced: true, dataspace_state_digest: s.state_digest } } }
     pub fn run_epistemic_cockpit(s: &SdlcDataspaceSnapshot, a: &EpistemicCockpitArgs) -> Res<proj::EpistemicCockpitFrame> { let inp = map_match! { (a.factory_json.as_deref(), a.factory_path.as_deref()) => { (Some(j), _) => serde_json::from_str::<proj::FactoryEpistemicInput>(j)?, (_, Some(p)) => serde_json::from_str::<proj::FactoryEpistemicInput>(&fs::read_to_string(p).map_err(|e| CliError::Transport(e.to_string()))?)?, _ => proj::default_factory_epistemic_input(s) } }; let ef = proj::project_epistemic_cockpit_frame(None, proj::StreamResumeMode::FullResync, s, &[], &[], &[], &inp)?; proj::verify_epistemic_cockpit_frame(&ef, None)?; Ok(ef) }
     pub fn run_cockpit_steer(cluster: &str, a: &CockpitSteerArgs) -> Res<crate::server::OperatorSteeringDecision> { let raw = map_match! { (a.request_json.as_deref(), a.request_path.as_deref()) => { (Some(j), _) => j.to_owned(), (_, Some(p)) => fs::read_to_string(p).map_err(|e| CliError::Transport(e.to_string()))?, _ => return Err(CliError::Transport("--request-json or --request-path required".into())) } }; let req: crate::server::OperatorSteeringRequest = serde_json::from_str(&raw)?; let dom = map_match! { a.dev_domain => { true => crate::mcp::McpTrustDomain::DevEphemeral, false => crate::mcp::McpTrustDomain::Production } }; crate::server::evaluate_operator_steering(a.shadow_readonly, cluster, dom, a.now_secs, &req) }
@@ -500,6 +503,44 @@ mod tests {
             "rollback_drill_sequence_invalid",
         )?;
         assert_cutover_denied(|a| a.non_claims.clear(), "non_claims_missing_or_blank")?;
+        Ok(())
+    }
+
+    #[test]
+    fn cairn_budget_classifies_ready_and_split_recommended() -> TestResult {
+        let ready = run_cairn_budget(&CairnBudgetArgs {
+            tasks: 6,
+            crates: 4,
+            est_secs: 240,
+        });
+        assert_eq!(ready.schema, "kiln2.cairn-budget.v1");
+        assert!(ready.single_worker_ready);
+        assert_eq!(
+            ready.verdict,
+            lat::speculative_dispatch::CairnBudgetVerdict::SingleWorkerReady
+        );
+        let ready_json: serde_json::Value = serde_json::to_value(&ready)?;
+        assert_eq!(ready_json["verdict"], "single_worker_ready");
+
+        let split = run_cairn_budget(&CairnBudgetArgs {
+            tasks: 14,
+            crates: 8,
+            est_secs: 600,
+        });
+        assert_eq!(split.schema, "kiln2.cairn-budget.v1");
+        assert!(!split.single_worker_ready);
+        assert_eq!(
+            split.verdict,
+            lat::speculative_dispatch::CairnBudgetVerdict::SplitRecommended {
+                suggested_slices: 4,
+                reason: "unchecked_tasks_exceeds_budget",
+            }
+        );
+        let split_json: serde_json::Value = serde_json::to_value(&split)?;
+        assert_eq!(
+            split_json["verdict"]["split_recommended"]["suggested_slices"],
+            4
+        );
         Ok(())
     }
 }

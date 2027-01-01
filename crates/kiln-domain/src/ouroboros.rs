@@ -451,6 +451,10 @@ def_fns! {
         for (bad, f) in [(r.oracle_suite_id.trim().is_empty(), "oracle_suite_id"), (r.seeds_executed < 5, "seeds_executed"), (r.ops_verified < 500, "ops_verified"), (!r.multiraft_dst_passed, "multiraft_dst_passed"), (r.receipt_digest != oracle_digest(&r.oracle_suite_id, r.seeds_executed, r.ops_verified, r.multiraft_dst_passed, r.replay_turns_verified), "receipt_digest")] { if bad { return Err(OuroborosError::InvalidOracleReceipt(f)); } }
         Ok(())
     }
+    pub fn evaluate_ouroboros_proposal_with_oracle(candidate: &OuroborosCandidate, oracle: &DifferentialOracleReceipt) -> Result<OuroborosVerdict, OuroborosError> {
+        verify_differential_oracle_receipt(oracle)?;
+        evaluate_ouroboros_proposal(candidate)
+    }
 }
 
 #[cfg(test)]
@@ -766,6 +770,24 @@ mod tests {
             tcb.ouroboros_verdict.decision,
             OuroborosDecision::HumanApprovalRequired { .. }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn ouroboros_proposal_with_oracle_admits_sealed_and_rejects_forged()
+    -> Result<(), OuroborosError> {
+        let cand = clean_candidate();
+        let valid =
+            DifferentialOracleReceipt::seal("kiln2.raft-dst-and-diff-oracle.v1", 5, 600, true, 42);
+        let verdict = evaluate_ouroboros_proposal_with_oracle(&cand, &valid)?;
+        assert!(verdict.decision.is_autonomous_admitted());
+
+        let mut forged = valid;
+        forged.receipt_digest = Blake3Hex64::hash_bytes(b"forged-oracle-receipt");
+        assert_eq!(
+            evaluate_ouroboros_proposal_with_oracle(&cand, &forged),
+            Err(OuroborosError::InvalidOracleReceipt("receipt_digest"))
+        );
         Ok(())
     }
 }

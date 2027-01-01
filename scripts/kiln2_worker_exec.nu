@@ -78,6 +78,24 @@ def resolve-mneme-bin []: nothing -> string {
     (which mneme | get -o 0.path | default "")
 }
 
+def build-cargo-env [target_dir: string, extra: record = {}]: nothing -> record {
+    mut env_map = {
+        CARGO_TARGET_DIR: $target_dir
+        CARGO_INCREMENTAL: "0"
+        TMPDIR: "/tmp"
+    }
+    let wrapper_bin = ($env.HOME | path join ".local" "bin" "mantle-rustc-wrapper")
+    let policy_path = "/etc/mantle/rust-cache-policy.json"
+    let cache_sock = "/run/mantle-rust-cache/daemon.sock"
+    if ($wrapper_bin | path exists) and ($policy_path | path exists) and ($cache_sock | path exists) {
+        $env_map = ($env_map | merge {
+            RUSTC_WRAPPER: $wrapper_bin
+            MANTLE_RUST_CACHE_POLICY: $policy_path
+        })
+    }
+    $env_map | merge $extra
+}
+
 def resolve-repo-dir [repo: string]: nothing -> string {
     let parts = ($repo | split row "/")
     if ($parts | length) != 2 {
@@ -860,14 +878,10 @@ def "main run" [
 
             # Stage 5: Invoke headless agy worker inside the isolated worktree
             let prompt = (build-worker-prompt $cand $wt_path $target_dir)
+            let agy_env = (build-cargo-env $target_dir { KILN2_HOLDER: $holder })
             let agy_res = (do {
                 cd $wt_path
-                with-env {
-                    KILN2_HOLDER: $holder
-                    CARGO_TARGET_DIR: $target_dir
-                    CARGO_INCREMENTAL: "0"
-                    TMPDIR: "/tmp"
-                } {
+                with-env $agy_env {
                     ^$agy_bin --dangerously-skip-permissions --disable-slash-commands --new-project --print-timeout $"($max_timeout_secs)s" --output-format text $"-p=($prompt)" | complete
                 }
             })
@@ -887,9 +901,10 @@ def "main run" [
             error make { msg: "autonomous worker produced empty diff" }
         }
 
+        let cargo_env = (build-cargo-env $target_dir)
         mut test_res = (do {
             cd $wt_path
-            with-env { CARGO_TARGET_DIR: $target_dir, CARGO_INCREMENTAL: "0", TMPDIR: "/tmp" } {
+            with-env $cargo_env {
                 ^cargo test | complete
             }
         })
@@ -900,7 +915,7 @@ def "main run" [
 
         mut clippy_res = (do {
             cd $wt_path
-            with-env { CARGO_TARGET_DIR: $target_dir, CARGO_INCREMENTAL: "0", TMPDIR: "/tmp" } {
+            with-env $cargo_env {
                 ^cargo clippy --all-targets -- -D warnings | complete
             }
         })
@@ -937,14 +952,10 @@ def "main run" [
                 + "--- PRE-COMMIT GATE OUTPUT ---\n"
                 + $gate_err + "\n"
             )
+            let rep_env = (build-cargo-env $target_dir { KILN2_HOLDER: $holder })
             let rep_res = (do {
                 cd $wt_path
-                with-env {
-                    KILN2_HOLDER: $holder
-                    CARGO_TARGET_DIR: $target_dir
-                    CARGO_INCREMENTAL: "0"
-                    TMPDIR: "/tmp"
-                } {
+                with-env $rep_env {
                     ^$agy_bin --dangerously-skip-permissions --disable-slash-commands --new-project --print-timeout "240s" --output-format text $"-p=($repair_prompt)" | complete
                 }
             })
@@ -954,7 +965,7 @@ def "main run" [
             let _fmt2 = (do { cd $wt_path; ^cargo fmt --all | complete })
             $test_res = (do {
                 cd $wt_path
-                with-env { CARGO_TARGET_DIR: $target_dir, CARGO_INCREMENTAL: "0", TMPDIR: "/tmp" } {
+                with-env $cargo_env {
                     ^cargo test | complete
                 }
             })
@@ -964,7 +975,7 @@ def "main run" [
             $test_digest = (blake3-text $"($test_res.stdout)\n($test_res.stderr)")
             $clippy_res = (do {
                 cd $wt_path
-                with-env { CARGO_TARGET_DIR: $target_dir, CARGO_INCREMENTAL: "0", TMPDIR: "/tmp" } {
+                with-env $cargo_env {
                     ^cargo clippy --all-targets -- -D warnings | complete
                 }
             })
@@ -1045,7 +1056,7 @@ def "main run" [
                 # Re-verify independently after rebase before landing!
                 $test_res = (do {
                     cd $wt_path
-                    with-env { CARGO_TARGET_DIR: $target_dir, CARGO_INCREMENTAL: "0", TMPDIR: "/tmp" } { ^cargo test | complete }
+                    with-env $cargo_env { ^cargo test | complete }
                 })
                 if $test_res.exit_code != 0 {
                     error make { msg: $"post-rebase cargo test FAILED: ($test_res.stdout | str substring 0..600)" }
@@ -1053,7 +1064,7 @@ def "main run" [
                 $test_digest = (blake3-text $"($test_res.stdout)\n($test_res.stderr)")
                 $clippy_res = (do {
                     cd $wt_path
-                    with-env { CARGO_TARGET_DIR: $target_dir, CARGO_INCREMENTAL: "0", TMPDIR: "/tmp" } { ^cargo clippy --all-targets -- -D warnings | complete }
+                    with-env $cargo_env { ^cargo clippy --all-targets -- -D warnings | complete }
                 })
                 if $clippy_res.exit_code != 0 {
                     error make { msg: $"post-rebase cargo clippy FAILED: ($clippy_res.stderr | str substring 0..600)" }

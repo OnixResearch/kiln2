@@ -265,12 +265,35 @@ def "main probe" [
     --endpoint: string = $DEFAULT_ENDPOINT
     --json
 ] {
-    let desktop = (probe-desktop-llm $desktop_url)
-    let aspen_8080 = (probe-aspen3-port $aspen3_host 8080)
-    let aspen_18080 = (probe-aspen3-port $aspen3_host 18080)
-    let aspen_18081 = (probe-aspen3-port $aspen3_host 18081)
+    let t_wall0 = (date now)
+    let tasks = [
+        { key: "desktop" }
+        { key: "aspen3_8080" }
+        { key: "aspen3_18080" }
+        { key: "aspen3_18081" }
+        { key: "vram" }
+    ]
+    let results = ($tasks | par-each {|t|
+        let t0 = (date now)
+        let val = match $t.key {
+            "desktop" => (probe-desktop-llm $desktop_url)
+            "aspen3_8080" => (probe-aspen3-port $aspen3_host 8080)
+            "aspen3_18080" => (probe-aspen3-port $aspen3_host 18080)
+            "aspen3_18081" => (probe-aspen3-port $aspen3_host 18081)
+            "vram" => (probe-vram-telemetry $endpoint)
+            _ => ({})
+        }
+        let elapsed_ms = (((date now) - $t0) / 1ms | math round | into int)
+        { key: $t.key, elapsed_ms: $elapsed_ms, value: $val }
+    })
+    let probe_wall_ms = (((date now) - $t_wall0) / 1ms | math round | into int)
+    let by_key = ($results | reduce --fold {} {|row, acc| $acc | upsert $row.key $row })
+    let desktop = $by_key.desktop.value
+    let aspen_8080 = $by_key.aspen3_8080.value
+    let aspen_18080 = $by_key.aspen3_18080.value
+    let aspen_18081 = $by_key.aspen3_18081.value
+    let vram = $by_key.vram.value
     let both_hosts_green = ($desktop.reachable and $aspen_18081.reachable)
-    let vram = (probe-vram-telemetry $endpoint)
     let out = {
         schema: $PROBE_SCHEMA
         observed_at_secs: (date now | format date "%s" | into int)
@@ -278,6 +301,14 @@ def "main probe" [
         both_hosts_green: $both_hosts_green
         ready_for_triage: $both_hosts_green
         recommended_model: $desktop.recommended_model
+        component_timings_ms: {
+            probe_wall_ms: $probe_wall_ms
+            desktop_ms: $by_key.desktop.elapsed_ms
+            aspen3_8080_ms: $by_key.aspen3_8080.elapsed_ms
+            aspen3_18080_ms: $by_key.aspen3_18080.elapsed_ms
+            aspen3_18081_ms: $by_key.aspen3_18081.elapsed_ms
+            vram_ms: $by_key.vram.elapsed_ms
+        }
         desktop_llm: $desktop
         aspen3_llm: {
             port_8080: $aspen_8080

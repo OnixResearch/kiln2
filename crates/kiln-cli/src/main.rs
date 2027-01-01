@@ -6,6 +6,7 @@ mod iroh_transport;
 mod mcp;
 mod ouroboros_daemon;
 mod server;
+mod telemetry;
 mod vault;
 
 use std::io;

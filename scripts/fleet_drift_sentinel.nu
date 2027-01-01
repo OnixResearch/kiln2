@@ -321,17 +321,23 @@ def probe-kiln2-host [host: string, ssh_target: string]: nothing -> record {
     let health_url = $"($DEFAULT_KILN2_LOOPBACK)/v1/health"
     let projects_url = $"($DEFAULT_KILN2_LOOPBACK)/v1/projects"
 
-    let h = if ($ssh_target | is-empty) {
-        http-get-local-json $health_url
-    } else {
-        http-get-remote-loopback-json $ssh_target $health_url
-    }
-
-    let p = if ($ssh_target | is-empty) {
-        http-get-local-json $projects_url
-    } else {
-        http-get-remote-loopback-json $ssh_target $projects_url
-    }
+    let fetched = (
+        [
+            { key: "health", url: $health_url }
+            { key: "projects", url: $projects_url }
+        ]
+        | par-each {|req|
+            let val = if ($ssh_target | is-empty) {
+                http-get-local-json $req.url
+            } else {
+                http-get-remote-loopback-json $ssh_target $req.url
+            }
+            { key: $req.key, val: $val }
+        }
+        | reduce --fold {} {|row, acc| $acc | upsert $row.key $row.val }
+    )
+    let h = $fetched.health
+    let p = $fetched.projects
 
     {
         host: $host
@@ -835,37 +841,91 @@ def run-live-scan [
     iroh_secret_key_file: string = ""
     fallback_ssh: bool = false
 ]: nothing -> record {
-    let now_secs = (date now | format date "%s" | into int)
+    let t_wall0 = (date now)
+    let now_secs = ($t_wall0 | format date "%s" | into int)
 
-    let local_svcs = (audit-host-services $DEFAULT_LOCAL_HOST "")
-    let local_k = (probe-kiln2-host $DEFAULT_LOCAL_HOST "")
-    let local_offer = (probe-compute-offer-freshness $DEFAULT_LOCAL_HOST "" $max_offer_age_secs $now_secs)
+    let fanout = (
+        ["local_services", "local_kiln2", "local_offer", "remote_probe"]
+        | par-each {|key|
+            let t0 = (date now)
+            let val = match $key {
+                "local_services" => (audit-host-services $DEFAULT_LOCAL_HOST "")
+                "local_kiln2" => (probe-kiln2-host $DEFAULT_LOCAL_HOST "")
+                "local_offer" => (probe-compute-offer-freshness $DEFAULT_LOCAL_HOST "" $max_offer_age_secs $now_secs)
+                "remote_probe" => {
+                    let resolved_peer = (resolve-iroh-peer-spec $DEFAULT_REMOTE_HOST $iroh_peer $iroh_peers_file $peers_file $endpoint)
+                    mut used_iroh = false
+                    mut ssh_invocations = 0
+                    mut remote_svcs = {}
+                    mut remote_k = {}
+                    mut remote_offer = {}
+                    mut fatal_err = ""
 
-    let resolved_peer = (resolve-iroh-peer-spec $DEFAULT_REMOTE_HOST $iroh_peer $iroh_peers_file $peers_file $endpoint)
-    mut used_iroh = false
-    mut ssh_invocations = 0
-    mut remote_svcs = {}
-    mut remote_k = {}
-    mut remote_offer = {}
+                    if ($resolved_peer | is-not-empty) {
+                        let snap_res = (fetch-remote-drift-snapshot-iroh $resolved_peer $iroh_secret_key_file)
+                        if $snap_res.ok {
+                            $used_iroh = true
+                            $remote_svcs = (audit-remote-services-from-iroh $DEFAULT_REMOTE_HOST ($snap_res.data.services? | default []))
+                            $remote_k = (probe-remote-kiln2-from-iroh $DEFAULT_REMOTE_HOST $snap_res.data)
+                            $remote_offer = (probe-remote-offer-from-iroh $DEFAULT_REMOTE_HOST ($snap_res.data.compute_offer? | default {}) $max_offer_age_secs $now_secs)
+                        } else if not $fallback_ssh {
+                            $fatal_err = $"Iroh QUIC drift-snapshot failed for ($DEFAULT_REMOTE_HOST) and --fallback-ssh not set: ($snap_res.error)"
+                        }
+                    }
 
-    if ($resolved_peer | is-not-empty) {
-        let snap_res = (fetch-remote-drift-snapshot-iroh $resolved_peer $iroh_secret_key_file)
-        if $snap_res.ok {
-            $used_iroh = true
-            $remote_svcs = (audit-remote-services-from-iroh $DEFAULT_REMOTE_HOST ($snap_res.data.services? | default []))
-            $remote_k = (probe-remote-kiln2-from-iroh $DEFAULT_REMOTE_HOST $snap_res.data)
-            $remote_offer = (probe-remote-offer-from-iroh $DEFAULT_REMOTE_HOST ($snap_res.data.compute_offer? | default {}) $max_offer_age_secs $now_secs)
-        } else if not $fallback_ssh {
-            error make { msg: $"Iroh QUIC drift-snapshot failed for ($DEFAULT_REMOTE_HOST) and --fallback-ssh not set: ($snap_res.error)" }
+                    if ($fatal_err | is-empty) and (not $used_iroh) {
+                        $ssh_invocations = 4
+                        let ssh_fan = (
+                            ["svcs", "kiln2", "offer"]
+                            | par-each {|sk|
+                                let sv = match $sk {
+                                    "svcs" => (audit-host-services $DEFAULT_REMOTE_HOST $aspen3_ssh)
+                                    "kiln2" => (probe-kiln2-host $DEFAULT_REMOTE_HOST $aspen3_ssh)
+                                    "offer" => (probe-compute-offer-freshness $DEFAULT_REMOTE_HOST $aspen3_ssh $max_offer_age_secs $now_secs)
+                                    _ => ({})
+                                }
+                                { key: $sk, val: $sv }
+                            }
+                            | reduce --fold {} {|row, acc| $acc | upsert $row.key $row.val }
+                        )
+                        $remote_svcs = $ssh_fan.svcs
+                        $remote_k = $ssh_fan.kiln2
+                        $remote_offer = $ssh_fan.offer
+                    }
+
+                    {
+                        used_iroh: $used_iroh
+                        ssh_invocations: $ssh_invocations
+                        remote_svcs: $remote_svcs
+                        remote_k: $remote_k
+                        remote_offer: $remote_offer
+                        fatal_err: $fatal_err
+                    }
+                }
+                _ => ({})
+            }
+            let elapsed_ms = (((date now) - $t0) / 1ms | math round | into int)
+            { key: $key, elapsed_ms: $elapsed_ms, val: $val }
         }
-    }
+        | reduce --fold {} {|row, acc| $acc | upsert $row.key $row }
+    )
 
-    if not $used_iroh {
-        $ssh_invocations = 4
-        $remote_svcs = (audit-host-services $DEFAULT_REMOTE_HOST $aspen3_ssh)
-        $remote_k = (probe-kiln2-host $DEFAULT_REMOTE_HOST $aspen3_ssh)
-        $remote_offer = (probe-compute-offer-freshness $DEFAULT_REMOTE_HOST $aspen3_ssh $max_offer_age_secs $now_secs)
+    let local_svcs = $fanout.local_services.val
+    let local_k = $fanout.local_kiln2.val
+    let local_offer = $fanout.local_offer.val
+    let remote = $fanout.remote_probe.val
+    if ($remote.fatal_err | is-not-empty) {
+        error make { msg: $remote.fatal_err }
     }
+    let used_iroh = $remote.used_iroh
+    let ssh_invocations = $remote.ssh_invocations
+    let remote_svcs = $remote.remote_svcs
+    let remote_k = $remote.remote_k
+    let remote_offer = $remote.remote_offer
+
+    let t_prov0 = (date now)
+    let mantle_provenance = (probe-mantle-binary-provenance $local_svcs.services)
+    let mantle_provenance_ms = (((date now) - $t_prov0) / 1ms | math round | into int)
 
     let parity = (audit-kiln2-parity $local_k $remote_k)
 
@@ -887,6 +947,7 @@ def run-live-scan [
         remote_offer_fresh: $remote_offer.fresh
     } | to json --raw)
     let scan_digest = (blake3-text $canonical_scan)
+    let scan_wall_ms = (((date now) - $t_wall0) / 1ms | math round | into int)
 
     {
         schema: "kiln2.fleet-drift-scan.v1"
@@ -900,6 +961,14 @@ def run-live-scan [
         drift_count: ($all_drifts | length)
         scan_digest: $scan_digest
         hosts_audited: [$DEFAULT_LOCAL_HOST, $DEFAULT_REMOTE_HOST]
+        component_timings_ms: {
+            scan_wall_ms: $scan_wall_ms
+            local_services_ms: $fanout.local_services.elapsed_ms
+            local_kiln2_ms: $fanout.local_kiln2.elapsed_ms
+            local_offer_ms: $fanout.local_offer.elapsed_ms
+            remote_probe_ms: $fanout.remote_probe.elapsed_ms
+            mantle_provenance_ms: $mantle_provenance_ms
+        }
         services: {
             britton_desktop: $local_svcs.services
             aspen3: $remote_svcs.services
@@ -919,7 +988,7 @@ def run-live-scan [
                 ($remote_offer | reject drifts)
             ]
         }
-        mantle_provenance: (probe-mantle-binary-provenance $local_svcs.services)
+        mantle_provenance: $mantle_provenance
         drifts: $all_drifts
         non_claims: $SENTINEL_NON_CLAIMS
     }
@@ -946,11 +1015,11 @@ def probe-mantle-binary-provenance [local_services: list<record>]: nothing -> re
         | where {|p| ($p | str ends-with "/bin/kiln2") or ($p | str ends-with "/bin/molten") }
         | uniq
     )
-    let results = ($bins | each {|bp|
+    let results = ($bins | par-each {|bp|
         let r = (^$mantle_bin elf verify-provenance $bp --trusted-pubkey $pubkey --json | complete)
         let ok = if $r.exit_code == 0 { (try { ($r.stdout | from json).verified? | default false } catch { false }) } else { false }
         { binary: $bp, verified: $ok, signer_pubkey: $pubkey }
-    })
+    } | sort-by binary)
     let verified_cnt = ($results | where verified == true | length)
     { checked: ($results | length), verified: $verified_cnt, all_verified: ($verified_cnt == ($results | length)), binaries: $results }
 }

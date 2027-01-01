@@ -1,0 +1,2355 @@
+#![forbid(unsafe_code)]
+
+//! `TigerStyle` Fault-Injected Multi-Node Deterministic Simulation Testing (DST)
+//! and Real Differential State-Machine Oracle for `kiln2`.
+//!
+//! Covers:
+//! 1. Seeded deterministic PRNG (`splitmix64` + `xorshift64*`) with zero ambient
+//!    randomness and zero wall-clock time.
+//! 2. `ReferenceSdlcOracle` (`BTreeMap`-based reference model) vs real
+//!    `SdlcDataspaceActor` across at least 500 randomized operations per seed across
+//!    at least 5 distinct seeds, including hostile / negative-deny commands and
+//!    bit-identical accepted-log replay invariance.
+//! 3. Fault-injected 3-node and 5-node Raft-replicated `SdlcDataspaceActor`
+//!    clusters over `SimNetwork` (symmetric & asymmetric partitions, ~20% packet
+//!    drops, reordering, duplicate deliveries, node crash + clean/flight-recorder
+//!    restart + quorum catchup) with per-tick safety invariants, post-heal
+//!    `state_digest` convergence, and bit-identical seed reproducibility.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::error::Error;
+
+use kiln_aspen_actors::{
+    ActorError, SdlcCommand, SdlcDataspaceActor, SdlcTransitionOutcome, SdlcTransitionReceipt,
+};
+use kiln_domain::claims::{MAX_NARROW_LEASE_MS, MIN_TOUCHED_UNITS_FOR_WHOLE_RENEWAL};
+use kiln_domain::{
+    Blake3Hex64, ClaimError, ClaimId, ClaimLease, ClaimRequest, ClaimScope, DrainError,
+    DrainOutcome, DrainStage, DrainStageStatus, FleetDisruptionBudget, HolderId, HostDrainPlan,
+    HostDrainRequest, HostDrainState, MAX_CLAIMS_PER_HOLDER, MAX_WHOLE_REPO_LEASE_MS,
+    MAX_WHOLE_REPO_RENEWALS, MergeGateVerdict,
+};
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+fn err_msg(msg: impl Into<String>) -> Box<dyn Error> {
+    msg.into().into()
+}
+
+// ============================================================================
+// 1. Seeded Deterministic PRNG (splitmix64 + xorshift64*)
+// ============================================================================
+
+#[derive(Clone, Debug)]
+struct DetRng {
+    state: u64,
+}
+
+impl DetRng {
+    const fn new(seed: u64) -> Self {
+        let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let mixed = z ^ (z >> 31);
+        let state = if mixed == 0 {
+            0xD1B5_4A32_D192_ED03
+        } else {
+            mixed
+        };
+        Self { state }
+    }
+
+    const fn next_u64(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.state = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn range_usize(&mut self, upper: usize) -> usize {
+        if upper <= 1 {
+            return 0;
+        }
+        let upper_u64 = u64::try_from(upper).unwrap_or(u64::MAX);
+        usize::try_from(self.next_u64() % upper_u64).unwrap_or(0)
+    }
+
+    const fn range_u64(&mut self, lo: u64, hi_inclusive: u64) -> u64 {
+        if hi_inclusive <= lo {
+            return lo;
+        }
+        let span = hi_inclusive - lo;
+        if span == u64::MAX {
+            self.next_u64()
+        } else {
+            lo + (self.next_u64() % (span + 1))
+        }
+    }
+
+    const fn chance(&mut self, pct: u64) -> bool {
+        (self.next_u64() % 100) < pct
+    }
+
+    fn pick<'a, T>(&mut self, slice: &'a [T]) -> Option<&'a T> {
+        if slice.is_empty() {
+            return None;
+        }
+        slice.get(self.range_usize(slice.len()))
+    }
+}
+
+// ============================================================================
+// 2. Real Differential Reference Oracle (`ReferenceSdlcOracle`)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum OutcomeClass {
+    OkClaimAcquired,
+    OkClaimTouched,
+    OkClaimRenewed,
+    OkClaimTransferred,
+    OkClaimReleased,
+    OkDrainStarted,
+    OkDrainStageObserved,
+    OkDrainClaimsTransferred,
+    OkDrainEvacuationVerified,
+    OkMergeVerdictRecorded,
+    ErrEmptyScopes,
+    ErrSecretScreen,
+    ErrWholeRepoRequiresForce,
+    ErrLeaseExceedsCap,
+    ErrHolderClaimCap,
+    ErrScopeConflict,
+    ErrClaimNotFound,
+    ErrStaleFence,
+    ErrWholeRepoRenewalDenied,
+    ErrInvalidHostTransfer,
+    ErrInvalidField,
+    ErrTimeRegression,
+    ErrDrainNotFound,
+    ErrDrainAlreadyActive,
+    ErrDrainInvalidHostTarget,
+    ErrDrainDisruptionBudget,
+    ErrDrainQuorumBreached,
+    ErrDrainPinnedOverride,
+    ErrDrainHalted,
+    ErrDrainHostClaimsActive,
+    ErrEmptyMergeVerdictChangeId,
+    ErrOther,
+}
+
+const fn classify_actor_result(res: &Result<SdlcTransitionReceipt, ActorError>) -> OutcomeClass {
+    match res {
+        Ok(rcpt) => match &rcpt.outcome {
+            SdlcTransitionOutcome::ClaimAcquired(_) => OutcomeClass::OkClaimAcquired,
+            SdlcTransitionOutcome::ClaimTouched(_) => OutcomeClass::OkClaimTouched,
+            SdlcTransitionOutcome::ClaimRenewed(_) => OutcomeClass::OkClaimRenewed,
+            SdlcTransitionOutcome::ClaimTransferred(_) => OutcomeClass::OkClaimTransferred,
+            SdlcTransitionOutcome::ClaimReleased(_) => OutcomeClass::OkClaimReleased,
+            SdlcTransitionOutcome::DrainStarted(_) => OutcomeClass::OkDrainStarted,
+            SdlcTransitionOutcome::DrainStageObserved { .. } => OutcomeClass::OkDrainStageObserved,
+            SdlcTransitionOutcome::DrainClaimsTransferred { .. } => {
+                OutcomeClass::OkDrainClaimsTransferred
+            }
+            SdlcTransitionOutcome::DrainEvacuationVerified { .. } => {
+                OutcomeClass::OkDrainEvacuationVerified
+            }
+            SdlcTransitionOutcome::MergeVerdictRecorded(_) => OutcomeClass::OkMergeVerdictRecorded,
+        },
+        Err(err) => match err {
+            ActorError::Claim(ce) => match ce {
+                ClaimError::EmptyScopes => OutcomeClass::ErrEmptyScopes,
+                ClaimError::SecretScreenViolation => OutcomeClass::ErrSecretScreen,
+                ClaimError::WholeRepoRequiresForceAndReason => {
+                    OutcomeClass::ErrWholeRepoRequiresForce
+                }
+                ClaimError::LeaseExceedsCap { .. } => OutcomeClass::ErrLeaseExceedsCap,
+                ClaimError::HolderClaimCapExceeded { .. } => OutcomeClass::ErrHolderClaimCap,
+                ClaimError::ScopeConflict { .. } => OutcomeClass::ErrScopeConflict,
+                ClaimError::NotFound(_) => OutcomeClass::ErrClaimNotFound,
+                ClaimError::StaleFence { .. } => OutcomeClass::ErrStaleFence,
+                ClaimError::WholeRepoRenewalDenied(_) => OutcomeClass::ErrWholeRepoRenewalDenied,
+                ClaimError::InvalidHostTransfer => OutcomeClass::ErrInvalidHostTransfer,
+                ClaimError::InvalidField(_) => OutcomeClass::ErrInvalidField,
+                ClaimError::TimeRegression { .. } => OutcomeClass::ErrTimeRegression,
+            },
+            ActorError::DrainNotFound(_) => OutcomeClass::ErrDrainNotFound,
+            ActorError::DrainAlreadyActive(_) => OutcomeClass::ErrDrainAlreadyActive,
+            ActorError::Drain(de) => match de {
+                DrainError::InvalidHostTarget => OutcomeClass::ErrDrainInvalidHostTarget,
+                DrainError::DisruptionBudgetBreached => OutcomeClass::ErrDrainDisruptionBudget,
+                DrainError::RaftQuorumBreached { .. } => OutcomeClass::ErrDrainQuorumBreached,
+                DrainError::PinnedWorkloadsRequireOverride => OutcomeClass::ErrDrainPinnedOverride,
+                DrainError::DrainHalted => OutcomeClass::ErrDrainHalted,
+                DrainError::HostClaimsStillActive { .. } => OutcomeClass::ErrDrainHostClaimsActive,
+                DrainError::ClaimTransferFailed(_) => OutcomeClass::ErrOther,
+            },
+            ActorError::EmptyMergeVerdictChangeId => OutcomeClass::ErrEmptyMergeVerdictChangeId,
+            ActorError::EmptyActorId
+            | ActorError::MergeTrain(_)
+            | ActorError::Dataspace(_)
+            | ActorError::Partition(_)
+            | ActorError::ServiceFsm(_) => OutcomeClass::ErrOther,
+        },
+    }
+}
+
+/// Simple, obviously-correct `BTreeMap`-based reference model of `SdlcDataspaceActor`.
+#[derive(Clone, Debug, Default)]
+struct ReferenceSdlcOracle {
+    claims: BTreeMap<ClaimId, ClaimLease>,
+    drains: BTreeMap<String, HostDrainState>,
+    drain_healthy: BTreeMap<String, bool>,
+    merge_verdicts: BTreeMap<String, MergeGateVerdict>,
+    next_claim_seq: u64,
+    global_fence: u64,
+    last_time_ms: u64,
+    sequence: u64,
+}
+
+impl ReferenceSdlcOracle {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn is_valid_key(s: &str) -> bool {
+        let t = s.trim();
+        !t.is_empty() && !t.chars().any(char::is_whitespace) && !t.chars().any(char::is_control)
+    }
+
+    fn has_secret_token(text: &str) -> bool {
+        text.split_whitespace().any(|w| {
+            w.starts_with("ghp_")
+                || w.starts_with("sk-")
+                || w.starts_with("AKIA")
+                || w.contains("BEGIN_PRIVATE_KEY")
+        })
+    }
+
+    fn scopes_overlap(a: &ClaimScope, b: &ClaimScope) -> bool {
+        if a.target != b.target {
+            return false;
+        }
+        if a.unit == "." || b.unit == "." || a.unit == b.unit {
+            return true;
+        }
+        b.unit
+            .strip_prefix(&a.unit)
+            .is_some_and(|rest| rest.starts_with('/'))
+            || a.unit
+                .strip_prefix(&b.unit)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
+
+    fn expire_stale(&mut self, now_ms: u64) {
+        self.claims.retain(|_, lease| lease.expires_at_ms > now_ms);
+    }
+
+    fn apply(&mut self, cmd: &SdlcCommand) -> OutcomeClass {
+        match cmd {
+            SdlcCommand::AcquireClaim(req) => self.apply_acquire(req),
+            SdlcCommand::RecordTouched {
+                claim_id,
+                expected_fence,
+                units,
+            } => self.apply_record_touched(claim_id, *expected_fence, units),
+            SdlcCommand::RenewClaim {
+                claim_id,
+                expected_fence,
+                extend_ms,
+                now_ms,
+            } => self.apply_renew(claim_id, *expected_fence, *extend_ms, *now_ms),
+            SdlcCommand::TransferClaimHost {
+                claim_id,
+                expected_fence,
+                destination_host,
+            } => self.apply_transfer_host(claim_id, *expected_fence, destination_host),
+            SdlcCommand::ReleaseClaim {
+                claim_id,
+                expected_fence,
+            } => self.apply_release(claim_id, *expected_fence),
+            SdlcCommand::StartDrain(req) => self.apply_start_drain(req),
+            SdlcCommand::ObserveDrainStage {
+                host,
+                stage,
+                status,
+            } => self.apply_observe_drain(host, *stage, *status),
+            SdlcCommand::TransferDrainClaims { host } => self.apply_transfer_drain_claims(host),
+            SdlcCommand::VerifyDrainEvacuation { host } => self.apply_verify_drain(host),
+            SdlcCommand::RecordMergeVerdict(verdict) => self.apply_merge_verdict(verdict),
+        }
+    }
+
+    fn apply_acquire(&mut self, req: &ClaimRequest) -> OutcomeClass {
+        if req.now_ms < self.last_time_ms {
+            return OutcomeClass::ErrTimeRegression;
+        }
+        self.expire_stale(req.now_ms);
+        if req.scopes.is_empty() {
+            return OutcomeClass::ErrEmptyScopes;
+        }
+        if !Self::is_valid_key(&req.holder.session_id) || !Self::is_valid_key(&req.holder.host) {
+            return OutcomeClass::ErrInvalidField;
+        }
+        for scope in &req.scopes {
+            if !Self::is_valid_key(&scope.target) || !Self::is_valid_key(&scope.unit) {
+                return OutcomeClass::ErrInvalidField;
+            }
+        }
+        if Self::has_secret_token(&req.purpose)
+            || req
+                .whole_reason
+                .as_deref()
+                .is_some_and(Self::has_secret_token)
+        {
+            return OutcomeClass::ErrSecretScreen;
+        }
+        let is_whole = req.scopes.iter().any(|s| s.unit == ".");
+        if is_whole
+            && (!req.force_whole
+                || req
+                    .whole_reason
+                    .as_deref()
+                    .is_none_or(|r| r.trim().is_empty()))
+        {
+            return OutcomeClass::ErrWholeRepoRequiresForce;
+        }
+        let cap_ms = if is_whole {
+            MAX_WHOLE_REPO_LEASE_MS
+        } else {
+            MAX_NARROW_LEASE_MS
+        };
+        if req.lease_ms == 0 || req.lease_ms > cap_ms {
+            return OutcomeClass::ErrLeaseExceedsCap;
+        }
+        let Some(expires_at_ms) = req.now_ms.checked_add(req.lease_ms) else {
+            return OutcomeClass::ErrLeaseExceedsCap;
+        };
+        let active_for_holder = self
+            .claims
+            .values()
+            .filter(|c| c.holder.session_id == req.holder.session_id)
+            .count();
+        if active_for_holder >= MAX_CLAIMS_PER_HOLDER {
+            return OutcomeClass::ErrHolderClaimCap;
+        }
+        for existing in self
+            .claims
+            .values()
+            .filter(|c| c.holder.session_id != req.holder.session_id)
+        {
+            if req
+                .scopes
+                .iter()
+                .any(|w| existing.scopes.iter().any(|h| Self::scopes_overlap(h, w)))
+            {
+                return OutcomeClass::ErrScopeConflict;
+            }
+        }
+        self.next_claim_seq = self.next_claim_seq.saturating_add(1);
+        self.global_fence = self.global_fence.saturating_add(1);
+        self.last_time_ms = req.now_ms;
+        self.sequence = self.sequence.saturating_add(1);
+        let id = ClaimId(format!("claim-{:06}", self.next_claim_seq));
+        let lease = ClaimLease {
+            id: id.clone(),
+            holder: req.holder.clone(),
+            scopes: req.scopes.clone(),
+            touched_units: BTreeSet::new(),
+            purpose: req.purpose.clone(),
+            fence: self.global_fence,
+            renewals: 0,
+            created_at_ms: req.now_ms,
+            expires_at_ms,
+        };
+        self.claims.insert(id, lease);
+        OutcomeClass::OkClaimAcquired
+    }
+
+    fn apply_record_touched(
+        &mut self,
+        claim_id: &ClaimId,
+        expected_fence: u64,
+        units: &BTreeSet<ClaimScope>,
+    ) -> OutcomeClass {
+        let Some(lease) = self.claims.get_mut(claim_id) else {
+            return OutcomeClass::ErrClaimNotFound;
+        };
+        if lease.fence != expected_fence {
+            return OutcomeClass::ErrStaleFence;
+        }
+        lease.touched_units.extend(units.iter().cloned());
+        self.sequence = self.sequence.saturating_add(1);
+        OutcomeClass::OkClaimTouched
+    }
+
+    fn apply_renew(
+        &mut self,
+        claim_id: &ClaimId,
+        expected_fence: u64,
+        extend_ms: u64,
+        now_ms: u64,
+    ) -> OutcomeClass {
+        if now_ms < self.last_time_ms {
+            return OutcomeClass::ErrTimeRegression;
+        }
+        self.expire_stale(now_ms);
+        let Some(lease) = self.claims.get_mut(claim_id) else {
+            return OutcomeClass::ErrClaimNotFound;
+        };
+        if lease.fence != expected_fence {
+            return OutcomeClass::ErrStaleFence;
+        }
+        let is_whole = lease.scopes.iter().any(|s| s.unit == ".");
+        if is_whole && lease.renewals >= MAX_WHOLE_REPO_RENEWALS {
+            return OutcomeClass::ErrWholeRepoRenewalDenied;
+        }
+        if is_whole && lease.touched_units.len() < MIN_TOUCHED_UNITS_FOR_WHOLE_RENEWAL {
+            return OutcomeClass::ErrWholeRepoRenewalDenied;
+        }
+        let cap_ms = if is_whole {
+            MAX_WHOLE_REPO_LEASE_MS
+        } else {
+            MAX_NARROW_LEASE_MS
+        };
+        if extend_ms == 0 || extend_ms > cap_ms {
+            return OutcomeClass::ErrLeaseExceedsCap;
+        }
+        let Some(new_expiry) = now_ms.checked_add(extend_ms) else {
+            return OutcomeClass::ErrLeaseExceedsCap;
+        };
+        self.global_fence = self.global_fence.saturating_add(1);
+        self.last_time_ms = now_ms;
+        self.sequence = self.sequence.saturating_add(1);
+        lease.expires_at_ms = new_expiry;
+        lease.fence = self.global_fence;
+        lease.renewals = lease.renewals.saturating_add(1);
+        OutcomeClass::OkClaimRenewed
+    }
+
+    fn apply_transfer_host(
+        &mut self,
+        claim_id: &ClaimId,
+        expected_fence: u64,
+        destination_host: &str,
+    ) -> OutcomeClass {
+        let dest = destination_host.trim();
+        if !Self::is_valid_key(dest) {
+            return OutcomeClass::ErrInvalidHostTransfer;
+        }
+        let Some(lease) = self.claims.get_mut(claim_id) else {
+            return OutcomeClass::ErrClaimNotFound;
+        };
+        if lease.fence != expected_fence {
+            return OutcomeClass::ErrStaleFence;
+        }
+        if lease.holder.host == dest {
+            return OutcomeClass::ErrInvalidHostTransfer;
+        }
+        self.global_fence = self.global_fence.saturating_add(1);
+        self.sequence = self.sequence.saturating_add(1);
+        lease.holder.host = dest.to_string();
+        lease.fence = self.global_fence;
+        OutcomeClass::OkClaimTransferred
+    }
+
+    fn apply_release(&mut self, claim_id: &ClaimId, expected_fence: u64) -> OutcomeClass {
+        let Some(lease) = self.claims.get(claim_id) else {
+            return OutcomeClass::ErrClaimNotFound;
+        };
+        if lease.fence != expected_fence {
+            return OutcomeClass::ErrStaleFence;
+        }
+        self.claims.remove(claim_id);
+        self.sequence = self.sequence.saturating_add(1);
+        OutcomeClass::OkClaimReleased
+    }
+
+    fn apply_start_drain(&mut self, req: &HostDrainRequest) -> OutcomeClass {
+        let plan = match HostDrainPlan::plan(req) {
+            Ok(p) => p,
+            Err(DrainError::InvalidHostTarget) => return OutcomeClass::ErrDrainInvalidHostTarget,
+            Err(DrainError::DisruptionBudgetBreached) => {
+                return OutcomeClass::ErrDrainDisruptionBudget;
+            }
+            Err(DrainError::RaftQuorumBreached { .. }) => {
+                return OutcomeClass::ErrDrainQuorumBreached;
+            }
+            Err(DrainError::PinnedWorkloadsRequireOverride) => {
+                return OutcomeClass::ErrDrainPinnedOverride;
+            }
+            Err(_) => return OutcomeClass::ErrOther,
+        };
+        if self.drains.get(&plan.host).is_some_and(|existing| {
+            matches!(
+                existing.outcome,
+                DrainOutcome::InProgress | DrainOutcome::HaltedUncertain
+            )
+        }) {
+            return OutcomeClass::ErrDrainAlreadyActive;
+        }
+        let host = plan.host.clone();
+        self.drains
+            .insert(host.clone(), HostDrainState::start(plan));
+        self.drain_healthy.insert(host, true);
+        self.sequence = self.sequence.saturating_add(1);
+        OutcomeClass::OkDrainStarted
+    }
+
+    fn apply_observe_drain(
+        &mut self,
+        host: &str,
+        stage: DrainStage,
+        status: DrainStageStatus,
+    ) -> OutcomeClass {
+        let Some(drain) = self.drains.get_mut(host) else {
+            return OutcomeClass::ErrDrainNotFound;
+        };
+        if matches!(
+            drain.outcome,
+            DrainOutcome::HaltedUncertain | DrainOutcome::Failed
+        ) {
+            return OutcomeClass::ErrDrainHalted;
+        }
+        drain.stage_status.insert(stage, status);
+        match status {
+            DrainStageStatus::Uncertain => {
+                drain.outcome = DrainOutcome::HaltedUncertain;
+                self.drain_healthy.insert(host.to_string(), false);
+            }
+            DrainStageStatus::Failed => {
+                drain.outcome = DrainOutcome::Failed;
+                self.drain_healthy.insert(host.to_string(), false);
+            }
+            DrainStageStatus::Pending
+            | DrainStageStatus::InProgress
+            | DrainStageStatus::Completed => {}
+        }
+        self.sequence = self.sequence.saturating_add(1);
+        OutcomeClass::OkDrainStageObserved
+    }
+
+    fn apply_transfer_drain_claims(&mut self, host: &str) -> OutcomeClass {
+        if self.drain_healthy.get(host).copied() == Some(false) {
+            return OutcomeClass::ErrDrainHalted;
+        }
+        let Some(drain) = self.drains.get_mut(host) else {
+            return OutcomeClass::ErrDrainNotFound;
+        };
+        if matches!(
+            drain.outcome,
+            DrainOutcome::HaltedUncertain | DrainOutcome::Failed
+        ) {
+            return OutcomeClass::ErrDrainHalted;
+        }
+        let dest = drain.plan.destination_host.clone();
+        let target_ids: Vec<ClaimId> = self
+            .claims
+            .values()
+            .filter(|c| c.holder.host == host)
+            .map(|c| c.id.clone())
+            .collect();
+        for id in target_ids {
+            if let Some(lease) = self.claims.get_mut(&id) {
+                self.global_fence = self.global_fence.saturating_add(1);
+                lease.holder.host.clone_from(&dest);
+                lease.fence = self.global_fence;
+            }
+        }
+        drain
+            .stage_status
+            .insert(DrainStage::TransferAgentClaims, DrainStageStatus::Completed);
+        self.sequence = self.sequence.saturating_add(1);
+        OutcomeClass::OkDrainClaimsTransferred
+    }
+
+    fn apply_verify_drain(&mut self, host: &str) -> OutcomeClass {
+        if self.drain_healthy.get(host).copied() == Some(false) {
+            return OutcomeClass::ErrDrainHalted;
+        }
+        let Some(drain) = self.drains.get_mut(host) else {
+            return OutcomeClass::ErrDrainNotFound;
+        };
+        if matches!(
+            drain.outcome,
+            DrainOutcome::HaltedUncertain | DrainOutcome::Failed
+        ) {
+            return OutcomeClass::ErrDrainHalted;
+        }
+        let remaining = self
+            .claims
+            .values()
+            .filter(|c| c.holder.host == host)
+            .count();
+        if remaining > 0 {
+            return OutcomeClass::ErrDrainHostClaimsActive;
+        }
+        drain
+            .stage_status
+            .insert(DrainStage::VerifyEvacuation, DrainStageStatus::Completed);
+        if drain
+            .stage_status
+            .values()
+            .all(|st| *st == DrainStageStatus::Completed)
+        {
+            drain.outcome = DrainOutcome::EvacuatedReadyForMaintenance;
+        }
+        self.sequence = self.sequence.saturating_add(1);
+        OutcomeClass::OkDrainEvacuationVerified
+    }
+
+    fn apply_merge_verdict(&mut self, verdict: &MergeGateVerdict) -> OutcomeClass {
+        if verdict.change_id.trim().is_empty() {
+            return OutcomeClass::ErrEmptyMergeVerdictChangeId;
+        }
+        self.merge_verdicts
+            .insert(verdict.change_id.clone(), verdict.clone());
+        self.sequence = self.sequence.saturating_add(1);
+        OutcomeClass::OkMergeVerdictRecorded
+    }
+}
+
+fn assert_no_overlapping_claims(claims: &[ClaimLease], context: &str) -> TestResult {
+    for (i, a) in claims.iter().enumerate() {
+        for b in claims.iter().skip(i + 1) {
+            if a.holder.session_id != b.holder.session_id
+                && a.scopes
+                    .iter()
+                    .any(|sa| b.scopes.iter().any(|sb| sa.overlaps(sb)))
+            {
+                return Err(err_msg(format!(
+                    "{context}: split-brain overlapping claims {} ({}) vs {} ({})",
+                    a.id.0, a.holder.session_id, b.id.0, b.holder.session_id
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn assert_oracle_actor_parity(
+    oracle: &ReferenceSdlcOracle,
+    actor: &SdlcDataspaceActor,
+    seed: u64,
+    step: usize,
+) -> TestResult {
+    if oracle.sequence != actor.sequence() {
+        return Err(err_msg(format!(
+            "seed={seed} step={step}: sequence mismatch oracle={} actor={}",
+            oracle.sequence,
+            actor.sequence()
+        )));
+    }
+    if oracle.global_fence != actor.claims().current_fence() {
+        return Err(err_msg(format!(
+            "seed={seed} step={step}: fence mismatch oracle={} actor={}",
+            oracle.global_fence,
+            actor.claims().current_fence()
+        )));
+    }
+    let actor_claims: BTreeMap<ClaimId, ClaimLease> = actor
+        .claims()
+        .active_claims()
+        .map(|l| (l.id.clone(), l.clone()))
+        .collect();
+    if oracle.claims != actor_claims {
+        return Err(err_msg(format!(
+            "seed={seed} step={step}: active claims mismatch\noracle={:?}\nactor={:?}",
+            oracle.claims, actor_claims
+        )));
+    }
+    let claim_vec: Vec<ClaimLease> = actor_claims.values().cloned().collect();
+    assert_no_overlapping_claims(&claim_vec, &format!("seed={seed} step={step}"))?;
+
+    if oracle.drains != *actor.host_drains() {
+        return Err(err_msg(format!(
+            "seed={seed} step={step}: host drains mismatch\noracle={:?}\nactor={:?}",
+            oracle.drains,
+            actor.host_drains()
+        )));
+    }
+    if oracle.merge_verdicts != *actor.merge_verdicts() {
+        return Err(err_msg(format!(
+            "seed={seed} step={step}: merge verdicts mismatch"
+        )));
+    }
+    Ok(())
+}
+
+// ============================================================================
+// 3. Randomized SDLC Command Generator (Valid + Hostile / Negative-Deny)
+// ============================================================================
+
+const HOLDERS: [&str; 6] = [
+    "sess-alpha",
+    "sess-beta",
+    "sess-gamma",
+    "sess-delta",
+    "sess-eps",
+    "sess-zeta",
+];
+const HOSTS: [&str; 4] = ["node-a", "node-b", "node-c", "node-d"];
+const REPOS: [&str; 3] = [
+    "OnixResearch/kiln2",
+    "OnixResearch/lattice",
+    "OnixResearch/aspen",
+];
+const NARROW_UNITS: [&str; 7] = [
+    "crates/domain",
+    "crates/domain/claims",
+    "crates/domain/drain",
+    "crates/actors",
+    "crates/actors/raft",
+    "crates/cli",
+    "crates/projections",
+];
+
+fn make_scope(target: &str, unit: &str) -> ClaimScope {
+    ClaimScope {
+        target: target.to_string(),
+        unit: unit.to_string(),
+    }
+}
+
+fn gen_acquire_command(
+    rng: &mut DetRng,
+    oracle: &ReferenceSdlcOracle,
+    sim_clock_ms: &mut u64,
+    active_claims: &[&ClaimLease],
+) -> SdlcCommand {
+    let holder_s = rng.pick(&HOLDERS).copied().unwrap_or("sess-alpha");
+    let host_s = rng.pick(&HOSTS).copied().unwrap_or("node-a");
+    let repo = rng.pick(&REPOS).copied().unwrap_or("OnixResearch/kiln2");
+    let mode = rng.range_u64(0, 99);
+
+    if mode < 58 {
+        let delta = if rng.chance(15) {
+            rng.range_u64(60_000, 300_000)
+        } else {
+            rng.range_u64(100, 15_000)
+        };
+        *sim_clock_ms = sim_clock_ms.saturating_add(delta);
+    }
+    let now_ms = if mode >= 92 && oracle.last_time_ms > 5_000 {
+        oracle.last_time_ms.saturating_sub(rng.range_u64(1, 5_000))
+    } else if mode < 58 {
+        *sim_clock_ms
+    } else {
+        oracle.last_time_ms
+    };
+
+    let mut scopes = BTreeSet::new();
+    let mut force_whole = false;
+    let mut whole_reason = None;
+    let mut lease_ms = rng.range_u64(10_000, 180_000);
+    let mut purpose = format!("task-{}", rng.range_u64(1, 9999));
+
+    if mode < 48 {
+        let count = if rng.chance(30) { 2 } else { 1 };
+        for _ in 0..count {
+            let unit = rng.pick(&NARROW_UNITS).copied().unwrap_or("crates/domain");
+            scopes.insert(make_scope(repo, unit));
+        }
+    } else if mode < 58 {
+        scopes.insert(make_scope(repo, "."));
+        force_whole = true;
+        whole_reason = Some("workspace mechanical fmt".to_string());
+        lease_ms = rng.range_u64(30_000, MAX_WHOLE_REPO_LEASE_MS);
+    } else if mode < 66 {
+        if let Some(target_lease) = rng.pick(active_claims) {
+            scopes.clone_from(&target_lease.scopes);
+        } else {
+            scopes.insert(make_scope(repo, "crates/domain"));
+        }
+    } else if mode < 72 {
+        scopes.insert(make_scope(repo, "."));
+        force_whole = rng.chance(50);
+        whole_reason = force_whole.then(|| "   ".to_string());
+    } else if mode < 78 {
+        scopes.clear();
+    } else if mode < 84 {
+        scopes.insert(make_scope(repo, "crates/cli"));
+        lease_ms = if rng.chance(50) {
+            0
+        } else {
+            MAX_NARROW_LEASE_MS.saturating_add(1)
+        };
+    } else if mode < 90 {
+        scopes.insert(make_scope(repo, "crates/actors"));
+        purpose = "deploy ghp_1234567890abcdef1234567890abcdef1234".to_string();
+    } else {
+        scopes.insert(make_scope(repo, "crates/domain/claims"));
+    }
+
+    SdlcCommand::AcquireClaim(ClaimRequest {
+        holder: HolderId {
+            session_id: holder_s.to_string(),
+            host: host_s.to_string(),
+        },
+        scopes,
+        purpose,
+        lease_ms,
+        now_ms,
+        force_whole,
+        whole_reason,
+    })
+}
+
+fn gen_renew_command(
+    rng: &mut DetRng,
+    oracle: &ReferenceSdlcOracle,
+    sim_clock_ms: &mut u64,
+    active_claims: &[&ClaimLease],
+) -> SdlcCommand {
+    let hostile_regress = rng.chance(10) && oracle.last_time_ms > 1_000;
+    let Some(lease) = rng.pick(active_claims) else {
+        return SdlcCommand::RenewClaim {
+            claim_id: ClaimId("claim-888888".to_string()),
+            expected_fence: 1,
+            extend_ms: 60_000,
+            now_ms: oracle.last_time_ms,
+        };
+    };
+    let stale_fence = rng.chance(20);
+    let bad_extend = rng.chance(15);
+    let is_whole = lease.scopes.iter().any(ClaimScope::is_whole_target);
+    let whole_will_fail = is_whole
+        && (lease.renewals >= MAX_WHOLE_REPO_RENEWALS
+            || lease.touched_units.len() < MIN_TOUCHED_UNITS_FOR_WHOLE_RENEWAL);
+    let now_ms = if hostile_regress {
+        oracle.last_time_ms.saturating_sub(500)
+    } else if stale_fence || bad_extend || whole_will_fail {
+        oracle.last_time_ms
+    } else {
+        *sim_clock_ms = sim_clock_ms.saturating_add(rng.range_u64(500, 15_000));
+        *sim_clock_ms
+    };
+    SdlcCommand::RenewClaim {
+        claim_id: lease.id.clone(),
+        expected_fence: if stale_fence {
+            lease.fence.saturating_sub(1)
+        } else {
+            lease.fence
+        },
+        extend_ms: if bad_extend {
+            MAX_NARROW_LEASE_MS.saturating_add(500)
+        } else {
+            rng.range_u64(20_000, MAX_WHOLE_REPO_LEASE_MS)
+        },
+        now_ms,
+    }
+}
+
+fn gen_drain_command(
+    rng: &mut DetRng,
+    sim_clock_ms: u64,
+    active_drains: &[(&String, &HostDrainState)],
+    drain_transferred_once: &BTreeSet<String>,
+) -> SdlcCommand {
+    let drain_op = rng.range_u64(0, 3);
+    if drain_op == 0 || active_drains.is_empty() {
+        let host = rng.pick(&HOSTS).copied().unwrap_or("node-a");
+        let dest = if rng.chance(15) {
+            host
+        } else {
+            HOSTS
+                .iter()
+                .copied()
+                .find(|h| *h != host)
+                .unwrap_or("node-b")
+        };
+        let budget = if rng.chance(15) {
+            FleetDisruptionBudget {
+                total_hosts: 4,
+                currently_unavailable: 1,
+                max_unavailable: 1,
+                min_available: 3,
+            }
+        } else {
+            FleetDisruptionBudget {
+                total_hosts: 4,
+                currently_unavailable: 0,
+                max_unavailable: 2,
+                min_available: 2,
+            }
+        };
+        return SdlcCommand::StartDrain(HostDrainRequest {
+            host: host.to_string(),
+            destination_host: dest.to_string(),
+            reason: "planned kernel upgrade".to_string(),
+            budget,
+            raft_voters_total: 3,
+            raft_voters_healthy_after_drain: if rng.chance(15) { 1 } else { 2 },
+            movable_guest_ids: Vec::new(),
+            pinned_workload_ids: if rng.chance(15) {
+                vec!["gpu-worker-0".to_string()]
+            } else {
+                Vec::new()
+            },
+            allow_pinned_stop: false,
+            now_ms: sim_clock_ms,
+        });
+    }
+    let Some((host, drain)) = rng.pick(active_drains) else {
+        return SdlcCommand::VerifyDrainEvacuation {
+            host: "node-a".to_string(),
+        };
+    };
+    if drain_op == 1 {
+        let stage = rng
+            .pick(&[
+                DrainStage::CordonHost,
+                DrainStage::TransferRaftLeaders,
+                DrainStage::TransferAgentClaims,
+                DrainStage::VerifyEvacuation,
+            ])
+            .copied()
+            .unwrap_or(DrainStage::CordonHost);
+        let status = if rng.chance(12) {
+            DrainStageStatus::Uncertain
+        } else if rng.chance(10) {
+            DrainStageStatus::Failed
+        } else if rng.chance(25) {
+            DrainStageStatus::InProgress
+        } else {
+            DrainStageStatus::Completed
+        };
+        SdlcCommand::ObserveDrainStage {
+            host: (*host).clone(),
+            stage,
+            status,
+        }
+    } else if drain_op == 2
+        && drain.outcome == DrainOutcome::InProgress
+        && !drain_transferred_once.contains(*host)
+    {
+        SdlcCommand::TransferDrainClaims {
+            host: (*host).clone(),
+        }
+    } else {
+        SdlcCommand::VerifyDrainEvacuation {
+            host: (*host).clone(),
+        }
+    }
+}
+
+fn generate_randomized_command(
+    rng: &mut DetRng,
+    oracle: &ReferenceSdlcOracle,
+    sim_clock_ms: &mut u64,
+    drain_transferred_once: &BTreeSet<String>,
+) -> SdlcCommand {
+    let active_claims: Vec<&ClaimLease> = oracle.claims.values().collect();
+    let active_drains: Vec<(&String, &HostDrainState)> = oracle.drains.iter().collect();
+    let roll = rng.range_u64(0, 99);
+
+    if roll < 35 {
+        return gen_acquire_command(rng, oracle, sim_clock_ms, &active_claims);
+    }
+    if roll < 50 {
+        let repo = rng.pick(&REPOS).copied().unwrap_or("OnixResearch/kiln2");
+        let n_units = rng.range_usize(3) + 1;
+        let mut units = BTreeSet::new();
+        for _ in 0..n_units {
+            let u = rng.pick(&NARROW_UNITS).copied().unwrap_or("crates/domain");
+            units.insert(make_scope(repo, u));
+        }
+        return match rng.pick(&active_claims) {
+            Some(lease) => SdlcCommand::RecordTouched {
+                claim_id: lease.id.clone(),
+                expected_fence: if rng.chance(25) {
+                    lease.fence.saturating_add(1)
+                } else {
+                    lease.fence
+                },
+                units,
+            },
+            None => SdlcCommand::RecordTouched {
+                claim_id: ClaimId("claim-999999".to_string()),
+                expected_fence: 1,
+                units,
+            },
+        };
+    }
+    if roll < 65 {
+        return gen_renew_command(rng, oracle, sim_clock_ms, &active_claims);
+    }
+    if roll < 75 {
+        return match rng.pick(&active_claims) {
+            Some(lease) => SdlcCommand::TransferClaimHost {
+                claim_id: lease.id.clone(),
+                expected_fence: if rng.chance(20) {
+                    lease.fence.saturating_add(7)
+                } else {
+                    lease.fence
+                },
+                destination_host: if rng.chance(15) {
+                    lease.holder.host.clone()
+                } else if rng.chance(10) {
+                    "   ".to_string()
+                } else {
+                    rng.pick(&HOSTS).copied().unwrap_or("node-b").to_string()
+                },
+            },
+            None => SdlcCommand::TransferClaimHost {
+                claim_id: ClaimId("claim-777777".to_string()),
+                expected_fence: 1,
+                destination_host: "node-b".to_string(),
+            },
+        };
+    }
+    if roll < 86 {
+        return match rng.pick(&active_claims) {
+            Some(lease) => SdlcCommand::ReleaseClaim {
+                claim_id: lease.id.clone(),
+                expected_fence: if rng.chance(20) {
+                    lease.fence.saturating_add(3)
+                } else {
+                    lease.fence
+                },
+            },
+            None => SdlcCommand::ReleaseClaim {
+                claim_id: ClaimId("claim-000001".to_string()),
+                expected_fence: 1,
+            },
+        };
+    }
+    if roll < 95 {
+        return gen_drain_command(rng, *sim_clock_ms, &active_drains, drain_transferred_once);
+    }
+    let change_id = if rng.chance(20) {
+        "   ".to_string()
+    } else {
+        format!("chg-{:03}", rng.range_u64(1, 20))
+    };
+    let admitted = rng.chance(70);
+    let gate_digest = Blake3Hex64::hash_bytes(format!("{change_id}:{admitted}").as_bytes());
+    SdlcCommand::RecordMergeVerdict(MergeGateVerdict {
+        change_id,
+        admitted,
+        reasons: if admitted {
+            Vec::new()
+        } else {
+            vec!["ban5-negative-deny missing".to_string()]
+        },
+        gate_digest,
+    })
+}
+
+fn run_differential_seed(
+    seed: u64,
+    ops_per_seed: usize,
+    global_outcome_counts: &mut BTreeMap<OutcomeClass, usize>,
+) -> TestResult {
+    let mut rng = DetRng::new(seed);
+    let mut oracle = ReferenceSdlcOracle::new();
+    let mut actor = SdlcDataspaceActor::new("kiln2-diff-oracle", "actor-oracle-1", 1)?;
+    let mut sim_clock_ms: u64 = 10_000;
+    let mut accepted_log: Vec<SdlcCommand> = Vec::new();
+    let mut full_log: Vec<SdlcCommand> = Vec::new();
+    let mut drain_transferred_once: BTreeSet<String> = BTreeSet::new();
+
+    for step in 0..ops_per_seed {
+        let cmd = generate_randomized_command(
+            &mut rng,
+            &oracle,
+            &mut sim_clock_ms,
+            &drain_transferred_once,
+        );
+        let oracle_outcome = oracle.apply(&cmd);
+        let actor_res = actor.apply(cmd.clone());
+        let actor_outcome = classify_actor_result(&actor_res);
+        if oracle_outcome != actor_outcome {
+            return Err(err_msg(format!(
+                "seed={seed:#x} step={step}: outcome mismatch!\ncmd={cmd:?}\noracle={oracle_outcome:?}\nactor={actor_outcome:?}\nactor_res={actor_res:?}"
+            )));
+        }
+        if actor_res.is_ok() {
+            if let SdlcCommand::TransferDrainClaims { ref host } = cmd {
+                drain_transferred_once.insert(host.clone());
+            } else if let SdlcCommand::StartDrain(ref req) = cmd {
+                drain_transferred_once.remove(req.host.trim());
+            }
+            accepted_log.push(cmd.clone());
+        }
+        full_log.push(cmd);
+        *global_outcome_counts.entry(actor_outcome).or_insert(0) += 1;
+        assert_oracle_actor_parity(&oracle, &actor, seed, step)?;
+    }
+
+    // Final sync probe at sim_clock_ms + 1 so lazy expiries reconcile deterministically.
+    sim_clock_ms = sim_clock_ms.saturating_add(1);
+    let sync_cmd = SdlcCommand::AcquireClaim(ClaimRequest {
+        holder: HolderId {
+            session_id: "sess-sync-probe".to_string(),
+            host: "node-a".to_string(),
+        },
+        scopes: BTreeSet::from([make_scope("OnixResearch/sync", "probe")]),
+        purpose: "deterministic replay sync".to_string(),
+        lease_ms: 60_000,
+        now_ms: sim_clock_ms,
+        force_whole: false,
+        whole_reason: None,
+    });
+    let sync_res = actor.apply(sync_cmd.clone())?;
+    assert_eq!(oracle.apply(&sync_cmd), OutcomeClass::OkClaimAcquired);
+    accepted_log.push(sync_cmd.clone());
+    full_log.push(sync_cmd);
+    assert_oracle_actor_parity(&oracle, &actor, seed, ops_per_seed)?;
+
+    let live_snap = actor.snapshot();
+    assert_eq!(live_snap.state_digest, sync_res.state_digest);
+
+    // Accepted-only replay invariance.
+    let mut accepted_replay = SdlcDataspaceActor::new("kiln2-diff-oracle", "actor-oracle-1", 1)?;
+    for (idx, cmd) in accepted_log.iter().enumerate() {
+        accepted_replay.apply(cmd.clone()).map_err(|e| {
+            err_msg(format!(
+                "seed={seed:#x}: accepted-log replay failed at idx={idx}: {e}"
+            ))
+        })?;
+    }
+    let accepted_snap = accepted_replay.snapshot();
+    assert_eq!(live_snap.state_digest, accepted_snap.state_digest);
+    assert_eq!(live_snap.sequence, accepted_snap.sequence);
+    assert_eq!(live_snap.current_fence, accepted_snap.current_fence);
+    assert_eq!(live_snap.active_claims, accepted_snap.active_claims);
+    assert_eq!(live_snap.host_drains, accepted_snap.host_drains);
+    assert_eq!(live_snap.merge_verdicts, accepted_snap.merge_verdicts);
+
+    // Full-log replay invariance.
+    let mut full_replay = SdlcDataspaceActor::new("kiln2-diff-oracle", "actor-oracle-1", 1)?;
+    for cmd in &full_log {
+        let _ = full_replay.apply(cmd.clone());
+    }
+    assert_eq!(live_snap.state_digest, full_replay.snapshot().state_digest);
+
+    // Snapshot hydration parity.
+    let hydrated = SdlcDataspaceActor::from_snapshot(&live_snap, actor.claims().next_seq())?;
+    let hydrated_snap = hydrated.snapshot();
+    assert_eq!(live_snap.sequence, hydrated_snap.sequence);
+    assert_eq!(live_snap.current_fence, hydrated_snap.current_fence);
+    assert_eq!(live_snap.active_claims, hydrated_snap.active_claims);
+    assert_eq!(live_snap.host_drains, hydrated_snap.host_drains);
+    assert_eq!(live_snap.merge_verdicts, hydrated_snap.merge_verdicts);
+    Ok(())
+}
+
+#[test]
+fn differential_oracle_matches_real_actor_across_seeds() -> TestResult {
+    const SEEDS: [u64; 7] = [
+        0x1001_2027_0001,
+        0x2002_2027_0002,
+        0x3003_2027_0003,
+        0x4004_2027_0004,
+        0x5005_2027_0005,
+        0x6006_2027_0006,
+        0xDEAD_BEEF_CAFE_BABE,
+    ];
+    const OPS_PER_SEED: usize = 600;
+
+    let mut global_outcome_counts: BTreeMap<OutcomeClass, usize> = BTreeMap::new();
+    for &seed in &SEEDS {
+        run_differential_seed(seed, OPS_PER_SEED, &mut global_outcome_counts)?;
+    }
+
+    for required in [
+        OutcomeClass::OkClaimAcquired,
+        OutcomeClass::OkClaimTouched,
+        OutcomeClass::OkClaimRenewed,
+        OutcomeClass::OkClaimTransferred,
+        OutcomeClass::OkClaimReleased,
+        OutcomeClass::OkDrainStarted,
+        OutcomeClass::OkDrainStageObserved,
+        OutcomeClass::OkMergeVerdictRecorded,
+        OutcomeClass::ErrEmptyScopes,
+        OutcomeClass::ErrSecretScreen,
+        OutcomeClass::ErrWholeRepoRequiresForce,
+        OutcomeClass::ErrLeaseExceedsCap,
+        OutcomeClass::ErrScopeConflict,
+        OutcomeClass::ErrStaleFence,
+        OutcomeClass::ErrClaimNotFound,
+        OutcomeClass::ErrTimeRegression,
+        OutcomeClass::ErrInvalidHostTransfer,
+        OutcomeClass::ErrEmptyMergeVerdictChangeId,
+    ] {
+        let count = global_outcome_counts.get(&required).copied().unwrap_or(0);
+        if count == 0 {
+            return Err(err_msg(format!(
+                "differential oracle coverage gap: {required:?} was never exercised"
+            )));
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// 4. TigerStyle Fault-Injected Multi-Node DST (3-Node & 5-Node Raft Clusters)
+// ============================================================================
+
+#[derive(Clone, Debug)]
+struct LogEntry {
+    index: u64,
+    term: u64,
+    command: SdlcCommand,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RaftRole {
+    Follower,
+    Candidate,
+    Leader,
+    Crashed,
+}
+
+#[derive(Clone, Debug)]
+enum RpcMsg {
+    RequestVote {
+        term: u64,
+        candidate_id: usize,
+        last_log_index: u64,
+        last_log_term: u64,
+    },
+    RequestVoteResp {
+        term: u64,
+        vote_granted: bool,
+        voter_id: usize,
+    },
+    AppendEntries {
+        term: u64,
+        prev_log_index: u64,
+        prev_log_term: u64,
+        entries: Vec<LogEntry>,
+        leader_commit: u64,
+    },
+    AppendEntriesResp {
+        term: u64,
+        success: bool,
+        match_index: u64,
+        follower_id: usize,
+    },
+}
+
+struct AppendEntriesArgs {
+    from: usize,
+    term: u64,
+    prev_log_index: u64,
+    prev_log_term: u64,
+    entries: Vec<LogEntry>,
+    leader_commit: u64,
+}
+
+#[derive(Clone, Debug)]
+struct Envelope {
+    deliver_at: u64,
+    from: usize,
+    to: usize,
+    msg: RpcMsg,
+}
+
+struct SimNetwork {
+    node_count: usize,
+    can_deliver: Vec<Vec<bool>>,
+    in_flight: Vec<Envelope>,
+    drop_rate_pct: u64,
+    dup_rate_pct: u64,
+    max_delay_ticks: u64,
+    drops: u64,
+    duplicates: u64,
+    reorders: u64,
+    partitions_injected: u64,
+    fault_trace: Vec<u8>,
+}
+
+impl SimNetwork {
+    fn new(node_count: usize) -> Self {
+        Self {
+            node_count,
+            can_deliver: vec![vec![true; node_count]; node_count],
+            in_flight: Vec::new(),
+            drop_rate_pct: 20,
+            dup_rate_pct: 15,
+            max_delay_ticks: 5,
+            drops: 0,
+            duplicates: 0,
+            reorders: 0,
+            partitions_injected: 0,
+            fault_trace: Vec::new(),
+        }
+    }
+
+    fn record_fault(&mut self, tag: u8, tick: u64, a: usize, b: usize) {
+        self.fault_trace.push(tag);
+        self.fault_trace.extend_from_slice(&tick.to_le_bytes());
+        self.fault_trace.push(u8::try_from(a).unwrap_or(u8::MAX));
+        self.fault_trace.push(u8::try_from(b).unwrap_or(u8::MAX));
+    }
+
+    fn is_connected(&self, from: usize, to: usize) -> bool {
+        self.can_deliver
+            .get(from)
+            .and_then(|row| row.get(to))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn set_link(&mut self, from: usize, to: usize, up: bool) {
+        if let Some(cell) = self.can_deliver.get_mut(from).and_then(|r| r.get_mut(to)) {
+            *cell = up;
+        }
+    }
+
+    fn inject_symmetric_partition(&mut self, tick: u64, isolated: &[usize]) {
+        self.heal_all_partitions(tick);
+        for &a in isolated {
+            for b in 0..self.node_count {
+                if !isolated.contains(&b) {
+                    self.set_link(a, b, false);
+                    self.set_link(b, a, false);
+                }
+            }
+        }
+        self.partitions_injected = self.partitions_injected.saturating_add(1);
+        self.record_fault(
+            1,
+            tick,
+            isolated.first().copied().unwrap_or(0),
+            isolated.len(),
+        );
+    }
+
+    fn inject_asymmetric_partition(&mut self, tick: u64, from: usize, to: usize) {
+        self.set_link(from, to, false);
+        self.partitions_injected = self.partitions_injected.saturating_add(1);
+        self.record_fault(2, tick, from, to);
+    }
+
+    fn heal_all_partitions(&mut self, tick: u64) {
+        for from in 0..self.node_count {
+            for to in 0..self.node_count {
+                self.set_link(from, to, true);
+            }
+        }
+        self.record_fault(3, tick, 0, self.node_count);
+    }
+
+    fn send(&mut self, tick: u64, from: usize, to: usize, msg: RpcMsg, rng: &mut DetRng) {
+        if from == to {
+            return;
+        }
+        if !self.is_connected(from, to) {
+            self.drops = self.drops.saturating_add(1);
+            self.record_fault(4, tick, from, to);
+            return;
+        }
+        if self.drop_rate_pct > 0 && rng.chance(self.drop_rate_pct) {
+            self.drops = self.drops.saturating_add(1);
+            self.record_fault(5, tick, from, to);
+            return;
+        }
+        let delay = rng.range_u64(1, self.max_delay_ticks.max(1));
+        if delay > 1 {
+            self.reorders = self.reorders.saturating_add(1);
+        }
+        self.in_flight.push(Envelope {
+            deliver_at: tick.saturating_add(delay),
+            from,
+            to,
+            msg: msg.clone(),
+        });
+        if self.dup_rate_pct > 0 && rng.chance(self.dup_rate_pct) {
+            let dup_delay = rng.range_u64(1, self.max_delay_ticks.saturating_add(2));
+            self.duplicates = self.duplicates.saturating_add(1);
+            self.record_fault(6, tick, from, to);
+            self.in_flight.push(Envelope {
+                deliver_at: tick.saturating_add(dup_delay),
+                from,
+                to,
+                msg,
+            });
+        }
+    }
+
+    fn drain_ready(&mut self, tick: u64) -> Vec<Envelope> {
+        let mut ready = Vec::new();
+        let mut pending = Vec::new();
+        let batch = std::mem::take(&mut self.in_flight);
+        for env in batch {
+            if env.deliver_at <= tick {
+                if self.is_connected(env.from, env.to) {
+                    ready.push(env);
+                } else {
+                    self.drops = self.drops.saturating_add(1);
+                    self.record_fault(7, tick, env.from, env.to);
+                }
+            } else {
+                pending.push(env);
+            }
+        }
+        self.in_flight = pending;
+        ready
+    }
+
+    fn fault_trace_digest(&self) -> Blake3Hex64 {
+        Blake3Hex64::hash_bytes(&self.fault_trace)
+    }
+}
+
+struct RaftNode {
+    id: usize,
+    node_count: usize,
+    term: u64,
+    role: RaftRole,
+    voted_for: Option<usize>,
+    votes_granted: BTreeSet<usize>,
+    log: Vec<LogEntry>,
+    commit_index: u64,
+    last_applied: u64,
+    next_index: Vec<u64>,
+    match_index: Vec<u64>,
+    election_deadline: u64,
+    heartbeat_due: u64,
+    actor: SdlcDataspaceActor,
+    applied_digests: BTreeMap<u64, Blake3Hex64>,
+    applied_claims: BTreeMap<u64, Vec<ClaimLease>>,
+    max_fence: u64,
+    max_seq: u64,
+    flight_recorder: Vec<LogEntry>,
+}
+
+impl RaftNode {
+    fn new(id: usize, node_count: usize, initial_deadline: u64) -> Result<Self, Box<dyn Error>> {
+        let actor = SdlcDataspaceActor::new("kiln2-dst-cluster", "kiln2-dst-actor", 1)?;
+        Ok(Self {
+            id,
+            node_count,
+            term: 0,
+            role: RaftRole::Follower,
+            voted_for: None,
+            votes_granted: BTreeSet::new(),
+            log: Vec::new(),
+            commit_index: 0,
+            last_applied: 0,
+            next_index: vec![1; node_count],
+            match_index: vec![0; node_count],
+            election_deadline: initial_deadline,
+            heartbeat_due: 0,
+            actor,
+            applied_digests: BTreeMap::new(),
+            applied_claims: BTreeMap::new(),
+            max_fence: 0,
+            max_seq: 0,
+            flight_recorder: Vec::new(),
+        })
+    }
+
+    fn quorum(&self) -> usize {
+        (self.node_count / 2) + 1
+    }
+
+    fn last_log_index(&self) -> u64 {
+        self.log.last().map_or(0, |e| e.index)
+    }
+
+    fn last_log_term(&self) -> u64 {
+        self.log.last().map_or(0, |e| e.term)
+    }
+
+    fn log_term_at(&self, index: u64) -> Option<u64> {
+        if index == 0 {
+            return Some(0);
+        }
+        let pos = usize::try_from(index.checked_sub(1)?).ok()?;
+        self.log.get(pos).map(|e| e.term)
+    }
+
+    fn reset_election_timer(&mut self, tick: u64, rng: &mut DetRng) {
+        self.election_deadline = tick.saturating_add(rng.range_u64(10, 22));
+    }
+
+    fn step_down(&mut self, new_term: u64, tick: u64, rng: &mut DetRng) {
+        self.term = new_term;
+        self.role = RaftRole::Follower;
+        self.voted_for = None;
+        self.votes_granted.clear();
+        self.reset_election_timer(tick, rng);
+    }
+
+    fn apply_committed(&mut self) -> TestResult {
+        while self.last_applied < self.commit_index {
+            let next_idx = self.last_applied.saturating_add(1);
+            let pos = usize::try_from(next_idx.saturating_sub(1))
+                .map_err(|_| err_msg("commit index overflow"))?;
+            let entry = self.log.get(pos).cloned().ok_or_else(|| {
+                err_msg(format!(
+                    "node {} missing committed entry {next_idx}",
+                    self.id
+                ))
+            })?;
+
+            // Apply deterministically to real SdlcDataspaceActor. Rejected domain commands
+            // (e.g. concurrent conflicting claims) are still deterministic across all replicas.
+            let _ = self.actor.apply(entry.command.clone());
+
+            let cur_fence = self.actor.claims().current_fence();
+            let cur_seq = self.actor.sequence();
+            if cur_fence < self.max_fence {
+                return Err(err_msg(format!(
+                    "node {} fence regressed: {cur_fence} < {}",
+                    self.id, self.max_fence
+                )));
+            }
+            if cur_seq < self.max_seq {
+                return Err(err_msg(format!(
+                    "node {} sequence regressed: {cur_seq} < {}",
+                    self.id, self.max_seq
+                )));
+            }
+            self.max_fence = cur_fence;
+            self.max_seq = cur_seq;
+
+            let snap = self.actor.snapshot();
+            assert_no_overlapping_claims(
+                &snap.active_claims,
+                &format!("node {} commit_index={next_idx}", self.id),
+            )?;
+            self.applied_digests.insert(next_idx, snap.state_digest);
+            self.applied_claims.insert(next_idx, snap.active_claims);
+            if self.flight_recorder.len() < pos + 1 {
+                self.flight_recorder.push(entry);
+            }
+            self.last_applied = next_idx;
+        }
+        Ok(())
+    }
+
+    fn crash(&mut self) {
+        self.role = RaftRole::Crashed;
+        self.votes_granted.clear();
+    }
+
+    /// Restart a crashed node with a fresh empty `SdlcDataspaceActor`:
+    /// - Durable Raft WAL (`term`, `voted_for`, `log`) is preserved per Raft §5.1 safety.
+    /// - Volatile state (`actor`, `commit_index`, `last_applied`) is wiped on crash.
+    /// - If `replay_flight_recorder` is true, immediately replays the persisted
+    ///   Flight-Recorder committed prefix before catching up remaining entries from quorum.
+    /// - Otherwise starts at `commit_index = 0, last_applied = 0` and catches up via
+    ///   quorum `AppendEntries` from the current leader.
+    fn restart(&mut self, tick: u64, rng: &mut DetRng, replay_flight_recorder: bool) -> TestResult {
+        self.role = RaftRole::Follower;
+        self.votes_granted.clear();
+        self.actor = SdlcDataspaceActor::new("kiln2-dst-cluster", "kiln2-dst-actor", 1)?;
+        self.applied_digests.clear();
+        self.applied_claims.clear();
+        self.max_fence = 0;
+        self.max_seq = 0;
+        self.last_applied = 0;
+        self.commit_index = 0;
+
+        if replay_flight_recorder {
+            let fr_len = u64::try_from(self.flight_recorder.len()).unwrap_or(0);
+            self.commit_index = fr_len.min(self.last_log_index());
+            self.apply_committed()?;
+        }
+        self.reset_election_timer(tick, rng);
+        Ok(())
+    }
+}
+
+struct SimCluster {
+    nodes: Vec<RaftNode>,
+    net: SimNetwork,
+    rng: DetRng,
+    tick: u64,
+    sim_clock_ms: u64,
+    crashes_injected: u64,
+    submitted_cmds: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct DstRunSummary {
+    seed: u64,
+    node_count: usize,
+    commit_index: u64,
+    sequence: u64,
+    current_fence: u64,
+    final_state_digest: Blake3Hex64,
+    fault_trace_digest: Blake3Hex64,
+    drops: u64,
+    duplicates: u64,
+    partitions_injected: u64,
+    crashes_injected: u64,
+}
+
+impl SimCluster {
+    fn new(node_count: usize, seed: u64) -> Result<Self, Box<dyn Error>> {
+        let mut rng = DetRng::new(seed);
+        let mut nodes = Vec::with_capacity(node_count);
+        for id in 0..node_count {
+            let deadline = rng.range_u64(4, 18);
+            nodes.push(RaftNode::new(id, node_count, deadline)?);
+        }
+        Ok(Self {
+            nodes,
+            net: SimNetwork::new(node_count),
+            rng,
+            tick: 0,
+            sim_clock_ms: 50_000,
+            crashes_injected: 0,
+            submitted_cmds: 0,
+        })
+    }
+
+    fn current_leader(&self) -> Option<usize> {
+        self.nodes
+            .iter()
+            .filter(|n| n.role == RaftRole::Leader)
+            .max_by_key(|n| n.term)
+            .map(|n| n.id)
+    }
+
+    fn submit_client_command(&mut self, target_node: usize, cmd: SdlcCommand) -> bool {
+        let Some(node) = self.nodes.get_mut(target_node) else {
+            return false;
+        };
+        if node.role != RaftRole::Leader {
+            return false;
+        }
+        let next_idx = node.last_log_index().saturating_add(1);
+        let term = node.term;
+        node.log.push(LogEntry {
+            index: next_idx,
+            term,
+            command: cmd,
+        });
+        if let Some(m) = node.match_index.get_mut(target_node) {
+            *m = next_idx;
+        }
+        self.submitted_cmds = self.submitted_cmds.saturating_add(1);
+        true
+    }
+
+    fn generate_cluster_command(&mut self) -> SdlcCommand {
+        self.sim_clock_ms = self
+            .sim_clock_ms
+            .saturating_add(self.rng.range_u64(250, 8_000));
+        let roll = self.rng.range_u64(0, 99);
+        let holder = self.rng.pick(&HOLDERS).copied().unwrap_or("sess-alpha");
+        let host = self.rng.pick(&HOSTS).copied().unwrap_or("node-a");
+        let repo = self
+            .rng
+            .pick(&REPOS)
+            .copied()
+            .unwrap_or("OnixResearch/kiln2");
+        let unit = self
+            .rng
+            .pick(&NARROW_UNITS)
+            .copied()
+            .unwrap_or("crates/domain");
+        let leader_claims: Vec<ClaimLease> = self
+            .current_leader()
+            .and_then(|lid| self.nodes.get(lid))
+            .map(|n| n.actor.claims().active_claims().cloned().collect())
+            .unwrap_or_default();
+        let picked_lease = self.rng.pick(&leader_claims).cloned();
+
+        if roll < 45 || picked_lease.is_none() {
+            let is_whole = roll >= 40;
+            let scope = make_scope(repo, if is_whole { "." } else { unit });
+            return SdlcCommand::AcquireClaim(ClaimRequest {
+                holder: HolderId {
+                    session_id: holder.to_string(),
+                    host: host.to_string(),
+                },
+                scopes: BTreeSet::from([scope]),
+                purpose: format!("dst-op-{}", self.submitted_cmds),
+                lease_ms: self.rng.range_u64(20_000, 120_000),
+                now_ms: self.sim_clock_ms,
+                force_whole: is_whole,
+                whole_reason: is_whole.then(|| "dst whole-repo sweep".to_string()),
+            });
+        }
+        let Some(lease) = picked_lease else {
+            return SdlcCommand::RecordMergeVerdict(MergeGateVerdict {
+                change_id: format!("dst-chg-{}", self.rng.range_u64(1, 12)),
+                admitted: true,
+                reasons: Vec::new(),
+                gate_digest: Blake3Hex64::hash_bytes(b"dst-fallback"),
+            });
+        };
+        if roll < 62 {
+            let fence = if self.rng.chance(20) {
+                lease.fence.saturating_add(1)
+            } else {
+                lease.fence
+            };
+            SdlcCommand::RecordTouched {
+                claim_id: lease.id,
+                expected_fence: fence,
+                units: BTreeSet::from([make_scope(repo, unit)]),
+            }
+        } else if roll < 76 {
+            SdlcCommand::RenewClaim {
+                claim_id: lease.id,
+                expected_fence: lease.fence,
+                extend_ms: self.rng.range_u64(30_000, 120_000),
+                now_ms: self.sim_clock_ms,
+            }
+        } else if roll < 88 {
+            let dest = HOSTS
+                .iter()
+                .copied()
+                .find(|h| *h != lease.holder.host)
+                .unwrap_or("node-b");
+            SdlcCommand::TransferClaimHost {
+                claim_id: lease.id,
+                expected_fence: lease.fence,
+                destination_host: dest.to_string(),
+            }
+        } else if roll < 95 {
+            SdlcCommand::ReleaseClaim {
+                claim_id: lease.id,
+                expected_fence: lease.fence,
+            }
+        } else {
+            let cid = format!("dst-chg-{}", self.rng.range_u64(1, 12));
+            SdlcCommand::RecordMergeVerdict(MergeGateVerdict {
+                change_id: cid.clone(),
+                admitted: self.rng.chance(75),
+                reasons: Vec::new(),
+                gate_digest: Blake3Hex64::hash_bytes(cid.as_bytes()),
+            })
+        }
+    }
+
+    fn handle_rpc(
+        &mut self,
+        env: Envelope,
+        tick: u64,
+        node_count: usize,
+        outbound: &mut Vec<(usize, usize, RpcMsg)>,
+    ) -> TestResult {
+        let Some(node) = self.nodes.get_mut(env.to) else {
+            return Ok(());
+        };
+        if node.role == RaftRole::Crashed {
+            return Ok(());
+        }
+        match env.msg {
+            RpcMsg::RequestVote {
+                term,
+                candidate_id,
+                last_log_index,
+                last_log_term,
+            } => {
+                if term > node.term {
+                    node.step_down(term, tick, &mut self.rng);
+                }
+                let log_ok = last_log_term > node.last_log_term()
+                    || (last_log_term == node.last_log_term()
+                        && last_log_index >= node.last_log_index());
+                let can_vote = term == node.term
+                    && (node.voted_for.is_none() || node.voted_for == Some(candidate_id))
+                    && log_ok;
+                if can_vote {
+                    node.voted_for = Some(candidate_id);
+                    node.reset_election_timer(tick, &mut self.rng);
+                }
+                outbound.push((
+                    node.id,
+                    env.from,
+                    RpcMsg::RequestVoteResp {
+                        term: node.term,
+                        vote_granted: can_vote,
+                        voter_id: node.id,
+                    },
+                ));
+            }
+            RpcMsg::RequestVoteResp {
+                term,
+                vote_granted,
+                voter_id,
+            } => {
+                if term > node.term {
+                    node.step_down(term, tick, &mut self.rng);
+                } else if node.role == RaftRole::Candidate && term == node.term && vote_granted {
+                    node.votes_granted.insert(voter_id);
+                    if node.votes_granted.len() >= node.quorum() {
+                        node.role = RaftRole::Leader;
+                        let last_idx = node.last_log_index();
+                        node.next_index = vec![last_idx.saturating_add(1); node_count];
+                        node.match_index = vec![0; node_count];
+                        if let Some(m) = node.match_index.get_mut(node.id) {
+                            *m = last_idx;
+                        }
+                        node.heartbeat_due = tick;
+                    }
+                }
+            }
+            RpcMsg::AppendEntries {
+                term,
+                prev_log_index,
+                prev_log_term,
+                entries,
+                leader_commit,
+            } => {
+                let req = AppendEntriesArgs {
+                    from: env.from,
+                    term,
+                    prev_log_index,
+                    prev_log_term,
+                    entries,
+                    leader_commit,
+                };
+                Self::handle_append_entries(node, &mut self.rng, tick, req, outbound)?;
+            }
+            RpcMsg::AppendEntriesResp {
+                term,
+                success,
+                match_index,
+                follower_id,
+            } => {
+                Self::handle_append_entries_resp(
+                    node,
+                    &mut self.rng,
+                    tick,
+                    term,
+                    success,
+                    match_index,
+                    follower_id,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_append_entries_resp(
+        node: &mut RaftNode,
+        rng: &mut DetRng,
+        tick: u64,
+        term: u64,
+        success: bool,
+        match_index: u64,
+        follower_id: usize,
+    ) -> TestResult {
+        if term > node.term {
+            node.step_down(term, tick, rng);
+        } else if node.role == RaftRole::Leader && term == node.term {
+            if success {
+                if let Some(m) = node.match_index.get_mut(follower_id)
+                    && match_index > *m
+                {
+                    *m = match_index;
+                }
+                if let Some(n) = node.next_index.get_mut(follower_id) {
+                    *n = match_index.saturating_add(1);
+                }
+                let last_idx = node.last_log_index();
+                for candidate_commit in (node.commit_index.saturating_add(1)..=last_idx).rev() {
+                    if node.log_term_at(candidate_commit) == Some(node.term) {
+                        let replicated = node
+                            .match_index
+                            .iter()
+                            .filter(|&&mi| mi >= candidate_commit)
+                            .count();
+                        if replicated >= node.quorum() {
+                            node.commit_index = candidate_commit;
+                            break;
+                        }
+                    }
+                }
+                node.apply_committed()?;
+            } else if let Some(n) = node.next_index.get_mut(follower_id) {
+                *n = (*n).saturating_sub(1).max(1);
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_append_entries(
+        node: &mut RaftNode,
+        rng: &mut DetRng,
+        tick: u64,
+        req: AppendEntriesArgs,
+        outbound: &mut Vec<(usize, usize, RpcMsg)>,
+    ) -> TestResult {
+        if req.term < node.term {
+            outbound.push((
+                node.id,
+                req.from,
+                RpcMsg::AppendEntriesResp {
+                    term: node.term,
+                    success: false,
+                    match_index: 0,
+                    follower_id: node.id,
+                },
+            ));
+            return Ok(());
+        }
+        if req.term > node.term || node.role != RaftRole::Follower {
+            node.step_down(req.term, tick, rng);
+        } else {
+            node.reset_election_timer(tick, rng);
+        }
+        if node.log_term_at(req.prev_log_index) != Some(req.prev_log_term) {
+            outbound.push((
+                node.id,
+                req.from,
+                RpcMsg::AppendEntriesResp {
+                    term: node.term,
+                    success: false,
+                    match_index: node
+                        .last_log_index()
+                        .min(req.prev_log_index.saturating_sub(1)),
+                    follower_id: node.id,
+                },
+            ));
+            return Ok(());
+        }
+        let last_matched_index = req
+            .prev_log_index
+            .saturating_add(u64::try_from(req.entries.len()).unwrap_or(0));
+        for entry in req.entries {
+            let pos = usize::try_from(entry.index.saturating_sub(1)).unwrap_or(0);
+            match node.log.get(pos) {
+                Some(existing) if existing.term == entry.term => {}
+                Some(_) => {
+                    node.log.truncate(pos);
+                    node.log.push(entry);
+                }
+                None => {
+                    if node.log.len() == pos {
+                        node.log.push(entry);
+                    }
+                }
+            }
+        }
+        if req.leader_commit > node.commit_index {
+            node.commit_index = req.leader_commit.min(last_matched_index);
+            node.apply_committed()?;
+        }
+        outbound.push((
+            node.id,
+            req.from,
+            RpcMsg::AppendEntriesResp {
+                term: node.term,
+                success: true,
+                match_index: last_matched_index,
+                follower_id: node.id,
+            },
+        ));
+        Ok(())
+    }
+
+    fn advance_timers(
+        &mut self,
+        tick: u64,
+        node_count: usize,
+        outbound: &mut Vec<(usize, usize, RpcMsg)>,
+    ) {
+        for idx in 0..node_count {
+            let Some(node) = self.nodes.get_mut(idx) else {
+                continue;
+            };
+            if node.role == RaftRole::Crashed {
+                continue;
+            }
+            if node.role != RaftRole::Leader && tick >= node.election_deadline {
+                node.term = node.term.saturating_add(1);
+                node.role = RaftRole::Candidate;
+                node.voted_for = Some(node.id);
+                node.votes_granted.clear();
+                node.votes_granted.insert(node.id);
+                node.reset_election_timer(tick, &mut self.rng);
+                let msg = RpcMsg::RequestVote {
+                    term: node.term,
+                    candidate_id: node.id,
+                    last_log_index: node.last_log_index(),
+                    last_log_term: node.last_log_term(),
+                };
+                for peer in 0..node_count {
+                    if peer != node.id {
+                        outbound.push((node.id, peer, msg.clone()));
+                    }
+                }
+            } else if node.role == RaftRole::Leader && tick >= node.heartbeat_due {
+                node.heartbeat_due = tick.saturating_add(3);
+                for peer in 0..node_count {
+                    if peer == node.id {
+                        continue;
+                    }
+                    let next_idx = node.next_index.get(peer).copied().unwrap_or(1).max(1);
+                    let prev_log_index = next_idx.saturating_sub(1);
+                    let prev_log_term = node.log_term_at(prev_log_index).unwrap_or(0);
+                    let start_pos = usize::try_from(prev_log_index).unwrap_or(0);
+                    let entries: Vec<LogEntry> = node
+                        .log
+                        .get(start_pos..)
+                        .map(|s| s.iter().take(16).cloned().collect())
+                        .unwrap_or_default();
+                    outbound.push((
+                        node.id,
+                        peer,
+                        RpcMsg::AppendEntries {
+                            term: node.term,
+                            prev_log_index,
+                            prev_log_term,
+                            entries,
+                            leader_commit: node.commit_index,
+                        },
+                    ));
+                }
+            }
+        }
+    }
+
+    fn step_tick(&mut self) -> TestResult {
+        self.tick = self.tick.saturating_add(1);
+        let tick = self.tick;
+        let node_count = self.nodes.len();
+        let ready = self.net.drain_ready(tick);
+        let mut outbound: Vec<(usize, usize, RpcMsg)> = Vec::new();
+        for env in ready {
+            self.handle_rpc(env, tick, node_count, &mut outbound)?;
+        }
+        self.advance_timers(tick, node_count, &mut outbound);
+        for (from, to, msg) in outbound {
+            self.net.send(tick, from, to, msg, &mut self.rng);
+        }
+        self.assert_tick_invariants()
+    }
+
+    fn assert_tick_invariants(&self) -> TestResult {
+        let mut leaders_by_term: BTreeMap<u64, usize> = BTreeMap::new();
+        for node in &self.nodes {
+            if node.role == RaftRole::Leader
+                && let Some(other) = leaders_by_term.insert(node.term, node.id)
+            {
+                return Err(err_msg(format!(
+                    "tick {}: election safety violated! two leaders ({other} and {}) in term {}",
+                    self.tick, node.id, node.term
+                )));
+            }
+        }
+
+        for (i, a) in self.nodes.iter().enumerate() {
+            if a.role == RaftRole::Crashed {
+                continue;
+            }
+            let claims_a: Vec<ClaimLease> = a.actor.claims().active_claims().cloned().collect();
+            assert_no_overlapping_claims(&claims_a, &format!("tick={} node={}", self.tick, a.id))?;
+            for b in self.nodes.iter().skip(i + 1) {
+                if b.role == RaftRole::Crashed {
+                    continue;
+                }
+                for (&idx, digest_a) in &a.applied_digests {
+                    if let Some(digest_b) = b.applied_digests.get(&idx)
+                        && digest_a != digest_b
+                    {
+                        return Err(err_msg(format!(
+                            "tick {}: state_digest divergence at commit_index={idx} between node {} ({}) and node {} ({})",
+                            self.tick,
+                            a.id,
+                            digest_a.to_wire(),
+                            b.id,
+                            digest_b.to_wire()
+                        )));
+                    }
+                    if let (Some(ca), Some(cb)) =
+                        (a.applied_claims.get(&idx), b.applied_claims.get(&idx))
+                        && ca != cb
+                    {
+                        return Err(err_msg(format!(
+                            "tick {}: active claims diverged at commit_index={idx} between node {} and node {}",
+                            self.tick, a.id, b.id
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn quiesce_and_verify(&mut self, seed: u64) -> Result<DstRunSummary, Box<dyn Error>> {
+        let node_count = self.nodes.len();
+        self.net.heal_all_partitions(self.tick);
+        for _ in 0..160 {
+            self.step_tick()?;
+        }
+        self.net.drop_rate_pct = 0;
+        self.net.dup_rate_pct = 0;
+        for _ in 0..160 {
+            self.step_tick()?;
+            if let Some(lid) = self.current_leader()
+                && self
+                    .nodes
+                    .get(lid)
+                    .is_some_and(|n| n.last_log_term() < n.term)
+            {
+                let sync_cmd = self.generate_cluster_command();
+                self.submit_client_command(lid, sync_cmd);
+            }
+            let all_converged = self.current_leader().is_some_and(|lid| {
+                let target_commit = self.nodes.get(lid).map_or(0, |n| n.commit_index);
+                target_commit > 0
+                    && self
+                        .nodes
+                        .iter()
+                        .all(|n| n.last_applied == target_commit && n.commit_index == target_commit)
+            });
+            if all_converged {
+                break;
+            }
+        }
+
+        let leader_id = self
+            .current_leader()
+            .ok_or_else(|| err_msg(format!("seed={seed:#x}: no leader elected after heal")))?;
+        let leader_snap = self
+            .nodes
+            .get(leader_id)
+            .ok_or_else(|| err_msg("missing leader"))?
+            .actor
+            .snapshot();
+        let target_commit = self.nodes.get(leader_id).map_or(0, |n| n.commit_index);
+        if target_commit < 10 {
+            return Err(err_msg(format!(
+                "seed={seed:#x} ({node_count}-node): expected >= 10 committed ops, got {target_commit}"
+            )));
+        }
+
+        for node in &self.nodes {
+            if node.commit_index != target_commit || node.last_applied != target_commit {
+                return Err(err_msg(format!(
+                    "seed={seed:#x}: node {} failed to converge (commit={}, applied={}, expected={target_commit})",
+                    node.id, node.commit_index, node.last_applied
+                )));
+            }
+            let snap = node.actor.snapshot();
+            if snap.state_digest != leader_snap.state_digest {
+                return Err(err_msg(format!(
+                    "seed={seed:#x}: node {} state_digest {} != leader {} ({})",
+                    node.id,
+                    snap.state_digest.to_wire(),
+                    leader_id,
+                    leader_snap.state_digest.to_wire()
+                )));
+            }
+            assert_eq!(snap.sequence, leader_snap.sequence);
+            assert_eq!(snap.current_fence, leader_snap.current_fence);
+            assert_eq!(snap.active_claims, leader_snap.active_claims);
+            assert_eq!(snap.merge_verdicts, leader_snap.merge_verdicts);
+        }
+
+        let mut fresh_actor = SdlcDataspaceActor::new("kiln2-dst-cluster", "kiln2-dst-actor", 1)?;
+        let committed_len = usize::try_from(target_commit).unwrap_or(0);
+        let leader_log = self
+            .nodes
+            .get(leader_id)
+            .map_or(&[][..], |n| n.log.as_slice());
+        for entry in leader_log.iter().take(committed_len) {
+            let _ = fresh_actor.apply(entry.command.clone());
+        }
+        assert_eq!(
+            fresh_actor.snapshot().state_digest,
+            leader_snap.state_digest,
+            "seed={seed:#x}: fresh committed-log replay diverged from converged cluster"
+        );
+
+        Ok(DstRunSummary {
+            seed,
+            node_count,
+            commit_index: target_commit,
+            sequence: leader_snap.sequence,
+            current_fence: leader_snap.current_fence,
+            final_state_digest: leader_snap.state_digest,
+            fault_trace_digest: self.net.fault_trace_digest(),
+            drops: self.net.drops,
+            duplicates: self.net.duplicates,
+            partitions_injected: self.net.partitions_injected,
+            crashes_injected: self.crashes_injected,
+        })
+    }
+
+    fn run_fault_injected_scenario(
+        node_count: usize,
+        seed: u64,
+    ) -> Result<DstRunSummary, Box<dyn Error>> {
+        let mut cluster = Self::new(node_count, seed)?;
+
+        for _ in 0..90 {
+            cluster.step_tick()?;
+            if cluster.tick % 4 == 0
+                && let Some(leader) = cluster.current_leader()
+            {
+                let cmd = cluster.generate_cluster_command();
+                cluster.submit_client_command(leader, cmd);
+            }
+        }
+
+        let isolated_leader = cluster.current_leader().unwrap_or(0);
+        let minority: Vec<usize> = if node_count >= 5 {
+            vec![isolated_leader, (isolated_leader + 1) % node_count]
+        } else {
+            vec![isolated_leader]
+        };
+        cluster
+            .net
+            .inject_symmetric_partition(cluster.tick, &minority);
+        for _ in 0..80 {
+            cluster.step_tick()?;
+            if cluster.tick % 4 == 0 {
+                let cmd_a = cluster.generate_cluster_command();
+                cluster.submit_client_command(isolated_leader, cmd_a);
+                if let Some(maj_leader) = cluster
+                    .nodes
+                    .iter()
+                    .filter(|n| n.role == RaftRole::Leader && !minority.contains(&n.id))
+                    .max_by_key(|n| n.term)
+                    .map(|n| n.id)
+                {
+                    let cmd_b = cluster.generate_cluster_command();
+                    cluster.submit_client_command(maj_leader, cmd_b);
+                }
+            }
+        }
+
+        cluster.net.heal_all_partitions(cluster.tick);
+        let asym_from = cluster.current_leader().unwrap_or(0);
+        let asym_to = (asym_from + 1) % node_count;
+        cluster
+            .net
+            .inject_asymmetric_partition(cluster.tick, asym_from, asym_to);
+        for _ in 0..60 {
+            cluster.step_tick()?;
+            if cluster.tick % 4 == 0
+                && let Some(leader) = cluster.current_leader()
+            {
+                let cmd = cluster.generate_cluster_command();
+                cluster.submit_client_command(leader, cmd);
+            }
+        }
+
+        cluster.net.heal_all_partitions(cluster.tick);
+        let victim_a = cluster.current_leader().unwrap_or(0);
+        if let Some(n) = cluster.nodes.get_mut(victim_a) {
+            n.crash();
+            cluster.crashes_injected = cluster.crashes_injected.saturating_add(1);
+            cluster.net.record_fault(8, cluster.tick, victim_a, 0);
+        }
+        for _ in 0..40 {
+            cluster.step_tick()?;
+            if cluster.tick % 4 == 0
+                && let Some(leader) = cluster.current_leader()
+            {
+                let cmd = cluster.generate_cluster_command();
+                cluster.submit_client_command(leader, cmd);
+            }
+        }
+        if let Some(n) = cluster.nodes.get_mut(victim_a) {
+            n.restart(cluster.tick, &mut cluster.rng, false)?;
+            cluster.net.record_fault(9, cluster.tick, victim_a, 0);
+        }
+        for _ in 0..40 {
+            cluster.step_tick()?;
+            if cluster.tick % 5 == 0
+                && let Some(leader) = cluster.current_leader()
+            {
+                let cmd = cluster.generate_cluster_command();
+                cluster.submit_client_command(leader, cmd);
+            }
+        }
+
+        let victim_b = (victim_a + 1) % node_count;
+        if let Some(n) = cluster.nodes.get_mut(victim_b) {
+            n.crash();
+            cluster.crashes_injected = cluster.crashes_injected.saturating_add(1);
+            cluster.net.record_fault(8, cluster.tick, victim_b, 1);
+        }
+        for _ in 0..30 {
+            cluster.step_tick()?;
+            if cluster.tick % 5 == 0
+                && let Some(leader) = cluster.current_leader()
+            {
+                let cmd = cluster.generate_cluster_command();
+                cluster.submit_client_command(leader, cmd);
+            }
+        }
+        if let Some(n) = cluster.nodes.get_mut(victim_b) {
+            n.restart(cluster.tick, &mut cluster.rng, true)?;
+            cluster.net.record_fault(10, cluster.tick, victim_b, 1);
+        }
+
+        cluster.quiesce_and_verify(seed)
+    }
+}
+
+#[test]
+fn dst_three_node_cluster_fault_injected_safety_and_convergence() -> TestResult {
+    const SEEDS: [u64; 5] = [
+        0x3001_A11C_E001,
+        0x3002_B22D_F002,
+        0x3003_C33E_0003,
+        0x3004_D44F_1004,
+        0x3005_E550_2005,
+    ];
+
+    for &seed in &SEEDS {
+        let summary = SimCluster::run_fault_injected_scenario(3, seed)?;
+        assert!(summary.drops > 0, "seed={seed:#x}: expected injected drops");
+        assert!(
+            summary.duplicates > 0,
+            "seed={seed:#x}: expected injected duplicates"
+        );
+        assert!(
+            summary.partitions_injected >= 2,
+            "seed={seed:#x}: expected symmetric + asymmetric partitions"
+        );
+        assert!(
+            summary.crashes_injected >= 2,
+            "seed={seed:#x}: expected clean + flight-recorder restarts"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn dst_five_node_cluster_fault_injected_safety_and_convergence() -> TestResult {
+    const SEEDS: [u64; 3] = [0x5001_0A1B_2C3D, 0x5002_4E5F_6A7B, 0x5003_8C9D_AEBF];
+
+    for &seed in &SEEDS {
+        let summary = SimCluster::run_fault_injected_scenario(5, seed)?;
+        assert!(summary.drops > 0, "seed={seed:#x}: expected injected drops");
+        assert!(
+            summary.duplicates > 0,
+            "seed={seed:#x}: expected injected duplicates"
+        );
+        assert!(
+            summary.partitions_injected >= 2,
+            "seed={seed:#x}: expected symmetric + asymmetric partitions"
+        );
+        assert!(
+            summary.crashes_injected >= 2,
+            "seed={seed:#x}: expected clean + flight-recorder restarts"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn dst_bit_identical_determinism_across_repeated_runs() -> TestResult {
+    for &(node_count, seed) in &[
+        (3usize, 0x7777_1234_5678_9ABC),
+        (5usize, 0x9999_FEDC_BA98_7654),
+    ] {
+        let run_a = SimCluster::run_fault_injected_scenario(node_count, seed)?;
+        let run_b = SimCluster::run_fault_injected_scenario(node_count, seed)?;
+        assert_eq!(
+            run_a, run_b,
+            "non-determinism detected for {node_count}-node cluster seed={seed:#x}"
+        );
+    }
+    Ok(())
+}

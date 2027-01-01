@@ -26,6 +26,19 @@
 const WORKER_SCHEMA = "kiln2.autonomous-worker-exec.v1"
 const DELIVERY_BUNDLE_SCHEMA = "kiln2.change-delivery.v1"
 const QUARANTINE_SCHEMA = "kiln2.worker-quarantine.v1"
+const TELEMETRY_SCHEMA = "kiln2.worker-telemetry.v1"
+const TELEMETRY_MAX_RECORDS = 500
+const TELEMETRY_PHASES = [
+    "preflight_ms"
+    "worktree_ms"
+    "agy_ms"
+    "cargo_test_ms"
+    "cargo_clippy_ms"
+    "self_heal_ms"
+    "merge_verdict_ms"
+    "land_ms"
+    "total_ms"
+]
 const DEFAULT_SOCKET = "/run/kiln2/kiln2.sock"
 const DEFAULT_ENDPOINT = "http://127.0.0.1:8096"
 const COCKPIT_BASE_URL = "https://britton-desktop.bison-tailor.ts.net:8096"
@@ -48,6 +61,47 @@ const WORKER_NON_CLAIMS = [
 def blake3-text [text: string]: nothing -> string {
     let hex = ($text | ^b3sum --no-names | str trim)
     $"b3:($hex)"
+}
+
+def now-ms []: nothing -> int {
+    ((date now | into int) // 1_000_000)
+}
+
+def append-worker-telemetry [path: string, entry: record]: nothing -> nothing {
+    let parent = ($path | path dirname)
+    mkdir $parent
+    let existing = if ($path | path exists) {
+        try {
+            open --raw $path
+            | lines
+            | where {|l| ($l | str trim | is-not-empty) }
+        } catch {
+            []
+        }
+    } else {
+        []
+    }
+    let next_lines = ($existing | append ($entry | to json --raw) | last $TELEMETRY_MAX_RECORDS)
+    let tmp = $"($path).tmp.($nu.pid)"
+    (($next_lines | str join "\n") + "\n") | save --force $tmp
+    mv -f $tmp $path
+}
+
+def compute-phase-stats [vals: list<int>]: nothing -> record {
+    let n = ($vals | length)
+    if $n == 0 {
+        return { p50_ms: 0, p95_ms: 0, max_ms: 0 }
+    }
+    let sorted = ($vals | sort)
+    let raw50 = (((($n * 50) + 99) // 100) - 1)
+    let raw95 = (((($n * 95) + 99) // 100) - 1)
+    let idx50 = if $raw50 < 0 { 0 } else if $raw50 >= $n { $n - 1 } else { $raw50 }
+    let idx95 = if $raw95 < 0 { 0 } else if $raw95 >= $n { $n - 1 } else { $raw95 }
+    {
+        p50_ms: ($sorted | get $idx50)
+        p95_ms: ($sorted | get $idx95)
+        max_ms: ($sorted | last)
+    }
 }
 
 def resolve-kiln2-bin []: nothing -> string {
@@ -509,6 +563,12 @@ def build-worker-prompt [cand: record, wt_path: string, target_dir: string]: not
         + "   cargo fmt --all\n"
         + "6. Do NOT run git push, pull-request CLI commands, or kiln2 claim commands -- kiln2 merge-train handles commit, merge-verdict proof, CAS delivery bundle, fast-forward landing or Ban-5 staging, and cleanup after independently re-running all tests.\n"
         + "7. Leave the worktree with all tests and clippy passing with 0 warnings.\n\n"
+        + "HIGH-LEVERAGE ENGINEERING MULTIPLIERS:\n"
+        + "- Compile-time invariants & state machines: Audit touched code for implicit state machines and stringly-typed branches; encode legal states and transitions in typed Rust enums with exhaustive `match` (no silent catch-all wildcards), eliminate bug classes at compile time, keep zero `unsafe`, and add zero bug-class `#[allow(...)]` suppressions.\n"
+        + "- TigerStyle discipline: Enforce bounded collections, bounded capacities, and explicit timeouts on every queue/buffer/retry/I/O path; assert core invariants and preconditions explicitly; ship both positive-path and negative-deny tests proving illegal states and invalid inputs fail closed.\n"
+        + "- Differential verification: Whenever implementing algorithms, parsers, codecs, or state-machine transitions, differentially test your implementation against a simple reference model or exhaustive edge-case matrix and close every discrepancy before finishing.\n"
+        + "- Concurrency & lock-free patterns: Prefer message-passing/actor ownership and structured concurrent fan-out (`tokio::join!` / `tokio::task::JoinSet`) over coarse shared locks (`Arc<Mutex<_>>` across `.await`) or sequential awaits on independent I/O.\n"
+        + "- Long-horizon autonomous persistence: Operate as an unattended multi-hour engineer -- never stop on the first partial compile; re-read every spec requirement, verify edge cases thoroughly, and eliminate every compiler warning, clippy diagnostic, and spec gap before exiting.\n\n"
         + "--- REPO AGENTS.md excerpt ---\n"
         + $agents_txt + "\n\n"
         + "--- CAIRN proposal.md ---\n"
@@ -686,6 +746,60 @@ def "main quarantine" [
     if $json { print ($doc | to json --indent 2) } else { print $doc }
 }
 
+# Summarize per-component phase latency (p50/p95/max in ms) across recent autonomous worker runs.
+def "main telemetry" [
+    --last: int = 20                             # Number of most recent telemetry records to analyze
+    --json                                       # Emit structured JSON summary
+] {
+    let p = ($env.HOME | path join ".local" "state" "kiln2" "worker-telemetry.jsonl")
+    let raw_records = if ($p | path exists) {
+        try {
+            open --raw $p
+            | lines
+            | where {|l| ($l | str trim | is-not-empty) }
+            | each {|l| try { $l | from json } catch { null } }
+            | where {|r| $r != null }
+        } catch {
+            []
+        }
+    } else {
+        []
+    }
+    let window = if $last > 0 { ($raw_records | last $last) } else { $raw_records }
+    let run_count = ($window | length)
+    let ok_runs = ($window | where {|r| ($r.ok? | default false) } | length)
+    let failed_runs = ($run_count - $ok_runs)
+
+    mut phases = {}
+    for phase in $TELEMETRY_PHASES {
+        let vals = (
+            $window
+            | each {|r|
+                let t = ($r.phase_timings_ms? | default {})
+                let v = ($t | get -o $phase)
+                if $v == null { null } else { ($v | into int) }
+            }
+            | where {|v| $v != null }
+        )
+        $phases = ($phases | upsert $phase (compute-phase-stats $vals))
+    }
+
+    let out = {
+        schema: $TELEMETRY_SCHEMA
+        observed_at_secs: (date now | format date "%s" | into int)
+        telemetry_path: $p
+        last_requested: $last
+        total_recorded: ($raw_records | length)
+        runs: $run_count
+        ok_runs: $ok_runs
+        failed_runs: $failed_runs
+        phases: $phases
+        github_pr_used: false
+        nix_invocations: 0
+    }
+    if $json { print ($out | to json --indent 2) } else { print $out }
+}
+
 # Autonomously implement, build, verify, record merge-verdict, store CAS delivery bundle, and land via kiln2 merge-train.
 def "main run" [
     --repo: string = ""                          # Optional explicit owner/repo filter
@@ -699,6 +813,7 @@ def "main run" [
     --dry-run                                    # Evaluate selection, preflight quarantine, and Rust dispatch/placement gates only
     --json                                       # Emit structured JSON receipt
 ] {
+    let run_start_ms = (now-ms)
     let kiln2_root = ($env.HOME | path join "git" "OnixResearch" "kiln2")
     let kiln2_bin = (resolve-kiln2-bin)
     let agy_bin = (resolve-agy-bin)
@@ -710,6 +825,7 @@ def "main run" [
     let completed_path = ($state_dir | path join "worker-completed.json")
     let quarantine_path = ($state_dir | path join "worker-quarantine.json")
     let receipt_path = ($state_dir | path join "worker-exec-latest.json")
+    let telemetry_path = ($state_dir | path join "worker-telemetry.jsonl")
     let completed_keys = (load-completed-keys $completed_path)
     let claimed_repos = (fetch-claimed-repos $endpoint)
 
@@ -789,11 +905,13 @@ def "main run" [
     let placement_digest = ($place_doc.rust_kernel.placement_digest? | default "")
 
     if $dry_run {
+        let dry_preflight_ms = ((now-ms) - $run_start_ms)
         let dry = {
             schema: $WORKER_SCHEMA
             observed_at_secs: (date now | format date "%s" | into int)
             ok: true
             mode: "dry_run"
+            github_pr_used: false
             repo: $cand.repo
             tier: $cand.tier
             slug: $cand.slug
@@ -809,6 +927,17 @@ def "main run" [
             skipped_quarantined: ($cand.skipped_quarantined? | default [])
             skipped_claimed: ($cand.skipped_claimed? | default [])
             quarantine_path: $quarantine_path
+            phase_timings_ms: {
+                preflight_ms: $dry_preflight_ms
+                worktree_ms: 0
+                agy_ms: 0
+                cargo_test_ms: 0
+                cargo_clippy_ms: 0
+                self_heal_ms: 0
+                merge_verdict_ms: 0
+                land_ms: 0
+                total_ms: $dry_preflight_ms
+            }
             nix_invocations: 0
             non_claims: $WORKER_NON_CLAIMS
         }
@@ -845,9 +974,18 @@ def "main run" [
     let wt_slug = $"kiln2-auto-($cand.slug)"
     let branch_name = $"kiln2/auto/($cand.slug)"
     let started_secs = (date now | format date "%s" | into int)
+    let preflight_ms = ((now-ms) - $run_start_ms)
+    mut worktree_ms = 0
+    mut agy_ms = 0
+    mut cargo_test_ms = 0
+    mut cargo_clippy_ms = 0
+    mut self_heal_ms = 0
+    mut merge_verdict_ms = 0
+    mut land_ms = 0
 
     let exec_result = (try {
         # Stage 4: Create (or cleanly reset) isolated ephemeral worktree via onix-worktree-gc
+        let wt_t0 = (now-ms)
         let expected_wt = ($env.HOME | path join ".local" "state" "worktrees" $cand.repo $wt_slug)
         let wt_path = if ($expected_wt | path exists) {
             $expected_wt
@@ -875,8 +1013,10 @@ def "main run" [
                 error make { msg: $"git checkout -B ($branch_name) ($base_branch) failed: ($br_res.stderr)" }
             }
             let _clean = (^git -C $wt_path clean -fd | complete)
+            $worktree_ms = ((now-ms) - $wt_t0)
 
             # Stage 5: Invoke headless agy worker inside the isolated worktree
+            let agy_t0 = (now-ms)
             let prompt = (build-worker-prompt $cand $wt_path $target_dir)
             let agy_env = (build-cargo-env $target_dir { KILN2_HOLDER: $holder })
             let agy_res = (do {
@@ -885,9 +1025,12 @@ def "main run" [
                     ^$agy_bin --dangerously-skip-permissions --disable-slash-commands --new-project --print-timeout $"($max_timeout_secs)s" --output-format text $"-p=($prompt)" | complete
                 }
             })
+            $agy_ms = ((now-ms) - $agy_t0)
             if $agy_res.exit_code != 0 {
                 error make { msg: $"headless agy worker exited ($agy_res.exit_code): ($agy_res.stderr | str substring 0..500) ($agy_res.stdout | str substring 0..300)" }
             }
+        } else {
+            $worktree_ms = ((now-ms) - $wt_t0)
         }
 
         # Stage 6: Independent deterministic verification gates (never trust agent self-report!)
@@ -902,23 +1045,27 @@ def "main run" [
         }
 
         let cargo_env = (build-cargo-env $target_dir)
+        let test_t0 = (now-ms)
         mut test_res = (do {
             cd $wt_path
             with-env $cargo_env {
                 ^cargo test | complete
             }
         })
+        $cargo_test_ms = ((now-ms) - $test_t0)
         if $test_res.exit_code != 0 {
             error make { msg: $"independent cargo test FAILED: ($test_res.stdout | str substring 0..800) ($test_res.stderr | str substring 0..800)" }
         }
         mut test_digest = (blake3-text $"($test_res.stdout)\n($test_res.stderr)")
 
+        let clippy_t0 = (now-ms)
         mut clippy_res = (do {
             cd $wt_path
             with-env $cargo_env {
                 ^cargo clippy --all-targets -- -D warnings | complete
             }
         })
+        $cargo_clippy_ms = ((now-ms) - $clippy_t0)
         if $clippy_res.exit_code != 0 {
             error make { msg: $"independent cargo clippy FAILED: ($clippy_res.stderr | str substring 0..800)" }
         }
@@ -939,6 +1086,7 @@ def "main run" [
         mut commit_msg = $"($commit_title)\n\nDispatched-By: kiln2-worker-exec\nDispatch-Digest: ($dispatch_digest)\nPlacement-Digest: ($placement_digest)\nTest-Receipt-Digest: ($test_digest)\nClippy-Receipt-Digest: ($clippy_digest)"
         mut cmt_res = (^git -C $wt_path commit -m $commit_msg | complete)
         if $cmt_res.exit_code != 0 {
+            let heal_t0 = (now-ms)
             let gate_err = $"($cmt_res.stderr)\n($cmt_res.stdout)"
             let repair_prompt = (
                 "The pre-commit gate rejected the staged changes in " + $wt_path + ".\n"
@@ -960,6 +1108,7 @@ def "main run" [
                 }
             })
             if $rep_res.exit_code != 0 {
+                $self_heal_ms = ((now-ms) - $heal_t0)
                 error make { msg: $"pre-commit self-heal worker exited ($rep_res.exit_code): ($rep_res.stderr | str substring 0..400); original gate error: ($gate_err | str substring 0..600)" }
             }
             let _fmt2 = (do { cd $wt_path; ^cargo fmt --all | complete })
@@ -970,6 +1119,7 @@ def "main run" [
                 }
             })
             if $test_res.exit_code != 0 {
+                $self_heal_ms = ((now-ms) - $heal_t0)
                 error make { msg: $"post-repair cargo test FAILED: ($test_res.stdout | str substring 0..800)" }
             }
             $test_digest = (blake3-text $"($test_res.stdout)\n($test_res.stderr)")
@@ -980,6 +1130,7 @@ def "main run" [
                 }
             })
             if $clippy_res.exit_code != 0 {
+                $self_heal_ms = ((now-ms) - $heal_t0)
                 error make { msg: $"post-repair cargo clippy FAILED: ($clippy_res.stderr | str substring 0..800)" }
             }
             $clippy_digest = (blake3-text $"($clippy_res.stdout)\n($clippy_res.stderr)")
@@ -987,6 +1138,7 @@ def "main run" [
             $changed_files = (^git -C $wt_path diff --cached --name-only | lines | where {|l| ($l | str trim | is-not-empty) })
             $commit_msg = $"($commit_title)\n\nDispatched-By: kiln2-worker-exec\nDispatch-Digest: ($dispatch_digest)\nPlacement-Digest: ($placement_digest)\nTest-Receipt-Digest: ($test_digest)\nClippy-Receipt-Digest: ($clippy_digest)"
             $cmt_res = (^git -C $wt_path commit -m $commit_msg | complete)
+            $self_heal_ms = ((now-ms) - $heal_t0)
             if $cmt_res.exit_code != 0 {
                 error make { msg: $"git commit failed after pre-commit self-heal: ($cmt_res.stderr)" }
             }
@@ -996,6 +1148,7 @@ def "main run" [
         let commit_b3 = (blake3-text $"($cand.repo)\n($new_head_sha)\n($commit_patch)")
 
         # Post cryptographic proof receipt to LIVE POST /v1/merge-verdicts over UDS (replicated to aspen3!)
+        let mv_t0 = (now-ms)
         let mv_body = ({
             entry: {
                 change_id: $cand.slug
@@ -1016,6 +1169,7 @@ def "main run" [
             non_claims: $WORKER_NON_CLAIMS
         } | to json --raw)
         let mv_res = (^$kiln2_bin uds-req --socket $socket --method POST --path "/v1/merge-verdicts" --body $mv_body | complete)
+        $merge_verdict_ms = ((now-ms) - $mv_t0)
         if $mv_res.exit_code != 0 {
             error make { msg: $"POST /v1/merge-verdicts failed: ($mv_res.stderr)" }
         }
@@ -1039,10 +1193,12 @@ def "main run" [
         mut worktree_pruned = false
         let do_land = ((not $is_tcb_stage) and ($land_main or (($env.KILN2_WORKER_LAND_MAIN? | default "0") == "1")))
         if $do_land {
+            let land_t0 = (now-ms)
             let fetch_res = (with-env { GIT_TERMINAL_PROMPT: "0" } {
                 ^git -C $wt_path fetch origin $base_branch | complete
             })
             if $fetch_res.exit_code != 0 {
+                $land_ms = ((now-ms) - $land_t0)
                 error make { msg: $"git fetch origin ($base_branch) failed: ($fetch_res.stderr)" }
             }
             let origin_sha = (^git -C $wt_path rev-parse $"origin/($base_branch)" | str trim)
@@ -1051,6 +1207,7 @@ def "main run" [
                 let reb_res = (^git -C $wt_path rebase $"origin/($base_branch)" | complete)
                 if $reb_res.exit_code != 0 {
                     let _ab = (^git -C $wt_path rebase --abort | complete)
+                    $land_ms = ((now-ms) - $land_t0)
                     error make { msg: $"fast-forward rebase onto origin/($base_branch) conflicted: ($reb_res.stderr)" }
                 }
                 # Re-verify independently after rebase before landing!
@@ -1059,6 +1216,7 @@ def "main run" [
                     with-env $cargo_env { ^cargo test | complete }
                 })
                 if $test_res.exit_code != 0 {
+                    $land_ms = ((now-ms) - $land_t0)
                     error make { msg: $"post-rebase cargo test FAILED: ($test_res.stdout | str substring 0..600)" }
                 }
                 $test_digest = (blake3-text $"($test_res.stdout)\n($test_res.stderr)")
@@ -1067,6 +1225,7 @@ def "main run" [
                     with-env $cargo_env { ^cargo clippy --all-targets -- -D warnings | complete }
                 })
                 if $clippy_res.exit_code != 0 {
+                    $land_ms = ((now-ms) - $land_t0)
                     error make { msg: $"post-rebase cargo clippy FAILED: ($clippy_res.stderr | str substring 0..600)" }
                 }
                 $clippy_digest = (blake3-text $"($clippy_res.stdout)\n($clippy_res.stderr)")
@@ -1090,6 +1249,7 @@ def "main run" [
                 let mv2_res = (^$kiln2_bin uds-req --socket $socket --method POST --path "/v1/merge-verdicts" --body $mv2_body | complete)
                 let mv2_doc = if $mv2_res.exit_code == 0 { (try { $mv2_res.stdout | from json | get -o body | default {} } catch { {} }) } else { {} }
                 if not ($mv2_doc.verdict.admitted? | default false) {
+                    $land_ms = ((now-ms) - $land_t0)
                     error make { msg: $"post-rebase merge verdict denied: ($mv2_doc | to json --raw)" }
                 }
                 $final_gate_digest = ($mv2_doc.verdict.gate_digest? | default $final_gate_digest)
@@ -1101,6 +1261,7 @@ def "main run" [
                 ^git -C $wt_path push origin $"HEAD:refs/heads/($base_branch)" | complete
             })
             if $push_res.exit_code != 0 {
+                $land_ms = ((now-ms) - $land_t0)
                 error make { msg: $"strict fast-forward push to origin/($base_branch) failed: ($push_res.stderr)" }
             }
             $landed_main = true
@@ -1121,9 +1282,21 @@ def "main run" [
                 $worktree_pruned = true
             }
             let _rm_br = (^git -C $cand.repo_dir branch -D $branch_name | complete)
+            $land_ms = ((now-ms) - $land_t0)
         }
 
         # Store sovereign proof-carrying delivery bundle in kiln2 CAS
+        let bundle_phase_timings_ms = {
+            preflight_ms: $preflight_ms
+            worktree_ms: $worktree_ms
+            agy_ms: $agy_ms
+            cargo_test_ms: $cargo_test_ms
+            cargo_clippy_ms: $cargo_clippy_ms
+            self_heal_ms: $self_heal_ms
+            merge_verdict_ms: $merge_verdict_ms
+            land_ms: $land_ms
+            total_ms: ((now-ms) - $run_start_ms)
+        }
         let test_summary_lines = ($test_res.stdout | lines | where {|l| ($l | str contains "test result:") })
         let delivery_bundle = ({
             schema: $DELIVERY_BUNDLE_SCHEMA
@@ -1147,6 +1320,7 @@ def "main run" [
             merge_verdict_gate_digest: $final_gate_digest
             merge_verdict_replicated_peers_ok: $final_mv_replicated
             claim_id: $claim_id
+            phase_timings_ms: $bundle_phase_timings_ms
             non_claims: $WORKER_NON_CLAIMS
         } | to json --raw)
         let cas_res = (^$kiln2_bin uds-req --socket $socket --method POST --path "/v1/cas/put" --body $delivery_bundle | complete)
@@ -1234,6 +1408,29 @@ def "main run" [
     }
 
     let finished_secs = (date now | format date "%s" | into int)
+    let phase_timings_ms = {
+        preflight_ms: $preflight_ms
+        worktree_ms: $worktree_ms
+        agy_ms: $agy_ms
+        cargo_test_ms: $cargo_test_ms
+        cargo_clippy_ms: $cargo_clippy_ms
+        self_heal_ms: $self_heal_ms
+        merge_verdict_ms: $merge_verdict_ms
+        land_ms: $land_ms
+        total_ms: ((now-ms) - $run_start_ms)
+    }
+    append-worker-telemetry $telemetry_path {
+        schema: $TELEMETRY_SCHEMA
+        observed_at_secs: $finished_secs
+        ok: $exec_result.ok
+        repo: $cand.repo
+        tier: $cand.tier
+        slug: $cand.slug
+        delivery_status: $exec_result.delivery_status
+        placement_host: $placement_host
+        phase_timings_ms: $phase_timings_ms
+    }
+
     let receipt = {
         schema: $WORKER_SCHEMA
         observed_at_secs: $finished_secs
@@ -1271,6 +1468,7 @@ def "main run" [
         change_request_status: $exec_result.change_request_status
         change_request_note: $exec_result.change_request_note
         mneme_lab_ingest: $exec_result.mneme_lab_ingest
+        phase_timings_ms: $phase_timings_ms
         newly_quarantined: ($cand.newly_quarantined? | default [])
         quarantine_update: $quarantine_update
         error: $exec_result.error

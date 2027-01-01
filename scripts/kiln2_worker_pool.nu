@@ -41,6 +41,10 @@ def blake3-text [text: string]: nothing -> string {
     $"b3:($hex)"
 }
 
+def now-ms []: nothing -> int {
+    ((date now | into int) // 1_000_000)
+}
+
 def resolve-kiln2-bin []: nothing -> string {
     let home_bin = ($env.HOME | path join ".local" "bin" "kiln2")
     if ($home_bin | path exists) { return $home_bin }
@@ -277,6 +281,7 @@ def build-pool-plan [
     socket: string
     aspen3_ssh: string
 ]: nothing -> record {
+    let plan_t0 = (now-ms)
     let kiln2_root = ($env.HOME | path join "git" "OnixResearch" "kiln2")
     let kiln2_bin = (resolve-kiln2-bin)
     let state_dir = ($env.HOME | path join ".local" "state" "kiln2")
@@ -290,7 +295,6 @@ def build-pool-plan [
     let intake = (open $intake_path)
     let intake_digest = ($intake.intake_digest? | default "")
     let completed_keys = (load-completed-keys $completed_path)
-    let claimed_repos = (fetch-claimed-repos $endpoint)
     let hosts_enabled = (
         $hosts_csv
         | split row ","
@@ -299,11 +303,31 @@ def build-pool-plan [
         | uniq
     )
     let aspen3_enabled = ("aspen3" in $hosts_enabled)
-    let aspen3_info = if $aspen3_enabled {
-        probe-aspen3-repos $aspen3_ssh
-    } else {
-        { reachable: false, repos: [] }
-    }
+
+    # Parallelize independent claims fetch and aspen3 SSH readiness probe
+    let probe_results = (
+        ["claims", "aspen3"]
+        | par-each --threads 2 {|kind|
+            let t0 = (now-ms)
+            if $kind == "claims" {
+                let repos = (fetch-claimed-repos $endpoint)
+                { kind: "claims", elapsed_ms: ((now-ms) - $t0), claimed_repos: $repos, aspen3_info: null }
+            } else {
+                let info = if $aspen3_enabled {
+                    probe-aspen3-repos $aspen3_ssh
+                } else {
+                    { reachable: false, agy_healthy: false, repos: [] }
+                }
+                { kind: "aspen3", elapsed_ms: ((now-ms) - $t0), claimed_repos: [], aspen3_info: $info }
+            }
+        }
+    )
+    let claims_probe = ($probe_results | where {|r| $r.kind == "claims" } | get 0)
+    let aspen3_probe = ($probe_results | where {|r| $r.kind == "aspen3" } | get 0)
+    let claimed_repos = $claims_probe.claimed_repos
+    let claims_ms = $claims_probe.elapsed_ms
+    let aspen3_info = $aspen3_probe.aspen3_info
+    let aspen3_probe_ms = $aspen3_probe.elapsed_ms
 
     let now_secs = (date now | format date "%s" | into int)
     mut qdoc = (load-quarantine $quarantine_path)
@@ -349,15 +373,13 @@ def build-pool-plan [
 
     let sorted = ($raw_candidates | sort-by tier_rank tasks_total src_files repo slug)
     mut selected_repos = []
-    mut slots = []
+    mut selected_cands = []
     mut newly_quarantined = []
     mut skipped_quarantined = []
     mut skipped_claimed = []
-    mut aspen3_assigned = 0
-    mut desktop_assigned = 0
 
     for cand in $sorted {
-        if ($slots | length) >= $max_slots { break }
+        if ($selected_cands | length) >= $max_slots { break }
         if (is-quarantined-or-backed-off $qdoc $cand.key $now_secs) {
             $skipped_quarantined = ($skipped_quarantined | append $cand.key)
             continue
@@ -380,17 +402,88 @@ def build-pool-plan [
         # Enforce strict disjoint repositories across all parallel slots
         if ($cand.repo in $selected_repos) { continue }
 
-        # Query live Rust POST /v1/compute/place via silicon_scheduler.nu
-        let slot_idx = (($slots | length) + 1)
-        let wl_id = ("pool-slot-" + ($slot_idx | into string) + "-" + $cand.slug)
-        let place_res = (^nu ($kiln2_root | path join "scripts" "silicon_scheduler.nu") fleet-place --workload-id $wl_id --priority build --vram-mib 0 --ram-mib 1024 --endpoint $endpoint --json | complete)
-        let place_doc = if $place_res.exit_code == 0 {
-            (try { $place_res.stdout | from json } catch { {} })
-        } else { {} }
-        let recommended_host = ($place_doc.rust_kernel.decision.admit.host_id? | default "britton-desktop")
-        let placement_digest = ($place_doc.rust_kernel.placement_digest? | default "")
+        let slot_idx = (($selected_cands | length) + 1)
+        $selected_repos = ($selected_repos | append $cand.repo)
+        $selected_cands = ($selected_cands | append (
+            $cand
+            | upsert slot_idx $slot_idx
+            | upsert unchecked_count $exec_check.unchecked_count
+            | upsert tasks_path $tasks_path
+            | upsert prop_path $prop_path
+        ))
+    }
 
-        # Verify ~/git/OnixResearch/<repo> presence on aspen3 before routing to aspen3
+    # Parallelize per-slot Rust placement + dispatch-plan probes across selected disjoint candidates
+    let place_t0 = (now-ms)
+    let place_threads = if ($selected_cands | length) > 0 { ($selected_cands | length) } else { 1 }
+    let probed_slots = (
+        $selected_cands
+        | par-each --threads $place_threads {|cand|
+            let slot_idx = $cand.slot_idx
+            let wl_id = ("pool-slot-" + ($slot_idx | into string) + "-" + $cand.slug)
+            let place_res = (^nu ($kiln2_root | path join "scripts" "silicon_scheduler.nu") fleet-place --workload-id $wl_id --priority build --vram-mib 0 --ram-mib 1024 --endpoint $endpoint --json | complete)
+            let place_doc = if $place_res.exit_code == 0 {
+                (try { $place_res.stdout | from json } catch { {} })
+            } else { {} }
+            let recommended_host = ($place_doc.rust_kernel.decision.admit.host_id? | default "britton-desktop")
+            let placement_digest = ($place_doc.rust_kernel.placement_digest? | default "")
+
+            let head_sha = (try { ^git -C $cand.repo_dir rev-parse HEAD | str trim } catch { "" })
+            let prop_txt = (try { open --raw $cand.prop_path } catch { "" })
+            let tasks_txt = (try { open --raw $cand.tasks_path } catch { "" })
+            let policy_b3 = (blake3-text $"kiln2.worker-policy.v1\n($cand.repo)\n($cand.slug)\n($prop_txt)\n($tasks_txt)")
+            let head_b3 = (blake3-text $"kiln2.worker-head.v1\n($cand.repo)\n($head_sha)")
+            let proof_b3 = (blake3-text $"kiln2.worker-intake-proof.v1\n($intake_digest)\n($cand.repo)\n($cand.slug)")
+            let disp_body = ({
+                batch: {
+                    batch_id: $wl_id
+                    policy_digest: $policy_b3
+                    items: [{
+                        change_id: $cand.slug
+                        repo: $cand.repo
+                        tier: $cand.tier
+                        head_digest: $head_b3
+                        footprint_units: ["src", "tests", $".cairn/changes/($cand.slug)"]
+                        proof_receipts: [{
+                            receipt_id: $"intake-($cand.slug)"
+                            verifier: "kiln2-cairn-intake"
+                            digest: $proof_b3
+                        }]
+                    }]
+                    non_claims: $POOL_NON_CLAIMS
+                }
+            } | to json --raw)
+            let disp_res = if ($kiln2_bin | is-not-empty) {
+                (^$kiln2_bin uds-req --socket $socket --method POST --path "/v1/train/dispatch-plan" --body $disp_body | complete)
+            } else {
+                { exit_code: 1, stdout: "", stderr: "kiln2_missing" }
+            }
+            let disp_parsed = if $disp_res.exit_code == 0 {
+                (try { $disp_res.stdout | from json } catch { { status: 0, body: {} } })
+            } else { { status: 0, body: {} } }
+            let route_kind = ($disp_parsed.body?.route_kind? | default "unknown")
+            let dispatch_digest = ($disp_parsed.body?.dispatch_digest? | default "")
+
+            {
+                slot_idx: $slot_idx
+                cand: $cand
+                head_sha: $head_sha
+                route_kind: $route_kind
+                dispatch_digest: $dispatch_digest
+                recommended_host: $recommended_host
+                placement_digest: $placement_digest
+            }
+        }
+        | sort-by slot_idx
+    )
+    let placement_ms = ((now-ms) - $place_t0)
+
+    mut slots = []
+    mut aspen3_assigned = 0
+    mut desktop_assigned = 0
+    for item in $probed_slots {
+        let cand = $item.cand
+        let recommended_host = $item.recommended_host
         let has_aspen3_checkout = ($aspen3_info.reachable and ($cand.repo_name in $aspen3_info.repos))
         mut exec_host = "britton-desktop"
         mut routing_reason = "local_default"
@@ -425,69 +518,39 @@ def build-pool-plan [
             $desktop_assigned = ($desktop_assigned + 1)
         }
 
-        # Evaluate Rust POST /v1/train/dispatch-plan over UDS for accurate route_kind visibility
-        let head_sha = (try { ^git -C $cand.repo_dir rev-parse HEAD | str trim } catch { "" })
-        let prop_txt = (try { open --raw $prop_path } catch { "" })
-        let tasks_txt = (try { open --raw $tasks_path } catch { "" })
-        let policy_b3 = (blake3-text $"kiln2.worker-policy.v1\n($cand.repo)\n($cand.slug)\n($prop_txt)\n($tasks_txt)")
-        let head_b3 = (blake3-text $"kiln2.worker-head.v1\n($cand.repo)\n($head_sha)")
-        let proof_b3 = (blake3-text $"kiln2.worker-intake-proof.v1\n($intake_digest)\n($cand.repo)\n($cand.slug)")
-        let disp_body = ({
-            batch: {
-                batch_id: $wl_id
-                policy_digest: $policy_b3
-                items: [{
-                    change_id: $cand.slug
-                    repo: $cand.repo
-                    tier: $cand.tier
-                    head_digest: $head_b3
-                    footprint_units: ["src", "tests", $".cairn/changes/($cand.slug)"]
-                    proof_receipts: [{
-                        receipt_id: $"intake-($cand.slug)"
-                        verifier: "kiln2-cairn-intake"
-                        digest: $proof_b3
-                    }]
-                }]
-                non_claims: $POOL_NON_CLAIMS
-            }
-        } | to json --raw)
-        let disp_res = if ($kiln2_bin | is-not-empty) {
-            (^$kiln2_bin uds-req --socket $socket --method POST --path "/v1/train/dispatch-plan" --body $disp_body | complete)
-        } else {
-            { exit_code: 1, stdout: "", stderr: "kiln2_missing" }
-        }
-        let disp_parsed = if $disp_res.exit_code == 0 {
-            (try { $disp_res.stdout | from json } catch { { status: 0, body: {} } })
-        } else { { status: 0, body: {} } }
-        let route_kind = ($disp_parsed.body?.route_kind? | default "unknown")
-        let dispatch_digest = ($disp_parsed.body?.dispatch_digest? | default "")
-
-        $selected_repos = ($selected_repos | append $cand.repo)
         $slots = ($slots | append {
-            slot: $slot_idx
+            slot: $item.slot_idx
             repo: $cand.repo
             repo_name: $cand.repo_name
             tier: $cand.tier
             slug: $cand.slug
             key: $cand.key
             tasks_total: $cand.tasks_total
-            unchecked_tasks: $exec_check.unchecked_count
+            unchecked_tasks: $cand.unchecked_count
             src_files: $cand.src_files
-            head_sha: $head_sha
-            rust_dispatch_route: $route_kind
-            rust_dispatch_digest: $dispatch_digest
+            head_sha: $item.head_sha
+            rust_dispatch_route: $item.route_kind
+            rust_dispatch_digest: $item.dispatch_digest
             placement_recommended_host: $recommended_host
-            placement_digest: $placement_digest
+            placement_digest: $item.placement_digest
             aspen3_checkout_exists: $has_aspen3_checkout
             execution_host: $exec_host
             routing_reason: $routing_reason
         })
     }
 
+    let pool_timings_ms = {
+        claims_ms: $claims_ms
+        aspen3_probe_ms: $aspen3_probe_ms
+        placement_ms: $placement_ms
+        total_plan_ms: ((now-ms) - $plan_t0)
+    }
+
     {
         schema: $POOL_PLAN_SCHEMA
         observed_at_secs: (date now | format date "%s" | into int)
         ok: true
+        github_pr_used: false
         max_slots: $max_slots
         include_tcb: $include_tcb
         planned_count: ($slots | length)
@@ -500,6 +563,7 @@ def build-pool-plan [
         skipped_quarantined: ($skipped_quarantined | uniq)
         skipped_claimed: ($skipped_claimed | uniq)
         slots: $slots
+        pool_timings_ms: $pool_timings_ms
         nix_invocations: 0
         non_claims: $POOL_NON_CLAIMS
     }
@@ -826,10 +890,12 @@ def "main run" [
             observed_at_secs: (date now | format date "%s" | into int)
             elapsed_secs: 0
             ok: true
+            github_pr_used: false
             mode: (if $dry_run { "dry_run" } else { "idle" })
             slots_planned: $plan.planned_count
             slots_succeeded: 0
             slots_failed: 0
+            pool_timings_ms: $plan.pool_timings_ms
             plan: $plan
             results: []
             nix_invocations: 0
@@ -859,11 +925,13 @@ def "main run" [
         observed_at_secs: $finished_secs
         elapsed_secs: ($finished_secs - $started_secs)
         ok: ($failed == 0)
+        github_pr_used: false
         mode: "live_parallel"
         slots_planned: $plan.planned_count
         slots_succeeded: $succeeded
         slots_failed: $failed
         hosts_enabled: $plan.hosts_enabled
+        pool_timings_ms: $plan.pool_timings_ms
         results: $results
         nix_invocations: 0
         non_claims: $POOL_NON_CLAIMS

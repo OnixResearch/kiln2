@@ -313,7 +313,7 @@ def "main run" [
     let route_kind = ($disp_body.route_kind? | default "rejected")
     let dispatch_digest = ($disp_body.dispatch_digest? | default "")
     if ($disp_status != 200) or ($route_kind != "auto_merge_ready") {
-        error make { msg: $"fail-closed: Rust dispatch-plan returned HTTP ($disp_status) route=($route_kind) (only auto_merge_ready is permitted for autonomous execution)" }
+        error make { msg: $"fail-closed: Rust dispatch-plan returned HTTP ($disp_status) route=($route_kind); only auto_merge_ready is permitted for autonomous execution" }
     }
 
     # Stage 2: Live dual-host silicon placement via Rust POST /v1/compute/place
@@ -366,7 +366,7 @@ def "main run" [
     let claim_hook = ($kiln2_root | path join "scripts" "kiln2_claim_hook.nu")
     let claim_res = (^nu $claim_hook claim --holder $holder --lease-minutes 25 --purpose $"Autonomous kiln2 worker implementing ($cand.repo) ($cand.slug)" ...$scopes | complete)
     if $claim_res.exit_code != 0 {
-        error make { msg: $"kiln2 claim acquire failed (conflict or error): ($claim_res.stdout) ($claim_res.stderr)" }
+        error make { msg: $"kiln2 claim acquire failed: ($claim_res.stdout) ($claim_res.stderr)" }
     }
     let claim_doc = ($claim_res.stdout | from json)
     let claim_id = ($claim_doc.lease.id? | default "")
@@ -401,11 +401,12 @@ def "main run" [
         }
         let _clean = (^git -C $wt_path clean -fd | complete)
 
-        # Stage 5: Invoke headless agy worker inside the isolated worktree
+        # Stage 5: Invoke headless agy worker inside the isolated worktree (delegating our exact KILN2_HOLDER claim fence!)
         let prompt = (build-worker-prompt $cand $wt_path $target_dir)
         let agy_res = (do {
             cd $wt_path
             with-env {
+                KILN2_HOLDER: $holder
                 CARGO_TARGET_DIR: $target_dir
                 CARGO_INCREMENTAL: "0"
                 TMPDIR: "/tmp"
@@ -425,7 +426,7 @@ def "main run" [
         }
         let status_out = ($st_res.stdout | str trim)
         if ($status_out | is-empty) {
-            error make { msg: $"autonomous worker produced empty diff (fail-closed); agy stdout=($agy_res.stdout | str substring 0..300)" }
+            error make { msg: $"autonomous worker produced empty diff; agy stdout=($agy_res.stdout | str substring 0..300)" }
         }
 
         let test_res = (do {
@@ -461,7 +462,8 @@ def "main run" [
         let touched_roots = ($changed_files | each {|f| ($f | split row "/" | get 0) } | uniq)
         let _t = (^nu $claim_hook touched --claim $claim_id --fence $claim_fence ...$touched_roots | complete)
 
-        let commit_msg = $"feat\(($cand.slug)\): autonomous kiln2 Cairn implementation\n\nDispatched-By: kiln2-worker-exec\nDispatch-Digest: ($dispatch_digest)\nPlacement-Digest: ($placement_digest)\nTest-Receipt-Digest: ($test_digest)\nClippy-Receipt-Digest: ($clippy_digest)"
+        let commit_title = ("feat(" + $cand.slug + "): autonomous kiln2 Cairn implementation")
+        let commit_msg = $"($commit_title)\n\nDispatched-By: kiln2-worker-exec\nDispatch-Digest: ($dispatch_digest)\nPlacement-Digest: ($placement_digest)\nTest-Receipt-Digest: ($test_digest)\nClippy-Receipt-Digest: ($clippy_digest)"
         let cmt_res = (^git -C $wt_path commit -m $commit_msg | complete)
         if $cmt_res.exit_code != 0 {
             error make { msg: $"git commit failed: ($cmt_res.stderr)" }
@@ -533,7 +535,8 @@ def "main run" [
 
 *Built, independently verified, and submitted autonomously by `kiln2-worker-exec` in an isolated ephemeral worktree under narrow `kiln2` claim `($claim_id)`.*"
 
-            let pr_res = (^gh pr create --repo $cand.repo --head $branch_name --base $base_branch --title $"feat\(($cand.slug)\): autonomous kiln2 implementation" --body $pr_body | complete)
+            let pr_title = ("feat(" + $cand.slug + "): autonomous kiln2 implementation")
+            let pr_res = (^gh pr create --repo $cand.repo --head $branch_name --base $base_branch --title $pr_title --body $pr_body | complete)
             if $pr_res.exit_code == 0 {
                 $pr_url = ($pr_res.stdout | str trim)
             } else {

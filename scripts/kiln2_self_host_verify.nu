@@ -937,7 +937,7 @@ def check-f13 [ep: string, socket: string]: nothing -> record {
     let cas_payload = "kiln2-self-host-verify-f13-ca-store-native-v1"
     let expected_hex = (blake3-hex $cas_payload)
     let expected_hash = $"b3:($expected_hex)"
-    let expected_prefix = ($expected_hex | str substring 0..2)
+    let expected_prefix = ($expected_hex | str substring 0..<2)
     let expected_sharded = $"objects/($expected_prefix)/($expected_hex)"
     mut sharded_state = "pending_w47"
 
@@ -1059,14 +1059,31 @@ def check-f13 [ep: string, socket: string]: nothing -> record {
     }
 }
 
+def resolve-replay-since-turn [ep: string, requested: int]: nothing -> int {
+    if $requested > 0 {
+        return $requested
+    }
+    let h = (http-call "GET" $"($ep)/v1/health")
+    let hj = (try-parse-json $h.body)
+    if $h.status != 200 or $hj == null {
+        return 1
+    }
+    let total_turns = ($hj.trace_turn_count? | default 0)
+    let retained = ($hj.redb_log_entries? | default 64)
+    let window = if $retained > 128 { 128 } else if $retained > 16 { $retained - 8 } else { 16 }
+    let cand = ($total_turns - $window)
+    if $cand > 1 { $cand } else { 1 }
+}
+
 def "main verify" [
     --endpoint: string = "http://127.0.0.1:8096"
     --socket: string = "/run/kiln2/kiln2.sock"
-    --since-turn: int = 1571
+    --since-turn: int = 0
     --skip-slow-workflows
     --json
 ] {
     let ep = ($endpoint | str trim --right --char '/')
+    let resolved_since_turn = (resolve-replay-since-turn $ep $since_turn)
     let script_dir = ($env.FILE_PWD? | default (pwd))
     let repo_root = if ($script_dir | path basename) == "scripts" {
         $script_dir | path dirname
@@ -1079,7 +1096,7 @@ def "main verify" [
         (run-check "F1_health_and_pqc_iroh" "F1: Health, PQC Iroh, Multi-Raft" { check-f1 $ep })
         (run-check "F2_claims_lifecycle_and_negative_deny" "F2: Claims UDS Lifecycle & Negative-Deny" { check-f2 $ep $socket })
         (run-check "F3_prolly_preserves_and_cas" "F3: Prolly, Preserves & CAS" { check-f3 $ep $socket })
-        (run-check "F4_flight_replay_and_oracle_gate" "F4: Flight Replay & Ouroboros Oracle Gate" { check-f4 $ep $since_turn })
+        (run-check "F4_flight_replay_and_oracle_gate" "F4: Flight Replay & Ouroboros Oracle Gate" { check-f4 $ep $resolved_since_turn })
         (run-check "F5_sovereign_changes_and_merge_train" "F5: Sovereign Changes & Merge Train" { check-f5 $ep $socket })
         (run-check "F6_cockpit_web_sse_and_steering" "F6: Cockpit Web, SSE & Steering" { check-f6 $ep })
         (run-check "F7_aspen_wasm_vault_fabric_compute" "F7: Aspen WASM, Vault, Fabric & Compute" { check-f7 $ep })
@@ -1106,7 +1123,7 @@ def "main verify" [
         schema: $RECEIPT_SCHEMA
         endpoint: $ep
         socket: $socket
-        since_turn: $since_turn
+        since_turn: $resolved_since_turn
         skip_slow_workflows: $skip_slow_workflows
         ok: $ok
         passed_count: $passed_count
@@ -1122,7 +1139,7 @@ def "main verify" [
         schema: $RECEIPT_SCHEMA
         endpoint: $ep
         socket: $socket
-        since_turn: $since_turn
+        since_turn: $resolved_since_turn
         skip_slow_workflows: $skip_slow_workflows
         ok: $ok
         passed_count: $passed_count

@@ -196,7 +196,7 @@ Cairn slug: ($cand.slug)
 HARD RULES:
 1. Edit files ONLY inside ($wt_path). Never modify any file outside ($wt_path).
 2. Implement ALL unchecked tasks in .cairn/changes/($cand.slug)/tasks.md cleanly in idiomatic Rust with zero unsafe, zero .py/.sh files, and thorough positive + negative-deny unit/integration tests.
-3. Update .cairn/changes/($cand.slug)/tasks.md to check off completed tasks (`- [x]`).
+3. Update .cairn/changes/($cand.slug)/tasks.md to check off completed tasks using `- [x]`.
 4. Run all verification checks using isolated target dir:
    CARGO_TARGET_DIR=($target_dir) CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo test
    CARGO_TARGET_DIR=($target_dir) CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo clippy --all-targets -- -D warnings
@@ -204,7 +204,7 @@ HARD RULES:
 5. Do NOT run git push, gh pr, or kiln2 claim commands — the orchestrator handles commit, merge-verdict proof, push, PR, and cleanup after independently re-running all tests.
 6. Leave the worktree with all tests and clippy passing with 0 warnings.
 
---- REPO AGENTS.md (excerpt) ---
+--- REPO AGENTS.md excerpt ---
 ($agents_txt)
 
 --- CAIRN proposal.md ---
@@ -519,13 +519,13 @@ def "main run" [
             let pr_body = $"## Autonomous `kiln2` Cairn Delivery
 
 - **Cairn:** `.cairn/changes/($cand.slug)`
-- **Dispatch Route:** `($route_kind)` (`($dispatch_digest)`)
-- **Silicon Placement:** `($placement_host)` (`($placement_digest)`)
-- **Merge-Train Gate Verdict:** `admitted: true` (`($gate_digest)`, replicated_peers_ok=`($mv_replicated)`)
-- **Commit:** `($new_head_sha)` (`($commit_b3)`)
+- **Dispatch Route:** `($route_kind)` — `($dispatch_digest)`
+- **Silicon Placement:** `($placement_host)` — `($placement_digest)`
+- **Merge-Train Gate Verdict:** `admitted: true` — `($gate_digest)`, replicated_peers_ok=`($mv_replicated)`
+- **Commit:** `($new_head_sha)` — `($commit_b3)`
 - **Independent Verification:**
-  - `cargo test` (`($test_digest)`)
-  - `cargo clippy --all-targets -- -D warnings` (`($clippy_digest)`)
+  - `cargo test` — `($test_digest)`
+  - `cargo clippy --all-targets -- -D warnings` — `($clippy_digest)`
 
 ```text
 ($test_summary)

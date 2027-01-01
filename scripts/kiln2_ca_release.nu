@@ -253,13 +253,13 @@ def "main seal" [
     let resolved_actor = if ($actor_wasm | str trim | is-not-empty) { $actor_wasm | str trim } else { $discovered.actor_wasm }
 
     if ($resolved_bin | is-empty) or (not ($resolved_bin | path exists)) {
-        error make { msg: $"kiln2 binary not found (pass --bin or ensure kiln2.service is loaded): ($resolved_bin)" }
+        error make { msg: $"kiln2 binary not found \(pass --bin or ensure kiln2.service is loaded\): ($resolved_bin)" }
     }
     if ($resolved_cockpit | is-empty) or (not ($resolved_cockpit | path exists)) {
-        error make { msg: $"cockpit web dir not found (pass --cockpit-dir or ensure kiln2.service is loaded): ($resolved_cockpit)" }
+        error make { msg: $"cockpit web dir not found \(pass --cockpit-dir or ensure kiln2.service is loaded\): ($resolved_cockpit)" }
     }
     if ($resolved_actor | is-empty) or (not ($resolved_actor | path exists)) {
-        error make { msg: $"actor wasm not found (pass --actor-wasm or ensure kiln2.service is loaded): ($resolved_actor)" }
+        error make { msg: $"actor wasm not found \(pass --actor-wasm or ensure kiln2.service is loaded\): ($resolved_actor)" }
     }
 
     let lock_path = ($repo_root | path join "Cargo.lock")
@@ -456,7 +456,7 @@ def "main deploy-quic" [
     let discovered = (discover-live-kiln2-artifacts)
     let resolved_bin = if ($bin | str trim | is-not-empty) { $bin | str trim } else { $discovered.bin }
     if ($resolved_bin | is-empty) or (not ($resolved_bin | path exists)) {
-        error make { msg: $"source binary does not exist (pass --bin): ($resolved_bin)" }
+        error make { msg: $"source binary does not exist \(pass --bin\): ($resolved_bin)" }
     }
     let resolved_dest = if ($dest | str trim | is-not-empty) { $dest | str trim } else { $resolved_bin }
     let resolved_basis = ($basis | str trim)

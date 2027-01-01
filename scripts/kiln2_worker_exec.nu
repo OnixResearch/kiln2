@@ -378,22 +378,28 @@ def "main run" [
     let started_secs = (date now | format date "%s" | into int)
 
     let exec_result = (try {
-        # Stage 4: Create isolated ephemeral worktree via onix-worktree-gc
-        let wt_res = (^onix-worktree-gc new $cand.repo $wt_slug $base_branch --no-rust-cache --json | complete)
-        if $wt_res.exit_code != 0 {
-            error make { msg: $"onix-worktree-gc new failed: ($wt_res.stdout) ($wt_res.stderr)" }
+        # Stage 4: Create (or cleanly reset) isolated ephemeral worktree via onix-worktree-gc
+        let expected_wt = ($env.HOME | path join ".local" "state" "worktrees" $cand.repo $wt_slug)
+        let wt_path = if ($expected_wt | path exists) {
+            $expected_wt
+        } else {
+            let wt_res = (^onix-worktree-gc new $cand.repo $wt_slug $base_branch --no-rust-cache --json | complete)
+            if $wt_res.exit_code != 0 {
+                error make { msg: $"onix-worktree-gc new failed: ($wt_res.stdout) ($wt_res.stderr)" }
+            }
+            let wt_doc = ($wt_res.stdout | from json)
+            ($wt_doc.worktree_path? | default ($wt_doc.path? | default $expected_wt))
         }
-        let wt_doc = ($wt_res.stdout | from json)
-        let wt_path = ($wt_doc.worktree_path? | default ($wt_doc.path? | default ""))
         if ($wt_path | is-empty) or (not ($wt_path | path exists)) {
-            error make { msg: $"worktree path missing after onix-worktree-gc new: ($wt_res.stdout)" }
+            error make { msg: $"worktree path missing after onix-worktree-gc new: ($wt_path)" }
         }
 
-        # Switch to deterministic feature branch inside the isolated worktree
-        let br_res = (^git -C $wt_path checkout -B $branch_name | complete)
+        # Switch to deterministic feature branch anchored cleanly at base_branch
+        let br_res = (^git -C $wt_path checkout -B $branch_name $base_branch | complete)
         if $br_res.exit_code != 0 {
-            error make { msg: $"git checkout -B ($branch_name) failed: ($br_res.stderr)" }
+            error make { msg: $"git checkout -B ($branch_name) ($base_branch) failed: ($br_res.stderr)" }
         }
+        let _clean = (^git -C $wt_path clean -fd | complete)
 
         # Stage 5: Invoke headless agy worker inside the isolated worktree
         let prompt = (build-worker-prompt $cand $wt_path $target_dir)
@@ -404,18 +410,22 @@ def "main run" [
                 CARGO_INCREMENTAL: "0"
                 TMPDIR: "/tmp"
             } {
-                ^$agy_bin --mode auto --dangerously-skip-permissions --disable-slash-commands --new-project --print-timeout $"($max_timeout_secs)s" --output-format text $"-p=($prompt)" | complete
+                ^$agy_bin --dangerously-skip-permissions --disable-slash-commands --new-project --print-timeout $"($max_timeout_secs)s" --output-format text $"-p=($prompt)" | complete
             }
         })
         if $agy_res.exit_code != 0 {
-            error make { msg: $"headless agy worker exited ($agy_res.exit_code): ($agy_res.stderr | str substring 0..500)" }
+            error make { msg: $"headless agy worker exited ($agy_res.exit_code): ($agy_res.stderr | str substring 0..500) ($agy_res.stdout | str substring 0..300)" }
         }
 
         # Stage 6: Independent deterministic verification gates (never trust agent self-report!)
         let _fmt = (do { cd $wt_path; ^cargo fmt --all | complete })
-        let status_out = (^git -C $wt_path status --porcelain | str trim)
+        let st_res = (^git -C $wt_path status --porcelain | complete)
+        if $st_res.exit_code != 0 {
+            error make { msg: $"git status failed: ($st_res.stderr)" }
+        }
+        let status_out = ($st_res.stdout | str trim)
         if ($status_out | is-empty) {
-            error make { msg: "autonomous worker produced empty diff (fail-closed)" }
+            error make { msg: $"autonomous worker produced empty diff (fail-closed); agy stdout=($agy_res.stdout | str substring 0..300)" }
         }
 
         let test_res = (do {
@@ -556,7 +566,7 @@ def "main run" [
     } catch {|e|
         {
             ok: false
-            error: ($e.msg? | default "autonomous worker execution failed")
+            error: ($e.rendered? | default ($e.msg? | default "autonomous worker execution failed"))
             worktree_path: ""
             branch: $branch_name
             commit_sha: ""

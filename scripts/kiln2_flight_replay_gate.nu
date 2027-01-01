@@ -45,10 +45,18 @@ def check-turn-chain [turns: list<record>, expected_final_digest: string]: nothi
 def "main verify" [
     --endpoint: string = "http://127.0.0.1:8096"
     --max-turns: int = 500
+    --since-turn: int = 0
+    --seeds: int = 5
+    --ops: int = 4200
+    --dst-passed
+    --kiln2-bin: string = ""
     --json
 ] {
     if $max_turns < 1 {
         error make { msg: $"--max-turns must be >= 1, got ($max_turns)" }
+    }
+    if $since_turn < 0 {
+        error make { msg: $"--since-turn must be >= 0, got ($since_turn)" }
     }
     let ep = ($endpoint | str trim --right --char '/')
 
@@ -63,14 +71,16 @@ def "main verify" [
     } else {
         $max_turns
     }
-    let since_turn = if $trace_turn_count > $effective_window {
+    let anchor_turn = if $since_turn > 0 {
+        $since_turn
+    } else if $trace_turn_count > $effective_window {
         $trace_turn_count - $effective_window
     } else {
         0
     }
 
-    let export_url = if $since_turn > 0 {
-        $"($ep)/v1/trace/export?since=($since_turn)"
+    let export_url = if $anchor_turn > 0 {
+        $"($ep)/v1/trace/export?since=($anchor_turn)"
     } else {
         $"($ep)/v1/trace/export"
     }
@@ -115,7 +125,7 @@ def "main verify" [
         schema: $RECEIPT_SCHEMA
         endpoint: $ep
         cluster: $cluster
-        since_turn: $since_turn
+        since_turn: $anchor_turn
         max_turns_requested: $max_turns
         turns_verified: $replayed_turns
         live_state_digest: $live_state_digest
@@ -133,30 +143,39 @@ def "main verify" [
     let receipt_digest = (blake3-text $"($RECEIPT_SCHEMA)\u{0}($canonical_payload)")
 
     let oracle_gate_passed = ($replay_verified and ($replayed_turns > 0))
-    let oracle_payload = ({
-        oracle_suite_id: $RECEIPT_SCHEMA
-        replay_verified: $replay_verified
-        replay_turns_verified: $replayed_turns
-        replay_final_state_digest: $replay_final_digest
-        capsule_digest: ($capsule.capsule_digest? | default "")
-        gate_passed: $oracle_gate_passed
-    } | to json -r)
-    let oracle_receipt_digest = (blake3-text $"kiln2.differential-oracle-receipt.v1\u{0}($oracle_payload)")
-    let differential_oracle_receipt = {
-        oracle_suite_id: $RECEIPT_SCHEMA
-        replay_verified: $replay_verified
-        replay_turns_verified: $replayed_turns
-        replay_final_state_digest: $replay_final_digest
-        capsule_digest: ($capsule.capsule_digest? | default "")
-        gate_passed: $oracle_gate_passed
-        receipt_digest: $oracle_receipt_digest
+    let differential_oracle_receipt = if ($dst_passed and $oracle_gate_passed) {
+        let bin = if ($kiln2_bin | is-not-empty) { $kiln2_bin } else { "kiln2" }
+        let oracle_out = (^$bin oracle-receipt --suite $RECEIPT_SCHEMA --seeds $seeds --ops $ops --dst-passed --turns $replayed_turns | complete)
+        if $oracle_out.exit_code != 0 {
+            error make { msg: $"kiln2 oracle-receipt failed: ($oracle_out.stderr | str trim)" }
+        }
+        $oracle_out.stdout | from json
+    } else {
+        let oracle_payload = ({
+            oracle_suite_id: $RECEIPT_SCHEMA
+            replay_verified: $replay_verified
+            replay_turns_verified: $replayed_turns
+            replay_final_state_digest: $replay_final_digest
+            capsule_digest: ($capsule.capsule_digest? | default "")
+            gate_passed: $oracle_gate_passed
+        } | to json -r)
+        let oracle_receipt_digest = (blake3-text $"kiln2.differential-oracle-receipt.v1\u{0}($oracle_payload)")
+        {
+            oracle_suite_id: $RECEIPT_SCHEMA
+            replay_verified: $replay_verified
+            replay_turns_verified: $replayed_turns
+            replay_final_state_digest: $replay_final_digest
+            capsule_digest: ($capsule.capsule_digest? | default "")
+            gate_passed: $oracle_gate_passed
+            receipt_digest: $oracle_receipt_digest
+        }
     }
 
     let receipt = {
         schema: $RECEIPT_SCHEMA
         endpoint: $ep
         cluster: $cluster
-        since_turn: $since_turn
+        since_turn: $anchor_turn
         max_turns_requested: $max_turns
         turns_verified: $replayed_turns
         live_state_digest: $live_state_digest
@@ -190,5 +209,5 @@ def "main verify" [
 }
 
 def main [] {
-    print "Usage: kiln2_flight_replay_gate.nu verify [--endpoint http://127.0.0.1:8096] [--max-turns 500] [--json]"
+    print "Usage: kiln2_flight_replay_gate.nu verify [--endpoint http://127.0.0.1:8096] [--max-turns 500] [--since-turn 0] [--seeds 5] [--ops 4200] [--dst-passed] [--kiln2-bin ''] [--json]"
 }

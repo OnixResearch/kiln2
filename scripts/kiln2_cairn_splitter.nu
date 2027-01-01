@@ -12,11 +12,10 @@
 #     scans local `~/git/OnixResearch/*/.cairn/changes/*` and identifies all oversized
 #     Cairns that recommend splitting.
 
+use ./kiln2_cairn_budget_lib.nu *
+
 const SPLIT_PLAN_SCHEMA = "kiln2.cairn-split-plan.v1"
 const SPLIT_SCAN_SCHEMA = "kiln2.cairn-split-scan.v1"
-const MAX_SINGLE_WORKER_TASKS = 10
-const MAX_SINGLE_WORKER_CRATES = 6
-const MAX_SINGLE_WORKER_COMPILE_SECS = 420
 const SPLITTER_NON_CLAIMS = [
     "cairn splitter is strictly read-only and never mutates target repositories or tasks.md files",
     "estimated compile seconds is a deterministic static heuristic over workspace crate count and Rust source file count, not a measured build duration",
@@ -92,16 +91,6 @@ def div-ceil [num: int, den: int]: nothing -> int {
     (($num + $den - 1) // $den)
 }
 
-def clamp-int [val: int, lo: int, hi: int]: nothing -> int {
-    if $val < $lo {
-        $lo
-    } else if $val > $hi {
-        $hi
-    } else {
-        $val
-    }
-}
-
 def resolve-kiln2-bin []: nothing -> string {
     let env_bin = ($env.KILN2_BIN? | default "")
     if ($env_bin | is-not-empty) and ($env_bin | path exists) {
@@ -112,111 +101,6 @@ def resolve-kiln2-bin []: nothing -> string {
         return $home_bin
     }
     (which kiln2 | get -o 0.path | default "")
-}
-
-def probe-kiln2-cairn-budget [kiln2_bin: string]: nothing -> bool {
-    if ($kiln2_bin | is-empty) {
-        return false
-    }
-    let res = (try {
-        ^$kiln2_bin cairn-budget --tasks 1 --crates 1 --est-secs 1 | complete
-    } catch {
-        { exit_code: 1, stdout: "", stderr: "" }
-    })
-    if $res.exit_code != 0 {
-        return false
-    }
-    let doc = (try { $res.stdout | from json } catch { {} })
-    (($doc.schema? | default "") == "kiln2.cairn-budget.v1")
-}
-
-def classify-budget-via-kiln2 [
-    kiln2_bin: string
-    unchecked_tasks: int
-    crate_count: int
-    est_compile_secs: int
-]: nothing -> record {
-    if ($kiln2_bin | is-empty) {
-        return { used_kiln2: false }
-    }
-    let res = (try {
-        ^$kiln2_bin cairn-budget --tasks ($unchecked_tasks | into string) --crates ($crate_count | into string) --est-secs ($est_compile_secs | into string) | complete
-    } catch {
-        { exit_code: 1, stdout: "", stderr: "" }
-    })
-    if $res.exit_code != 0 {
-        return { used_kiln2: false }
-    }
-    let doc = (try { $res.stdout | from json } catch { {} })
-    if ($doc.schema? | default "") != "kiln2.cairn-budget.v1" {
-        return { used_kiln2: false }
-    }
-    if ($doc.single_worker_ready? | default false) {
-        return {
-            used_kiln2: true
-            verdict: "single_worker_ready"
-            split_recommended: false
-            suggested_slices: (if $unchecked_tasks > 0 { 1 } else { 0 })
-            reason: "within_single_worker_budget"
-            classifier: "kiln2_cli"
-        }
-    }
-    let sr = ($doc.verdict?.split_recommended? | default {})
-    {
-        used_kiln2: true
-        verdict: "split_recommended"
-        split_recommended: true
-        suggested_slices: ($sr.suggested_slices? | default 2 | into int)
-        reason: ($sr.reason? | default "budget_exceeded")
-        classifier: "kiln2_cli"
-    }
-}
-
-def classify-budget [
-    unchecked_tasks: int
-    crate_count: int
-    est_compile_secs: int
-    kiln2_bin: string = ""
-]: nothing -> record {
-    let via_cli = (classify-budget-via-kiln2 $kiln2_bin $unchecked_tasks $crate_count $est_compile_secs)
-    if ($via_cli.used_kiln2? | default false) {
-        return {
-            verdict: $via_cli.verdict
-            split_recommended: $via_cli.split_recommended
-            suggested_slices: $via_cli.suggested_slices
-            reason: $via_cli.reason
-            classifier: $via_cli.classifier
-        }
-    }
-    if ($unchecked_tasks <= $MAX_SINGLE_WORKER_TASKS) and ($crate_count <= $MAX_SINGLE_WORKER_CRATES) and ($est_compile_secs <= $MAX_SINGLE_WORKER_COMPILE_SECS) {
-        return {
-            verdict: "single_worker_ready"
-            split_recommended: false
-            suggested_slices: (if $unchecked_tasks > 0 { 1 } else { 0 })
-            reason: "within_single_worker_budget"
-            classifier: "nushell_fallback"
-        }
-    }
-    let by_tasks = (div-ceil $unchecked_tasks 4)
-    let by_crates = (div-ceil $crate_count 4)
-    let by_compile = (div-ceil $est_compile_secs 240)
-    let max_ab = if $by_tasks > $by_crates { $by_tasks } else { $by_crates }
-    let max_all = if $max_ab > $by_compile { $max_ab } else { $by_compile }
-    let suggested = (clamp-int $max_all 2 6)
-    let reason = if $unchecked_tasks > $MAX_SINGLE_WORKER_TASKS {
-        "unchecked_tasks_exceeds_budget"
-    } else if $crate_count > $MAX_SINGLE_WORKER_CRATES {
-        "crate_count_exceeds_budget"
-    } else {
-        "est_compile_secs_exceeds_budget"
-    }
-    {
-        verdict: "split_recommended"
-        split_recommended: true
-        suggested_slices: $suggested
-        reason: $reason
-        classifier: "nushell_fallback"
-    }
 }
 
 def parse-unchecked-tasks [tasks_path: string]: nothing -> list<record> {
@@ -290,7 +174,7 @@ def analyze-cairn-with-stats [
     let unchecked = (parse-unchecked-tasks $tasks_path)
     let unchecked_count = ($unchecked | length)
     let est_compile_secs = (($crate_count * 45) + ($rs_file_count * 2))
-    let budget = (classify-budget $unchecked_count $crate_count $est_compile_secs $kiln2_bin)
+    let budget = (classify-cairn-budget $unchecked_count $crate_count $est_compile_secs $kiln2_bin)
     let slices = (build-disjoint-slices $slug $unchecked $max_tasks_per_slice $budget.split_recommended $budget.suggested_slices)
     let covered_indices = ($slices | each {|s| $s.task_indices } | flatten)
     let disjoint_ok = (($covered_indices | length) == $unchecked_count) and (($covered_indices | uniq | length) == $unchecked_count)

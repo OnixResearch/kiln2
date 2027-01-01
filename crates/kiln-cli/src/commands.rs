@@ -64,7 +64,8 @@ cli_args! {
     TrainCompileArgs { #[arg(long, default_value = "batch-1")] batch_id: String, #[arg(long)] repo: String, #[arg(long)] change_id: String, #[arg(long)] revision: String }
     RisingTideCheckArgs { #[arg(skip)] subject_id: String, #[arg(long, value_enum, default_value_t = RisingTideProfileArg::FleetMultiHost)] profile: RisingTideProfileArg, #[arg(long, default_value_t = 2)] min_hosts: u16, #[arg(long, value_enum, default_value_t = StageProvenanceArg::FreshPhysicalHost)] stage_provenance: StageProvenanceArg, #[arg(long = "host")] hosts: Vec<String>, #[arg(long = "non-claim")] non_claims: Vec<String>, #[arg(long = "executable")] executables: Vec<String> }
     OuroborosGateCommon { #[arg(long)] channel: String, #[arg(long)] trusted_gen: String, #[arg(long)] candidate_gen: String, #[arg(long = "changed")] changed: Vec<String>, #[arg(long)] differential_parity_passed: bool, #[arg(long)] rising_tide_promoted: bool }
-    OuroborosCheckArgs { #[arg(long)] incident_fingerprint: Option<String>, #[command(flatten)] common: OuroborosGateCommon, #[arg(long, default_value_t = 0)] prior_attempts: u32, #[arg(long, value_enum, default_value_t = TcbApprovalArg::None)] tcb_approval: TcbApprovalArg }
+    OuroborosCheckArgs { #[arg(long)] incident_fingerprint: Option<String>, #[command(flatten)] common: OuroborosGateCommon, #[arg(long, default_value_t = 0)] prior_attempts: u32, #[arg(long, value_enum, default_value_t = TcbApprovalArg::None)] tcb_approval: TcbApprovalArg, #[arg(long)] oracle_receipt: Option<String> }
+    OracleReceiptArgs { #[arg(long)] suite: String, #[arg(long)] seeds: u32, #[arg(long)] ops: u64, #[arg(long)] dst_passed: bool, #[arg(long)] turns: u64 }
     CasPlanArgs { #[arg(long)] bao_root: String, #[arg(long)] total_bytes: u64, #[arg(long)] store_path: Option<String>, #[arg(long, default_value_t = dom::DEFAULT_ASPEN_LEASE_TTL_SECS)] ttl_secs: u64, #[arg(long, default_value = "blob-ticket-local")] pull_source: String, #[arg(long)] allow_unsigned_pull: bool }
     RsiGateArgs { #[arg(long)] campaign_tag: String, #[command(flatten)] common: OuroborosGateCommon, #[arg(long)] holdout_bao_root: String, #[arg(long)] stage1_bao_root: String, #[arg(long)] stage2_bao_root: String, #[arg(long, default_value_t = dom::REQUIRED_MUTANT_KILL_BPS)] mutant_kill_bps: u16, #[arg(long, default_value_t = 11_500)] baseline_loc: u64, #[arg(long, default_value_t = 11_400)] candidate_loc: u64, #[arg(long, default_value_t = 450)] baseline_p95: u64, #[arg(long, default_value_t = 400)] candidate_p95: u64, #[arg(long, default_value_t = 3)] seeds: u16, #[arg(long)] octet_no_weaker_drift: bool, #[arg(long)] sealed_holdout_passed: bool }
     CairnBuildGateArgs { #[arg(long)] change_id: String, #[command(flatten)] common: OuroborosGateCommon, #[arg(long)] cairn_receipt: String, #[arg(long = "footprint")] footprint: Vec<String>, #[arg(long, default_value_t = 0)] prior_attempts: u32, #[arg(long)] merge_safety_passed: bool, #[arg(long)] contracts_verified: bool }
@@ -114,7 +115,8 @@ def_fns! {
         let obs: Vec<_> = a.executables.into_iter().enumerate().map(|(i, executable)| mk! { proj::StageEvidenceObservation { stage_id: format!("stage-{}", i + 1), status: proj::StageExecutionStatus::Passed, provenance, executable, host_endpoints: eps.clone(), non_claims: a.non_claims.clone() } }).collect();
         Ok(proj::project_rising_tide_mandate(&a.subject_id, &gate, &obs, None)?)
     }
-    pub fn run_ouroboros_check(a: OuroborosCheckArgs) -> Res<dom::OuroborosVerdict> { let me = |e: dom::CapabilityError| CliError::InvalidOuroborosArg(e.to_string()); let def = || Ok(b3(b"kiln2.ouroboros.no-incident")); let fp = a.incident_fingerprint.as_deref().map_or_else(def, |r| parse_b3(r).map_err(me))?; Ok(dom::evaluate_ouroboros_proposal(&a.common.into_cand(fp, a.prior_attempts, map_tcb(a.tcb_approval)).map_err(me)?)?) }
+    pub fn run_ouroboros_check(a: OuroborosCheckArgs) -> Res<dom::OuroborosVerdict> { let me = |e: dom::CapabilityError| CliError::InvalidOuroborosArg(e.to_string()); let def = || Ok(b3(b"kiln2.ouroboros.no-incident")); let fp = a.incident_fingerprint.as_deref().map_or_else(def, |r| parse_b3(r).map_err(me))?; let cand = a.common.into_cand(fp, a.prior_attempts, map_tcb(a.tcb_approval)).map_err(me)?; Ok(if let Some(raw) = a.oracle_receipt { let rcpt: dom::ouroboros::DifferentialOracleReceipt = serde_json::from_slice(&crate::server::read_json_arg(&raw)?)?; dom::ouroboros::evaluate_ouroboros_proposal_with_oracle(&cand, &rcpt)? } else { dom::evaluate_ouroboros_proposal(&cand)? }) }
+    pub fn run_oracle_receipt(a: OracleReceiptArgs) -> dom::ouroboros::DifferentialOracleReceipt { dom::ouroboros::DifferentialOracleReceipt::seal(a.suite, a.seeds, a.ops, a.dst_passed, a.turns) }
     pub fn run_cas_plan(a: CasPlanArgs) -> Res<dom::BaoCasPlan> { let p = a.store_path.map(|s| dom::StorePath::parse(&s)).transpose()?; let spec = mk! { dom::BaoCasObjectSpec { bao_root: parse_b3(&a.bao_root)?, total_bytes: a.total_bytes, mantle_store_path: p, aspen_lease_ttl_secs: a.ttl_secs, require_signed_pull: !a.allow_unsigned_pull } }; Ok(dom::plan_bao_cas_object(&spec, &a.pull_source)?) }
     pub fn run_cairn_build_gate(a: CairnBuildGateArgs) -> Res<dom::CairnSelfBuildVerdict> { let cand = a.common.into_cand(b3(a.change_id.as_bytes()), a.prior_attempts, dom::TcbApprovalAttestation::None)?; let auth = mk! { dom::CairnChangeAuthorization { change_id: a.change_id, cairn_receipt_hash: parse_b3(&a.cairn_receipt)?, declared_footprint: a.footprint, merge_safety_passed: a.merge_safety_passed, contracts_verified: a.contracts_verified } }; Ok(dom::evaluate_cairn_only_self_build(&cand, &auth)?) }
     #[derive(Clone, Debug, Eq, PartialEq, Serialize)] pub struct CairnBudgetReport { pub schema: &'static str, pub unchecked_tasks: usize, pub crate_count: usize, pub est_compile_secs: u64, pub single_worker_ready: bool, pub verdict: lat::speculative_dispatch::CairnBudgetVerdict }
@@ -340,6 +342,7 @@ mod tests {
             common: common.clone(),
             prior_attempts: 0,
             tcb_approval: TcbApprovalArg::None,
+            oracle_receipt: None,
         })?;
         assert_eq!(ov.schema, OUROBOROS_CONSTITUTION_SCHEMA);
         assert_eq!(ov.decision, OuroborosDecision::AutonomousMergeAdmitted);
@@ -541,6 +544,75 @@ mod tests {
             split_json["verdict"]["split_recommended"]["suggested_slices"],
             4
         );
+        Ok(())
+    }
+
+    #[test]
+    fn oracle_receipt_seals_for_ouroboros_check_and_rejects_any_tampered_field() -> TestResult {
+        let common = OuroborosGateCommon {
+            channel: "ouroboros/cairn-oracle-wire".to_owned(),
+            trusted_gen: Blake3Hex64::hash_bytes(b"oracle-gen-1").to_wire(),
+            candidate_gen: Blake3Hex64::hash_bytes(b"oracle-gen-2").to_wire(),
+            changed: vec!["crates/kiln-projections/src/views.rs".to_owned()],
+            differential_parity_passed: true,
+            rising_tide_promoted: true,
+        };
+        let sealed = run_oracle_receipt(OracleReceiptArgs {
+            suite: "kiln2.flight-replay-gate.v1".to_owned(),
+            seeds: 5,
+            ops: 4200,
+            dst_passed: true,
+            turns: 72,
+        });
+        let sealed_json = serde_json::to_string(&sealed)?;
+        let check_with = |receipt_arg: String| {
+            run_ouroboros_check(OuroborosCheckArgs {
+                incident_fingerprint: None,
+                common: common.clone(),
+                prior_attempts: 0,
+                tcb_approval: TcbApprovalArg::None,
+                oracle_receipt: Some(receipt_arg),
+            })
+        };
+
+        let admitted = check_with(sealed_json)?;
+        assert_eq!(
+            admitted.decision,
+            OuroborosDecision::AutonomousMergeAdmitted
+        );
+
+        let mut tampered_cases = Vec::new();
+        let mut t1 = sealed.clone();
+        t1.oracle_suite_id.push_str("-tampered");
+        tampered_cases.push(("oracle_suite_id", t1));
+        let mut t2 = sealed.clone();
+        t2.seeds_executed += 1;
+        tampered_cases.push(("seeds_executed", t2));
+        let mut t3 = sealed.clone();
+        t3.ops_verified += 1;
+        tampered_cases.push(("ops_verified", t3));
+        let mut t4 = sealed.clone();
+        t4.multiraft_dst_passed = false;
+        tampered_cases.push(("multiraft_dst_passed", t4));
+        let mut t5 = sealed.clone();
+        t5.replay_turns_verified += 1;
+        tampered_cases.push(("replay_turns_verified", t5));
+        let mut t6 = sealed;
+        t6.receipt_digest = Blake3Hex64::hash_bytes(b"forged-oracle-digest");
+        tampered_cases.push(("receipt_digest", t6));
+
+        for (field, tampered) in tampered_cases {
+            let res = check_with(serde_json::to_string(&tampered)?);
+            assert!(
+                matches!(
+                    res,
+                    Err(CliError::Ouroboros(
+                        dom::OuroborosError::InvalidOracleReceipt(_)
+                    ))
+                ),
+                "expected tampered `{field}` to be rejected fail-closed, got {res:?}"
+            );
+        }
         Ok(())
     }
 }

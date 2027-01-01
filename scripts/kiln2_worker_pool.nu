@@ -12,6 +12,8 @@
 #     `britton-desktop` (local) and `aspen3` (via SSH invoking `aspen3`'s native `nu`,
 #     `onix-worktree-gc`, `agy`, and `cargo`, with local fallback if checkout/SSH unavailable).
 
+use ./kiln2_cairn_budget_lib.nu *
+
 const POOL_PLAN_SCHEMA = "kiln2.worker-pool-plan.v1"
 const POOL_EXEC_SCHEMA = "kiln2.worker-pool-exec.v1"
 const DELIVERY_BUNDLE_SCHEMA = "kiln2.change-delivery.v1"
@@ -81,48 +83,6 @@ def count-workspace-crates [repo_dir: string]: nothing -> int {
     }
     let unique_count = ($expanded | uniq | length)
     if $unique_count > 0 { $unique_count } else { ($members | length) }
-}
-
-def probe-kiln2-cairn-budget [kiln2_bin: string]: nothing -> bool {
-    if ($kiln2_bin | is-empty) { return false }
-    let res = (try { ^$kiln2_bin cairn-budget --tasks 1 --crates 1 --est-secs 1 | complete } catch { { exit_code: 1, stdout: "", stderr: "" } })
-    if $res.exit_code != 0 { return false }
-    let doc = (try { $res.stdout | from json } catch { {} })
-    (($doc.schema? | default "") == "kiln2.cairn-budget.v1")
-}
-
-def classify-cairn-budget [
-    unchecked_tasks: int
-    crate_count: int
-    est_compile_secs: int
-    kiln2_bin: string = ""
-]: nothing -> record {
-    if ($kiln2_bin | is-not-empty) {
-        let res = (try {
-            ^$kiln2_bin cairn-budget --tasks ($unchecked_tasks | into string) --crates ($crate_count | into string) --est-secs ($est_compile_secs | into string) | complete
-        } catch { { exit_code: 1, stdout: "", stderr: "" } })
-        if $res.exit_code == 0 {
-            let doc = (try { $res.stdout | from json } catch { {} })
-            if ($doc.schema? | default "") == "kiln2.cairn-budget.v1" {
-                if ($doc.single_worker_ready? | default false) {
-                    return { verdict: "single_worker_ready", split_recommended: false, suggested_slices: (if $unchecked_tasks > 0 { 1 } else { 0 }), reason: "within_single_worker_budget", classifier: "kiln2_cli" }
-                }
-                let sr = ($doc.verdict?.split_recommended? | default {})
-                return { verdict: "split_recommended", split_recommended: true, suggested_slices: ($sr.suggested_slices? | default 2 | into int), reason: ($sr.reason? | default "budget_exceeded"), classifier: "kiln2_cli" }
-            }
-        }
-    }
-    if ($unchecked_tasks <= 10) and ($crate_count <= 6) and ($est_compile_secs <= 420) {
-        return { verdict: "single_worker_ready", split_recommended: false, suggested_slices: (if $unchecked_tasks > 0 { 1 } else { 0 }), reason: "within_single_worker_budget", classifier: "nushell_fallback" }
-    }
-    let by_tasks = (if $unchecked_tasks <= 0 { 0 } else { (($unchecked_tasks + 3) // 4) })
-    let by_crates = (if $crate_count <= 0 { 0 } else { (($crate_count + 3) // 4) })
-    let by_compile = (if $est_compile_secs <= 0 { 0 } else { (($est_compile_secs + 239) // 240) })
-    let max_ab = if $by_tasks > $by_crates { $by_tasks } else { $by_crates }
-    let max_all = if $max_ab > $by_compile { $max_ab } else { $by_compile }
-    let suggested = if $max_all < 2 { 2 } else if $max_all > 6 { 6 } else { $max_all }
-    let reason = if $unchecked_tasks > 10 { "unchecked_tasks_exceeds_budget" } else if $crate_count > 6 { "crate_count_exceeds_budget" } else { "est_compile_secs_exceeds_budget" }
-    { verdict: "split_recommended", split_recommended: true, suggested_slices: $suggested, reason: $reason, classifier: "nushell_fallback" }
 }
 
 def resolve-repo-dir [repo: string]: nothing -> string {

@@ -268,17 +268,21 @@ def "main probe" [
     let desktop = (probe-desktop-llm $desktop_url)
     let aspen_8080 = (probe-aspen3-port $aspen3_host 8080)
     let aspen_18080 = (probe-aspen3-port $aspen3_host 18080)
+    let aspen_18081 = (probe-aspen3-port $aspen3_host 18081)
+    let both_hosts_green = ($desktop.reachable and $aspen_18081.reachable)
     let vram = (probe-vram-telemetry $endpoint)
     let out = {
         schema: $PROBE_SCHEMA
         observed_at_secs: (date now | format date "%s" | into int)
-        ok: ($desktop.reachable or $vram.ok)
-        ready_for_triage: $desktop.reachable
+        ok: $both_hosts_green
+        both_hosts_green: $both_hosts_green
+        ready_for_triage: $both_hosts_green
         recommended_model: $desktop.recommended_model
         desktop_llm: $desktop
         aspen3_llm: {
             port_8080: $aspen_8080
             port_18080: $aspen_18080
+            port_18081: $aspen_18081
         }
         vram_telemetry: $vram
         nix_invocations: 0

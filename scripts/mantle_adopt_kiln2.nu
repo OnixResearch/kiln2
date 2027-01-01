@@ -211,15 +211,22 @@ def "main adopt" [
         mkdir $dest_store
 
         # 1. Build static musl release binary into isolated temporary target directory (zero repo disk pollution, zero PT_INTERP/glibc).
-        # Prefer CA-pinned /mantle/store rustc via RUSTC so self-builds share the exact cross-host action_ref cache key.
+        # Prefer CA-pinned /mantle/store rustc via RUSTC whenever its sysroot ships the requested target stdlib
+        # (so native host builds share the exact cross-host action_ref cache key while musl cross-target builds
+        # cleanly fall back to a rustc with lib/rustlib/<target>).
         let ca_rustc = (resolve-ca-rustc)
+        let ca_rustc_supports_target = (
+            ($ca_rustc | is-not-empty)
+            and (($ca_rustc | path dirname | path dirname | path join "lib" "rustlib" $rust_target) | path exists)
+        )
         let musl_cc = (resolve-musl-cc $rust_target)
         let base_build_env = {
             CARGO_TARGET_DIR: $target_dir
             CARGO_INCREMENTAL: "0"
             TMPDIR: "/tmp"
+            RUSTC_WRAPPER: ""
         }
-        let rustc_build_env = if ($ca_rustc | is-not-empty) {
+        let rustc_build_env = if $ca_rustc_supports_target {
             $base_build_env | merge { RUSTC: $ca_rustc }
         } else {
             $base_build_env

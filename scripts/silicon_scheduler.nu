@@ -13,10 +13,14 @@
 #   nu scripts/silicon_scheduler.nu inventory [--profiles deploy/silicon-profiles.ncl] [--json]
 #   nu scripts/silicon_scheduler.nu place --workload <class> [--profiles deploy/silicon-profiles.ncl] [--json]
 #   nu scripts/silicon_scheduler.nu plan-all [--profiles deploy/silicon-profiles.ncl] [--json]
+#   nu scripts/silicon_scheduler.nu fleet-offers [--profiles deploy/silicon-profiles.ncl] [--endpoint http://127.0.0.1:8096] [--json]
 
 const DEFAULT_PROFILES = "deploy/silicon-profiles.ncl"
+const DEFAULT_KILN2_ENDPOINT = "http://127.0.0.1:8096"
 const EXPECTED_PROFILES_SCHEMA = "kiln2.silicon-profiles.v1"
 const EXPECTED_OFFER_SCHEMA = "molten.compute.offer.v1"
+const EXPECTED_COMPUTE_OFFERS_SCHEMA = "kiln2.compute-offers.v1"
+const MIN_VRAM_HEADROOM_BYTES = 536870912
 const NIX_INVOCATIONS = 0
 
 const SCHEDULER_NON_CLAIMS = [
@@ -655,8 +659,341 @@ def "main plan-all" [
     }
 }
 
+def sum-pool-field [pools: list<record>, field: string]: nothing -> int {
+    $pools | reduce -f 0 {|p, acc| $acc + ($p | get -o $field | default 0 | into int) }
+}
+
+def probe-host-compute-offers [host_spec: record, endpoint: string]: nothing -> record {
+    let expected_host = ($host_spec.host_id | str trim)
+    let transport = ($host_spec.transport | str trim)
+    let ssh_target = ($host_spec.ssh_target? | default "" | str trim)
+    let clean_ep = ($endpoint | str trim | str trim --right --char '/')
+    let offer_url = $"($clean_ep)/v1/compute/offers"
+
+    mut probe_errors = []
+    mut raw_json = ""
+    mut probe_source = ""
+
+    if $transport == "local" {
+        $probe_source = $"http-local:($offer_url)"
+        let http_res = (try {
+            let resp = (http get --full --raw --allow-errors --max-time 5sec --redirect-mode error $offer_url)
+            if $resp.status >= 200 and $resp.status < 300 {
+                { ok: true, text: ($resp.body | into string | str trim), err: "" }
+            } else {
+                { ok: false, text: "", err: $"HTTP_STATUS_($resp.status)" }
+            }
+        } catch {|e|
+            { ok: false, text: "", err: ($e.msg? | default "local http get failed") }
+        })
+        if $http_res.ok {
+            $raw_json = $http_res.text
+        } else {
+            $probe_errors = ($probe_errors | append $"LOCAL_COMPUTE_OFFERS_FAILED: ($http_res.err)")
+        }
+    } else if $transport == "ssh_read_only" {
+        $probe_source = $"ssh-http:($ssh_target):($offer_url)"
+        if ($ssh_target | is-empty) {
+            $probe_errors = ($probe_errors | append $"SSH_TARGET_EMPTY: host ($expected_host)")
+        } else {
+            let ssh_res = (^ssh -o BatchMode=yes -o ConnectTimeout=5 $ssh_target $"curl -fsS --max-time 5 ($offer_url)" | complete)
+            if $ssh_res.exit_code != 0 {
+                $probe_errors = ($probe_errors | append $"SSH_COMPUTE_OFFERS_FAILED: exit=($ssh_res.exit_code) ($ssh_res.stderr | str trim)")
+            } else {
+                $raw_json = ($ssh_res.stdout | str trim)
+            }
+        }
+    } else {
+        $probe_errors = ($probe_errors | append $"UNSUPPORTED_TRANSPORT: ($transport)")
+    }
+
+    if ($raw_json | is-empty) {
+        if ($probe_errors | is-empty) {
+            $probe_errors = ($probe_errors | append $"EMPTY_COMPUTE_OFFERS_PAYLOAD: ($probe_source)")
+        }
+        return {
+            host_id: $expected_host
+            reachable: false
+            source: $probe_source
+            schema: ""
+            compute_engine: ""
+            ram_total_bytes: 0
+            ram_free_bytes: 0
+            ram_used_bytes: 0
+            ram_total_mib: 0
+            ram_free_mib: 0
+            vram_total_bytes: 0
+            vram_free_bytes: 0
+            vram_used_bytes: 0
+            vram_usable_after_headroom_bytes: 0
+            vram_total_mib: 0
+            vram_free_mib: 0
+            vram_usable_after_headroom_mib: 0
+            accelerator_slots_total: 0
+            accelerator_slots_free: 0
+            pool_count: 0
+            view_count: 0
+            host_active_lease_count: 0
+            replicated_active_lease_count: 0
+            host_active_leases: []
+            replicated_active_leases: []
+            pools: []
+            views: []
+            probe_errors: $probe_errors
+        }
+    }
+
+    let parsed = (try {
+        { ok: true, doc: ($raw_json | from json), err: "" }
+    } catch {|e|
+        { ok: false, doc: {}, err: ($e.msg? | default "invalid compute offers JSON") }
+    })
+
+    if not $parsed.ok {
+        $probe_errors = ($probe_errors | append $"COMPUTE_OFFERS_JSON_INVALID: ($parsed.err)")
+        return {
+            host_id: $expected_host
+            reachable: false
+            source: $probe_source
+            schema: ""
+            compute_engine: ""
+            ram_total_bytes: 0
+            ram_free_bytes: 0
+            ram_used_bytes: 0
+            ram_total_mib: 0
+            ram_free_mib: 0
+            vram_total_bytes: 0
+            vram_free_bytes: 0
+            vram_used_bytes: 0
+            vram_usable_after_headroom_bytes: 0
+            vram_total_mib: 0
+            vram_free_mib: 0
+            vram_usable_after_headroom_mib: 0
+            accelerator_slots_total: 0
+            accelerator_slots_free: 0
+            pool_count: 0
+            view_count: 0
+            host_active_lease_count: 0
+            replicated_active_lease_count: 0
+            host_active_leases: []
+            replicated_active_leases: []
+            pools: []
+            views: []
+            probe_errors: $probe_errors
+        }
+    }
+
+    let doc = $parsed.doc
+    let resp_schema = ($doc.schema? | default "")
+    let host_id = ($doc.host_id? | default $expected_host | str trim)
+    if $resp_schema != $EXPECTED_COMPUTE_OFFERS_SCHEMA {
+        $probe_errors = ($probe_errors | append $"COMPUTE_OFFERS_SCHEMA_MISMATCH: expected ($EXPECTED_COMPUTE_OFFERS_SCHEMA), got ($resp_schema)")
+    }
+
+    let pools = (
+        ($doc.pools? | default [])
+        | each {|p|
+            {
+                id: ($p.id? | default "")
+                total: ($p.total? | default 0 | into int)
+                observed_free: ($p.observed_free? | default 0 | into int)
+                observed_used: ($p.observed_used? | default 0 | into int)
+            }
+        }
+        | sort-by id
+    )
+    let views = (
+        ($doc.views? | default [])
+        | each {|v|
+            {
+                id: ($v.id? | default "")
+                device_id: ($v.device_id? | default "")
+                backing_pools: (($v.backing_pools? | default []) | sort)
+            }
+        }
+        | sort-by id
+    )
+
+    let ram_pools = ($pools | where id == "pool:host-ram")
+    let vram_pools = ($pools | where {|p| ($p.id != "pool:host-ram") and ($p.id | str ends-with "-memory") })
+    let slot_pools = ($pools | where {|p| ($p.id != "pool:host-ram") and (not ($p.id | str ends-with "-memory")) })
+
+    let ram_total_bytes = (sum-pool-field $ram_pools "total")
+    let ram_free_bytes = (sum-pool-field $ram_pools "observed_free")
+    let ram_used_bytes = (sum-pool-field $ram_pools "observed_used")
+
+    let vram_total_bytes = (sum-pool-field $vram_pools "total")
+    let vram_free_bytes = (sum-pool-field $vram_pools "observed_free")
+    let vram_used_bytes = (sum-pool-field $vram_pools "observed_used")
+    let vram_usable = if $vram_free_bytes > $MIN_VRAM_HEADROOM_BYTES {
+        $vram_free_bytes - $MIN_VRAM_HEADROOM_BYTES
+    } else {
+        0
+    }
+
+    let accel_slots_total = (sum-pool-field $slot_pools "total")
+    let accel_slots_free = (sum-pool-field $slot_pools "observed_free")
+
+    let replicated_active = (
+        ($doc.persisted_reservations? | default [])
+        | where {|r| ($r.is_active? | default false | into bool) }
+        | each {|r|
+            let iso = ($r.isolation_plan? | default {})
+            {
+                allocation_id: ($r.allocation_id? | default "")
+                consumer_id: ($r.consumer_id? | default "")
+                host_id: ($r.host_id? | default "")
+                view_id: ($r.view_id? | default "")
+                valid_until: ($r.valid_until? | default 0 | into int)
+                cgroup_memory_max_bytes: ($iso.cgroup_memory_max_bytes? | default 0 | into int)
+            }
+        }
+        | sort-by allocation_id
+    )
+    let host_active = ($replicated_active | where host_id == $host_id)
+
+    {
+        host_id: $host_id
+        reachable: true
+        source: $probe_source
+        schema: $resp_schema
+        compute_engine: ($doc.compute_engine? | default "")
+        ram_total_bytes: $ram_total_bytes
+        ram_free_bytes: $ram_free_bytes
+        ram_used_bytes: $ram_used_bytes
+        ram_total_mib: ($ram_total_bytes // 1048576)
+        ram_free_mib: ($ram_free_bytes // 1048576)
+        vram_total_bytes: $vram_total_bytes
+        vram_free_bytes: $vram_free_bytes
+        vram_used_bytes: $vram_used_bytes
+        vram_usable_after_headroom_bytes: $vram_usable
+        vram_total_mib: ($vram_total_bytes // 1048576)
+        vram_free_mib: ($vram_free_bytes // 1048576)
+        vram_usable_after_headroom_mib: ($vram_usable // 1048576)
+        accelerator_slots_total: $accel_slots_total
+        accelerator_slots_free: $accel_slots_free
+        pool_count: ($pools | length)
+        view_count: ($views | length)
+        host_active_lease_count: ($host_active | length)
+        replicated_active_lease_count: ($replicated_active | length)
+        host_active_leases: $host_active
+        replicated_active_leases: $replicated_active
+        pools: $pools
+        views: $views
+        probe_errors: $probe_errors
+    }
+}
+
+# Query live `GET /v1/compute/offers` across all fleet hosts and emit a deterministic multi-host silicon report.
+def "main fleet-offers" [
+    --profiles: string = $DEFAULT_PROFILES       # Path to silicon profiles Nickel contract
+    --endpoint: string = $DEFAULT_KILN2_ENDPOINT # kiln2 HTTP endpoint per host
+    --json                                       # Emit structured JSON output
+] {
+    let profiles_meta = (load-silicon-profiles $profiles)
+    let raw_hosts = (
+        $profiles_meta.doc.fleet_hosts
+        | each {|h| probe-host-compute-offers $h $endpoint }
+        | sort-by host_id
+    )
+    let all_reachable = ($raw_hosts | all {|h| $h.reachable and ($h.probe_errors | is-empty) })
+
+    let fleet_ram_total_bytes = ($raw_hosts | reduce -f 0 {|h, acc| $acc + $h.ram_total_bytes })
+    let fleet_ram_free_bytes = ($raw_hosts | reduce -f 0 {|h, acc| $acc + $h.ram_free_bytes })
+    let fleet_vram_total_bytes = ($raw_hosts | reduce -f 0 {|h, acc| $acc + $h.vram_total_bytes })
+    let fleet_vram_free_bytes = ($raw_hosts | reduce -f 0 {|h, acc| $acc + $h.vram_free_bytes })
+    let fleet_vram_usable_bytes = ($raw_hosts | reduce -f 0 {|h, acc| $acc + $h.vram_usable_after_headroom_bytes })
+    let fleet_slots_total = ($raw_hosts | reduce -f 0 {|h, acc| $acc + $h.accelerator_slots_total })
+    let fleet_slots_free = ($raw_hosts | reduce -f 0 {|h, acc| $acc + $h.accelerator_slots_free })
+
+    let all_leases = (
+        $raw_hosts
+        | each {|h| $h.replicated_active_leases }
+        | flatten
+        | uniq-by allocation_id
+        | sort-by allocation_id
+    )
+
+    let hosts_out = ($raw_hosts | each {|h| $h | reject replicated_active_leases })
+
+    let canonical_payload = ({
+        schema: "kiln2.fleet-compute-offers.v1"
+        min_vram_headroom_bytes: $MIN_VRAM_HEADROOM_BYTES
+        hosts: ($hosts_out | each {|h|
+            {
+                host_id: $h.host_id
+                reachable: $h.reachable
+                ram_total_bytes: $h.ram_total_bytes
+                ram_free_bytes: $h.ram_free_bytes
+                vram_total_bytes: $h.vram_total_bytes
+                vram_free_bytes: $h.vram_free_bytes
+                accelerator_slots_total: $h.accelerator_slots_total
+                accelerator_slots_free: $h.accelerator_slots_free
+                host_active_lease_count: $h.host_active_lease_count
+                replicated_active_lease_count: $h.replicated_active_lease_count
+            }
+        })
+        fleet_active_lease_ids: ($all_leases | get allocation_id)
+    } | to json --raw)
+    let fleet_offers_digest = (blake3-text $canonical_payload)
+
+    let report = {
+        schema: "kiln2.fleet-compute-offers.v1"
+        observed_at_secs: (date now | format date "%s" | into int)
+        nix_invocations: $NIX_INVOCATIONS
+        min_vram_headroom_bytes: $MIN_VRAM_HEADROOM_BYTES
+        profiles_schema: $profiles_meta.schema_version
+        profiles_digest: $profiles_meta.profiles_digest
+        fleet_offers_digest: $fleet_offers_digest
+        host_count: ($hosts_out | length)
+        all_reachable: $all_reachable
+        fleet_totals: {
+            ram_total_bytes: $fleet_ram_total_bytes
+            ram_free_bytes: $fleet_ram_free_bytes
+            ram_total_mib: ($fleet_ram_total_bytes // 1048576)
+            ram_free_mib: ($fleet_ram_free_bytes // 1048576)
+            vram_total_bytes: $fleet_vram_total_bytes
+            vram_free_bytes: $fleet_vram_free_bytes
+            vram_usable_after_headroom_bytes: $fleet_vram_usable_bytes
+            vram_total_mib: ($fleet_vram_total_bytes // 1048576)
+            vram_free_mib: ($fleet_vram_free_bytes // 1048576)
+            vram_usable_after_headroom_mib: ($fleet_vram_usable_bytes // 1048576)
+            accelerator_slots_total: $fleet_slots_total
+            accelerator_slots_free: $fleet_slots_free
+            active_lease_count: ($all_leases | length)
+        }
+        fleet_active_leases: $all_leases
+        hosts: $hosts_out
+        non_claims: $SCHEDULER_NON_CLAIMS
+    }
+
+    if $json {
+        print ($report | to json --indent 2)
+    } else {
+        let rows = ($hosts_out | each {|h|
+            {
+                host_id: $h.host_id
+                reachable: $h.reachable
+                ram_free_mib: $h.ram_free_mib
+                ram_total_mib: $h.ram_total_mib
+                vram_free_mib: $h.vram_free_mib
+                vram_usable_mib: $h.vram_usable_after_headroom_mib
+                vram_total_mib: $h.vram_total_mib
+                accel_slots: $"($h.accelerator_slots_free)/($h.accelerator_slots_total)"
+                host_leases: $h.host_active_lease_count
+                replicated_leases: $h.replicated_active_lease_count
+            }
+        })
+        print $rows
+        print $"fleet_offers_digest: ($fleet_offers_digest)"
+    }
+    if not $all_reachable {
+        exit 1
+    }
+}
+
 # Local Silicon Accelerator Workload Scheduler CLI.
 def main [] {
-    print "Usage: nu scripts/silicon_scheduler.nu <inventory|place|plan-all> [flags]"
+    print "Usage: nu scripts/silicon_scheduler.nu <inventory|place|plan-all|fleet-offers> [flags]"
     print $"Default profiles: ($DEFAULT_PROFILES)"
 }

@@ -16,6 +16,7 @@ pub mod ouroboros;
 pub mod pqc;
 pub mod preserves;
 pub mod rsi;
+pub mod silicon_placement;
 
 pub use authority::{
     AdmittedHostControlTarget, AuthorizedFetch, ConsumeOnceReplayLedger, HostControlAdmissionError,
@@ -111,4 +112,8 @@ pub use rsi::{
     REQUIRED_MUTANT_KILL_BPS, RSI_PROMOTION_SCHEMA, RsiError, RsiMetricsVector,
     RsiPromotionVerdict, RsiVerificationEvidence, evaluate_anti_goodhart_rsi_gate,
     evaluate_pareto_dominance, verify_ouroboros_rsi_evidence_chain,
+};
+pub use silicon_placement::{
+    ActiveAllocation, HostSiliconSnapshot, MIN_VRAM_HEADROOM_BYTES, PlacementDecision,
+    PlacementDenialReason, PlacementRequest, WorkloadPriority, plan_fleet_placement,
 };

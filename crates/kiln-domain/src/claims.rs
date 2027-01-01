@@ -413,6 +413,7 @@ impl ClaimRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     fn req(session: &str, host: &str, unit: &str, now_ms: u64, lease_ms: u64) -> ClaimRequest {
         let mut scopes = BTreeSet::new();

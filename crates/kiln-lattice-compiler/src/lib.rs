@@ -8,6 +8,7 @@ pub mod incidents;
 pub mod promotion;
 pub mod reconnect;
 pub mod rising_tide_mandate;
+pub mod speculative_dispatch;
 pub mod wave_dispatch;
 
 pub use compiler::{
@@ -73,6 +74,11 @@ pub use rising_tide_mandate::{
     VALENCE_EVIDENCE_ENVELOPE_SCHEMA, ValenceEvidenceEnvelope, enforce_rising_tide_mandate,
     evaluate_authentication, evaluate_rising_tide_mandate, mandate_provenance_satisfies_strict,
     required_non_claims,
+};
+pub use speculative_dispatch::{
+    DispatchAdmissionPolicy, DispatchRejectReason, DispatchRoute, MAX_SPECULATIVE_BATCH_SIZE,
+    ProofReceiptRef, RepoTier, SPECULATIVE_DISPATCH_SCHEMA, SpeculativeTrainBatch,
+    SpeculativeTrainItem, evaluate_speculative_dispatch, speculative_dispatch_digest,
 };
 pub use wave_dispatch::{
     CAP_ASPEN_CORE, CAP_AUTONOMOUS_NON_TCB, CAP_MANTLE_NO_NIX, CAP_TCB_HUMAN_BAN5,

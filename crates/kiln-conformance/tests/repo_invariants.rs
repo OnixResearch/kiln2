@@ -743,9 +743,9 @@ fips204 = { version = \"0.5.2\", default-features = false, features = [\"ml-dsa-
 
 #[test]
 fn pqc_ml_dsa_87_and_hybrid_signature_conformance_fails_closed() -> Result<(), ConformanceError> {
-    use ed25519_dalek::{Signer as EdSigner, SigningKey as EdSigningKey};
     use fips204::ml_dsa_87::KG;
     use fips204::traits::{KeyGen, SerDes, Signer as MlDsaSigner};
+    use kiln_domain::sign_ed25519_seed;
 
     let (mldsa_key, mldsa_secret) = KG::keygen_from_seed(&[31_u8; 32]);
     let (other_mldsa_key, _other_mldsa_secret) = KG::keygen_from_seed(&[37_u8; 32]);
@@ -783,11 +783,8 @@ fn pqc_ml_dsa_87_and_hybrid_signature_conformance_fails_closed() -> Result<(), C
     );
 
     // Valid Hybrid Ed25519 + ML-DSA-87 receipt verification.
-    let ed_signing = EdSigningKey::from_bytes(&[41_u8; 32]);
-    let ed_verifying = ed_signing.verifying_key().to_bytes();
-    let other_ed_signing = EdSigningKey::from_bytes(&[43_u8; 32]);
-    let other_ed_verifying = other_ed_signing.verifying_key().to_bytes();
-    let ed_sig = ed_signing.sign(message).to_bytes();
+    let (ed_verifying, ed_sig) = sign_ed25519_seed(&[41_u8; 32], message);
+    let (other_ed_verifying, _) = sign_ed25519_seed(&[43_u8; 32], message);
 
     let mut hybrid_pk = Vec::with_capacity(HYBRID_ED25519_ML_DSA_87_PUBLIC_KEY_BYTES);
     hybrid_pk.extend_from_slice(&ed_verifying);
@@ -981,5 +978,171 @@ fn hotpath_rust_kernels_and_thin_nu_wrapper_ratchet_hold() -> Result<(), Conform
         .map_err(|e| ConformanceError::InvariantViolation(e.to_string()))?;
     assert_eq!(routed.selected_host, "aspen3");
     assert_eq!(routed.molten_compute_reserve_argv.len(), 14);
+    Ok(())
+}
+
+#[test]
+fn default_uds_socket_routing_scoped_to_8096() -> Result<(), ConformanceError> {
+    let hook = read_repo_file("scripts/kiln2_claim_hook.nu")?;
+    let hook_uds_fn = hook
+        .split("def kiln2-uds-post")
+        .nth(1)
+        .and_then(|rest| rest.split("\ndef ").next())
+        .ok_or_else(|| {
+            ConformanceError::InvariantViolation(
+                "scripts/kiln2_claim_hook.nu missing `def kiln2-uds-post`".into(),
+            )
+        })?;
+    assert!(
+        hook_uds_fn.contains("\"/run/kiln2/kiln2.sock\""),
+        "kiln2-uds-post must reference default /run/kiln2/kiln2.sock"
+    );
+    assert!(
+        hook_uds_fn.contains(":8096"),
+        "kiln2-uds-post must gate default /run/kiln2/kiln2.sock auto-binding on :8096"
+    );
+    assert!(
+        !hook_uds_fn.contains("default \"/run/kiln2/kiln2.sock\""),
+        "kiln2-uds-post must not unconditionally default KILN2_UDS_SOCKET to /run/kiln2/kiln2.sock"
+    );
+    let gate_pos = hook_uds_fn.find(":8096").ok_or_else(|| {
+        ConformanceError::InvariantViolation("missing :8096 gate in kiln2-uds-post".into())
+    })?;
+    let sock_pos = hook_uds_fn
+        .find("\"/run/kiln2/kiln2.sock\"")
+        .ok_or_else(|| {
+            ConformanceError::InvariantViolation("missing default sock in kiln2-uds-post".into())
+        })?;
+    assert!(
+        gate_pos < sock_pos,
+        "kiln2-uds-post must check :8096 before returning /run/kiln2/kiln2.sock"
+    );
+
+    let cli_main = read_repo_file("crates/kiln-cli/src/main.rs")?;
+    let uds_assign = cli_main
+        .split("st.live_uds_socket =")
+        .nth(1)
+        .and_then(|rest| rest.split(';').next())
+        .ok_or_else(|| {
+            ConformanceError::InvariantViolation(
+                "crates/kiln-cli/src/main.rs missing `st.live_uds_socket =` assignment".into(),
+            )
+        })?;
+    assert!(
+        uds_assign.contains("\"/run/kiln2/kiln2.sock\""),
+        "st.live_uds_socket assignment must reference default /run/kiln2/kiln2.sock"
+    );
+    assert!(
+        uds_assign.contains(":8096"),
+        "st.live_uds_socket must scope default /run/kiln2/kiln2.sock auto-binding to :8096"
+    );
+    assert!(
+        uds_assign.contains("filter(") || uds_assign.contains("if "),
+        "st.live_uds_socket must conditionally filter endpoint before auto-binding /run/kiln2/kiln2.sock"
+    );
+    assert!(
+        !uds_assign.contains("unwrap_or_else(|| \"/run/kiln2/kiln2.sock\""),
+        "st.live_uds_socket must never unconditionally fallback to /run/kiln2/kiln2.sock"
+    );
+    Ok(())
+}
+
+#[test]
+fn trace_replay_handles_compute_reserve_and_large_capsules() -> Result<(), ConformanceError> {
+    let server_rs = read_repo_file("crates/kiln-cli/src/server.rs")?;
+    let replay_fn = server_rs
+        .split("fn replay_one_turn(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n    fn ").next())
+        .ok_or_else(|| {
+            ConformanceError::InvariantViolation(
+                "crates/kiln-cli/src/server.rs missing `fn replay_one_turn(`".into(),
+            )
+        })?;
+    assert!(
+        replay_fn.contains("\"compute_reserve\""),
+        "replay_one_turn must explicitly handle \"compute_reserve\" turns"
+    );
+
+    assert!(
+        server_rs.contains("MAX_FLEET_HTTP_BYTES"),
+        "server.rs must declare MAX_FLEET_HTTP_BYTES"
+    );
+    let body_max_line = server_rs
+        .lines()
+        .find(|line| line.contains("body_max") && line.contains("/v1/trace/replay"))
+        .ok_or_else(|| {
+            ConformanceError::InvariantViolation(
+                "crates/kiln-cli/src/server.rs must define elevated bounded body_max for /v1/trace/replay"
+                    .into(),
+            )
+        })?;
+    assert!(
+        body_max_line.contains("saturating_mul("),
+        "body_max for /v1/trace/replay must scale MAX_FLEET_HTTP_BYTES via bounded saturating_mul: {body_max_line}"
+    );
+    assert!(
+        server_rs.contains("content_len > body_max"),
+        "HTTP reader must enforce bounded content_len > body_max check"
+    );
+    assert!(
+        server_rs.contains("\"/v1/trace/replay\" => return jr(handle_trace_replay(&req))"),
+        "server.rs must route /v1/trace/replay to handle_trace_replay"
+    );
+    Ok(())
+}
+
+#[test]
+fn wasm_actor_verifier_rejects_empty_stubs() -> Result<(), ConformanceError> {
+    let fabric_rs = read_repo_file("crates/kiln-aspen-actors/src/fabric.rs")?;
+    let verifier_fn = fabric_rs
+        .split("pub fn verify_wasm_actor_component(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n    pub fn ").next())
+        .ok_or_else(|| {
+            ConformanceError::InvariantViolation(
+                "crates/kiln-aspen-actors/src/fabric.rs missing `pub fn verify_wasm_actor_component(`"
+                    .into(),
+            )
+        })?;
+    assert!(
+        verifier_fn.contains("bytes_len < 128"),
+        "verify_wasm_actor_component must enforce bytes_len >= 128"
+    );
+    assert!(
+        verifier_fn.contains("export_count < 2"),
+        "verify_wasm_actor_component must enforce export_count >= 2"
+    );
+
+    let guest_rs = read_repo_file("crates/kiln-aspen-actors/src/bin/guest.rs")?;
+    assert!(
+        guest_rs.contains("#![forbid(unsafe_code)]"),
+        "crates/kiln-aspen-actors/src/bin/guest.rs must declare #![forbid(unsafe_code)]"
+    );
+    assert!(
+        guest_rs.contains("KilnFabricComponent"),
+        "crates/kiln-aspen-actors/src/bin/guest.rs must link real KilnFabricComponent"
+    );
+
+    // Behavioral negative-DENY: 8-byte empty Wasm stub MUST be rejected.
+    let empty_stub = [0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    assert!(
+        kiln_aspen_actors::verify_wasm_actor_component(&empty_stub).is_err(),
+        "verify_wasm_actor_component must reject 8-byte empty Wasm stub"
+    );
+
+    // Behavioral negative-DENY: >=128-byte Wasm with only 1 export MUST also be rejected.
+    let mut one_export_stub = Vec::from(empty_stub);
+    // Custom section (id=0, len=120) filled with zeros to exceed 128 bytes.
+    one_export_stub.push(0x00);
+    one_export_stub.push(120);
+    one_export_stub.extend_from_slice(&[0u8; 120]);
+    // Export section (id=7, len=5): 1 export named "a" (func 0).
+    one_export_stub.extend_from_slice(&[0x07, 0x05, 0x01, 0x01, b'a', 0x00, 0x00]);
+    assert!(one_export_stub.len() >= 128);
+    assert!(
+        kiln_aspen_actors::verify_wasm_actor_component(&one_export_stub).is_err(),
+        "verify_wasm_actor_component must reject stub with < 2 exports"
+    );
     Ok(())
 }

@@ -1043,13 +1043,14 @@ def_fns! {
     async fn dispatch_fleet_http_async(ctx: &Arc<ServeCtx>, req: HttpReq) -> (u16, &'static str, Option<String>, Arc<Vec<u8>>) {
         let t0 = Instant::now();
         let (path_log, tp_hdr) = match &req { Ok(v) => (v.path.clone(), v.hdr("traceparent").map(str::to_owned)), Err(_) => ("<parse_err>".into(), None) };
-        let res = dispatch_fleet_http_inner(ctx, req).await;
+        let (code, ct, extra, body) = dispatch_fleet_http_inner(ctx, req).await;
         let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         ctx.telemetry.record_stage(crate::telemetry::ComponentStage::TotalRequest, dur_us);
-        let (tid, sid, pid, _tp) = ctx.telemetry.parse_or_new_traceparent(tp_hdr.as_deref());
+        let (tid, sid, pid, tp_out) = ctx.telemetry.parse_or_new_traceparent(tp_hdr.as_deref());
         let start_ns = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()).unwrap_or(u64::MAX);
-        ctx.telemetry.record_span(crate::telemetry::OtelSpan { trace_id: tid, span_id: sid, parent_span_id: pid, name: path_log.clone(), stage: crate::telemetry::ComponentStage::TotalRequest, start_unix_ns: start_ns, duration_us: dur_us, status_code: if res.0 < 400 { "OK".into() } else { format!("ERR_{}", res.0) }, attributes: serde_json::json!({"http.route": path_log, "http.status_code": res.0}) });
-        res
+        ctx.telemetry.record_span(crate::telemetry::OtelSpan { trace_id: tid, span_id: sid, parent_span_id: pid, name: path_log.clone(), stage: crate::telemetry::ComponentStage::TotalRequest, start_unix_ns: start_ns, duration_us: dur_us, status_code: if code < 400 { "OK".into() } else { format!("ERR_{code}") }, attributes: serde_json::json!({"http.route": path_log, "http.status_code": code}) });
+        let merged_extra = Some(match extra { Some(ex) => format!("{ex}traceparent: {tp_out}\r\n"), None => format!("traceparent: {tp_out}\r\n") });
+        (code, ct, merged_extra, body)
     }
     async fn dispatch_fleet_http_inner(ctx: &Arc<ServeCtx>, req: HttpReq) -> (u16, &'static str, Option<String>, Arc<Vec<u8>>) {
         let jr = |(c, b): (u16, String)| (c, "application/json", None, Arc::new(b.into_bytes()));
@@ -5194,6 +5195,288 @@ mod tests {
             );
             Ok::<(), Box<dyn Error>>(())
         })?;
+        Ok(())
+    }
+
+    #[test]
+    fn wave42_otel_spans_and_traceparent_header_over_http() -> TestResult {
+        let dir = std::env::temp_dir().join(format!(
+            "kiln2-w42-otel-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        fs::create_dir_all(&dir)?;
+        let (node_a, node_b) = (
+            Blake3Hex64::hash_bytes(b"w42-otel-node-a").to_hex(),
+            Blake3Hex64::hash_bytes(b"w42-otel-node-b").to_hex(),
+        );
+        let snap_path = dir.join("otel.snap.json");
+        let env = valid_redb_envelope("wave42-otel", 1, 1, 1, &node_a)?;
+        fs::write(&snap_path, serde_json::to_string(&env)?)?;
+
+        let probe_ln = TcpListener::bind("127.0.0.1:0")?;
+        let addr = probe_ln.local_addr()?.to_string();
+        drop(probe_ln);
+        let eps = LiveEndpoints {
+            aspen_endpoint: None,
+            lattice_endpoint: None,
+            fabric_peer: Some(format!("iroh://{node_b}@192.168.1.12:9444")),
+            authority_response_path: None,
+        };
+        let cfg = FleetServerConfig {
+            bind: addr.clone(),
+            generation: 1,
+            max_requests: 4,
+            redb_snapshot_path: Some(snap_path.display().to_string()),
+            peer_trust_root: Some(node_b),
+            local_node_id: Some(node_a),
+            role: NodeRole::Leader,
+            ..FleetServerConfig::default()
+        };
+        let srv = std::thread::spawn(move || serve_fleet_http(&cfg, &eps, "wave42-otel"));
+        let mut ready = false;
+        for _ in 0..80 {
+            if TcpStream::connect(&addr).is_ok() {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(ready, "server failed to bind {addr}");
+
+        let send_raw = |raw: &str| -> Result<String, Box<dyn Error>> {
+            let mut s = TcpStream::connect(&addr)?;
+            s.set_read_timeout(Some(Duration::from_secs(3)))?;
+            s.write_all(raw.as_bytes())?;
+            let mut buf = String::new();
+            s.read_to_string(&mut buf)?;
+            Ok(buf)
+        };
+
+        let trace_id = "0123456789abcdef0123456789abcdef";
+        let parent_span = "fedcba9876543210";
+        let r1 = send_raw(&format!(
+            "GET /v1/health HTTP/1.1\r\nHost: localhost\r\ntraceparent: 00-{trace_id}-{parent_span}-01\r\nConnection: close\r\n\r\n"
+        ))?;
+        assert!(r1.starts_with("HTTP/1.1 200"), "r1={r1}");
+        assert!(
+            r1.to_ascii_lowercase()
+                .contains(&format!("traceparent: 00-{trace_id}-")),
+            "response must propagate traceparent header, got:\n{r1}"
+        );
+
+        let r2 = send_raw(
+            "POST /v1/otel/spans HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )?;
+        assert!(
+            r2.starts_with("HTTP/1.1 405"),
+            "POST /v1/otel/spans must be 405, got:\n{r2}"
+        );
+
+        let r3 = send_raw(
+            "GET /v1/otel/spans HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )?;
+        assert!(r3.starts_with("HTTP/1.1 200"), "r3={r3}");
+        let body3 = r3.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+        let spans_val: serde_json::Value = serde_json::from_str(body3)?;
+        assert_eq!(spans_val["schema"], "kiln2.otel.spans.v1");
+        let spans_arr = spans_val["spans"].as_array().ok_or("spans array missing")?;
+        assert!(
+            spans_arr.iter().any(|sp| sp["trace_id"] == trace_id
+                && sp["parent_span_id"] == parent_span
+                && sp["name"] == "/v1/health"),
+            "recorded spans must contain propagated /v1/health span: {spans_val}"
+        );
+
+        let r4 =
+            send_raw("GET /v1/metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+        assert!(r4.starts_with("HTTP/1.1 200"), "r4={r4}");
+        let body4 = r4.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+        let metrics_val: serde_json::Value = serde_json::from_str(body4)?;
+        assert!(
+            metrics_val["telemetry"]["stages"]["total_request"]["count"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 3,
+            "expected >=3 total_request samples in {metrics_val}"
+        );
+        assert!(
+            metrics_val["telemetry"]["stages"]["http_parse"]["count"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 4,
+            "expected >=4 http_parse samples in {metrics_val}"
+        );
+
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn wave42_real_multiraft_node_host_dst_partitions_and_convergence() -> TestResult {
+        use molten_raft_core::model::{ReplicaEvent, ReplicaRole};
+        use molten_raft_runtime::multiraft::ScopedWireFrame;
+
+        let voters = BTreeSet::from([
+            "node-a".to_owned(),
+            "node-b".to_owned(),
+            "node-c".to_owned(),
+        ]);
+        let gid = asp::SdlcPartition::Claims.group_id();
+        let make_host = |nid: &str| -> Result<MultiRaftNodeHost, Box<dyn Error>> {
+            let store = MultiRaftRedbStore::in_memory()?;
+            let mut host = MultiRaftNodeHost::new(store);
+            let rk = molten_raft_core::multiraft::MultiRaftRoutingKey::new(
+                gid,
+                molten_raft_core::model::RaftEngineProfile::Dynamic,
+                1,
+            )?;
+            host.register_group(mk! { MultiRaftGroupConfig {
+                routing_key: rk,
+                node_id: nid.to_owned(),
+                group_name: "kiln2-claims-dst".into(),
+                command_schema: "kiln2.aspen.claims.v1".into(),
+                initial_voters: voters.clone(),
+                initial_learners: BTreeSet::new(),
+                min_safe_voters: 3,
+                snapshot_threshold: 64,
+                fencing_epoch: 1
+            } })?;
+            Ok(host)
+        };
+        let mut hosts = [
+            make_host("node-a")?,
+            make_host("node-b")?,
+            make_host("node-c")?,
+        ];
+        let mut rng = 0x5eed_cafe_1234_5678u64;
+        let mut next_rand = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let mut in_flight: Vec<(usize, ScopedWireFrame)> = Vec::new();
+        let node_idx = |id: &str| match id {
+            "node-a" => Some(0usize),
+            "node-b" => Some(1usize),
+            "node-c" => Some(2usize),
+            _ => None,
+        };
+
+        let timer_ref = hosts[0]
+            .group_state(gid)
+            .ok_or("missing claims group")?
+            .active_election_timer_ref
+            .clone();
+        let r0 = hosts[0].step_group(gid, ReplicaEvent::ElectionTimeout { timer_ref })?;
+        for f in r0.outbound_frames {
+            if let Some(dst) = node_idx(&f.envelope.to) {
+                in_flight.push((dst, f));
+            }
+        }
+
+        let mut proposed = 0u64;
+        for tick in 0..45u32 {
+            let isolated_c = (10..22).contains(&tick);
+            if in_flight.len() > 1 {
+                let len = in_flight.len();
+                let a = usize::try_from(next_rand()).unwrap_or(0) % len;
+                let b = usize::try_from(next_rand()).unwrap_or(0) % len;
+                in_flight.swap(a, b);
+            }
+            let batch = std::mem::take(&mut in_flight);
+            for (dst, frame) in batch {
+                let src_is_c = frame.envelope.from == "node-c";
+                if isolated_c && (dst == 2 || src_is_c) {
+                    continue;
+                }
+                if (5..25).contains(&tick) && (next_rand() % 100) < 15 {
+                    continue;
+                }
+                if let Ok(rep) = hosts[dst].deliver_scoped_frame(frame) {
+                    for out in rep.outbound_frames {
+                        if let Some(ndst) = node_idx(&out.envelope.to) {
+                            in_flight.push((ndst, out));
+                        }
+                    }
+                }
+            }
+
+            let mut leader_by_term: BTreeMap<u64, usize> = BTreeMap::new();
+            let mut current_leader: Option<usize> = None;
+            for (i, h) in hosts.iter().enumerate() {
+                if let Some(gs) = h.group_state(gid)
+                    && gs.role == ReplicaRole::Leader
+                {
+                    if let Some(prev) = leader_by_term.insert(gs.current_term, i) {
+                        panic!(
+                            "split-brain: nodes {prev} and {i} both Leader in term {} at tick {tick}",
+                            gs.current_term
+                        );
+                    }
+                    current_leader = Some(i);
+                }
+            }
+
+            if let Some(li) = current_leader {
+                if proposed < 6 && tick % 3 == 0 {
+                    proposed += 1;
+                    let payload = format!("cmd-{proposed}").into_bytes();
+                    let cmd_ref = format!("blake3:{}", Blake3Hex64::hash_bytes(&payload).to_hex());
+                    if let Ok(rep) = hosts[li].propose_command(gid, cmd_ref, payload) {
+                        for out in rep.outbound_frames {
+                            if let Some(ndst) = node_idx(&out.envelope.to) {
+                                in_flight.push((ndst, out));
+                            }
+                        }
+                    }
+                }
+                if let Ok(rep) = hosts[li].step_group(gid, ReplicaEvent::HeartbeatTimeout) {
+                    for out in rep.outbound_frames {
+                        if let Some(ndst) = node_idx(&out.envelope.to) {
+                            in_flight.push((ndst, out));
+                        }
+                    }
+                }
+            } else if tick % 4 == 0 {
+                let cand = usize::try_from(tick % 2).unwrap_or(0);
+                if let Some(gs) = hosts[cand].group_state(gid) {
+                    let tref = gs.active_election_timer_ref.clone();
+                    if let Ok(rep) = hosts[cand]
+                        .step_group(gid, ReplicaEvent::ElectionTimeout { timer_ref: tref })
+                    {
+                        for out in rep.outbound_frames {
+                            if let Some(ndst) = node_idx(&out.envelope.to) {
+                                in_flight.push((ndst, out));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let commits: Vec<u64> = hosts
+            .iter()
+            .filter_map(|h| h.group_state(gid).map(|gs| gs.commit_index))
+            .collect();
+        assert_eq!(commits.len(), 3);
+        assert!(
+            commits[0] >= 3 && commits[1] >= 3 && commits[2] >= 3,
+            "all 3 real MultiRaftNodeHosts must converge after partition heal, got commits={commits:?}"
+        );
+        assert_eq!(
+            commits[0], commits[1],
+            "quorum commits must match: {commits:?}"
+        );
+        assert_eq!(
+            commits[1], commits[2],
+            "partitioned node-c must catch up to leader commit_index after heal: {commits:?}"
+        );
         Ok(())
     }
 }

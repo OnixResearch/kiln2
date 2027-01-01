@@ -970,7 +970,9 @@ def "main run" [
     let claim_id = ($claim_doc.lease.id? | default "")
     let claim_fence = ($claim_doc.lease.fence? | default 1 | into int)
 
-    let target_dir = $"/tmp/kiln2-worker-($nu.pid)"
+    let repo_cache_slug = ($cand.repo | str replace --all "/" "-")
+    let target_dir = ($env.HOME | path join ".cache" "kiln2-worker-target" $repo_cache_slug)
+    mkdir $target_dir
     let wt_slug = $"kiln2-auto-($cand.slug)"
     let branch_name = $"kiln2/auto/($cand.slug)"
     let started_secs = (date now | format date "%s" | into int)
@@ -1392,10 +1394,7 @@ def "main run" [
         }
     })
 
-    # Stage 9: Unconditional deterministic cleanup (target dir + kiln2 claim release!)
-    if ($target_dir | path exists) {
-        try { rm -rf $target_dir } catch {}
-    }
+    # Stage 9: Unconditional deterministic claim release (preserve per-repo cargo target cache for reuse!)
     let rel_res = (^nu $claim_hook release --claim $claim_id --fence $claim_fence | complete)
     let claim_released = ($rel_res.exit_code == 0)
 

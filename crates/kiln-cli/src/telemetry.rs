@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 use std::sync::{
     Mutex,
     atomic::{AtomicU64, Ordering::Relaxed},
@@ -20,13 +19,14 @@ def_fns! {
         pub fn snapshot(&self) -> StageLatencySummary { let (c, m) = (self.count.load(Relaxed), self.max.load(Relaxed)); if c == 0 { return StageLatencySummary::default(); } let p = |q: u128| { let (t, mut a) = ((u128::from(c) * q).div_ceil(100), 0u128); for (i, b) in self.buckets.iter().enumerate() { a += u128::from(b.load(Relaxed)); if a >= t { let lim = if i < 23 { (1u64 << i).min(m) } else { m }; return u64::from(i > 0) * lim; } } m }; StageLatencySummary { count: c, avg_us: self.sum.load(Relaxed) / c, p50_us: p(50), p95_us: p(95), p99_us: p(99), max_us: m } }
     }
     #[derive(Debug, Clone, PartialEq, Eq, Serialize)] pub struct OtelSpan { pub trace_id: String, pub span_id: String, pub parent_span_id: Option<String>, pub name: String, pub stage: ComponentStage, pub start_unix_ns: u64, pub duration_us: u64, pub status_code: String, pub attributes: Value }
-    #[derive(Default)] pub struct TelemetryRegistry { stages: [StageHistogram; 7], spans: Mutex<VecDeque<OtelSpan>>, seq: AtomicU64 }
+    pub struct TelemetryRegistry { stages: [StageHistogram; 7], spans: [Mutex<Option<OtelSpan>>; MAX_RETAINED_SPANS], span_cursor: AtomicU64, seq: AtomicU64 }
+    impl Default for TelemetryRegistry { fn default() -> Self { Self { stages: std::array::from_fn(|_| StageHistogram::default()), spans: std::array::from_fn(|_| Mutex::new(None)), span_cursor: AtomicU64::new(0), seq: AtomicU64::new(0) } } }
     impl TelemetryRegistry {
         pub fn record_stage(&self, stage: ComponentStage, duration_us: u64) { if let Some(h) = self.stages.get(stage.index()) { h.record_us(duration_us); } }
-        pub fn record_span(&self, span: OtelSpan) { if let Ok(mut q) = self.spans.lock() { if q.len() >= MAX_RETAINED_SPANS { let _ = q.pop_front(); } q.push_back(span); } }
+        pub fn record_span(&self, span: OtelSpan) { let idx = usize::try_from(self.span_cursor.fetch_add(1, Relaxed) % (MAX_RETAINED_SPANS as u64)).unwrap_or(0); if let Some(slot) = self.spans.get(idx) && let Ok(mut g) = slot.try_lock() { *g = Some(span); } }
         pub fn parse_or_new_traceparent(&self, hdr: Option<&str>) -> (String, String, Option<String>, String) { let id = || self.seq.fetch_add(1, Relaxed).wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15).max(1); let ok = |s: &str, l: usize, nz: bool| s.len() == l && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) && (!nz || s.bytes().any(|b| b != b'0')); let (sid, p): (String, Vec<_>) = (format!("{:016x}", id()), hdr.unwrap_or("").trim().split('-').collect()); let (tid, pid, fl) = match p.as_slice() { ["00", t, s, f] if ok(t, 32, true) && ok(s, 16, true) && ok(f, 2, false) => ((*t).to_owned(), Some((*s).to_owned()), *f), _ => (format!("{:016x}{:016x}", id(), id()), None, "01") }; let tp = format!("00-{tid}-{sid}-{fl}"); (tid, sid, pid, tp) }
-        pub fn snapshot_json(&self) -> Value { let m: Map<String, Value> = "http_parse,auth_check,actor_queue,state_apply,redb_commit,iroh_replicate,total_request".split(',').zip(&self.stages).map(|(k, h)| (k.into(), json!(h.snapshot()))).collect(); json!({"schema": "kiln2.telemetry.v1", "max_retained_spans": MAX_RETAINED_SPANS, "retained_spans": self.spans.lock().map_or(0, |q| q.len()), "stages": m}) }
-        pub fn otel_spans_json(&self) -> Value { let s: Vec<_> = self.spans.lock().map(|q| q.iter().cloned().collect()).unwrap_or_default(); json!({"schema": "kiln2.otel.spans.v1", "max_retained_spans": MAX_RETAINED_SPANS, "count": s.len(), "spans": s}) }
+        pub fn snapshot_json(&self) -> Value { let m: Map<String, Value> = "http_parse,auth_check,actor_queue,state_apply,redb_commit,iroh_replicate,total_request".split(',').zip(&self.stages).map(|(k, h)| (k.into(), json!(h.snapshot()))).collect(); let n = usize::try_from(self.span_cursor.load(Relaxed)).unwrap_or(MAX_RETAINED_SPANS).min(MAX_RETAINED_SPANS); json!({"schema": "kiln2.telemetry.v1", "max_retained_spans": MAX_RETAINED_SPANS, "retained_spans": n, "stages": m}) }
+        pub fn otel_spans_json(&self) -> Value { let cur = self.span_cursor.load(Relaxed); let (len, start) = (usize::try_from(cur).unwrap_or(MAX_RETAINED_SPANS).min(MAX_RETAINED_SPANS), if cur >= MAX_RETAINED_SPANS as u64 { usize::try_from(cur % (MAX_RETAINED_SPANS as u64)).unwrap_or(0) } else { 0 }); let mut s = Vec::with_capacity(len); for o in 0..len { let i = (start + o) % MAX_RETAINED_SPANS; if let Some(slot) = self.spans.get(i) && let Ok(g) = slot.try_lock() && let Some(sp) = g.as_ref() { s.push(sp.clone()); } } json!({"schema": "kiln2.otel.spans.v1", "max_retained_spans": MAX_RETAINED_SPANS, "count": s.len(), "spans": s}) }
     }
 }
 

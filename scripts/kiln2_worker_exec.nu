@@ -132,12 +132,81 @@ def resolve-mneme-bin []: nothing -> string {
     (which mneme | get -o 0.path | default "")
 }
 
+def resolve-ca-rustc []: nothing -> string {
+    let matches = (try { glob "/mantle/store/*-rust-minimal-*/bin/rustc" | sort } catch { [] })
+    if ($matches | is-empty) {
+        return ""
+    }
+    let preferred = ($matches | where {|p| ($p | str contains "1.97.1") })
+    if ($preferred | is-not-empty) {
+        return ($preferred | first)
+    }
+    ($matches | first)
+}
+
+def compute-workspace-tree-b3 [worktree: string, changed_files: list<string>]: nothing -> string {
+    let sorted_files = (
+        $changed_files
+        | each {|f| $f | str trim }
+        | where {|f| $f | is-not-empty }
+        | uniq
+        | sort
+    )
+    mut chunks = []
+    for rel in $sorted_files {
+        let abs = ($worktree | path join $rel)
+        let file_b3 = if ($abs | path exists) and (($abs | path type) == "file") {
+            let hex = (try { ^b3sum --no-names $abs | str trim | str lowercase } catch { "" })
+            if ($hex | is-not-empty) { $"b3:($hex)" } else { "unreadable" }
+        } else {
+            "deleted"
+        }
+        $chunks = ($chunks | append ($rel | encode utf-8) | append 0x[00] | append ($"($file_b3)\n" | encode utf-8))
+    }
+    let payload = if ($chunks | is-empty) {
+        0x[]
+    } else {
+        $chunks | bytes collect
+    }
+    let tree_hex = ($payload | ^b3sum --no-names | str trim | str lowercase)
+    $"b3:($tree_hex)"
+}
+
+def put-cas-json-best-effort [kiln2_bin: string, socket: string, doc: record]: nothing -> string {
+    try {
+        let body = ($doc | to json --raw)
+        let res = (^$kiln2_bin uds-req --socket $socket --method POST --path "/v1/cas/put" --body $body | complete)
+        if $res.exit_code != 0 {
+            return ""
+        }
+        let parsed = ($res.stdout | from json)
+        let status = ($parsed.status? | default 0 | into int)
+        if ($status < 200) or ($status >= 300) {
+            return ""
+        }
+        let hash = ($parsed.body?.hash? | default "" | into string | str trim | str lowercase)
+        if ($hash =~ '^b3:[0-9a-f]{64}$') {
+            $hash
+        } else {
+            let hex = ($parsed.body?.hex? | default "" | into string | str trim | str lowercase)
+            if ($hex =~ '^[0-9a-f]{64}$') { $"b3:($hex)" } else { "" }
+        }
+    } catch {
+        ""
+    }
+}
+
 def build-cargo-env [target_dir: string, extra: record = {}]: nothing -> record {
     mut env_map = {
         CARGO_TARGET_DIR: $target_dir
         CARGO_INCREMENTAL: "0"
         TMPDIR: "/tmp"
     }
+    let ca_rustc = (resolve-ca-rustc)
+    if ($ca_rustc | is-not-empty) {
+        $env_map = ($env_map | merge { RUSTC: $ca_rustc })
+    }
+    let existing_wrapper = ($env.RUSTC_WRAPPER? | default "" | str trim)
     let wrapper_bin = ($env.HOME | path join ".local" "bin" "mantle-rustc-wrapper")
     let policy_path = "/etc/mantle/rust-cache-policy.json"
     let cache_sock = "/run/mantle-rust-cache/daemon.sock"
@@ -145,6 +214,10 @@ def build-cargo-env [target_dir: string, extra: record = {}]: nothing -> record 
         $env_map = ($env_map | merge {
             RUSTC_WRAPPER: $wrapper_bin
             MANTLE_RUST_CACHE_POLICY: $policy_path
+        })
+    } else if ($existing_wrapper | is-not-empty) {
+        $env_map = ($env_map | merge {
+            RUSTC_WRAPPER: $existing_wrapper
         })
     }
     $env_map | merge $extra
@@ -824,6 +897,7 @@ def "main run" [
     let kiln2_root = ($env.HOME | path join "git" "OnixResearch" "kiln2")
     let kiln2_bin = (resolve-kiln2-bin)
     let agy_bin = (resolve-agy-bin)
+    let rustc_store_path = (resolve-ca-rustc)
     if ($kiln2_bin | is-empty) { error make { msg: "kiln2 binary not found" } }
     if (not $dry_run) and ($agy_bin | is-empty) { error make { msg: "agy headless worker binary not found" } }
 
@@ -931,6 +1005,7 @@ def "main run" [
             tcb_stage_mode: $is_tcb_stage
             placement_host: $placement_host
             placement_digest: $placement_digest
+            rustc_store_path: $rustc_store_path
             newly_quarantined: ($cand.newly_quarantined? | default [])
             skipped_quarantined: ($cand.skipped_quarantined? | default [])
             skipped_claimed: ($cand.skipped_claimed? | default [])
@@ -1156,6 +1231,7 @@ def "main run" [
         let new_head_sha = (^git -C $wt_path rev-parse HEAD | str trim)
         let commit_patch = (^git -C $wt_path show --stat HEAD)
         let commit_b3 = (blake3-text $"($cand.repo)\n($new_head_sha)\n($commit_patch)")
+        mut workspace_tree_b3 = (compute-workspace-tree-b3 $wt_path $changed_files)
 
         # Post cryptographic proof receipt to LIVE POST /v1/merge-verdicts over UDS (replicated to aspen3!)
         let mv_t0 = (now-ms)
@@ -1242,6 +1318,7 @@ def "main run" [
                 $final_head_sha = (^git -C $wt_path rev-parse HEAD | str trim)
                 let reb_stat = (^git -C $wt_path show --stat HEAD)
                 $final_commit_b3 = (blake3-text $"($cand.repo)\n($final_head_sha)\n($reb_stat)")
+                $workspace_tree_b3 = (compute-workspace-tree-b3 $wt_path $changed_files)
                 let mv2_body = ({
                     entry: { change_id: $change_id, repo: $cand.repo, head_digest: $final_commit_b3, priority: 1 }
                     changed_files: $changed_files
@@ -1295,7 +1372,7 @@ def "main run" [
             $land_ms = ((now-ms) - $land_t0)
         }
 
-        # Store sovereign proof-carrying delivery bundle in kiln2 CAS
+        # Publish worker telemetry record to kiln2 CAS (best-effort, never fails a green build)
         let bundle_phase_timings_ms = {
             preflight_ms: $preflight_ms
             worktree_ms: $worktree_ms
@@ -1307,6 +1384,21 @@ def "main run" [
             land_ms: $land_ms
             total_ms: ((now-ms) - $run_start_ms)
         }
+        let telemetry_cas_b3 = (put-cas-json-best-effort $kiln2_bin $socket {
+            schema: $TELEMETRY_SCHEMA
+            observed_at_secs: (date now | format date "%s" | into int)
+            ok: true
+            repo: $cand.repo
+            tier: $cand.tier
+            slug: $cand.slug
+            delivery_status: $delivery_status
+            placement_host: $placement_host
+            rustc_store_path: $rustc_store_path
+            workspace_tree_b3: $workspace_tree_b3
+            phase_timings_ms: $bundle_phase_timings_ms
+        })
+
+        # Store sovereign proof-carrying delivery bundle in kiln2 CAS
         let test_summary_lines = ($test_res.stdout | lines | where {|l| ($l | str contains "test result:") })
         let delivery_bundle = ({
             schema: $DELIVERY_BUNDLE_SCHEMA
@@ -1319,6 +1411,9 @@ def "main run" [
             base_branch: $base_branch
             commit_sha: $final_head_sha
             commit_digest: $final_commit_b3
+            workspace_tree_b3: $workspace_tree_b3
+            telemetry_cas_b3: $telemetry_cas_b3
+            rustc_store_path: $rustc_store_path
             changed_files: $changed_files
             rust_dispatch_route: $route_kind
             rust_dispatch_digest: $dispatch_digest
@@ -1361,6 +1456,9 @@ def "main run" [
             branch: (if $landed_main { $base_branch } else { $branch_name })
             commit_sha: $final_head_sha
             commit_digest: $final_commit_b3
+            workspace_tree_b3: $workspace_tree_b3
+            telemetry_cas_b3: $telemetry_cas_b3
+            rustc_store_path: $rustc_store_path
             changed_files: $changed_files
             test_digest: $test_digest
             clippy_digest: $clippy_digest
@@ -1386,6 +1484,9 @@ def "main run" [
             branch: $branch_name
             commit_sha: ""
             commit_digest: ""
+            workspace_tree_b3: ""
+            telemetry_cas_b3: ""
+            rustc_store_path: $rustc_store_path
             changed_files: []
             test_digest: ""
             clippy_digest: ""
@@ -1427,7 +1528,7 @@ def "main run" [
         land_ms: $land_ms
         total_ms: ((now-ms) - $run_start_ms)
     }
-    append-worker-telemetry $telemetry_path {
+    let telemetry_entry = {
         schema: $TELEMETRY_SCHEMA
         observed_at_secs: $finished_secs
         ok: $exec_result.ok
@@ -1436,8 +1537,16 @@ def "main run" [
         slug: $cand.slug
         delivery_status: $exec_result.delivery_status
         placement_host: $placement_host
+        rustc_store_path: $rustc_store_path
+        workspace_tree_b3: $exec_result.workspace_tree_b3
         phase_timings_ms: $phase_timings_ms
     }
+    let final_telemetry_cas_b3 = if ($exec_result.telemetry_cas_b3 | is-not-empty) {
+        $exec_result.telemetry_cas_b3
+    } else {
+        put-cas-json-best-effort $kiln2_bin $socket $telemetry_entry
+    }
+    append-worker-telemetry $telemetry_path ($telemetry_entry | upsert telemetry_cas_b3 $final_telemetry_cas_b3)
 
     let receipt = {
         schema: $WORKER_SCHEMA
@@ -1457,11 +1566,14 @@ def "main run" [
         rust_dispatch_digest: $dispatch_digest
         placement_host: $placement_host
         placement_digest: $placement_digest
+        rustc_store_path: $rustc_store_path
         worktree_path: $exec_result.worktree_path
         worktree_pruned: $exec_result.worktree_pruned
         branch: $exec_result.branch
         commit_sha: $exec_result.commit_sha
         commit_digest: $exec_result.commit_digest
+        workspace_tree_b3: $exec_result.workspace_tree_b3
+        telemetry_cas_b3: $final_telemetry_cas_b3
         changed_files: $exec_result.changed_files
         test_digest: $exec_result.test_digest
         clippy_digest: $exec_result.clippy_digest

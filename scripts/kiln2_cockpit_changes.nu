@@ -482,6 +482,32 @@ def "main show" [
     }
 }
 
+def verify-cas-subref [base: string, raw_hash: string]: nothing -> record<present: bool, hash: string, verified: bool, error: string> {
+    let trimmed = ($raw_hash | str trim | str lowercase)
+    if ($trimmed | is-empty) {
+        return { present: false, hash: "", verified: false, error: "" }
+    }
+    if not ($trimmed =~ '^b3:[0-9a-f]{64}$') {
+        return { present: true, hash: $trimmed, verified: false, error: "invalid_b3_digest_format" }
+    }
+    let hex = ($trimmed | str substring 3..)
+    let url = $"($base)/v1/cas/block/($hex)"
+    let resp = (try {
+        http get --full --raw --allow-errors --max-time 15sec --redirect-mode error $url
+    } catch {|e|
+        return { present: true, hash: $trimmed, verified: false, error: ($e.msg? | default "cas_fetch_failed") }
+    })
+    let st = ($resp.status | into int)
+    if $st != 200 {
+        return { present: true, hash: $trimmed, verified: false, error: $"http_($st)" }
+    }
+    let computed_hex = ($resp.body | ^b3sum --no-names | str trim | str lowercase)
+    if $computed_hex != $hex {
+        return { present: true, hash: $trimmed, verified: false, error: $"blake3_mismatch_got_($computed_hex)" }
+    }
+    { present: true, hash: $trimmed, verified: true, error: "" }
+}
+
 # Fetch a sovereign CAS delivery bundle, verify BLAKE3 integrity, and emit a one-command local reproducer.
 def "main repro" [
     --cas-hash: string                     # Content-addressed BLAKE3 hash b3:<64-hex> or <64-hex>
@@ -552,6 +578,25 @@ def "main repro" [
     let clippy_receipt_digest = ($bundle.clippy_digest? | default "" | into string)
     let merge_verdict_gate_digest = ($bundle.merge_verdict_gate_digest? | default "" | into string)
     let delivery_status = ($bundle.delivery_status? | default "" | into string)
+    let telemetry_cas_b3 = ($bundle.telemetry_cas_b3? | default "" | into string | str trim)
+    let release_manifest_cas_b3 = ($bundle.release_manifest_cas_b3? | default "" | into string | str trim)
+    let workspace_tree_b3 = ($bundle.workspace_tree_b3? | default "" | into string | str trim)
+    let rustc_store_path = ($bundle.rustc_store_path? | default "" | into string | str trim)
+
+    let telemetry_check = (verify-cas-subref $base $telemetry_cas_b3)
+    let release_manifest_check = (verify-cas-subref $base $release_manifest_cas_b3)
+    let telemetry_ok = (if $telemetry_check.present { $telemetry_check.verified } else { true })
+    let release_manifest_ok = (if $release_manifest_check.present { $release_manifest_check.verified } else { true })
+    let ca_closure = {
+        bundle_cas_verified: true
+        telemetry_cas_b3: $telemetry_check.hash
+        telemetry_cas_verified: $telemetry_check.verified
+        release_manifest_cas_b3: $release_manifest_check.hash
+        release_manifest_cas_verified: $release_manifest_check.verified
+        workspace_tree_b3: $workspace_tree_b3
+        rustc_store_path: $rustc_store_path
+        ca_closure_verified: ($telemetry_ok and $release_manifest_ok)
+    }
 
     let target_dir = $"/tmp/kiln2-repro-(short-sha $head_sha)"
     let repro_steps = [
@@ -570,6 +615,7 @@ def "main repro" [
         cas_url: $cas_url
         http_status: $status
         cas_verified: true
+        ca_closure: $ca_closure
         bytes: $byte_len
         bundle_schema: $bundle_schema
         repo: $repo
@@ -597,6 +643,7 @@ def "main repro" [
     } else {
         print $"Sovereign CAS Reproducer: ($norm.hash)"
         print $"  CAS Verified  : true | bytes=($byte_len) | schema=($bundle_schema)"
+        print $"  CA Closure    : verified=($ca_closure.ca_closure_verified) | telemetry=($ca_closure.telemetry_cas_verified) | release_manifest=($ca_closure.release_manifest_cas_verified)"
         print $"  Repo / Slug   : ($repo) | ($slug)"
         print $"  Head SHA      : ($head_sha) [base=($base_branch)]"
         print $"  Test Receipt  : ($test_receipt_digest)"

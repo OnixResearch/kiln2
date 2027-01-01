@@ -92,7 +92,7 @@ pub enum NodeRole {
 }
 cli_args! {
     LiveEndpoints { #[arg(long, global = true)] aspen_endpoint: Option<String>, #[arg(long, global = true)] lattice_endpoint: Option<String>, #[arg(long, global = true)] fabric_peer: Option<String>, #[arg(long, global = true)] authority_response_path: Option<String> }
-    FleetServerConfig { #[arg(long, default_value = "127.0.0.1:0")] bind: String, #[arg(long, default_value_t = 1)] generation: u64, #[arg(long, default_value_t = 1)] max_requests: usize, #[arg(long)] shadow_readonly: bool, #[arg(long)] redb_snapshot_path: Option<String>, #[arg(long)] redb_db_path: Option<String>, #[arg(long)] peer_trust_root: Option<String>, #[arg(long)] local_node_id: Option<String>, #[arg(long)] leadership_transfer_path: Option<String>, #[arg(long = "replication-peer")] replication_peers: Vec<String>, #[arg(long)] replication_bind: Option<String>, #[arg(long)] github_webhook_secret_path: Option<String>, #[arg(long, value_enum, default_value_t = NodeRole::Leader)] role: NodeRole, #[arg(long)] cockpit_web_dir: Option<String>, #[arg(long)] cas_dir: Option<String>, #[arg(long, default_value_t = 0)] auto_elect_timeout_ms: u64, #[arg(long)] iroh_secret_key_file: Option<String>, #[arg(long)] iroh_bind: Option<String>, #[arg(long = "iroh-peer")] iroh_peers: Vec<String>, #[arg(long, value_enum, default_value_t = iroh_tx::IrohTlsKexPolicyArg::HybridPqPreferred)] iroh_tls_kex_policy: iroh_tx::IrohTlsKexPolicyArg, #[arg(long)] local_write_token_file: Option<String>, #[arg(long, default_value_t = 32)] snapshot_interval: u64, #[arg(long)] unix_bind: Option<String>, #[arg(long = "uds-allow-uid")] uds_allow_uids: Vec<u32>, #[arg(long)] vault_url: Option<String>, #[arg(long)] vault_socket: Option<String>, #[arg(long)] molten_bin: Option<String>, #[arg(long)] capability_pubkey_file: Option<String>, #[arg(long)] fabric_ticket_path: Option<String>, #[arg(long)] actor_wasm_path: Option<String>, #[arg(long)] compute_state_root: Option<String>, #[arg(long)] compute_offer_path: Option<String>, #[arg(long)] strict_uds_cap_auth: bool }
+    FleetServerConfig { #[arg(long, default_value = "127.0.0.1:0")] bind: String, #[arg(long, default_value_t = 1)] generation: u64, #[arg(long, default_value_t = 1)] max_requests: usize, #[arg(long)] shadow_readonly: bool, #[arg(long)] redb_snapshot_path: Option<String>, #[arg(long)] redb_db_path: Option<String>, #[arg(long)] peer_trust_root: Option<String>, #[arg(long)] local_node_id: Option<String>, #[arg(long)] leadership_transfer_path: Option<String>, #[arg(long = "replication-peer")] replication_peers: Vec<String>, #[arg(long)] replication_bind: Option<String>, #[arg(long)] github_webhook_secret_path: Option<String>, #[arg(long, value_enum, default_value_t = NodeRole::Leader)] role: NodeRole, #[arg(long)] cockpit_web_dir: Option<String>, #[arg(long)] cas_dir: Option<String>, #[arg(long)] mantle_cas_url: Option<String>, #[arg(long, default_value_t = 0)] auto_elect_timeout_ms: u64, #[arg(long)] iroh_secret_key_file: Option<String>, #[arg(long)] iroh_bind: Option<String>, #[arg(long = "iroh-peer")] iroh_peers: Vec<String>, #[arg(long, value_enum, default_value_t = iroh_tx::IrohTlsKexPolicyArg::HybridPqPreferred)] iroh_tls_kex_policy: iroh_tx::IrohTlsKexPolicyArg, #[arg(long)] local_write_token_file: Option<String>, #[arg(long, default_value_t = 32)] snapshot_interval: u64, #[arg(long)] unix_bind: Option<String>, #[arg(long = "uds-allow-uid")] uds_allow_uids: Vec<u32>, #[arg(long)] vault_url: Option<String>, #[arg(long)] vault_socket: Option<String>, #[arg(long)] molten_bin: Option<String>, #[arg(long)] capability_pubkey_file: Option<String>, #[arg(long)] fabric_ticket_path: Option<String>, #[arg(long)] actor_wasm_path: Option<String>, #[arg(long)] compute_state_root: Option<String>, #[arg(long)] compute_offer_path: Option<String>, #[arg(long)] strict_uds_cap_auth: bool }
 }
 impl LiveEndpoints {
     cgetters! { pub fn is_live(&self) -> bool { self.aspen_endpoint.is_some() || self.lattice_endpoint.is_some() || self.fabric_peer.is_some() } }
@@ -396,29 +396,38 @@ def_fns! {
         (503, serde_json::json!({ "error": "not_leader", "role": st.role.as_str(), "current_term": st.env.hard_state.current_term, "leader_id": lid, "leader_hint": st.leader_hint.as_deref().or(lid) }).to_string())
     }
     fn parse_strict_hex64(raw: &str) -> Result<String, (u16, String)> { if raw.len() == 64 && Blake3Hex64::parse(raw).is_ok() { Ok(raw.to_owned()) } else { Err(http_err(400, "invalid 64-hex BLAKE3 digest")) } }
-    fn cas_dir_write_atomic(cas_dir: &str, hex: &str, bytes: &[u8]) -> Res<()> {
-        let dir = Path::new(cas_dir); fs::create_dir_all(dir).map_err(|e| te(&format!("cas_dir mkdir failed: {e}")))?;
-        let target = dir.join(hex); if target.exists() { return Ok(()); }
-        let tmp = dir.join(format!(".{hex}.tmp.{}", std::process::id())); fs::write(&tmp, bytes).map_err(|e| te(&format!("cas_dir temp write failed: {e}")))?;
+    fn cas_write_file_atomic(dir: &Path, hex: &str, bytes: &[u8]) -> Res<()> {
+        let (target, tmp) = (dir.join(hex), dir.join(format!(".{hex}.tmp.{}", std::process::id())));
+        if target.exists() { return Ok(()); }
+        fs::write(&tmp, bytes).map_err(|e| te(&format!("cas_dir temp write failed: {e}")))?;
         if let Ok(m) = fs::metadata(&tmp) { let mut p = m.permissions(); p.set_readonly(true); let _ = fs::set_permissions(&tmp, p); }
         fs::rename(&tmp, &target).map_err(|e| { let _ = fs::remove_file(&tmp); te(&format!("cas_dir atomic rename failed: {e}")) })
+    }
+    fn cas_dir_write_atomic(cas_dir: &str, hex: &str, bytes: &[u8]) -> Res<()> {
+        let (dir, shard_dir) = (Path::new(cas_dir), Path::new(cas_dir).join("objects").join(hex.get(..2).unwrap_or("00")));
+        fs::create_dir_all(&shard_dir).map_err(|e| te(&format!("cas_dir mkdir failed: {e}")))?;
+        cas_write_file_atomic(&shard_dir, hex, bytes)?;
+        let flat = dir.join(hex);
+        if !flat.exists() && fs::hard_link(shard_dir.join(hex), &flat).is_err() { cas_write_file_atomic(dir, hex, bytes)?; }
+        Ok(())
     }
     fn cas_put_bytes(db: Option<&Database>, cas_dir: Option<&str>, bytes: &[u8]) -> Res<(String, bool)> {
         let (hex, mut already) = (Blake3Hex64::hash_bytes(bytes).to_hex(), false);
         if let Some(d) = db { if d.begin_read().ok().and_then(|r| r.open_table(REDB_CAS_BLOCKS_TABLE).ok()).and_then(|t| t.get(hex.as_str()).ok()).flatten().is_some() { already = true; } else { let wtx = d.begin_write().map_err(|e| te(&format!("redb cas write tx: {e}")))?; { wtx.open_table(REDB_CAS_BLOCKS_TABLE).map_err(|e| te(&format!("redb cas table: {e}")))?.insert(hex.as_str(), bytes).map_err(|e| te(&format!("redb cas put: {e}")))?; } wtx.commit().map_err(|e| te(&format!("redb cas commit: {e}")))?; } }
-        if let Some(dir) = cas_dir.map(str::trim).filter(|s| !s.is_empty()) { if db.is_none() && Path::new(dir).join(&hex).is_file() { already = true; } cas_dir_write_atomic(dir, &hex, bytes)?; }
+        if let Some(dir) = cas_dir.map(str::trim).filter(|s| !s.is_empty()) { let (d, sh) = (Path::new(dir), hex.get(..2).unwrap_or("00")); if db.is_none() && (d.join("objects").join(sh).join(&hex).is_file() || d.join(&hex).is_file()) { already = true; } cas_dir_write_atomic(dir, &hex, bytes)?; }
         Ok((hex, already))
     }
-    fn cas_get_bytes(db: Option<&Database>, cas_dir: Option<&str>, hex64: &str) -> Res<Option<Vec<u8>>> {
+    fn cas_get_bytes(db: Option<&Database>, cas_dir: Option<&str>, mantle_cas_url: Option<&str>, hex64: &str) -> Res<Option<Vec<u8>>> {
         guard_all! { te; (hex64.len() == 64 && Blake3Hex64::parse(hex64).is_ok(), "invalid 64-hex BLAKE3 digest") };
-        let mut found = None;
+        let (mut found, mut from_mantle) = (None, false);
         if let Some(d) = db { let rtx = d.begin_read().map_err(|e| te(&format!("redb cas read tx: {e}")))?; match rtx.open_table(REDB_CAS_BLOCKS_TABLE) { Ok(t) => { found = t.get(hex64).map_err(|e| te(&format!("redb cas get: {e}")))?.map(|g| g.value().to_vec()); } Err(TableError::TableDoesNotExist(_)) => {} Err(e) => return Err(te(&format!("redb cas table: {e}"))), } }
-        if found.is_none() && let Some(dir) = cas_dir.map(str::trim).filter(|s| !s.is_empty()) { let p = Path::new(dir).join(hex64); if p.is_file() { found = Some(fs::read(&p).map_err(|e| te(&format!("cas_dir read failed: {e}")))?); } }
-        if let Some(bytes) = found { guard_all! { te; (Blake3Hex64::hash_bytes(&bytes).to_hex() == hex64, "CAS block BLAKE3 verification failed") }; return Ok(Some(bytes)); }
+        if found.is_none() && let Some(dir) = cas_dir.map(str::trim).filter(|s| !s.is_empty()) { let (sh, fl) = (Path::new(dir).join("objects").join(hex64.get(..2).unwrap_or("00")).join(hex64), Path::new(dir).join(hex64)); let p = if sh.is_file() { Some(sh) } else if fl.is_file() { Some(fl) } else { None }; if let Some(p) = p { found = Some(fs::read(&p).map_err(|e| te(&format!("cas_dir read failed: {e}")))?); } }
+        if found.is_none() && let Some(url) = mantle_cas_url.map(str::trim).filter(|s| !s.is_empty()) && let Some((200, bytes)) = mantle_cas_http(url, "GET", hex64, None, MAX_FLEET_HTTP_BYTES) { found = Some(bytes); from_mantle = true; }
+        if let Some(bytes) = found { guard_all! { te; (Blake3Hex64::hash_bytes(&bytes).to_hex() == hex64, "CAS block BLAKE3 verification failed") }; if from_mantle && let Some(dir) = cas_dir.map(str::trim).filter(|s| !s.is_empty()) { let _ = cas_dir_write_atomic(dir, hex64, &bytes); } return Ok(Some(bytes)); }
         Ok(None)
     }
     fn cas_put_state(db: Option<&Database>, cas_mem: &mut BTreeMap<String, Vec<u8>>, cas_dir: Option<&str>, bytes: &[u8]) -> Res<(String, bool)> { let (hex, mut already) = cas_put_bytes(db, cas_dir, bytes)?; if db.is_none() { already = cas_mem.insert(hex.clone(), bytes.to_vec()).is_some() || already; } Ok((hex, already)) }
-    fn cas_get_state(st: &ServeState, cas_dir: Option<&str>, hex64: &str) -> Res<Option<Vec<u8>>> { if let Some(bytes) = cas_get_bytes(st.db.as_ref(), cas_dir, hex64)? { return Ok(Some(bytes)); } else if let Some(bytes) = st.cas_mem.get(hex64) { guard_all! { te; (Blake3Hex64::hash_bytes(bytes).to_hex() == hex64, "CAS block BLAKE3 verification failed") }; return Ok(Some(bytes.clone())); } Ok(None) }
+    fn cas_get_state(st: &ServeState, cas_dir: Option<&str>, mantle_cas_url: Option<&str>, hex64: &str) -> Res<Option<Vec<u8>>> { if let Some(bytes) = st.cas_mem.get(hex64) { guard_all! { te; (Blake3Hex64::hash_bytes(bytes).to_hex() == hex64, "CAS block BLAKE3 verification failed") }; return Ok(Some(bytes.clone())); } cas_get_bytes(st.db.as_ref(), cas_dir, mantle_cas_url, hex64) }
     fn cas_block_count(st: &ServeState) -> u64 { st.db.as_ref().map_or_else(|| u64::try_from(st.cas_mem.len()).unwrap_or(u64::MAX), |d| d.begin_read().ok().and_then(|r| r.open_table(REDB_CAS_BLOCKS_TABLE).ok()).and_then(|t| t.len().ok()).unwrap_or(0)) }
     fn current_trace_head<'a>(turns: &'a [TraceTurnRecord], env: &'a Env) -> &'a str { turns.last().map(|t| t.turn_hash.as_str()).filter(|s| !s.is_empty()).or_else(|| env.state_roots.get("trace_head_hash").map(String::as_str).filter(|s| !s.is_empty())).unwrap_or("genesis") }
     fn collect_state_cas_blocks(env: &mut Env, snap: &Snap, trace_head: &str, cached_proj: &mut String, cached_forge: &mut String, proj_dirty: bool, forge_dirty: bool) -> Res<Vec<(String, Vec<u8>)>> {
@@ -619,14 +628,21 @@ def_fns! {
         let path = std::env::var("KILN2_WRITE_TOKEN_FILE").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "/etc/kiln2/local-write.token".into());
         cached_read_secret_file(&path).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).map(|t| format!("Authorization: Bearer {t}\r\n"))
     }
-    fn http_exchange_once(sock: &mut TcpStream, req_hdr: &[u8], body: Option<&[u8]>, max_resp: u64) -> Option<(u16, String, bool)> {
+    fn http_exchange_once(sock: &mut TcpStream, req_hdr: &[u8], body: Option<&[u8]>, max_resp: u64) -> Option<(u16, Vec<u8>, bool)> {
         sock.write_all(req_hdr).ok()?; if let Some(b) = body { sock.write_all(b).ok()?; }
         let (max, mut buf, mut chunk) = (usize::try_from(max_resp).unwrap_or(262_144), Vec::with_capacity(4_096), [0u8; 4_096]);
         let hdr_end = loop { if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") { break pos + 4; } else if buf.len() >= max { return None; } let n = sock.read(&mut chunk).ok()?; if n == 0 { return None; } buf.extend_from_slice(chunk.get(..n).unwrap_or(&[])); };
         let head = std::str::from_utf8(buf.get(..hdr_end).unwrap_or(&[])).ok()?; let code = http_tok(head)?.parse::<u16>().ok()?;
         let (mut cl, mut srv_close) = (None, false);
         for (k, v) in head.lines().skip(1).filter_map(|l| l.split_once(':')) { let kl = k.trim().to_ascii_lowercase(); if kl == "content-length" { cl = v.trim().parse::<usize>().ok(); } else if kl == "connection" && v.trim().eq_ignore_ascii_case("close") { srv_close = true; } }
-        if let Some(need) = cl { if need > max { return None; } while buf.len().saturating_sub(hdr_end) < need { let n = sock.read(&mut chunk).ok()?; if n == 0 { return None; } buf.extend_from_slice(chunk.get(..n).unwrap_or(&[])); } Some((code, String::from_utf8(buf.get(hdr_end..hdr_end.saturating_add(need))?.to_vec()).ok()?, !srv_close)) } else { let mut rest = Vec::new(); let _ = sock.take(max_resp).read_to_end(&mut rest); let mut all = buf.get(hdr_end..).unwrap_or(&[]).to_vec(); all.extend_from_slice(&rest); Some((code, String::from_utf8(all).ok()?, false)) }
+        if let Some(need) = cl { if need > max { return None; } while buf.len().saturating_sub(hdr_end) < need { let n = sock.read(&mut chunk).ok()?; if n == 0 { return None; } buf.extend_from_slice(chunk.get(..n).unwrap_or(&[])); } Some((code, buf.get(hdr_end..hdr_end.saturating_add(need))?.to_vec(), !srv_close)) } else { let mut rest = Vec::new(); let _ = sock.take(max_resp).read_to_end(&mut rest); let mut all = buf.get(hdr_end..).unwrap_or(&[]).to_vec(); all.extend_from_slice(&rest); Some((code, all, false)) }
+    }
+    fn mantle_cas_http(base: &str, method: &str, hex64: &str, body: Option<&[u8]>, max_resp: u64) -> Option<(u16, Vec<u8>)> {
+        let (hp, tmo) = (base.trim().strip_prefix("http://").unwrap_or(base.trim()).trim_end_matches('/'), Duration::from_secs(3));
+        let mut sock = TcpStream::connect_timeout(&hp.to_socket_addrs().ok()?.next()?, tmo).ok()?;
+        let _ = (sock.set_nodelay(true), sock.set_read_timeout(Some(tmo)), sock.set_write_timeout(Some(tmo)));
+        let cl = body.map_or_else(String::new, |b| format!("Content-Type: application/octet-stream\r\nContent-Length: {}\r\n", b.len()));
+        http_exchange_once(&mut sock, format!("{method} /v1/cas/objects/{hex64} HTTP/1.1\r\nHost: {hp}\r\n{cl}Connection: close\r\n\r\n").as_bytes(), body, max_resp).map(|(c, b, _)| (c, b))
     }
     pub(crate) fn peer_http(raw: &str, method: &str, path: &str, peer_id: &str, body: Option<&[u8]>, max_resp: u64) -> Option<(u16, String)> {
         static KA_POOL: OnceLock<StdMutex<BTreeMap<String, TcpStream>>> = OnceLock::new();
@@ -635,12 +651,12 @@ def_fns! {
         let cl = body.map_or_else(String::new, |b| format!("Content-Type: application/json\r\nContent-Length: {}\r\n", b.len()));
         let req_hdr = format!("{method} {path} HTTP/1.1\r\nHost: {hp}\r\nX-Kiln2-Peer-Id: {peer_id}\r\n{auth}{cl}Connection: keep-alive\r\n\r\n");
         let pool = KA_POOL.get_or_init(|| StdMutex::new(BTreeMap::new()));
-        if let Some(mut sock) = pool.lock().ok().and_then(|mut g| g.remove(hp)) && let Some((code, rbody, keep)) = http_exchange_once(&mut sock, req_hdr.as_bytes(), body, max_resp) { if keep && let Ok(mut g) = pool.lock() { g.insert(hp.to_owned(), sock); } return Some((code, rbody)); }
+        if let Some(mut sock) = pool.lock().ok().and_then(|mut g| g.remove(hp)) && let Some((code, rbody, keep)) = http_exchange_once(&mut sock, req_hdr.as_bytes(), body, max_resp) { if keep && let Ok(mut g) = pool.lock() { g.insert(hp.to_owned(), sock); } return Some((code, String::from_utf8(rbody).ok()?)); }
         let mut sock = TcpStream::connect_timeout(&hp.to_socket_addrs().ok()?.next()?, tmo).ok()?;
         let _ = (sock.set_nodelay(true), sock.set_read_timeout(Some(tmo)), sock.set_write_timeout(Some(tmo)));
         let (code, rbody, keep) = http_exchange_once(&mut sock, req_hdr.as_bytes(), body, max_resp)?;
         if keep && let Ok(mut g) = pool.lock() { g.insert(hp.to_owned(), sock); }
-        Some((code, rbody))
+        Some((code, String::from_utf8(rbody).ok()?))
     }
     async fn peer_http_async(raw: &str, method: &str, path: &str, peer_id: &str, body: Option<&[u8]>, max_resp: u64) -> Option<(u16, String)> {
         let hp = raw.trim().strip_prefix("http://").unwrap_or(raw.trim()).trim_end_matches('/').to_owned();
@@ -850,9 +866,9 @@ def_fns! {
         }
     }
     fn handle_cas_roots(cfg: &Cfg, req: &ParsedReq, st: &ServeState) -> (u16, String) { if req.method != "GET" { return http_err(405, "GET required for cas roots"); } let snap = effective_snap_state(st); let root = |k: &str| st.env.state_roots.get(k).cloned().unwrap_or_default(); let prolly_root = asp::build_prolly_preserves_snapshot(&snap, &[("projects/root", root("projects_root").as_bytes())]).map_or_else(|_| st.prolly_root.clone(), |p| p.root_ref); (200, serde_json::json!({ "schema": CAS_ROOTS_SCHEMA, "cluster": snap.cluster_id, "dataspace_encoding": asp::PROLLY_PRESERVES_ENCODING, "prolly_root": prolly_root, "commit_index": st.env.hard_state.commit_index, "sequence": snap.sequence, "current_term": st.env.hard_state.current_term, "state_root": root("state_root"), "projects_root": root("projects_root"), "claims_root": root("claims_root"), "forge_root": root("forge_root"), "trace_head_hash": current_trace_head(&st.trace_turns, &st.env), "block_count": cas_block_count(st), "cas_dir_enabled": cfg.cas_dir.as_deref().is_some_and(|s| !s.trim().is_empty()) }).to_string()) }
-    fn handle_cas_block(cfg: &Cfg, req: &ParsedReq, st: &ServeState, raw_hex: &str, require_turn: bool) -> (u16, &'static str, Option<String>, Vec<u8>) { let jr = |(c, b): (u16, String)| (c, "application/json", None, b.into_bytes()); if req.method != "GET" { return jr(http_err(405, "GET required for CAS block")); } let hex = match parse_strict_hex64(raw_hex) { Ok(h) => h, Err(e) => return jr(e) }; match cas_get_state(st, cfg.cas_dir.as_deref(), &hex) { Ok(Some(bytes)) if require_turn && serde_json::from_slice::<TraceTurnRecord>(&bytes).is_err() => jr(http_err(404, "trace turn not found")), Ok(Some(bytes)) => (200, if require_turn { "application/json" } else { "application/octet-stream" }, Some(format!("X-Kiln2-Blake3: b3:{hex}\r\n")), bytes), Ok(None) => jr(http_err(404, if require_turn { "trace turn not found" } else { "CAS block not found" })), Err(e) => jr(http_err(500, &e.to_string())) } }
-    fn handle_cas_put(cfg: &Cfg, req: &ParsedReq, st: &mut ServeState) -> (u16, String) { if req.method != "POST" { return http_err(405, "POST required for CAS put"); } else if cfg.shadow_readonly { return http_err(403, "shadow_readonly forbids CAS writes"); } else if u64::try_from(req.body.len()).unwrap_or(u64::MAX) > MAX_FLEET_HTTP_BYTES { return http_err(413, "CAS block exceeds MAX_FLEET_HTTP_BYTES"); } cas_put_state(st.db.as_ref(), &mut st.cas_mem, cfg.cas_dir.as_deref(), &req.body).map_or_else(|e| http_err(500, &e.to_string()), |(hex, already_present)| (200, serde_json::json!({ "ok": true, "hash": format!("b3:{hex}"), "hex": hex, "bytes": req.body.len(), "already_present": already_present }).to_string())) }
-    fn handle_raft_sync_root(cfg: &Cfg, req: &ParsedReq, st: &mut ServeState) -> (u16, String) { if req.method != "POST" { return http_err(405, "POST required for raft sync-root"); } else if let Err(e) = require_peer_auth(cfg, req, 503, 401) { return e; } let sr: RaftSyncRootRequest = match serde_json::from_slice(&req.body) { Ok(v) => v, Err(e) => return http_err(400, &format!("invalid raft sync-root request: {e}")) }; if let Err(e) = check_clean(&sr.leader_id, "invalid leader_id") { return e; } else if Blake3Hex64::parse(&sr.state_root).is_err() { return http_err(400, "invalid state_root digest"); } let cur_term = st.env.hard_state.current_term.max(st.env.hard_state.term); if sr.term < cur_term { return (409, serde_json::json!({ "ok": false, "term": cur_term, "reason": "stale_term" }).to_string()); } else if let Some(blocks) = sr.blocks { for (k, bytes) in blocks { let Ok(expected) = Blake3Hex64::parse(&k) else { return http_err(400, "invalid supplied block hash key"); }; if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_FLEET_HTTP_BYTES { return http_err(413, "supplied CAS block exceeds MAX_FLEET_HTTP_BYTES"); } else if Blake3Hex64::hash_bytes(&bytes) != expected { return http_err(400, "CAS block BLAKE3 hash mismatch"); } else if let Err(e) = cas_put_state(st.db.as_ref(), &mut st.cas_mem, cfg.cas_dir.as_deref(), &bytes) { return http_err(500, &e.to_string()); } } } let (mut seen, mut present_count, mut missing_hashes) = (BTreeSet::new(), 0usize, Vec::new()); for raw in &sr.block_hashes { let Ok(parsed) = Blake3Hex64::parse(raw) else { return http_err(400, "invalid block_hashes entry"); }; let hex = parsed.to_hex(); if !seen.insert(hex.clone()) { continue; } match cas_get_state(st, cfg.cas_dir.as_deref(), &hex) { Ok(Some(_)) => present_count = present_count.saturating_add(1), Ok(None) => missing_hashes.push(hex), Err(e) => return http_err(500, &e.to_string()) } } if sr.term > cur_term { (st.env.hard_state.current_term, st.env.hard_state.term, st.env.hard_state.voted_for) = (sr.term, sr.term, None); if st.role == NodeRole::Leader && cfg.local_node_id.as_deref() != Some(sr.leader_id.as_str()) { st.role = NodeRole::Follower; } let _ = persist_hard_state_only(cfg, st, false); } (200, serde_json::json!({ "ok": true, "term": st.env.hard_state.current_term, "have_all": missing_hashes.is_empty(), "present_count": present_count, "missing_hashes": missing_hashes }).to_string()) }
+    fn handle_cas_block(cfg: &Cfg, req: &ParsedReq, st: &ServeState, raw_hex: &str, require_turn: bool) -> (u16, &'static str, Option<String>, Vec<u8>) { let jr = |(c, b): (u16, String)| (c, "application/json", None, b.into_bytes()); if req.method != "GET" { return jr(http_err(405, "GET required for CAS block")); } let hex = match parse_strict_hex64(raw_hex) { Ok(h) => h, Err(e) => return jr(e) }; match cas_get_state(st, cfg.cas_dir.as_deref(), cfg.mantle_cas_url.as_deref(), &hex) { Ok(Some(bytes)) if require_turn && serde_json::from_slice::<TraceTurnRecord>(&bytes).is_err() => jr(http_err(404, "trace turn not found")), Ok(Some(bytes)) => (200, if require_turn { "application/json" } else { "application/octet-stream" }, Some(format!("X-Kiln2-Blake3: b3:{hex}\r\n")), bytes), Ok(None) => jr(http_err(404, if require_turn { "trace turn not found" } else { "CAS block not found" })), Err(e) => jr(http_err(500, &e.to_string())) } }
+    fn handle_cas_put(cfg: &Cfg, req: &ParsedReq, st: &mut ServeState) -> (u16, String) { if req.method != "POST" { return http_err(405, "POST required for CAS put"); } else if cfg.shadow_readonly { return http_err(403, "shadow_readonly forbids CAS writes"); } else if u64::try_from(req.body.len()).unwrap_or(u64::MAX) > MAX_FLEET_HTTP_BYTES { return http_err(413, "CAS block exceeds MAX_FLEET_HTTP_BYTES"); } cas_put_state(st.db.as_ref(), &mut st.cas_mem, cfg.cas_dir.as_deref(), &req.body).map_or_else(|e| http_err(500, &e.to_string()), |(hex, already_present)| { let sharded_rel_path = format!("objects/{}/{hex}", hex.get(..2).unwrap_or("00")); let mantle_cas_mirrored = cfg.mantle_cas_url.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some_and(|u| mantle_cas_http(u, "PUT", &hex, Some(&req.body), 4_096).is_some_and(|(c, _)| (200..300).contains(&c))); (200, serde_json::json!({ "ok": true, "hash": format!("b3:{hex}"), "hex": hex, "bytes": req.body.len(), "already_present": already_present, "sharded_rel_path": sharded_rel_path, "mantle_cas_mirrored": mantle_cas_mirrored }).to_string()) }) }
+    fn handle_raft_sync_root(cfg: &Cfg, req: &ParsedReq, st: &mut ServeState) -> (u16, String) { if req.method != "POST" { return http_err(405, "POST required for raft sync-root"); } else if let Err(e) = require_peer_auth(cfg, req, 503, 401) { return e; } let sr: RaftSyncRootRequest = match serde_json::from_slice(&req.body) { Ok(v) => v, Err(e) => return http_err(400, &format!("invalid raft sync-root request: {e}")) }; if let Err(e) = check_clean(&sr.leader_id, "invalid leader_id") { return e; } else if Blake3Hex64::parse(&sr.state_root).is_err() { return http_err(400, "invalid state_root digest"); } let cur_term = st.env.hard_state.current_term.max(st.env.hard_state.term); if sr.term < cur_term { return (409, serde_json::json!({ "ok": false, "term": cur_term, "reason": "stale_term" }).to_string()); } else if let Some(blocks) = sr.blocks { for (k, bytes) in blocks { let Ok(expected) = Blake3Hex64::parse(&k) else { return http_err(400, "invalid supplied block hash key"); }; if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_FLEET_HTTP_BYTES { return http_err(413, "supplied CAS block exceeds MAX_FLEET_HTTP_BYTES"); } else if Blake3Hex64::hash_bytes(&bytes) != expected { return http_err(400, "CAS block BLAKE3 hash mismatch"); } else if let Err(e) = cas_put_state(st.db.as_ref(), &mut st.cas_mem, cfg.cas_dir.as_deref(), &bytes) { return http_err(500, &e.to_string()); } } } let (mut seen, mut present_count, mut missing_hashes) = (BTreeSet::new(), 0usize, Vec::new()); for raw in &sr.block_hashes { let Ok(parsed) = Blake3Hex64::parse(raw) else { return http_err(400, "invalid block_hashes entry"); }; let hex = parsed.to_hex(); if !seen.insert(hex.clone()) { continue; } match cas_get_state(st, cfg.cas_dir.as_deref(), cfg.mantle_cas_url.as_deref(), &hex) { Ok(Some(_)) => present_count = present_count.saturating_add(1), Ok(None) => missing_hashes.push(hex), Err(e) => return http_err(500, &e.to_string()) } } if sr.term > cur_term { (st.env.hard_state.current_term, st.env.hard_state.term, st.env.hard_state.voted_for) = (sr.term, sr.term, None); if st.role == NodeRole::Leader && cfg.local_node_id.as_deref() != Some(sr.leader_id.as_str()) { st.role = NodeRole::Follower; } let _ = persist_hard_state_only(cfg, st, false); } (200, serde_json::json!({ "ok": true, "term": st.env.hard_state.current_term, "have_all": missing_hashes.is_empty(), "present_count": present_count, "missing_hashes": missing_hashes }).to_string()) }
     fn handle_trace_replay(req: &ParsedReq) -> (u16, String) { if req.method != "POST" { return http_err(405, "POST required for trace replay"); } let cap: FlightRecorderCapsule = match serde_json::from_slice(&req.body) { Ok(v) => v, Err(e) => return http_err(400, &format!("invalid flight-recorder capsule: {e}")) }; if cap.schema != FLIGHT_RECORDER_CAPSULE_SCHEMA { return http_err(400, "invalid flight-recorder capsule schema"); } let aid = cap.actor_id.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("kiln2-fleet-serve"); let (mut actor, mut projects, mut forge_events, mut workflows, mut changes) = match cap.base_envelope.as_ref() { Some(base) => match hydrate_actor_from_envelope(base) { Ok(a) => (a, base.projects.clone(), base.forge_events.clone(), base.compiled_workflows.clone(), base.change_requests.clone()), Err(e) => return http_err(400, &e.to_string()) }, None => match asp::SdlcDataspaceActor::new(&cap.cluster, aid, 1) { Ok(a) => (a, BTreeMap::new(), Vec::new(), Vec::new(), Vec::new()), Err(e) => return http_err(400, &e.to_string()) } }; let (mut replayed, mut first_div, mut merkle_ok, mut prev_hash, mut saw_hashed): (u64, Option<u64>, bool, Option<&str>, bool) = (0, None, true, None, false); for (idx, turn) in cap.turns.iter().enumerate() { let chain_ok = if turn.turn_hash.is_empty() { !saw_hashed } else { saw_hashed = true; let link_ok = match prev_hash { Some(ph) => turn.prev_turn_hash == ph, None if idx == 0 && turn.turn_index > 1 => turn.prev_turn_hash == "genesis" || (turn.prev_turn_hash.starts_with("b3:") && Blake3Hex64::parse(&turn.prev_turn_hash).is_ok()), None => turn.prev_turn_hash == "genesis" }; link_ok && canonical_turn_bytes(turn).is_ok_and(|b| Blake3Hex64::hash_bytes(&b).to_wire() == turn.turn_hash) }; if !chain_ok { merkle_ok = false; first_div = Some(turn.turn_index); break; } else if !turn.turn_hash.is_empty() { prev_hash = Some(turn.turn_hash.as_str()); } let ok_step = effective_digest_for(&actor, &projects, &forge_events, &workflows, &changes).is_ok_and(|d| d == turn.pre_state_digest) && replay_one_turn(&mut actor, &mut projects, &mut forge_events, &mut workflows, &mut changes, turn).is_ok() && effective_digest_for(&actor, &projects, &forge_events, &workflows, &changes).is_ok_and(|d| d == turn.post_state_digest); if !ok_step { first_div = Some(turn.turn_index); break; } replayed = replayed.saturating_add(1); } let final_digest = match effective_digest_for(&actor, &projects, &forge_events, &workflows, &changes) { Ok(d) => d, Err(e) => return http_err(500, &e.to_string()) }; let ths: Vec<&str> = cap.turns.iter().map(|t| t.turn_hash.as_str()).collect(); let (exp_ev, _) = asp::encode_flight_recorder_preserves_evidence(&cap.cluster, &final_digest.to_wire(), replayed, &ths); let ev_ok = cap.preserves_evidence_digest.is_empty() || !saw_hashed || cap.preserves_evidence_digest == exp_ev; let ok = merkle_ok && ev_ok && first_div.is_none() && final_digest == cap.final_state_digest && replayed == u64::try_from(cap.turns.len()).unwrap_or(u64::MAX); (200, serde_json::json!({ "schema": FLIGHT_RECORDER_REPLAY_SCHEMA, "evidence_schema": asp::ASPEN_EVIDENCE_SCHEMA, "preserves_evidence_digest": exp_ev, "preserves_evidence_valid": ev_ok, "ok": ok, "deterministic": ok, "merkle_chain_valid": merkle_ok, "replayed_turns": replayed, "first_divergence_turn": first_div, "final_state_digest": final_digest, "expected_final_state_digest": cap.final_state_digest }).to_string()) }
     fn static_content_type(path: &Path) -> Option<&'static str> { match path.extension().and_then(|e| e.to_str()) { Some("html") => Some("text/html; charset=utf-8"), Some("js") => Some("application/javascript; charset=utf-8"), Some("wasm") => Some("application/wasm"), Some("css") => Some("text/css; charset=utf-8"), Some("svg") => Some("image/svg+xml"), Some("json") => Some("application/json"), _ => None } }
     fn handle_static_asset(web_dir: &str, req: &ParsedReq) -> (u16, &'static str, Vec<u8>) { let j = |(c, b): (u16, String)| (c, "application/json", b.into_bytes()); if req.method != "GET" { return j(http_err(405, "GET required for static cockpit asset")); } let raw = req.path.as_str(); let rel = if raw == "/" || raw.is_empty() { "index.html" } else { raw.trim_start_matches('/') }; let rel_path = Path::new(rel); if raw.contains('\0') || raw.contains('\\') || raw.contains("..") || raw.contains('%') || rel.is_empty() || !rel_path.components().all(|c| matches!(c, Component::Normal(_))) { return j(http_err(404, "asset not found")); } let Some(ctype) = static_content_type(rel_path) else { return j(http_err(404, "unsupported static asset type")); }; let (Ok(root), Ok(target)) = (fs::canonicalize(web_dir), fs::canonicalize(Path::new(web_dir).join(rel_path))) else { return j(http_err(404, "asset not found")); }; if !target.starts_with(&root) || !target.is_file() { return j(http_err(404, "asset not found")); } else if fs::metadata(&target).map_or(true, |m| m.len() > MAX_STATIC_ASSET_BYTES) { return j(http_err(413, "static asset exceeds size bound")); } fs::read(&target).map_or_else(|_| j(http_err(404, "asset not found")), |bytes| (200, ctype, bytes)) }
@@ -5697,6 +5713,226 @@ mod tests {
         assert_eq!(st.env.change_requests.len(), 1);
         assert_eq!(st.env.change_requests[0].repo, "OnixResearch/repo-a");
         assert_eq!(st.env.change_requests[0].head_sha, "sha-a2");
+        Ok(())
+    }
+
+    #[test]
+    fn wave47_cas_dir_write_atomic_creates_sharded_and_flat_links() -> TestResult {
+        let base = std::env::temp_dir().join(format!(
+            "kiln2-w47-cas-sharded-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let cas_dir_str = base.to_string_lossy().into_owned();
+        let payload = b"\x00\xfe\xffwave47-sharded-cas-payload";
+        let hex = Blake3Hex64::hash_bytes(payload).to_hex();
+        let shard = hex.get(..2).ok_or("missing hex prefix")?;
+
+        cas_dir_write_atomic(&cas_dir_str, &hex, payload)?;
+        cas_dir_write_atomic(&cas_dir_str, &hex, payload)?;
+
+        let sharded = base.join("objects").join(shard).join(&hex);
+        let flat = base.join(&hex);
+        assert!(
+            sharded.is_file(),
+            "expected sharded file at {}",
+            sharded.display()
+        );
+        assert!(
+            flat.is_file(),
+            "expected flat hard-linked file at {}",
+            flat.display()
+        );
+        assert_eq!(fs::read(&sharded)?, payload);
+        assert_eq!(fs::read(&flat)?, payload);
+
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn wave47_mantle_cas_http_read_through_tamper_reject_and_put_mirror() -> TestResult {
+        let base = std::env::temp_dir().join(format!(
+            "kiln2-w47-mantle-cas-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let cas_dir_str = base.to_string_lossy().into_owned();
+
+        let good_bytes = b"\x00\xffmantle-cas-readthrough-binary-blob".to_vec();
+        let good_hex = Blake3Hex64::hash_bytes(&good_bytes).to_hex();
+        let bad_hex = Blake3Hex64::hash_bytes(b"expected-honest-bytes").to_hex();
+        let put_bytes = b"\x01\x02\xfe\xffmantle-cas-put-mirror-blob".to_vec();
+        let put_hex = Blake3Hex64::hash_bytes(&put_bytes).to_hex();
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let mock_addr = listener.local_addr()?;
+        let put_store: Arc<StdMutex<BTreeMap<String, Vec<u8>>>> =
+            Arc::new(StdMutex::new(BTreeMap::new()));
+        let put_store_srv = Arc::clone(&put_store);
+        let good_hex_srv = good_hex.clone();
+        let good_bytes_srv = good_bytes.clone();
+        let bad_hex_srv = bad_hex.clone();
+
+        let srv_handle = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut buf = Vec::with_capacity(4_096);
+                let mut chunk = [0u8; 4_096];
+                let hdr_end = loop {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                    match sock.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(chunk.get(..n).unwrap_or(&[])),
+                    }
+                };
+                let head = String::from_utf8_lossy(buf.get(..hdr_end).unwrap_or(&[])).into_owned();
+                let mut first = head.lines().next().unwrap_or("").split_whitespace();
+                let method = first.next().unwrap_or("");
+                let path = first.next().unwrap_or("");
+                let cl: usize = head
+                    .lines()
+                    .skip(1)
+                    .filter_map(|l| l.split_once(':'))
+                    .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, v)| v.trim().parse().ok())
+                    .unwrap_or(0);
+                while buf.len().saturating_sub(hdr_end) < cl {
+                    match sock.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(chunk.get(..n).unwrap_or(&[])),
+                    }
+                }
+                let body = buf
+                    .get(hdr_end..hdr_end.saturating_add(cl))
+                    .unwrap_or(&[])
+                    .to_vec();
+                let (status, resp_body): (&str, Vec<u8>) =
+                    if method == "GET" && path == format!("/v1/cas/objects/{good_hex_srv}") {
+                        ("200 OK", good_bytes_srv.clone())
+                    } else if method == "GET" && path == format!("/v1/cas/objects/{bad_hex_srv}") {
+                        ("200 OK", b"tampered-corrupted-payload".to_vec())
+                    } else if method == "PUT"
+                        && let Some(h) = path.strip_prefix("/v1/cas/objects/")
+                    {
+                        if let Ok(mut g) = put_store_srv.lock() {
+                            g.insert(h.to_owned(), body);
+                        }
+                        ("201 Created", b"{\"ok\":true}".to_vec())
+                    } else {
+                        ("404 Not Found", b"not found".to_vec())
+                    };
+                let hdr = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes());
+                let _ = sock.write_all(&resp_body);
+            }
+        });
+
+        let cfg = FleetServerConfig {
+            cas_dir: Some(cas_dir_str.clone()),
+            mantle_cas_url: Some(format!("http://{mock_addr}")),
+            ..FleetServerConfig::default()
+        };
+        let env = valid_redb_envelope("wave47-cas-test", 1, 1, 1, "leader-test")?;
+        let actor = hydrate_actor_from_envelope(&env)?;
+        let multiraft = init_multiraft_host(&cfg, "leader-test")?;
+        let mut st = mk! { ServeState {
+            env, actor, multiraft, multiraft_ops: 0, mraft_outbox: Vec::new(),
+            prolly_root: String::new(), prolly_block_hashes: Vec::new(),
+            compute_state: cap_core::CapacityState::default(),
+            persisted_reservations: Vec::new(), actor_wasm_audit: None,
+            stream: Stream::new(), last_now_ms: 0, db: None, replicated_peers_ok: 0,
+            seen_deliveries: BTreeSet::new(), role: NodeRole::Leader, leader_hint: None,
+            trace_turns: Vec::new(), cas_mem: BTreeMap::new(),
+            last_leader_contact: Instant::now(), snap_dirty: false,
+            cached_projects_root: String::new(), cached_forge_root: String::new(),
+            ext_digest_tail: Vec::new(), cached_projects_digest: Blake3Hex64::hash_bytes(b"{}"),
+            pruned_since_compact: 0
+        } };
+
+        // 1. Read-through GET /v1/cas/block/<good_hex> -> 200 + exact bytes + persisted locally.
+        let get_good_req = mk! { ParsedReq {
+            method: "GET".into(),
+            path: format!("/v1/cas/block/{good_hex}"),
+            query: String::new(),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+            iroh_verified: false,
+            uds_peer_uid: None
+        } };
+        let (code, _, _, resp_bytes) = handle_cas_block(&cfg, &get_good_req, &st, &good_hex, false);
+        assert_eq!(code, 200, "expected 200 on Mantle CAS read-through");
+        assert_eq!(resp_bytes, good_bytes);
+        let good_shard = good_hex.get(..2).ok_or("missing hex prefix")?;
+        assert_eq!(
+            fs::read(base.join("objects").join(good_shard).join(&good_hex))?,
+            good_bytes
+        );
+        assert_eq!(fs::read(base.join(&good_hex))?, good_bytes);
+
+        // 2. Tampered bytes from mantle-cas-http rejected fail-closed (500 + BLAKE3 error, not persisted).
+        let get_bad_req = mk! { ParsedReq {
+            method: "GET".into(),
+            path: format!("/v1/cas/block/{bad_hex}"),
+            query: String::new(),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+            iroh_verified: false,
+            uds_peer_uid: None
+        } };
+        let (bad_code, _, _, bad_body) = handle_cas_block(&cfg, &get_bad_req, &st, &bad_hex, false);
+        assert_eq!(bad_code, 500, "expected 500 on tampered Mantle CAS blob");
+        let bad_body_str = String::from_utf8_lossy(&bad_body);
+        assert!(
+            bad_body_str.contains("BLAKE3"),
+            "expected BLAKE3 verification error, got: {bad_body_str}"
+        );
+        let bad_shard = bad_hex.get(..2).ok_or("missing hex prefix")?;
+        assert!(!base.join("objects").join(bad_shard).join(&bad_hex).exists());
+        assert!(!base.join(&bad_hex).exists());
+
+        // 3. POST /v1/cas/put mirrors to PUT /v1/cas/objects/<put_hex> and returns sharded_rel_path + mantle_cas_mirrored: true.
+        let put_req = mk! { ParsedReq {
+            method: "POST".into(),
+            path: "/v1/cas/put".into(),
+            query: String::new(),
+            headers: BTreeMap::new(),
+            body: put_bytes.clone(),
+            iroh_verified: false,
+            uds_peer_uid: None
+        } };
+        let (put_code, put_resp_str) = handle_cas_put(&cfg, &put_req, &mut st);
+        assert_eq!(put_code, 200, "POST /v1/cas/put failed: {put_resp_str}");
+        let put_json: serde_json::Value = serde_json::from_str(&put_resp_str)?;
+        let expected_rel = format!("objects/{}/{put_hex}", put_hex.get(..2).unwrap_or("00"));
+        assert_eq!(put_json["mantle_cas_mirrored"], serde_json::json!(true));
+        assert_eq!(
+            put_json["sharded_rel_path"],
+            serde_json::json!(expected_rel)
+        );
+        let mirrored = put_store
+            .lock()
+            .map_err(|_| "put_store lock poisoned")?
+            .get(&put_hex)
+            .cloned();
+        assert_eq!(mirrored, Some(put_bytes));
+
+        let _ = srv_handle.join();
+        let _ = fs::remove_dir_all(&base);
         Ok(())
     }
 }

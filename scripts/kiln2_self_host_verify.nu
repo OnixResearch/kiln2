@@ -1,10 +1,11 @@
 #!/usr/bin/env nu
 # Comprehensive zero-mock live feature & self-host verification harness for kiln2.
 #
-# Executes 12 structured live feature suites (F1-F12) against the running kiln2
+# Executes 13 structured live feature suites (F1-F13) against the running kiln2
 # leader, UDS socket, and repository, checking both positive and negative-deny
 # invariants, unconditionally releasing any temporary probe claims, and emitting
-# a deterministic BLAKE3-sealed kiln2.self-host-verify.v1 JSON receipt.
+# a deterministic BLAKE3-sealed kiln2.self-host-verify.v1 JSON receipt anchored
+# in the local CA store.
 
 const RECEIPT_SCHEMA = "kiln2.self-host-verify.v1"
 const TRACE_ID_PROBE = "46464646464646464646464646464646"
@@ -12,6 +13,14 @@ const TRACEPARENT_PROBE = "00-46464646464646464646464646464646-0102030405060708-
 
 def blake3-hex [text: string]: nothing -> string {
     let out = ($text | ^b3sum --num-threads 1 --no-names | complete)
+    if $out.exit_code != 0 {
+        error make { msg: $"b3sum failed: ($out.stderr | str trim)" }
+    }
+    $out.stdout | str trim
+}
+
+def blake3-bin-hex [bytes: binary]: nothing -> string {
+    let out = ($bytes | ^b3sum --num-threads 1 --no-names | complete)
     if $out.exit_code != 0 {
         error make { msg: $"b3sum failed: ($out.stderr | str trim)" }
     }
@@ -893,6 +902,163 @@ def check-f12 [skip_slow: bool]: nothing -> record {
     }
 }
 
+def discover-kiln2-store-dir []: nothing -> string {
+    let from_which = (try {
+        let bin_path = (which kiln2 | get 0.path | path expand)
+        let candidate = ($bin_path | path dirname | path dirname)
+        if ($candidate | str starts-with "/mantle/store/") and ($"($candidate)/bin/kiln2" | path exists) {
+            $candidate
+        } else {
+            ""
+        }
+    } catch {
+        ""
+    })
+    if ($from_which | is-not-empty) {
+        return $from_which
+    }
+    let from_glob = (try {
+        let dirs = (glob "/mantle/store/*-kiln2" | where {|p| ($"($p)/bin/kiln2" | path exists) } | sort)
+        if ($dirs | is-not-empty) { $dirs | last } else { "" }
+    } catch {
+        ""
+    })
+    if ($from_glob | is-not-empty) {
+        $from_glob
+    } else {
+        "/mantle/store/75e4df525d04d7d524cbc58fcdc4b89a-kiln2"
+    }
+}
+
+def check-f13 [ep: string, socket: string]: nothing -> record {
+    mut errs = []
+
+    # 1. Sharded CAS put/get roundtrip over UDS
+    let cas_payload = "kiln2-self-host-verify-f13-ca-store-native-v1"
+    let expected_hex = (blake3-hex $cas_payload)
+    let expected_hash = $"b3:($expected_hex)"
+    let expected_prefix = ($expected_hex | str substring 0..2)
+    let expected_sharded = $"objects/($expected_prefix)/($expected_hex)"
+    mut sharded_state = "pending_w47"
+
+    let put = (http-call "POST" "http://localhost/v1/cas/put" --socket $socket --body $cas_payload --content-type "application/octet-stream")
+    let putj = (try-parse-json $put.body)
+    if $put.status != 200 or $putj == null {
+        $errs = ($errs | append $"f13 cas/put http=($put.status)")
+    } else {
+        let got_hash = ($putj.hash? | default "")
+        let got_hex = ($putj.hex? | default "")
+        if $got_hash != $expected_hash {
+            $errs = ($errs | append $"f13 cas/put hash mismatch got=($got_hash) want=($expected_hash)")
+        }
+        if $got_hex != $expected_hex {
+            $errs = ($errs | append $"f13 cas/put hex mismatch got=($got_hex) want=($expected_hex)")
+        }
+        let got_sharded = ($putj | get -o sharded_rel_path)
+        if $got_sharded != null {
+            if $got_sharded != $expected_sharded {
+                $errs = ($errs | append $"f13 cas/put sharded_rel_path mismatch got=($got_sharded) want=($expected_sharded)")
+                $sharded_state = "mismatch"
+            } else {
+                $sharded_state = "verified"
+            }
+        }
+        let blk = (http-call "GET" $"($ep)/v1/cas/block/($expected_hex)" --binary)
+        if $blk.status != 200 {
+            $errs = ($errs | append $"f13 cas/block http=($blk.status)")
+        } else if ($blk.body | into binary) != ($cas_payload | encode utf-8) {
+            $errs = ($errs | append "f13 cas/block payload byte mismatch")
+        }
+    }
+
+    # 2. CA-pinned toolchain discovery & parity gate (fail-closed if missing)
+    mut toolchain_state = "missing"
+    if not ("scripts/kiln2_ca_toolchain.nu" | path exists) {
+        $errs = ($errs | append "missing scripts/kiln2_ca_toolchain.nu")
+    } else {
+        let disc = (^nu scripts/kiln2_ca_toolchain.nu discover --json | complete)
+        let discj = (try-parse-json $disc.stdout)
+        if $disc.exit_code != 0 or $discj == null {
+            $errs = ($errs | append $"ca_toolchain discover exit=($disc.exit_code)")
+        } else {
+            if ($discj.schema? | default "") != "kiln2.ca-toolchain.v1" {
+                $errs = ($errs | append $"ca_toolchain discover schema=($discj.schema? | default '')")
+            }
+            if ($discj.nix_invocations? | default (-1)) != 0 {
+                $errs = ($errs | append $"ca_toolchain discover nix_invocations=($discj.nix_invocations? | default (-1))")
+            }
+        }
+
+        let par = (^nu scripts/kiln2_ca_toolchain.nu verify-parity --json | complete)
+        let parj = (try-parse-json $par.stdout)
+        if $par.exit_code != 0 or $parj == null {
+            $errs = ($errs | append $"ca_toolchain verify-parity exit=($par.exit_code)")
+        } else if ($parj.nix_invocations? | default (-1)) != 0 {
+            $errs = ($errs | append $"ca_toolchain verify-parity nix_invocations=($parj.nix_invocations? | default (-1))")
+        }
+
+        if $disc.exit_code == 0 and $discj != null and $par.exit_code == 0 and $parj != null {
+            $toolchain_state = "ok"
+        } else {
+            $toolchain_state = "failed"
+        }
+    }
+
+    # 3. CA release seal, CAS manifest fetch & flip-gen dry-run (fail-closed if missing)
+    mut release_state = "missing"
+    if not ("scripts/kiln2_ca_release.nu" | path exists) {
+        $errs = ($errs | append "missing scripts/kiln2_ca_release.nu")
+    } else {
+        let seal = (^nu scripts/kiln2_ca_release.nu seal --json | complete)
+        let sealj = (try-parse-json $seal.stdout)
+        if $seal.exit_code != 0 or $sealj == null {
+            $errs = ($errs | append $"ca_release seal exit=($seal.exit_code)")
+        } else {
+            if ($sealj.fsverity_verified? | default false) != true {
+                $errs = ($errs | append $"ca_release seal fsverity_verified=($sealj.fsverity_verified? | default false)")
+            }
+            let manifest_b3 = ($sealj.release_manifest_cas_b3? | default "")
+            if not ($manifest_b3 | str starts-with "b3:") {
+                $errs = ($errs | append $"ca_release seal release_manifest_cas_b3=($manifest_b3)")
+            } else {
+                let manifest_hex = ($manifest_b3 | str replace -r '^b3:' '')
+                if ($manifest_hex | str length) != 64 {
+                    $errs = ($errs | append $"ca_release seal manifest_hex len=($manifest_hex | str length)")
+                } else {
+                    let mblk = (http-call "GET" $"($ep)/v1/cas/block/($manifest_hex)" --binary)
+                    if $mblk.status != 200 {
+                        $errs = ($errs | append $"ca_release manifest cas/block http=($mblk.status)")
+                    } else {
+                        let got_mhex = (blake3-bin-hex ($mblk.body | into binary))
+                        if $got_mhex != $manifest_hex {
+                            $errs = ($errs | append $"ca_release manifest cas/block blake3 mismatch got=($got_mhex) want=($manifest_hex)")
+                        }
+                    }
+                }
+            }
+        }
+
+        let store_dir = (discover-kiln2-store-dir)
+        let flip = (^nu scripts/kiln2_ca_release.nu flip-gen --store-dir $store_dir --dry-run --json | complete)
+        let flipj = (try-parse-json $flip.stdout)
+        if $flip.exit_code != 0 or $flipj == null {
+            $errs = ($errs | append $"ca_release flip-gen dry-run exit=($flip.exit_code)")
+        }
+
+        if $seal.exit_code == 0 and $sealj != null and $flip.exit_code == 0 and $flipj != null {
+            $release_state = "ok"
+        } else {
+            $release_state = "failed"
+        }
+    }
+
+    if ($errs | is-empty) {
+        { passed: true, detail: $"cas_roundtrip=ok sharded=($sharded_state) toolchain=($toolchain_state) release=($release_state)" }
+    } else {
+        { passed: false, detail: ($errs | str join "; ") }
+    }
+}
+
 def "main verify" [
     --endpoint: string = "http://127.0.0.1:8096"
     --socket: string = "/run/kiln2/kiln2.sock"
@@ -922,6 +1088,7 @@ def "main verify" [
         (run-check "F10_otel_preflight_cache_hillclimb_drift" "F10: OTel, Preflight, Cache, Hillclimb & Drift" { check-f10 $ep })
         (run-check "F11_self_host_enrollment_and_budget_pool" "F11: Self-Host Enrollment & Budget Pool" { check-f11 $ep })
         (run-check "F12_ouroboros_cairn_self_build_dag" "F12: Ouroboros & Cairn Self-Build DAG" { check-f12 $skip_slow_workflows })
+        (run-check "F13_ca_store_native" "F13: CA-Store Native Closure, Toolchain & Sharded CAS" { check-f13 $ep $socket })
     ]
 
     let total_count = ($checks | length)
@@ -967,10 +1134,34 @@ def "main verify" [
         non_claims: $non_claims
     }
 
+    let receipt_cas_b3 = (try {
+        let receipt_json = ($receipt | to json -r)
+        let cas_put = (http-call "POST" "http://localhost/v1/cas/put" --socket $socket --body $receipt_json --content-type "application/octet-stream")
+        let cas_putj = (try-parse-json $cas_put.body)
+        if $cas_put.status == 200 and $cas_putj != null {
+            let h = ($cas_putj.hash? | default "")
+            let hex = ($cas_putj.hex? | default "")
+            if ($h | str starts-with "b3:") {
+                $h
+            } else if ($hex | is-not-empty) {
+                $"b3:($hex)"
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+    } catch {
+        null
+    })
+
+    let output_receipt = ($receipt | upsert receipt_cas_b3 $receipt_cas_b3)
+
     if $json {
-        print ($receipt | to json -r)
+        print ($output_receipt | to json -r)
     } else {
-        print $"kiln2 self-host verify: ok=($ok) passed=($passed_count)/($total_count) digest=($receipt_digest)"
+        let cas_label = if $receipt_cas_b3 != null { $receipt_cas_b3 } else { "null" }
+        print $"kiln2 self-host verify: ok=($ok) passed=($passed_count)/($total_count) digest=($receipt_digest) receipt_cas_b3=($cas_label)"
         for c in $checks {
             let tag = if $c.passed { "PASS" } else { "FAIL" }
             print $"  [($tag)] ($c.id) \(($c.elapsed_ms)ms\): ($c.detail)"

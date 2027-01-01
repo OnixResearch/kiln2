@@ -5,7 +5,7 @@
 # Zero `.py`/`.sh`, zero POSIX/bash shell glue, zero `nix` invocations, zero hardcoded host paths.
 #
 # Usage:
-#   nu scripts/mantle_adopt_kiln2.nu adopt [--dest-store <DIR>] [--sbom-out <PATH>] [--target-dir <DIR>] [--trusted-pubkey <HEX>] [--keep-target] [--json]
+#   nu scripts/mantle_adopt_kiln2.nu adopt [--dest-store <DIR>] [--sbom-out <PATH>] [--target-dir <DIR>] [--trusted-pubkey <HEX>] [--keep-target] [--pin] [--json]
 #   nu scripts/mantle_adopt_kiln2.nu sbom [--format cyclonedx|spdx] [--output <PATH>] [--dest-store <DIR>] [--json]
 #   nu scripts/mantle_adopt_kiln2.nu sync-plan [--artifact <PATH>] [--kind binary|artifact-dag|cow-vcs-workspace] [--lease-ttl-secs <INT>] [--json]
 
@@ -15,6 +15,9 @@ const CARGO_PACKAGE = "kiln-cli"
 const BINARY_NAME = "kiln2"
 const BAO_CHUNK_BYTES = 16384
 const CANONICAL_STORE_PREFIX = "/mantle/store"
+const PREFERRED_CA_RUST_VERSION = "1.97.1"
+const PIN_OWNER = "kiln2"
+const PIN_REASON = "kiln2-self-adopt"
 const MIN_ASPEN_LEASE_TTL_SECS = 1
 const DEFAULT_ASPEN_LEASE_TTL_SECS = 86400
 const MAX_ASPEN_LEASE_TTL_SECS = 2592000
@@ -157,6 +160,33 @@ def pick-adopted-binary [adopted: record, store_entry_path: string]: nothing -> 
     $found
 }
 
+def resolve-ca-rustc []: nothing -> string {
+    let minimal_hits = (try {
+        glob "/mantle/store/*-rust-minimal-*/bin/rustc"
+        | where {|p| ($p | path exists) and (($p | path type) == "file") }
+        | sort
+    } catch { [] })
+    let preferred = (
+        $minimal_hits
+        | where {|p| $p | str contains $"rust-minimal-($PREFERRED_CA_RUST_VERSION)" }
+    )
+    if ($preferred | is-not-empty) {
+        return ($preferred | last)
+    }
+    if ($minimal_hits | is-not-empty) {
+        return ($minimal_hits | last)
+    }
+    let rustc_hits = (try {
+        glob "/mantle/store/*-rustc-*/bin/rustc"
+        | where {|p| ($p | path exists) and (($p | path type) == "file") and (not ($p | str contains "-rustc-wrapper-")) }
+        | sort
+    } catch { [] })
+    if ($rustc_hits | is-not-empty) {
+        return ($rustc_hits | last)
+    }
+    ""
+}
+
 # Build kiln2 release binary in isolated /tmp target dir, adopt into Mantle user store,
 # run offline `mantle verify`, and emit CycloneDX 1.5 SBOM + JSON summary.
 def "main adopt" [
@@ -167,6 +197,7 @@ def "main adopt" [
     --signing-key-file: string = ""
     --trusted-pubkey: string = ""
     --keep-target
+    --pin
     --json
 ] {
     let _ = $json
@@ -180,20 +211,27 @@ def "main adopt" [
         mkdir $dest_store
 
         # 1. Build static musl release binary into isolated temporary target directory (zero repo disk pollution, zero PT_INTERP/glibc).
+        # Prefer CA-pinned /mantle/store rustc via RUSTC so self-builds share the exact cross-host action_ref cache key.
+        let ca_rustc = (resolve-ca-rustc)
         let musl_cc = (resolve-musl-cc $rust_target)
         let base_build_env = {
             CARGO_TARGET_DIR: $target_dir
             CARGO_INCREMENTAL: "0"
             TMPDIR: "/tmp"
         }
+        let rustc_build_env = if ($ca_rustc | is-not-empty) {
+            $base_build_env | merge { RUSTC: $ca_rustc }
+        } else {
+            $base_build_env
+        }
         let build_env = if ($rust_target | str ends-with "-musl") and ($musl_cc | is-not-empty) {
-            $base_build_env | merge {
+            $rustc_build_env | merge {
                 CC_x86_64_unknown_linux_musl: $musl_cc
                 CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: $musl_cc
                 RUSTFLAGS: "-C target-feature=+crt-static -C relocation-model=pie -C strip=symbols"
             }
         } else {
-            $base_build_env
+            $rustc_build_env
         }
         let build_out = (with-env $build_env {
             ^cargo build --release --locked --target $rust_target --package $CARGO_PACKAGE --bin $BINARY_NAME | complete
@@ -265,6 +303,31 @@ def "main adopt" [
         # 4. Generate deterministic CycloneDX 1.5 SBOM.
         let sbom_summary = (generate-sbom $mantle_bin $repo_root $sbom_path "cyclonedx")
 
+        # 5. Optional GC root pin in Mantle store when --pin is set.
+        let store_pin = if $pin {
+            let pin_out = (^$mantle_bin store pin $store_entry_path --owner $PIN_OWNER --reason $PIN_REASON --json | complete)
+            if $pin_out.exit_code != 0 {
+                error make { msg: $"mantle store pin failed \(exit=($pin_out.exit_code)\): ($pin_out.stderr | str trim) ($pin_out.stdout | str trim)" }
+            }
+            let pin_json = (try { $pin_out.stdout | from json } catch { { raw_stdout: ($pin_out.stdout | str trim) } })
+            {
+                requested: true
+                pinned: true
+                owner: $PIN_OWNER
+                reason: $PIN_REASON
+                store_path: $store_entry_path
+                response: $pin_json
+            }
+        } else {
+            {
+                requested: false
+                pinned: false
+                owner: $PIN_OWNER
+                reason: $PIN_REASON
+                store_path: $store_entry_path
+            }
+        }
+
         {
             ok: true
             error: ""
@@ -277,6 +340,11 @@ def "main adopt" [
                 dest_store: $dest_store
                 adopted_store_path: $store_entry_path
                 adopted_binary_path: $adopted_bin
+                ca_toolchain: {
+                    rustc_bin: $ca_rustc
+                    ca_store_pinned: ($ca_rustc | str starts-with $"($CANONICAL_STORE_PREFIX)/")
+                }
+                store_pin: $store_pin
                 blake3_digest: {
                     content_blake3_hex: $content_blake3
                     sealed_blake3_hex: $sealed_blake3
@@ -415,6 +483,6 @@ def "main sync-plan" [
 }
 
 def main [] {
-    print "usage: nu scripts/mantle_adopt_kiln2.nu (adopt | sbom | sync-plan) [--dest-store <DIR>] [--sbom-out <PATH>] [--json]"
+    print "usage: nu scripts/mantle_adopt_kiln2.nu (adopt | sbom | sync-plan) [--dest-store <DIR>] [--sbom-out <PATH>] [--pin] [--json]"
     exit 2
 }

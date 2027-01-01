@@ -484,6 +484,58 @@ def try-direct-publish [src_abs: string, cas_dir: string, hex: string]: nothing 
     true
 }
 
+def ensure-sharded-blob [flat_dest: string, cas_dir: string, hex: string]: nothing -> record {
+    let prefix = ($hex | str substring 0..<2)
+    let sharded_dir = ($cas_dir | path join "objects" $prefix)
+    let sharded_dest = ($sharded_dir | path join $hex)
+
+    if ($sharded_dest | path exists) {
+        let existing_hex = (try { blake3-file $sharded_dest } catch { "" })
+        if $existing_hex == $hex {
+            return { ok: true, path: $sharded_dest, hardlinked: true }
+        }
+    }
+
+    let mk_ok = (try {
+        if not ($sharded_dir | path exists) {
+            mkdir $sharded_dir
+        }
+        true
+    } catch {
+        false
+    })
+    if not $mk_ok {
+        return { ok: false, path: $sharded_dest, hardlinked: false }
+    }
+
+    let ln_out = (^ln -f $flat_dest $sharded_dest | complete)
+    if $ln_out.exit_code == 0 {
+        return { ok: true, path: $sharded_dest, hardlinked: true }
+    }
+
+    let tmp = ($sharded_dir | path join $".tmp-($hex)-(date now | format date '%s%f')")
+    let cp_ok = (try {
+        cp $flat_dest $tmp
+        true
+    } catch {
+        false
+    })
+    if not $cp_ok {
+        return { ok: false, path: $sharded_dest, hardlinked: false }
+    }
+    let ch_out = (^chmod 0444 $tmp | complete)
+    if $ch_out.exit_code != 0 {
+        try { rm -f $tmp }
+        return { ok: false, path: $sharded_dest, hardlinked: false }
+    }
+    let mv_out = (^mv -f $tmp $sharded_dest | complete)
+    if $mv_out.exit_code != 0 {
+        try { rm -f $tmp }
+        return { ok: false, path: $sharded_dest, hardlinked: false }
+    }
+    { ok: true, path: $sharded_dest, hardlinked: false }
+}
+
 def publish-blob [file_path: string, cas_dir: string]: nothing -> record {
     if not ($file_path | path exists) {
         error make { msg: $"source file does not exist: ($file_path)" }
@@ -496,6 +548,9 @@ def publish-blob [file_path: string, cas_dir: string]: nothing -> record {
     let byte_len = ($meta.size | into int)
     let hex = (blake3-file $src_abs)
     let dest = ($cas_dir | path join $hex)
+    let prefix = ($hex | str substring 0..<2)
+    let sharded_dir = ($cas_dir | path join "objects" $prefix)
+    let sharded_dest = ($sharded_dir | path join $hex)
 
     mut already_present = false
     if ($dest | path exists) {
@@ -504,6 +559,9 @@ def publish-blob [file_path: string, cas_dir: string]: nothing -> record {
             $already_present = true
         }
     }
+
+    mut sharded_hardlinked = false
+    mut root_installed_both = false
 
     if not $already_present {
         if not ($cas_dir | path exists) {
@@ -522,15 +580,44 @@ def publish-blob [file_path: string, cas_dir: string]: nothing -> record {
                 $DEFAULT_LOCAL_ROOT_SSH
                 "install" "-m" "0444" "-o" "molten" "-g" "brittonr" $src_abs $tmp_path
                 "&&" "mv" "-f" $tmp_path $dest
+                "&&" "mkdir" "-p" $sharded_dir
+                "&&" "chown" "molten:brittonr" ($cas_dir | path join "objects") $sharded_dir
+                "&&" "ln" "-f" $dest $sharded_dest
             ]
             let inst_out = (^ssh ...$remote_args | complete)
             if $inst_out.exit_code != 0 {
                 error make { msg: $"atomic CAS install failed: ($inst_out.stderr | str trim)" }
             }
+            $sharded_hardlinked = true
+            $root_installed_both = true
+        } else {
+            let verified_hex = (blake3-file $dest)
+            if $verified_hex != $hex {
+                error make { msg: $"post-publish BLAKE3 verification mismatch: expected ($hex), got ($verified_hex)" }
+            }
         }
-        let verified_hex = (blake3-file $dest)
-        if $verified_hex != $hex {
-            error make { msg: $"post-publish BLAKE3 verification mismatch: expected ($hex), got ($verified_hex)" }
+    }
+
+    if not $root_installed_both {
+        let shard_res = (ensure-sharded-blob $dest $cas_dir $hex)
+        if $shard_res.ok {
+            $sharded_hardlinked = $shard_res.hardlinked
+        } else if $cas_dir == $DEFAULT_CAS_DIR {
+            let remote_args = [
+                "-o" "BatchMode=yes"
+                "-o" "ConnectTimeout=5"
+                $DEFAULT_LOCAL_ROOT_SSH
+                "mkdir" "-p" $sharded_dir
+                "&&" "chown" "molten:brittonr" ($cas_dir | path join "objects") $sharded_dir
+                "&&" "ln" "-f" $dest $sharded_dest
+            ]
+            let ln_out = (^ssh ...$remote_args | complete)
+            if $ln_out.exit_code != 0 {
+                error make { msg: $"atomic sharded CAS hardlink failed: ($ln_out.stderr | str trim)" }
+            }
+            $sharded_hardlinked = true
+        } else {
+            error make { msg: $"unable to write sharded CAS blob to ($sharded_dest)" }
         }
     }
 
@@ -541,6 +628,8 @@ def publish-blob [file_path: string, cas_dir: string]: nothing -> record {
         hex: $hex
         bytes: $byte_len
         cas_path: $dest
+        sharded_cas_path: $sharded_dest
+        sharded_hardlinked: $sharded_hardlinked
         mode: "0444"
         already_present: $already_present
         nix_invocations: $NIX_INVOCATIONS

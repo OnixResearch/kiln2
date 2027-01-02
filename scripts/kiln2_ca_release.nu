@@ -709,7 +709,17 @@ def wait-health-ok [health_url: string, service: string, timeout_secs: int]: not
                 $last_http = (try { $code_str | into int } catch { 0 })
                 $last_body = ($lines | drop 1 | str join "\n" | str trim)
                 if $last_http == 200 {
-                    return { ok: true, http_status: $last_http, service_active: $last_active, body: $last_body }
+                    let parsed = (try { $last_body | from json } catch { null })
+                    let semantic_ok = if $parsed != null {
+                        let st_ok = (($parsed.status? | default "ok") == "ok")
+                        let redb_ok = (($parsed.redb_durable? | default true) == true)
+                        $st_ok and $redb_ok
+                    } else {
+                        false
+                    }
+                    if $semantic_ok {
+                        return { ok: true, http_status: $last_http, service_active: $last_active, body: $last_body }
+                    }
                 }
             }
         }
@@ -720,6 +730,7 @@ def wait-health-ok [health_url: string, service: string, timeout_secs: int]: not
 
 # Atomically flip current-gen to a candidate store-dir, restart the systemd unit, verify health,
 # and automatically roll back to prev-gen (with zero unit mutations) if the candidate fails health.
+# Exits non-zero when rolled back unless --allow-rollback-exit-zero is explicitly passed.
 def "main rollout-with-rollback" [
     --store-dir: string
     --service: string = "kiln2.service"
@@ -728,14 +739,16 @@ def "main rollout-with-rollback" [
     --prev-link: string = $DEFAULT_PREV_GEN_LINK
     --trusted-pubkey: string = ""
     --health-timeout-secs: int = 8
+    --allow-rollback-exit-zero
     --json
 ] {
     let prior_target = (read-symlink-target $link)
     let self_script = ($env.CURRENT_FILE | path expand)
+    let pubkey_trimmed = ($trusted_pubkey | str trim)
 
     mut flip_args = [$self_script "flip-gen" "--store-dir" $store_dir "--link" $link "--prev-link" $prev_link "--json"]
-    if ($trusted_pubkey | str trim | is-not-empty) {
-        $flip_args = ($flip_args | append ["--trusted-pubkey" ($trusted_pubkey | str trim)])
+    if ($pubkey_trimmed | is-not-empty) {
+        $flip_args = ($flip_args | append ["--trusted-pubkey" $pubkey_trimmed])
     }
     let flip_out = (^nu ...$flip_args | complete)
     if $flip_out.exit_code != 0 {
@@ -754,6 +767,7 @@ def "main rollout-with-rollback" [
         let report = {
             schema: "kiln2.ca-release-rollout.v1"
             ok: true
+            candidate_ok: true
             rolled_back: false
             rollback_succeeded: false
             unit_mutations: 0
@@ -776,7 +790,11 @@ def "main rollout-with-rollback" [
         error make { msg: $"candidate failed health and no valid prev-gen symlink target exists at ($prev_link)" }
     }
 
-    let rb_flip = (^nu $self_script flip-gen --store-dir $rollback_target --link $link --prev-link $prev_link --json | complete)
+    mut rb_flip_args = [$self_script "flip-gen" "--store-dir" $rollback_target "--link" $link "--prev-link" $prev_link "--json"]
+    if ($pubkey_trimmed | is-not-empty) {
+        $rb_flip_args = ($rb_flip_args | append ["--trusted-pubkey" $pubkey_trimmed])
+    }
+    let rb_flip = (^nu ...$rb_flip_args | complete)
     if $rb_flip.exit_code != 0 {
         error make { msg: $"automatic rollback flip-gen failed: ($rb_flip.stderr | str trim)" }
     }
@@ -789,9 +807,11 @@ def "main rollout-with-rollback" [
 
     let report = {
         schema: "kiln2.ca-release-rollout.v1"
-        ok: $rb_health.ok
+        ok: false
+        candidate_ok: false
         rolled_back: true
         rollback_succeeded: $rb_health.ok
+        rollback_provenance_checked: ($pubkey_trimmed | is-not-empty)
         unit_mutations: 0
         nix_invocations: $NIX_INVOCATIONS
         service: $service
@@ -810,6 +830,9 @@ def "main rollout-with-rollback" [
     }
     if not $rb_health.ok {
         error make { msg: $"automatic rollback to ($rollback_target) failed health check: ($rb_health | to json -r)" }
+    }
+    if not $allow_rollback_exit_zero {
+        error make { msg: $"candidate ($store_dir) failed health and was rolled back to ($rollback_target)" }
     }
 }
 

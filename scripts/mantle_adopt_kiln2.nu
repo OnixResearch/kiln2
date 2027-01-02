@@ -317,14 +317,8 @@ def "main adopt" [
             error make { msg: $"adopted binary failed live --version smoke check: ($smoke_out.stderr | str trim)" }
         }
 
-        # 3. Offline SLSA-4 binary provenance & ELF64 inspection via `mantle verify`.
-        let pubkey = ($trusted_pubkey | str trim)
-        let verify_args = if ($pubkey | is-empty) {
-            ["verify", "--json", $adopted_bin]
-        } else {
-            ["verify", "--trusted-pubkey", $pubkey, "--json", $adopted_bin]
-        }
-        let verify_out = (^$mantle_bin ...$verify_args | complete)
+        # 3. Offline Elf64 header inspection (`mantle verify`) + Ed25519 MANTLEPROV01 verification (`mantle elf verify-provenance`).
+        let verify_out = (^$mantle_bin verify --json $adopted_bin | complete)
         if $verify_out.exit_code != 0 {
             error make { msg: $"mantle verify failed \(exit=($verify_out.exit_code)\): ($verify_out.stderr | str trim) ($verify_out.stdout | str trim)" }
         }
@@ -333,6 +327,31 @@ def "main adopt" [
         let ver = ($verify_json.verification? | default {})
         if ($hdr.format? != "Elf64") {
             error make { msg: $"mantle verify expected Elf64 header, got ($hdr.format?)" }
+        }
+
+        let pubkey = ($trusted_pubkey | str trim)
+        let prov_check = if ($pubkey | is-not-empty) {
+            let prov_out = (^$mantle_bin elf verify-provenance --trusted-pubkey $pubkey --json $adopted_bin | complete)
+            if $prov_out.exit_code != 0 {
+                error make { msg: $"mantle elf verify-provenance failed \(exit=($prov_out.exit_code)\): ($prov_out.stderr | str trim) ($prov_out.stdout | str trim)" }
+            }
+            let prov_json = ($prov_out.stdout | from json)
+            if ($prov_json.verified? != true) {
+                error make { msg: $"mantle elf verify-provenance did not verify trusted pubkey ($pubkey): ($prov_out.stdout | str trim)" }
+            }
+            {
+                checked: true
+                verified: true
+                signer_pubkey_hex: ($prov_json.signer_pubkey_hex? | default $pubkey)
+                hw_attestation_kind: ($prov_json.hw_attestation_kind? | default "")
+            }
+        } else {
+            {
+                checked: false
+                verified: false
+                signer_pubkey_hex: ""
+                hw_attestation_kind: ""
+            }
         }
 
         # 4. Generate deterministic CycloneDX 1.5 SBOM.
@@ -401,6 +420,8 @@ def "main adopt" [
                     arch_hint: ($hdr.arch_hint? | default "unknown")
                     pointer_width_bits: ($hdr.pointer_width_bits? | default 0)
                     mantleprov01_trailer_stamped: (($adopted.elf_executables_stamped? | default 0) >= 1)
+                    mantleprov01_verified: $prov_check.verified
+                    mantleprov01_signer_pubkey: $prov_check.signer_pubkey_hex
                     elf_note_verified: ($ver.verified? | default false)
                     valid_trusted_signers: ($ver.valid_trusted_signers? | default [])
                     failure_reasons: ($ver.failure_reasons? | default [])

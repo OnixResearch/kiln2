@@ -922,14 +922,17 @@ def build-worker-prompt [
     cand: record, wt_path: string, target_dir: string, agents_dir: string = ""
     timeout_secs: int = $DEFAULT_MAX_TIMEOUT_SECS, effort: string = "medium"
 ]: nothing -> string {
-    let spec_txt = (try { glob ($cand.change_dir | path join "**" "spec.md") } catch { [] } | each {|sf| $"### ($sf | path basename)\n" + (try { open --raw $sf } catch { "" }) } | str join "\n\n")
+    let raw_spec = (try { glob ($cand.change_dir | path join "**" "spec.md") } catch { [] } | each {|sf| $"### ($sf | path basename)\n" + (try { open --raw $sf } catch { "" }) } | str join "\n\n")
+    let spec_txt = (bound-cli-arg $raw_spec 24000)
+    let prop_txt = (bound-cli-arg (try { open --raw ($cand.change_dir | path join 'proposal.md') } catch { '' }) 8000)
+    let tasks_txt = (bound-cli-arg (try { open --raw ($cand.change_dir | path join 'tasks.md') } catch { '' }) 16000)
     let agents_path = ((if ($agents_dir | is-empty) { $wt_path } else { $agents_dir }) | path join "AGENTS.md")
     let agents_txt = (try { open --raw $agents_path | str substring 0..3000 } catch { "" })
     let cairn_rel = ($cand.cairn_dir_rel? | default $".cairn/changes/($cand.slug)")
-    (
+    let full = (
         $"You are an autonomous kiln2 Cairn worker operating inside an isolated git worktree.\nWorktree root: ($wt_path)\nRepository: ($cand.repo)\nCairn slug: ($cand.slug)\nTurn budget: ($timeout_secs)s \(effort=($effort)\)\n\n"
         + $"HARD RULES:\n1. Edit files ONLY inside ($wt_path). Never modify any file outside ($wt_path).\n"
-        + $"2. Implement ALL unchecked tasks in ($cairn_rel)/tasks.md cleanly in idiomatic Rust with zero unsafe, zero .py/.sh files, and thorough positive + negative-deny unit/integration tests.\n"
+        + $"2. Implement ALL unchecked tasks in ($cairn_rel)/tasks.md cleanly in idiomatic Rust with zero unsafe, zero .py/.sh files, and thorough positive + negative-deny unit/integration tests. Read full files under ($cairn_rel)/ on disk if any excerpt below is truncated.\n"
         + $"3. Update ($cairn_rel)/tasks.md to check off completed tasks using `- [x]`.\n"
         + "4. FORBIDDEN COMMANDS: NEVER run `nix build`, `nix develop`, `nix shell`, `nix flake`, or any `nix` command. NEVER spawn background processes, daemons, or detached tasks, and NEVER end your turn with any background task still running.\n"
         + $"5. FAST TARGETED VERIFICATION ONLY (NO REDUNDANT FULL-WORKSPACE RUNS):\n   CARGO_TARGET_DIR=($target_dir) CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo test -p <changed_crate>\n   CARGO_TARGET_DIR=($target_dir) CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo clippy -p <changed_crate> --lib --bins -- -D warnings\n   cargo fmt --all\n   Do NOT run redundant full-workspace `cargo test` or `cargo clippy --workspace` inside this turn --\n   kiln2_worker_exec.nu Stage 6 independently runs the full workspace gates (with bounded self-heal) right after you exit.\n"
@@ -941,10 +944,11 @@ def build-worker-prompt [
         + "- Differential verification: Differentially test algorithms, parsers, codecs, or state-machine transitions against a simple reference model or edge-case matrix.\n"
         + "- Concurrency & lock-free patterns: Prefer message-passing/actor ownership and structured concurrent fan-out over coarse shared locks across `.await`.\n\n"
         + $"--- REPO AGENTS.md excerpt ---\n($agents_txt)\n\n"
-        + $"--- CAIRN proposal.md ---\n(try { open --raw ($cand.change_dir | path join 'proposal.md') } catch { '' })\n\n"
-        + $"--- CAIRN tasks.md ---\n(try { open --raw ($cand.change_dir | path join 'tasks.md') } catch { '' })\n\n"
+        + $"--- CAIRN proposal.md ---\n($prop_txt)\n\n"
+        + $"--- CAIRN tasks.md ---\n($tasks_txt)\n\n"
         + $"--- CAIRN specs ---\n($spec_txt)\n"
     )
+    bound-cli-arg $full 64000
 }
 
 def qualified-change-id [repo: string, slug: string]: nothing -> string {

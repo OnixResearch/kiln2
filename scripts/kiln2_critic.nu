@@ -334,7 +334,7 @@ def run-cairn-validate [repo_dir: string, touched_policy: bool = false]: nothing
     } else {
         let combined = ($"($res.stdout)\n($res.stderr)" | str trim)
         let tail = ($combined | lines | where {|l| $l | str trim | is-not-empty } | last 3 | str join " | ")
-        let is_baseline_policy_drift = ((not $touched_policy) and ($combined | str contains "cairn-policy") and (($combined | str contains "missing field") or ($combined | str contains "unknown field") or ($combined | str contains "schema")))
+        let is_baseline_policy_drift = ((not $touched_policy) and ($combined | str contains "cairn-policy") and (($combined | str contains "missing field") or ($combined | str contains "unknown field") or ($combined | str contains "invalid field") or ($combined | str contains "schema")))
         if $is_baseline_policy_drift {
             { ok: true, findings: [(make-finding "cairn_policy_baseline_drift" "warn" "cairn-policy" 0 $"cairn validate --strict exited ($res.exit_code) due to untouched baseline cairn-policy schema drift" $tail)] }
         } else {

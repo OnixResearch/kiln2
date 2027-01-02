@@ -19,7 +19,7 @@ def_fns! {
     #[must_use] pub fn extract_cargo_failure_tail(stdout: &str, stderr: &str, max_bytes: usize) -> String { let all = format!("{stdout}\n{stderr}"); let start = TAIL_MARKERS.iter().find_map(|m| all.find(m)).unwrap_or_else(|| ceil_boundary(&all, all.len().saturating_sub(max_bytes))); all.get(start..floor_boundary(&all, start.saturating_add(max_bytes))).map_or_else(String::new, str::to_owned) }
     #[must_use] pub fn compute_affected_crates(changed_files: &[&str]) -> Vec<&'static str> { let files: Vec<&str> = changed_files.iter().map(|f| f.trim_start_matches("./")).collect(); if files.iter().any(|f| WORKSPACE_WIDE_FILES.contains(f)) { return WORKSPACE_CRATES.to_vec(); } WORKSPACE_CRATES.iter().copied().filter(|c| files.iter().any(|f| f.strip_prefix("crates/").and_then(|r| r.strip_prefix(c)).is_some_and(|r| r.starts_with('/')))).collect() }
     #[must_use] pub fn test_receipt_cas_key(crate_tree_b3: &str, deps_b3: &str, rustc_b3: &str) -> String { b3_done(&b3_init(TEST_RECEIPT_CAS_KEY_DOMAIN, &[crate_tree_b3.as_bytes(), deps_b3.as_bytes(), rustc_b3.as_bytes()])).to_wire() }
-    #[must_use] pub fn evaluate_canary_gate(before: &CanarySample, after: &CanarySample, policy: &CanaryMetricPolicy) -> CanaryVerdict { let min = policy.min_samples.max(1); if before.sample_count < min || after.sample_count < min || before.p95_us == 0 { CanaryVerdict::InsufficientSamples } else if after.error_span_count > policy.max_error_spans { CanaryVerdict::RollbackMetricRegression(format!("error spans {} > max {}", after.error_span_count, policy.max_error_spans)) } else if u128::from(after.p95_us) * 10_000 > u128::from(before.p95_us) * u128::from(policy.max_p95_ratio_bps) { CanaryVerdict::RollbackMetricRegression(format!("p95 {}us exceeds {}us * {}bps", after.p95_us, before.p95_us, policy.max_p95_ratio_bps)) } else { CanaryVerdict::PromoteLeader } }
+    #[must_use] pub fn evaluate_canary_gate(before: &CanarySample, after: &CanarySample, policy: &CanaryMetricPolicy) -> CanaryVerdict { let min = policy.min_samples.max(1); if before.sample_count < min || after.sample_count < min { CanaryVerdict::InsufficientSamples } else if after.error_span_count > policy.max_error_spans { CanaryVerdict::RollbackMetricRegression(format!("error spans {} > max {}", after.error_span_count, policy.max_error_spans)) } else if before.p95_us > 0 && u128::from(after.p95_us) * 10_000 > u128::from(before.p95_us) * u128::from(policy.max_p95_ratio_bps) { CanaryVerdict::RollbackMetricRegression(format!("p95 {}us exceeds {}us * {}bps", after.p95_us, before.p95_us, policy.max_p95_ratio_bps)) } else { CanaryVerdict::PromoteLeader } }
     pub fn can_enter_ban5_queue(card: &ProofCarryingCard) -> Result<(), &'static str> { if card.clippy_warnings != 0 { Err("clippy warnings must be zero") } else if !card.critic_passed { Err("adversarial critic must pass") } else if !card.tpm2_attested { Err("TPM2 attestation required") } else if card.test_count_delta < 0 { Err("test count must not decrease") } else if card.prod_loc_delta > 0 && card.test_count_delta == 0 { Err("production growth requires new tests") } else { Ok(()) } }
 }
 
@@ -294,8 +294,12 @@ mod tests {
         );
         assert_eq!(
             evaluate_canary_gate(&sample(10, 0, 0), &sample(10, 1, 0), &p),
-            CanaryVerdict::InsufficientSamples
+            CanaryVerdict::PromoteLeader
         );
+        assert!(matches!(
+            evaluate_canary_gate(&sample(10, 0, 0), &sample(10, 1, 1), &p),
+            CanaryVerdict::RollbackMetricRegression(m) if m.contains("error spans")
+        ));
         assert_eq!(
             evaluate_canary_gate(&sample(9, 500, 0), &sample(10, 1, 0), &p),
             CanaryVerdict::InsufficientSamples
@@ -502,29 +506,30 @@ mod tests {
     #[test]
     fn dst_canary_oracle_matches_reference_under_random_metrics() {
         let mut rng = Rng(0xC0FF_EE00_D15E_A5E5);
-        for _ in 0..2_000 {
+        for i in 0..2_000u64 {
             let p = CanaryMetricPolicy {
                 min_samples: rng.next() % 5,
                 max_error_spans: rng.next() % 3,
                 max_p95_ratio_bps: 5_000 + rng.next() % 20_000,
             };
-            let before = sample(rng.next() % 8, rng.next() % 4_000, 0);
+            let before_p95 = if i % 20 == 0 { 0 } else { rng.next() % 4_000 };
+            let before = sample(rng.next() % 8, before_p95, 0);
             let after = sample(rng.next() % 8, rng.next() % 8_000, rng.next() % 4);
             let v = evaluate_canary_gate(&before, &after, &p);
             let min = p.min_samples.max(1);
-            let expected =
-                if before.sample_count < min || after.sample_count < min || before.p95_us == 0 {
-                    "insufficient"
-                } else if after.error_span_count > p.max_error_spans {
-                    "errors"
-                } else if f64::from(u32::try_from(after.p95_us).unwrap_or(u32::MAX)) * 10_000.0
+            let expected = if before.sample_count < min || after.sample_count < min {
+                "insufficient"
+            } else if after.error_span_count > p.max_error_spans {
+                "errors"
+            } else if before.p95_us > 0
+                && f64::from(u32::try_from(after.p95_us).unwrap_or(u32::MAX)) * 10_000.0
                     > f64::from(u32::try_from(before.p95_us).unwrap_or(u32::MAX))
                         * f64::from(u32::try_from(p.max_p95_ratio_bps).unwrap_or(u32::MAX))
-                {
-                    "latency"
-                } else {
-                    "promote"
-                };
+            {
+                "latency"
+            } else {
+                "promote"
+            };
             let got = match &v {
                 CanaryVerdict::InsufficientSamples => "insufficient",
                 CanaryVerdict::RollbackMetricRegression(m) if m.starts_with("error spans") => {

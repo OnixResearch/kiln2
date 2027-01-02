@@ -18,9 +18,14 @@ const CYCLE_SCHEMA = "kiln2.ouroboros-cycle.v1"
 const DEFAULT_ENDPOINT = "http://127.0.0.1:8096"
 const DEFAULT_REPO = "OnixResearch/kiln2"
 const DEFAULT_IROH_PEERS_FILE = "/etc/kiln2/iroh-raft-peers.json"
+const DEFAULT_IROH_SECRET_KEY_FILE = "/etc/kiln2/iroh-raft.key"
+const DEFAULT_TRUSTED_PUBKEYS_FILE = "/etc/molten/trusted-source-gate-pubkeys.json"
+const DEFAULT_SIGNING_KEY_FILE = "/etc/molten/source-gate-signer.key"
+const DEFAULT_DEST_STORE = "/mantle/store"
 const DEFAULT_HTTP_PORT = 8096
 const DEFAULT_CURRENT_GEN_LINK = "/var/lib/kiln2/current-gen"
-const REMOTE_STAGING_ROOT = "/var/lib/kiln2/cas/staging"
+const REMOTE_STAGED_BINARY_PATH = "/var/lib/kiln2/cas/staging-kiln2-ouroboros"
+const REMOTE_RELEASES_ROOT = "/var/lib/kiln2/releases"
 const NIX_INVOCATIONS = 0
 const SSH_INVOCATIONS = 0
 const SPEC_DOMAIN = "perf-hillclimb"
@@ -397,15 +402,68 @@ def resolve-peer [host: string]: nothing -> record {
     }
 }
 
+def resolve-trusted-pubkey []: nothing -> string {
+    if not ($DEFAULT_TRUSTED_PUBKEYS_FILE | path exists) {
+        error make { msg: $"trusted source-gate pubkeys file missing: ($DEFAULT_TRUSTED_PUBKEYS_FILE)" }
+    }
+    let cfg = (try { open --raw $DEFAULT_TRUSTED_PUBKEYS_FILE | from json } catch {|e|
+        error make { msg: $"failed to parse ($DEFAULT_TRUSTED_PUBKEYS_FILE): ($e.msg? | default 'invalid json')" }
+    })
+    let pk = ($cfg.ed25519_public_keys? | default [] | get -o 0 | default "" | into string | str trim | str lowercase)
+    if not ($pk =~ '^[0-9a-f]{64}$') {
+        error make { msg: $"invalid or missing ed25519_public_keys[0] in ($DEFAULT_TRUSTED_PUBKEYS_FILE): ($pk)" }
+    }
+    $pk
+}
+
 # Argument vectors per step. `ctx` carries values learned from earlier steps (placeholders in dry-run).
 def step-args [id: string, ctx: record]: nothing -> list<string> {
     let rel = {|name| $"scripts/($name)" }
+    let pubkey = ($ctx.trusted_pubkey? | default "" | str trim)
+    if ($pubkey | is-empty) {
+        error make { msg: "ouroboros cycle context is missing trusted_pubkey" }
+    }
     match $id {
         "land-approved" => ["nu" (do $rel "kiln2_merge_train.nu") "land-approved" "--json"]
-        "mantle-adopt-pin" => ["nu" (do $rel "mantle_adopt_kiln2.nu") "adopt" "--pin" "--hw-kind" ($ctx.hw_kind? | default "auto") "--json"]
-        "deploy-delta" => ["nu" (do $rel "kiln2_ca_release.nu") "deploy-quic" "--bin" $ctx.adopted_binary_path "--basis" $ctx.basis_binary_path "--remote-host" $ctx.aspen3.host "--json"]
-        "canary-aspen3-metric-gate" => ["nu" (do $rel "kiln2_ca_release.nu") "remote-rollout-quic" "--peer" $ctx.aspen3.peer_spec "--store-dir" $ctx.remote_store_dir "--metric-gate" "--metric-endpoint" $ctx.aspen3.metric_endpoint "--max-error-spans" "0" "--max-p95-ratio-bps" "12500" "--json"]
-        "leader-desktop-rollout" => ["nu" (do $rel "kiln2_ca_release.nu") "rollout-with-rollback" "--metric-gate" "--store-dir" $ctx.adopted_store_path "--max-error-spans" "0" "--max-p95-ratio-bps" "12500" "--json"]
+        "mantle-adopt-pin" => [
+            "nu" (do $rel "mantle_adopt_kiln2.nu") "adopt"
+            "--dest-store" $DEFAULT_DEST_STORE
+            "--signing-key-file" $DEFAULT_SIGNING_KEY_FILE
+            "--trusted-pubkey" $pubkey
+            "--hw-kind" ($ctx.hw_kind? | default "auto")
+            "--pin" "--json"
+        ]
+        "deploy-delta" => [
+            "nu" (do $rel "kiln2_ca_release.nu") "deploy-quic"
+            "--bin" $ctx.adopted_binary_path
+            "--basis" $ctx.basis_binary_path
+            "--remote-host" $ctx.aspen3.host
+            "--dest" $REMOTE_STAGED_BINARY_PATH
+            "--json"
+        ]
+        "canary-aspen3-metric-gate" => [
+            "nu" (do $rel "kiln2_ca_release.nu") "remote-rollout-quic"
+            "--peer" $ctx.aspen3.peer_spec
+            "--staged-path" $REMOTE_STAGED_BINARY_PATH
+            "--target-blake3" $ctx.final_binary_blake3_hex
+            "--store-dir" $"($REMOTE_RELEASES_ROOT)/($ctx.adopted_store_basename)"
+            "--trusted-pubkey" $pubkey
+            "--secret-key-file" $DEFAULT_IROH_SECRET_KEY_FILE
+            "--metric-gate"
+            "--metric-endpoint" $ctx.aspen3.metric_endpoint
+            "--max-error-spans" "0"
+            "--max-p95-ratio-bps" "12500"
+            "--json"
+        ]
+        "leader-desktop-rollout" => [
+            "nu" (do $rel "kiln2_ca_release.nu") "rollout-with-rollback"
+            "--trusted-pubkey" $pubkey
+            "--metric-gate"
+            "--store-dir" $ctx.adopted_store_path
+            "--max-error-spans" "0"
+            "--max-p95-ratio-bps" "12500"
+            "--json"
+        ]
         "self-host-verify-13" => ["nu" (do $rel "kiln2_self_host_verify.nu") "verify" "--json"]
         _ => (error make { msg: $"unknown ouroboros step id: ($id)" })
     }
@@ -431,22 +489,32 @@ def step-catalog [skip_deploy: bool]: nothing -> list<record> {
 }
 
 def placeholder-ctx [aspen3: record]: nothing -> record {
+    let pubkey = (resolve-trusted-pubkey)
     {
         aspen3: $aspen3
         hw_kind: "auto"
+        trusted_pubkey: $pubkey
         adopted_store_path: "<adopted_store_path from mantle-adopt-pin>"
+        adopted_store_basename: "<adopted_store_basename from mantle-adopt-pin>"
         adopted_binary_path: "<adopted_binary_path from mantle-adopt-pin>"
+        final_binary_blake3_hex: "<final_binary_blake3_hex from mantle-adopt-pin>"
         basis_binary_path: $"($DEFAULT_CURRENT_GEN_LINK)/bin/kiln2"
-        remote_store_dir: $"($REMOTE_STAGING_ROOT)/<adopted store entry name>"
+        remote_store_dir: $"($REMOTE_RELEASES_ROOT)/<adopted_store_basename from mantle-adopt-pin>"
     }
 }
 
 # Execute one step as a child `nu` process (cwd is the repo root) and fold adopt results into the context.
 def exec-step [id: string, ctx: record]: nothing -> record {
-    let unresolved = ($id in ["deploy-delta" "canary-aspen3-metric-gate" "leader-desktop-rollout"]) and ($ctx.adopted_store_path =~ '^<')
+    let unresolved = (
+        ($id in ["deploy-delta" "canary-aspen3-metric-gate" "leader-desktop-rollout"])
+        and (
+            ($ctx.adopted_store_path =~ '^<')
+            or (($id == "canary-aspen3-metric-gate") and (($ctx.final_binary_blake3_hex =~ '^<') or ($ctx.adopted_store_basename =~ '^<')))
+        )
+    )
     if $unresolved {
         return {
-            row: { id: $id, ran: false, ok: false, skipped: false, exit_code: null, tool_schema: null, stdout_blake3: null, error: "no adopted_store_path in cycle context; run mantle-adopt-pin first" }
+            row: { id: $id, ran: false, ok: false, skipped: false, exit_code: null, tool_schema: null, stdout_blake3: null, error: "no adopted_store_path/final_binary_blake3_hex in cycle context; run mantle-adopt-pin first" }
             ctx: $ctx
         }
     }
@@ -457,18 +525,37 @@ def exec-step [id: string, ctx: record]: nothing -> record {
     mut error_text = (if $step_ok { null } else { ($out.stderr | str trim) })
     mut next_ctx = $ctx
     if $step_ok and $id == "mantle-adopt-pin" {
-        let store_path = ($parsed.adopted_store_path? | default "")
-        let bin_path = ($parsed.adopted_binary_path? | default "")
-        if ($store_path | is-empty) or ($bin_path | is-empty) {
+        let store_path = ($parsed.adopted_store_path? | default "" | into string | str trim)
+        let bin_path = ($parsed.adopted_binary_path? | default "" | into string | str trim)
+        let store_basename = if ($store_path | is-not-empty) { ($store_path | path basename) } else { "" }
+        let raw_b3 = (
+            $parsed.blake3_digest?.final_binary_blake3_hex?
+            | default ($parsed.final_binary_blake3_hex? | default "")
+            | into string
+            | str trim
+            | str replace -r '^b3:' ''
+            | str lowercase
+        )
+        let final_b3_hex = if ($raw_b3 =~ '^[0-9a-f]{64}$') {
+            $raw_b3
+        } else if ($bin_path | is-not-empty) and ($bin_path | path exists) {
+            let b3_out = (^b3sum --no-names $bin_path | complete)
+            if $b3_out.exit_code == 0 { ($b3_out.stdout | str trim | str lowercase) } else { "" }
+        } else {
+            ""
+        }
+        if ($store_path | is-empty) or ($bin_path | is-empty) or ($store_basename | is-empty) or (not ($final_b3_hex =~ '^[0-9a-f]{64}$')) {
             $step_ok = false
-            $error_text = "adopt receipt lacks adopted_store_path/adopted_binary_path"
+            $error_text = "adopt receipt lacks adopted_store_path/adopted_binary_path/final_binary_blake3_hex"
         } else {
             let live_bin = ($DEFAULT_CURRENT_GEN_LINK | path join "bin" "kiln2")
             $next_ctx = ($ctx | merge {
                 adopted_store_path: $store_path
+                adopted_store_basename: $store_basename
                 adopted_binary_path: $bin_path
+                final_binary_blake3_hex: $final_b3_hex
                 basis_binary_path: (if ($live_bin | path exists) { $live_bin } else { "" })
-                remote_store_dir: ($REMOTE_STAGING_ROOT | path join ($store_path | path basename))
+                remote_store_dir: ($REMOTE_RELEASES_ROOT | path join $store_basename)
             })
         }
     }
@@ -506,7 +593,7 @@ def "main run-step" [
     let state_path = (if ($state_file | str trim | is-empty) { default-state-file } else { $state_file })
     let aspen3 = (resolve-peer $aspen3_host)
     let saved = (if ($state_path | path exists) { try { open --raw $state_path | from json } catch { {} } } else { {} })
-    let ctx = ((placeholder-ctx $aspen3) | merge ($saved | reject -o aspen3) | merge { hw_kind: $hw_kind })
+    let ctx = ((placeholder-ctx $aspen3) | merge ($saved | reject -o aspen3 | reject -o trusted_pubkey) | merge { hw_kind: $hw_kind })
     if $dry_run {
         let rep = (seal-receipt {
             schema: "kiln2.ouroboros-step.v1"

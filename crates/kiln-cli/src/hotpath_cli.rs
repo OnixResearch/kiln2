@@ -1,10 +1,6 @@
-//! Imperative CLI shell for `kiln2 event-bus`, `kiln2 prolly-gc`, and `kiln2 silicon-route` over pure `kiln_domain::hotpath`.
+//! Imperative CLI shell for `kiln2 event-bus`, `kiln2 prolly-gc`, `kiln2 silicon-route`, and `kiln2 autonomous-fsm`.
 use crate::commands::{CliError, consts, def_fns, map_match, mk};
-def_fns! {
-    use std::{fs::{self, File}, io::{Read, Write}, net::{TcpStream, ToSocketAddrs}, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
-    use clap::{Args, Subcommand}; use kiln_domain::{self as dom, Blake3Hex64}; use serde_json::{Value, json};
-    type Res<T> = Result<T, CliError>; type LiveRoots = (bool, bool, usize, usize, usize, usize, Vec<String>);
-}
+def_fns! { use std::{fs::{self, File}, io::{Read, Write}, net::{TcpStream, ToSocketAddrs}, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}}; use clap::{Args, Subcommand}; use kiln_domain::{self as dom, Blake3Hex64}; use serde_json::{Value, json}; type Res<T> = Result<T, CliError>; type LiveRoots = (bool, bool, usize, usize, usize, usize, Vec<String>); }
 consts! {
     DEFAULT_ENDPOINT: &str = "http://127.0.0.1:8096", DEFAULT_CAS_DIR: &str = "/var/lib/kiln2/cas", PINNED_STORE_DIR: &str = "/mantle/store", MAX_HOTPATH_HTTP_BYTES: u64 = 1_048_576,
     BUS_NC: [&str; 3] = ["event bus deduplicates event digests locally in a bounded 256-entry ring ledger and dispatches targeted plans without mutating remote git repositories or restarting systemd services", "SSE endpoint availability check confirms HTTP 200 text/event-stream frame delivery at observation time and does not hold a persistent daemon subscription", "verify-bus validates deduplication, silicon routing, autonomous-loop dispatch, and SSE availability on synthetic test events and restores the prior dedup ledger on exit"],
@@ -12,11 +8,8 @@ consts! {
     ROUTER_NC: [&str; 3] = ["silicon router consumes point-in-time Iroh QUIC offers from kiln2 (/v1/iroh/offers) with zero SSH invocations and does not acquire compute reservations or mutate remote hosts", "emitted molten compute reserve argv is an execution plan bound to observed inventory and does not prove cgroup v2 delegation or remote host liveness after observation time", "verify-router validates deterministic routing across all 5 workload classes against live hardware offers and does not execute remote builds or GPU/NPU kernels"],
 }
 def_fns! {
-    #[derive(Clone, Debug, Eq, PartialEq, Subcommand)] pub enum EventBusAction { Status, DispatchEvent { #[arg(long)] event: String, #[arg(long)] repo: String, #[arg(long = "ref", default_value = "HEAD")] ref_val: String, #[arg(long)] dry_run: bool }, VerifyBus }
-    #[derive(Clone, Debug, Eq, PartialEq, Subcommand)] pub enum ProllyGcAction { Audit, Gc, VerifyGc }
-    #[derive(Clone, Debug, Eq, PartialEq, Subcommand)] pub enum SiliconRouteAction { Inventory, Route { #[arg(long)] workload: String }, VerifyRouter }
-    #[derive(Clone, Debug, Eq, PartialEq, Args)] pub struct EventBusArgs { #[arg(long)] pub verify: bool, #[arg(long, global = true, default_value = DEFAULT_ENDPOINT)] pub endpoint: String, #[arg(long, global = true)] pub offers_json: Option<String>, #[arg(long, global = true)] pub ledger_path: Option<String>, #[arg(long, global = true)] pub json: bool, #[command(subcommand)] pub action: Option<EventBusAction> }
-    #[derive(Clone, Debug, Eq, PartialEq, Args)] pub struct ProllyGcArgs { #[arg(long)] pub verify: bool, #[arg(long, global = true)] pub dry_run: bool, #[arg(long, global = true, default_value_t = 7)] pub keep_days: u64, #[arg(long, global = true, default_value = DEFAULT_ENDPOINT)] pub endpoint: String, #[arg(long, global = true, default_value = DEFAULT_CAS_DIR)] pub cas_dir: String, #[arg(long, global = true)] pub json: bool, #[command(subcommand)] pub action: Option<ProllyGcAction> }
+    #[derive(Clone, Debug, Eq, PartialEq, Subcommand)] pub enum EventBusAction { Status, DispatchEvent { #[arg(long)] event: String, #[arg(long)] repo: String, #[arg(long = "ref", default_value = "HEAD")] ref_val: String, #[arg(long)] dry_run: bool }, VerifyBus } #[derive(Clone, Debug, Eq, PartialEq, Subcommand)] pub enum ProllyGcAction { Audit, Gc, VerifyGc } #[derive(Clone, Debug, Eq, PartialEq, Subcommand)] pub enum SiliconRouteAction { Inventory, Route { #[arg(long)] workload: String }, VerifyRouter }
+    #[derive(Clone, Debug, Eq, PartialEq, Args)] pub struct EventBusArgs { #[arg(long)] pub verify: bool, #[arg(long, global = true, default_value = DEFAULT_ENDPOINT)] pub endpoint: String, #[arg(long, global = true)] pub offers_json: Option<String>, #[arg(long, global = true)] pub ledger_path: Option<String>, #[arg(long, global = true)] pub json: bool, #[command(subcommand)] pub action: Option<EventBusAction> } #[derive(Clone, Debug, Eq, PartialEq, Args)] pub struct ProllyGcArgs { #[arg(long)] pub verify: bool, #[arg(long, global = true)] pub dry_run: bool, #[arg(long, global = true, default_value_t = 7)] pub keep_days: u64, #[arg(long, global = true, default_value = DEFAULT_ENDPOINT)] pub endpoint: String, #[arg(long, global = true, default_value = DEFAULT_CAS_DIR)] pub cas_dir: String, #[arg(long, global = true)] pub json: bool, #[command(subcommand)] pub action: Option<ProllyGcAction> }
     #[derive(Clone, Debug, Eq, PartialEq, Args)] pub struct SiliconRouteArgs { #[arg(long)] pub verify: bool, #[arg(long, global = true, default_value = DEFAULT_ENDPOINT)] pub endpoint: String, #[arg(long, global = true)] pub offers_json: Option<String>, #[arg(long, global = true)] pub json: bool, #[command(subcommand)] pub action: Option<SiliconRouteAction> }
     fn now_secs() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) } fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)) }
     fn bytes_gib(b: u64) -> f64 { f64::from(u32::try_from((u128::from(b) * 100 + 536_870_912) / 1_073_741_824).unwrap_or(u32::MAX)) / 100.0 } fn avail_pct(a: u64, t: u64) -> f64 { if t == 0 { 0.0 } else { f64::from(u32::try_from((u128::from(a) * 1_000 + u128::from(t) / 2) / u128::from(t)).unwrap_or(1000)) / 10.0 } }
@@ -112,6 +105,8 @@ def_fns! {
             Some(EventBusAction::VerifyBus) | None => Ok((json!({}), false)),
         }
     }
+    #[derive(Clone, Debug, Eq, PartialEq, Subcommand)] pub enum AutonomousFsmAction { ClassifyFailure { #[arg(long, allow_hyphen_values = true)] exit_code: i32, #[arg(long, allow_hyphen_values = true)] stderr_tail: String, #[arg(long, default_value_t = 1)] failure_count: u32 }, ExtractTail { #[arg(long, allow_hyphen_values = true)] stdout: String, #[arg(long, allow_hyphen_values = true)] stderr: String, #[arg(long, default_value_t = 1_600)] max_bytes: usize }, CanaryGate { #[arg(long)] before_samples: u64, #[arg(long)] before_p95: u64, #[arg(long)] after_samples: u64, #[arg(long)] after_p95: u64, #[arg(long)] after_errors: u64, #[arg(long, default_value_t = 1)] min_samples: u64, #[arg(long, default_value_t = 0)] max_errors: u64, #[arg(long, default_value_t = 12_500)] max_ratio_bps: u64 }, Ban5Card { #[arg(long, allow_hyphen_values = true)] prod_loc_delta: i64, #[arg(long, allow_hyphen_values = true)] test_count_delta: i64, #[arg(long)] clippy_warnings: u32, #[arg(long)] critic_passed: bool, #[arg(long)] tpm2_attested: bool } }
+    #[derive(Clone, Debug, Eq, PartialEq, Args)] pub struct AutonomousFsmArgs { #[command(subcommand)] pub action: AutonomousFsmAction } #[must_use] pub fn run_autonomous_fsm(args: &AutonomousFsmArgs) -> (Value, bool) { use kiln_lattice_compiler::autonomous_fsm as fsm; match &args.action { AutonomousFsmAction::ClassifyFailure { exit_code, stderr_tail, failure_count } => { let cls = fsm::classify_worker_failure(*exit_code, stderr_tail); (json!({ "class": cls.as_str(), "should_quarantine": fsm::should_quarantine(cls, *failure_count), "action": fsm::next_worker_action(cls, *failure_count).as_str() }), true) } AutonomousFsmAction::ExtractTail { stdout, stderr, max_bytes } => (json!({ "tail": fsm::extract_cargo_failure_tail(stdout, stderr, *max_bytes) }), true), AutonomousFsmAction::CanaryGate { before_samples, before_p95, after_samples, after_p95, after_errors, min_samples, max_errors, max_ratio_bps } => { let (before, after, pol) = (mk! { fsm::CanarySample { sample_count: *before_samples, p95_us: *before_p95, error_span_count: 0 } }, mk! { fsm::CanarySample { sample_count: *after_samples, p95_us: *after_p95, error_span_count: *after_errors } }, mk! { fsm::CanaryMetricPolicy { min_samples: *min_samples, max_error_spans: *max_errors, max_p95_ratio_bps: *max_ratio_bps } }); let (verdict, passed, reason) = match fsm::evaluate_canary_gate(&before, &after, &pol) { fsm::CanaryVerdict::PromoteLeader => ("promote_leader", true, "all metric thresholds satisfied".to_owned()), fsm::CanaryVerdict::RollbackMetricRegression(msg) => ("rollback_metric_regression", false, msg), fsm::CanaryVerdict::InsufficientSamples => ("insufficient_samples", false, "insufficient samples".to_owned()) }; (json!({ "verdict": verdict, "passed": passed, "reason": reason }), passed) } AutonomousFsmAction::Ban5Card { prod_loc_delta, test_count_delta, clippy_warnings, critic_passed, tpm2_attested } => { let card = mk! { fsm::ProofCarryingCard { prod_loc_delta: *prod_loc_delta, test_count_delta: *test_count_delta, clippy_warnings: *clippy_warnings, critic_passed: *critic_passed, tpm2_attested: *tpm2_attested } }; match fsm::can_enter_ban5_queue(&card) { Ok(()) => (json!({ "ok": true, "error": Value::Null }), true), Err(err) => (json!({ "ok": false, "error": err }), false) } } } }
 }
 
 #[cfg(test)]
@@ -427,5 +422,189 @@ mod tests {
         assert!(ssh_err.is_err());
         let _ = fs::remove_file(&bad_offers);
         Ok(())
+    }
+
+    #[test]
+    fn autonomous_fsm_cli_covers_all_four_subcommands_positive_and_negative_deny() {
+        // 1. classify-failure: retryable vs self-heal vs poison-pill quarantine.
+        let (v, ok) = run_autonomous_fsm(&AutonomousFsmArgs {
+            action: AutonomousFsmAction::ClassifyFailure {
+                exit_code: 124,
+                stderr_tail: String::new(),
+                failure_count: 9,
+            },
+        });
+        assert!(ok);
+        assert_eq!(v["class"], "timeout-extendable");
+        assert_eq!(v["should_quarantine"], false);
+        assert_eq!(v["action"], "retry-extended-timeout");
+
+        let (v, ok) = run_autonomous_fsm(&AutonomousFsmArgs {
+            action: AutonomousFsmAction::ClassifyFailure {
+                exit_code: 139,
+                stderr_tail: "fatal runtime error: stack overflow".into(),
+                failure_count: 1,
+            },
+        });
+        assert!(ok);
+        assert_eq!(v["class"], "poison-pill");
+        assert_eq!(v["should_quarantine"], true);
+        assert_eq!(v["action"], "quarantine");
+
+        let (v, ok) = run_autonomous_fsm(&AutonomousFsmArgs {
+            action: AutonomousFsmAction::ClassifyFailure {
+                exit_code: 101,
+                stderr_tail: "error[E0308]: mismatched types".into(),
+                failure_count: 3,
+            },
+        });
+        assert!(ok);
+        assert_eq!(v["class"], "code-self-heal");
+        assert_eq!(v["should_quarantine"], true);
+        assert_eq!(v["action"], "quarantine");
+
+        // 2. extract-tail: prioritizes failure marker and respects max_bytes.
+        let (v, ok) = run_autonomous_fsm(&AutonomousFsmArgs {
+            action: AutonomousFsmAction::ExtractTail {
+                stdout: format!(
+                    "{}failures:\n---- t stdout ----\npanicked at src/lib.rs:9",
+                    "   Compiling x\n".repeat(40)
+                ),
+                stderr: String::new(),
+                max_bytes: 120,
+            },
+        });
+        assert!(ok);
+        let tail = v["tail"].as_str().unwrap_or("");
+        assert!(tail.starts_with("failures:"));
+        assert!(tail.len() <= 120);
+
+        let (empty_v, empty_ok) = run_autonomous_fsm(&AutonomousFsmArgs {
+            action: AutonomousFsmAction::ExtractTail {
+                stdout: "abc".into(),
+                stderr: "def".into(),
+                max_bytes: 0,
+            },
+        });
+        assert!(empty_ok);
+        assert_eq!(empty_v["tail"], "");
+
+        // 3. canary-gate: promote, zero-baseline promote & error rollback, latency rollback, insufficient samples.
+        let mk_canary = |bs, bp, as_, ap, ae, ms, me, mb| {
+            run_autonomous_fsm(&AutonomousFsmArgs {
+                action: AutonomousFsmAction::CanaryGate {
+                    before_samples: bs,
+                    before_p95: bp,
+                    after_samples: as_,
+                    after_p95: ap,
+                    after_errors: ae,
+                    min_samples: ms,
+                    max_errors: me,
+                    max_ratio_bps: mb,
+                },
+            })
+        };
+        let (v, ok) = mk_canary(10, 1_000, 10, 1_100, 0, 10, 0, 12_500);
+        assert!(ok);
+        assert_eq!(v["verdict"], "promote_leader");
+        assert_eq!(v["passed"], true);
+
+        let (v, ok) = mk_canary(10, 0, 10, 5_000, 0, 10, 0, 12_500);
+        assert!(ok);
+        assert_eq!(v["verdict"], "promote_leader");
+        assert_eq!(v["passed"], true);
+
+        let (v, ok) = mk_canary(10, 0, 10, 500, 1, 10, 0, 12_500);
+        assert!(!ok);
+        assert_eq!(v["verdict"], "rollback_metric_regression");
+        assert_eq!(v["passed"], false);
+        assert!(
+            v["reason"]
+                .as_str()
+                .is_some_and(|s| s.contains("error spans"))
+        );
+
+        let (v, ok) = mk_canary(10, 1_000, 10, 1_300, 0, 10, 0, 12_500);
+        assert!(!ok);
+        assert_eq!(v["verdict"], "rollback_metric_regression");
+        assert_eq!(v["passed"], false);
+        assert!(v["reason"].as_str().is_some_and(|s| s.contains("p95")));
+
+        let (v, ok) = mk_canary(2, 1_000, 10, 1_000, 0, 10, 0, 12_500);
+        assert!(!ok);
+        assert_eq!(v["verdict"], "insufficient_samples");
+        assert_eq!(v["passed"], false);
+
+        // 4. ban5-card: positive admit + negative-deny for each violation.
+        let (v, ok) = run_autonomous_fsm(&AutonomousFsmArgs {
+            action: AutonomousFsmAction::Ban5Card {
+                prod_loc_delta: 20,
+                test_count_delta: 2,
+                clippy_warnings: 0,
+                critic_passed: true,
+                tpm2_attested: true,
+            },
+        });
+        assert!(ok);
+        assert_eq!(v["ok"], true);
+        assert!(v["error"].is_null());
+
+        for (args, expected_err) in [
+            (
+                AutonomousFsmAction::Ban5Card {
+                    prod_loc_delta: 10,
+                    test_count_delta: 1,
+                    clippy_warnings: 1,
+                    critic_passed: true,
+                    tpm2_attested: true,
+                },
+                "clippy warnings must be zero",
+            ),
+            (
+                AutonomousFsmAction::Ban5Card {
+                    prod_loc_delta: 10,
+                    test_count_delta: 1,
+                    clippy_warnings: 0,
+                    critic_passed: false,
+                    tpm2_attested: true,
+                },
+                "adversarial critic must pass",
+            ),
+            (
+                AutonomousFsmAction::Ban5Card {
+                    prod_loc_delta: 10,
+                    test_count_delta: 1,
+                    clippy_warnings: 0,
+                    critic_passed: true,
+                    tpm2_attested: false,
+                },
+                "TPM2 attestation required",
+            ),
+            (
+                AutonomousFsmAction::Ban5Card {
+                    prod_loc_delta: 0,
+                    test_count_delta: -1,
+                    clippy_warnings: 0,
+                    critic_passed: true,
+                    tpm2_attested: true,
+                },
+                "test count must not decrease",
+            ),
+            (
+                AutonomousFsmAction::Ban5Card {
+                    prod_loc_delta: 10,
+                    test_count_delta: 0,
+                    clippy_warnings: 0,
+                    critic_passed: true,
+                    tpm2_attested: true,
+                },
+                "production growth requires new tests",
+            ),
+        ] {
+            let (v, ok) = run_autonomous_fsm(&AutonomousFsmArgs { action: args });
+            assert!(!ok);
+            assert_eq!(v["ok"], false);
+            assert_eq!(v["error"], expected_err);
+        }
     }
 }

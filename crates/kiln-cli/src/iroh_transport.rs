@@ -42,18 +42,11 @@ consts! {
     pub IROH_RAFT_ALPN: &[u8] = b"/onix/kiln2-raft/1", pub IROH_CTRL_ALPN: &[u8] = b"/onix/kiln2-ctrl/1",
     pub IROH_TRANSPORT_TAG: &str = "iroh-1.5-quic", pub IROH_TLS_PROVIDER: &str = "aws-lc-rs",
     pub IROH_STATUS_SCHEMA: &str = "kiln2.iroh-status.v1", pub IROH_OFFERS_SCHEMA: &str = "kiln2.iroh-offers.v1",
-    pub IROH_COMPUTE_OFFER_SCHEMA: &str = "kiln2.iroh-compute-offer.v1",
-    pub IROH_DRIFT_SNAPSHOT_SCHEMA: &str = "kiln2.iroh-drift-snapshot.v1",
-    pub IROH_PULL_CAS_SCHEMA: &str = "kiln2.iroh-pull-cas.v1",
+    pub IROH_COMPUTE_OFFER_SCHEMA: &str = "kiln2.iroh-compute-offer.v1", pub IROH_DRIFT_SNAPSHOT_SCHEMA: &str = "kiln2.iroh-drift-snapshot.v1", pub IROH_PULL_CAS_SCHEMA: &str = "kiln2.iroh-pull-cas.v1",
     pub IROH_PROMOTE_STORE_SCHEMA: &str = "kiln2.iroh-promote-store.v1", pub IROH_FLIP_GEN_SCHEMA: &str = "kiln2.iroh-flip-gen.v1",
-    DEFAULT_GEN_LINK: &str = "/var/lib/kiln2/current-gen", DEFAULT_PREV_GEN_LINK: &str = "/var/lib/kiln2/prev-gen",
-    pub DEFAULT_COMPUTE_OFFER_PATH: &str = "/run/molten/compute-offer.v1.json",
-    pub MAX_IROH_FRAME_BYTES: usize = 2 * 1024 * 1024, pub RAFT_RPC_TIMEOUT: Duration = Duration::from_secs(3),
-    pub RAFT_WIRE_V2_MAGIC: &[u8; 4] = b"K2R2",
-    OFFER_CACHE_TTL: Duration = Duration::from_secs(2),
-    QUIC_KEEP_ALIVE: Duration = Duration::from_secs(10),
-    QUIC_IDLE_TIMEOUT: Duration = Duration::from_mins(1),
-    DEFAULT_MAX_PAYLOAD_BYTES: u64 = 67_108_864,
+    DEFAULT_GEN_LINK: &str = "/var/lib/kiln2/current-gen", DEFAULT_PREV_GEN_LINK: &str = "/var/lib/kiln2/prev-gen", TRUSTED_PUBKEYS_PATH: &str = "/etc/molten/trusted-source-gate-pubkeys.json",
+    pub DEFAULT_COMPUTE_OFFER_PATH: &str = "/run/molten/compute-offer.v1.json", pub MAX_IROH_FRAME_BYTES: usize = 2 * 1024 * 1024, pub RAFT_RPC_TIMEOUT: Duration = Duration::from_secs(3),
+    pub RAFT_WIRE_V2_MAGIC: &[u8; 4] = b"K2R2", OFFER_CACHE_TTL: Duration = Duration::from_secs(2), QUIC_KEEP_ALIVE: Duration = Duration::from_secs(10), QUIC_IDLE_TIMEOUT: Duration = Duration::from_mins(1), DEFAULT_MAX_PAYLOAD_BYTES: u64 = 67_108_864,
     CORE_DRIFT_SERVICES: [&str; 5] = ["molten.service", "molten-fabric.service", "aspen-vault.service", "kiln2.service", "aspen-compute-agent.service"],
 }
 dto! {
@@ -66,7 +59,7 @@ def_fns! {
     #[derive(Clone, Debug, Eq, PartialEq)] pub struct IrohPeerSpec { pub endpoint_id: EndpointId, pub endpoint_id_hex: String, pub addr: SocketAddr }
     #[derive(Clone, Debug, Deserialize)] #[serde(deny_unknown_fields)] pub struct PullCasRequest { #[serde(default)] pub action: Option<String>, pub source_addr: String, pub source_endpoint_id: String, pub target_blake3: String, #[serde(default)] pub basis_path: Option<String>, pub dest_path: String, #[serde(default)] pub executable: bool, #[serde(default)] pub min_savings_bps: u64, #[serde(default)] pub max_payload_bytes: Option<u64> }
     #[derive(Clone, Debug, Deserialize)] #[serde(deny_unknown_fields)] pub struct PromoteStoreRequest { #[serde(default)] pub action: Option<String>, pub staged_path: String, pub store_dir: String, pub trusted_pubkey: String, pub target_blake3: String }
-    #[derive(Clone, Debug, Deserialize)] #[serde(deny_unknown_fields)] pub struct FlipGenRequest { #[serde(default)] pub action: Option<String>, pub store_dir: String, #[serde(default)] pub trusted_pubkey: String, #[serde(default)] pub restart_service: bool, #[serde(default)] pub link_path: Option<String>, #[serde(default)] pub prev_link_path: Option<String> }
+    #[derive(Clone, Debug, Deserialize)] #[serde(deny_unknown_fields)] pub struct FlipGenRequest { #[serde(default)] pub action: Option<String>, pub store_dir: String, pub trusted_pubkey: String, #[serde(default)] pub restart_service: bool, #[serde(default)] pub link_path: Option<String>, #[serde(default)] pub prev_link_path: Option<String> }
     #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)] pub enum IrohRpcAction { Health, CasRoots, ComputeOffer, DriftSnapshot, PullCas, PromoteStore, FlipGen }
     impl IrohRpcAction { pub const fn as_str(self) -> &'static str { match self { Self::Health => "health", Self::CasRoots => "cas-roots", Self::ComputeOffer => "compute-offer", Self::DriftSnapshot => "drift-snapshot", Self::PullCas => "pull-cas", Self::PromoteStore => "promote-store", Self::FlipGen => "flip-gen" } } }
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum, Deserialize)] #[serde(rename_all = "snake_case")]
@@ -222,26 +215,27 @@ def_fns! {
     fn parse_systemd_block(block: &str) -> Value { let (mut id, mut active, mut sub, mut n_restarts, mut frag, mut dropin, mut exec) = (String::new(), String::new(), String::new(), -1i64, String::new(), String::new(), String::new()); for (k, v) in block.lines().filter_map(|l| l.trim().split_once('=')) { match k { "Id" => v.clone_into(&mut id), "ActiveState" => v.clone_into(&mut active), "SubState" => v.clone_into(&mut sub), "NRestarts" => n_restarts = v.parse::<i64>().unwrap_or(-1), "FragmentPath" => v.clone_into(&mut frag), "DropInPaths" => v.clone_into(&mut dropin), "ExecStart" => v.clone_into(&mut exec), _ => {} } } json!({ "id": id, "active_state": active, "sub_state": sub, "n_restarts": n_restarts, "fragment_path": frag, "dropin_paths": dropin, "exec_start": exec }) }
     fn validate_cas_allowed_path(raw: &str, label: &str) -> Result<String, String> { safe_path_under(raw, label, &["/mantle/store/", "/var/lib/kiln2/cas/"]) }
     fn safe_path_under(raw: &str, label: &str, prefixes: &[&str]) -> Result<String, String> { let t = raw.trim(); let (fh, fu) = (concat!("/", "home", "/"), concat!("/", "Users", "/")); if t.is_empty() || has_secret(t) || has_forbidden_control_byte(t.as_bytes()) || t.contains("..") || t.contains('\\') || t.contains(fh) || t.contains(fu) { return Err(format!("invalid or forbidden {label} path")); } else if !prefixes.iter().any(|p| t.starts_with(p) && t.len() > p.len()) { return Err(format!("{label} must be under {}", prefixes.join(" or "))); } else if !Path::new(t).components().all(|c| matches!(c, Component::RootDir | Component::Normal(_))) { return Err(format!("{label} contains disallowed path components")); } Ok(SafeAbsPath::parse(t).map_err(|_| format!("{label} failed SafeAbsPath check"))?.as_str().to_owned()) }
-    fn store_entry_dir(raw: &str) -> Result<String, String> { let p = safe_path_under(raw, "store_dir", &["/mantle/store/"])?; match p.strip_prefix("/mantle/store/") { Some(e) if !e.starts_with(['.', '-']) && e.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._+".contains(&b)) => Ok(p), _ => Err("store_dir must be a single /mantle/store/<entry> directory".to_owned()) } }
-    fn parse_hex64(raw: &str, label: &str) -> Result<String, String> { Blake3Hex64::parse(raw.trim()).ok().filter(|h| !h.is_repeated_byte_placeholder()).map(|h| h.to_hex()).ok_or_else(|| format!("invalid or placeholder 64-hex {label}")) }
+    fn store_entry_dir(raw: &str) -> Result<String, String> { let p = safe_path_under(raw, "store_dir", &["/mantle/store/", "/var/lib/kiln2/releases/"])?; match p.strip_prefix("/mantle/store/").or_else(|| p.strip_prefix("/var/lib/kiln2/releases/")) { Some(e) if p == raw.trim() && !e.is_empty() && !e.starts_with(['.', '-']) && e.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._+".contains(&b)) => Ok(p), _ => Err("store_dir must be a single /mantle/store/<entry> or /var/lib/kiln2/releases/<entry> directory".to_owned()) } }
+    fn parse_hex64(raw: &str, label: &str) -> Result<String, String> { Blake3Hex64::parse(&raw.trim().to_ascii_lowercase()).ok().filter(|h| !h.is_repeated_byte_placeholder()).map(|h| h.to_hex()).ok_or_else(|| format!("invalid or placeholder 64-hex {label}")) }
     fn verify_digest(bytes: &[u8], target_hex: &str) -> Result<String, String> { let got = Blake3Hex64::hash_bytes(bytes).to_hex(); if got == target_hex { Ok(got) } else { Err(format!("BLAKE3 mismatch: expected {target_hex}, got {got}")) } }
     fn mantle_bin() -> &'static str { if Path::new("/run/current-system/sw/bin/mantle").is_file() { "/run/current-system/sw/bin/mantle" } else { "mantle" } }
     fn run_ok(exe: &str, args: &[&str]) -> Result<String, String> { let sw = format!("/run/current-system/sw/bin/{exe}"); let bin = if !exe.starts_with('/') && Path::new(&sw).is_file() { sw.as_str() } else { exe }; let o = run_checked_command_timeout(bin, args, Duration::from_secs(30)).map_err(|e| format!("{exe} spawn failed: {e}"))?; let txt = format!("{} {}", String::from_utf8_lossy(&o.stdout).trim(), String::from_utf8_lossy(&o.stderr).trim()).trim().to_owned(); if o.status.success() { Ok(txt) } else { Err(format!("{exe} failed: {txt}")) } }
-    fn verify_provenance(bin: &str, pk_hex: &str) -> Result<(), String> { let o = run_checked_command_timeout(mantle_bin(), &["elf", "verify-provenance", bin, "--trusted-pubkey", pk_hex, "--json"], Duration::from_secs(30)).map_err(|e| format!("mantle spawn failed: {e}"))?; let verified = serde_json::from_slice::<Value>(&o.stdout).ok().and_then(|v| v.get("verified").and_then(Value::as_bool)) == Some(true); if o.status.success() && verified { Ok(()) } else { Err(format!("mantle elf verify-provenance did not verify {bin}: {} {}", String::from_utf8_lossy(&o.stderr).trim(), String::from_utf8_lossy(&o.stdout).trim())) } }
+    fn verify_trusted_pubkey_in_file(pk: &str, path: &str) -> Result<String, String> { #[derive(Deserialize)] struct TrustedPubkeysFile { ed25519_public_keys: Vec<String> } let norm = pk.trim().to_ascii_lowercase(); if norm.len() != 64 { return Err("invalid or placeholder 64-hex trusted_pubkey".to_owned()); } let want = parse_hex64(&norm, "trusted_pubkey")?; let raw = fs::read(path).map_err(|e| format!("read trusted pubkeys `{path}` failed: {e}"))?; let cfg: TrustedPubkeysFile = serde_json::from_slice(&raw).map_err(|e| format!("parse trusted pubkeys `{path}` failed: {e}"))?; if cfg.ed25519_public_keys.iter().any(|k| { let s = k.trim().to_ascii_lowercase(); s.len() == 64 && parse_hex64(&s, "trusted_pubkey").is_ok_and(|n| n == want) }) { Ok(want) } else { Err(format!("trusted_pubkey {want} not allowlisted in {path}")) } }
+    fn verify_provenance(bin: &str, pk_hex: &str) -> Result<(), String> { let pk = verify_trusted_pubkey_in_file(pk_hex, TRUSTED_PUBKEYS_PATH)?; let o = run_checked_command_timeout(mantle_bin(), &["elf", "verify-provenance", bin, "--trusted-pubkey", &pk, "--json"], Duration::from_secs(30)).map_err(|e| format!("mantle spawn failed: {e}"))?; let verified = serde_json::from_slice::<Value>(&o.stdout).ok().and_then(|v| v.get("verified").and_then(Value::as_bool)) == Some(true); if o.status.success() && verified { Ok(()) } else { Err(format!("mantle elf verify-provenance did not verify {bin}: {} {}", String::from_utf8_lossy(&o.stderr).trim(), String::from_utf8_lossy(&o.stdout).trim())) } }
     fn swap_symlink(target: &str, link: &str) -> Result<(), String> { let tmp = format!("{link}.flip-tmp"); let _ = fs::remove_file(&tmp); run_ok("ln", &["-s", "--", target, &tmp])?; run_ok("mv", &["-Tf", "--", &tmp, link]).map(drop) }
     fn check_action(got: Option<&str>, want: &str) -> Result<(), String> { if got.is_some_and(|a| a != want) { Err(format!("invalid {want} action")) } else { Ok(()) } }
     pub fn execute_local_promote_store(r: &PromoteStoreRequest) -> Result<Value, String> {
-        check_action(r.action.as_deref(), "promote-store")?; let (staged, store, target, pk) = (safe_path_under(&r.staged_path, "staged_path", &["/var/lib/kiln2/cas/"])?, store_entry_dir(&r.store_dir)?, parse_hex64(&r.target_blake3, "target_blake3")?, parse_hex64(&r.trusted_pubkey, "trusted_pubkey")?);
-        let bytes = fs::read(&staged).map_err(|e| format!("read staged_path failed: {e}"))?; let verified = verify_digest(&bytes, &target)?; let (tmp, dst) = (format!("{store}/bin/.kiln2.promote-{verified}"), format!("{store}/bin/kiln2"));
+        check_action(r.action.as_deref(), "promote-store")?; let (staged, store, target, _pk) = (safe_path_under(&r.staged_path, "staged_path", &["/var/lib/kiln2/cas/"])?, store_entry_dir(&r.store_dir)?, parse_hex64(&r.target_blake3, "target_blake3")?, parse_hex64(&r.trusted_pubkey, "trusted_pubkey")?);
+        let bytes = fs::read(&staged).map_err(|e| format!("read staged_path failed: {e}"))?; let verified = verify_digest(&bytes, &target)?; let pk = verify_trusted_pubkey_in_file(&r.trusted_pubkey, TRUSTED_PUBKEYS_PATH)?; let (tmp, dst) = (format!("{store}/bin/.kiln2.promote-{verified}"), format!("{store}/bin/kiln2"));
         let installed = fs::create_dir_all(format!("{store}/bin")).and_then(|()| fs::write(&tmp, &bytes)).map_err(|e| format!("stage {tmp} failed: {e}")).and_then(|()| run_ok("chmod", &["0755", &tmp])).and_then(|_| verify_provenance(&tmp, &pk)).and_then(|()| fs::rename(&tmp, &dst).map_err(|e| format!("atomic rename failed: {e}")));
-        if let Err(e) = installed { let _ = fs::remove_file(&tmp); return Err(e); } let (pin_ok, pin_output) = match run_ok(mantle_bin(), &["store", "pin", &store, "--owner", "kiln2", "--reason", "kiln2-iroh-promote"]) { Ok(o) => (true, o), Err(e) => (false, e) };
+        if let Err(e) = installed { let _ = fs::remove_file(&tmp); return Err(e); } let (pin_ok, pin_output) = if store.starts_with("/mantle/store/") { match run_ok(mantle_bin(), &["store", "pin", &store, "--owner", "kiln2", "--reason", "kiln2-iroh-promote"]) { Ok(o) => (true, o), Err(e) => (false, e) } } else { (true, "writable_release_dir_under_var_lib_kiln2".to_owned()) };
         Ok(json!({ "schema": IROH_PROMOTE_STORE_SCHEMA, "ok": true, "transport": IROH_TRANSPORT_TAG, "ssh_invocations": 0, "store_dir": store, "binary_path": dst, "verified_blake3": verified, "provenance_verified": true, "pin_ok": pin_ok, "pin_output": pin_output, "error": Value::Null }))
     }
     pub fn execute_local_flip_gen(r: &FlipGenRequest) -> Result<Value, String> {
-        check_action(r.action.as_deref(), "flip-gen")?; let (store, link, prev, pk) = (store_entry_dir(&r.store_dir)?, safe_path_under(r.link_path.as_deref().unwrap_or(DEFAULT_GEN_LINK), "link_path", &["/var/lib/kiln2/"])?, safe_path_under(r.prev_link_path.as_deref().unwrap_or(DEFAULT_PREV_GEN_LINK), "prev_link_path", &["/var/lib/kiln2/"])?, Some(r.trusted_pubkey.trim()).filter(|s| !s.is_empty()).map(|s| parse_hex64(s, "trusted_pubkey")).transpose()?);
-        let bin = format!("{store}/bin/kiln2"); if link == prev { return Err("link_path and prev_link_path must differ".to_owned()); } else if !Path::new(&bin).is_file() { return Err(format!("{bin} does not exist")); } else if let Some(pk) = pk.as_deref() { verify_provenance(&bin, pk)?; }
-        let prior = fs::read_link(&link).ok().map(|p| p.to_string_lossy().into_owned()); if let Some(p) = prior.as_deref() { swap_symlink(p, &prev)?; } swap_symlink(&store, &link)?; let restart_scheduled = r.restart_service && run_ok("systemctl", &["restart", "--no-block", "kiln2.service"]).is_ok();
-        Ok(json!({ "schema": IROH_FLIP_GEN_SCHEMA, "ok": restart_scheduled || !r.restart_service, "transport": IROH_TRANSPORT_TAG, "ssh_invocations": 0, "unit_mutations": 0, "store_dir": store, "prior_store_dir": prior, "link_path": link, "prev_link_path": prev, "restart_scheduled": restart_scheduled, "error": Value::Null }))
+        check_action(r.action.as_deref(), "flip-gen")?; let (store, link, prev, _pk) = (store_entry_dir(&r.store_dir)?, safe_path_under(r.link_path.as_deref().unwrap_or(DEFAULT_GEN_LINK), "link_path", &["/var/lib/kiln2/"])?, safe_path_under(r.prev_link_path.as_deref().unwrap_or(DEFAULT_PREV_GEN_LINK), "prev_link_path", &["/var/lib/kiln2/"])?, parse_hex64(&r.trusted_pubkey, "trusted_pubkey")?);
+        let bin = format!("{store}/bin/kiln2"); if link == prev { return Err("link_path and prev_link_path must differ".to_owned()); } else if !Path::new(&bin).is_file() { return Err(format!("{bin} does not exist")); } verify_provenance(&bin, &r.trusted_pubkey)?;
+        let prior = fs::read_link(&link).ok().map(|p| p.to_string_lossy().into_owned()); if let Some(p) = prior.as_deref() { swap_symlink(p, &prev)?; } swap_symlink(&store, &link)?; let (restart_scheduled, restart_method) = if !r.restart_service { (false, "none") } else if run_ok("systemctl", &["restart", "--no-block", "kiln2.service"]).is_ok() { (true, "systemctl") } else { std::thread::spawn(|| { std::thread::sleep(Duration::from_millis(150)); std::process::exit(75); }); (true, "systemd_on_failure_exit75") };
+        Ok(json!({ "schema": IROH_FLIP_GEN_SCHEMA, "ok": true, "transport": IROH_TRANSPORT_TAG, "ssh_invocations": 0, "unit_mutations": 0, "store_dir": store, "prior_store_dir": prior, "link_path": link, "prev_link_path": prev, "restart_scheduled": restart_scheduled, "restart_method": restart_method, "error": Value::Null }))
     }
     fn pull_cas_err(dest: &str, target: &str, exec: bool, err: impl Into<String>) -> Value { json!({ "schema": IROH_PULL_CAS_SCHEMA, "ok": false, "transport": IROH_TRANSPORT_TAG, "ssh_invocations": 0, "dest_path": dest, "target_blake3": target, "verified_blake3": Value::Null, "bytes": 0, "executable": exec, "mantle_output": Value::Null, "error": err.into() }) }
     struct ValidatedPullCas { dest: String, target_hex: String, ep_hex: String, source_addr: SocketAddr, basis: Option<String> }
@@ -452,7 +446,7 @@ mod tests {
         FlipGenRequest {
             action: Some("flip-gen".to_owned()),
             store_dir: store.to_owned(),
-            trusted_pubkey: String::new(),
+            trusted_pubkey: Blake3Hex64::hash_bytes(b"kiln2-w55-pk").to_hex(),
             restart_service: false,
             link_path: link.map(str::to_owned),
             prev_link_path: prev.map(str::to_owned),
@@ -594,5 +588,125 @@ mod tests {
             assert_eq!(val.get("ssh_invocations").and_then(Value::as_u64), Some(0));
         }
         Ok(())
+    }
+
+    #[test]
+    fn wave56_flip_gen_request_requires_trusted_pubkey_on_wire()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let missing_pk = serde_json::from_value::<FlipGenRequest>(json!({
+            "action": "flip-gen",
+            "store_dir": "/var/lib/kiln2/releases/abc-kiln2",
+            "restart_service": false,
+        }));
+        assert!(
+            missing_pk
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("trusted_pubkey")),
+            "expected missing trusted_pubkey wire error, got {missing_pk:?}"
+        );
+        let pk = Blake3Hex64::hash_bytes(b"kiln2-w56-wire-pk").to_hex();
+        let ok: FlipGenRequest = serde_json::from_value(json!({
+            "action": "flip-gen",
+            "store_dir": "/var/lib/kiln2/releases/abc-kiln2",
+            "trusted_pubkey": pk,
+        }))?;
+        assert_eq!(ok.store_dir, "/var/lib/kiln2/releases/abc-kiln2");
+        assert_eq!(ok.trusted_pubkey, pk);
+        assert!(!ok.restart_service);
+        assert!(ok.link_path.is_none());
+        assert!(ok.prev_link_path.is_none());
+        let mut empty_pk = flip_req("/var/lib/kiln2/releases/abc-kiln2", None, None);
+        empty_pk.trusted_pubkey.clear();
+        assert!(
+            execute_local_flip_gen(&empty_pk).is_err_and(|e| e.contains("trusted_pubkey")),
+            "expected empty trusted_pubkey rejection"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn wave56_verify_trusted_pubkey_in_file_enforces_host_allowlist_fail_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("kiln2-w56-trust-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let trust_file = dir.join("trusted-source-gate-pubkeys.json");
+        let missing_file = dir.join("does-not-exist.json");
+        let malformed_file = dir.join("malformed.json");
+        let empty_file = dir.join("empty.json");
+
+        let allowed_pk = Blake3Hex64::hash_bytes(b"kiln2-w56-allowed-pk").to_hex();
+        let unlisted_pk = Blake3Hex64::hash_bytes(b"kiln2-w56-unlisted-pk").to_hex();
+        let placeholder_pk = "0".repeat(64);
+        fs::write(
+            &trust_file,
+            json!({
+                "schema": "molten-trusted-source-gate-pubkeys-v1",
+                "ed25519_public_keys": [allowed_pk.to_ascii_uppercase(), placeholder_pk],
+            })
+            .to_string(),
+        )?;
+        fs::write(&malformed_file, r#"{"schema":"missing-keys"}"#)?;
+        fs::write(&empty_file, r#"{"ed25519_public_keys":[]}"#)?;
+
+        let trust_path = trust_file.display().to_string();
+        assert_eq!(
+            verify_trusted_pubkey_in_file(&allowed_pk, &trust_path).as_deref(),
+            Ok(allowed_pk.as_str())
+        );
+        assert_eq!(
+            verify_trusted_pubkey_in_file(&allowed_pk.to_ascii_uppercase(), &trust_path).as_deref(),
+            Ok(allowed_pk.as_str())
+        );
+        assert!(
+            verify_trusted_pubkey_in_file(&unlisted_pk, &trust_path)
+                .is_err_and(|e| e.contains("not allowlisted"))
+        );
+        assert!(
+            verify_trusted_pubkey_in_file(&placeholder_pk, &trust_path)
+                .is_err_and(|e| e.contains("trusted_pubkey"))
+        );
+        assert!(
+            verify_trusted_pubkey_in_file(&allowed_pk, &missing_file.display().to_string())
+                .is_err_and(|e| e.contains("read trusted pubkeys"))
+        );
+        assert!(
+            verify_trusted_pubkey_in_file(&allowed_pk, &malformed_file.display().to_string())
+                .is_err_and(|e| e.contains("parse trusted pubkeys"))
+        );
+        assert!(
+            verify_trusted_pubkey_in_file(&allowed_pk, &empty_file.display().to_string())
+                .is_err_and(|e| e.contains("not allowlisted"))
+        );
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn wave56_store_entry_dir_accepts_store_and_var_lib_releases_and_rejects_escapes() {
+        for ok in [
+            "/mantle/store/abc-kiln2",
+            "/var/lib/kiln2/releases/abc-kiln2",
+            "/var/lib/kiln2/releases/0123abcd-kiln2_v1.2+rc1",
+        ] {
+            assert_eq!(store_entry_dir(ok).as_deref(), Ok(ok));
+        }
+        for bad in [
+            "/var/lib/kiln2/releases/../etc",
+            "/var/lib/kiln2/releases/a/b",
+            "/var/lib/kiln2/releases/.hidden",
+            "/var/lib/kiln2/releases/-flag",
+            "/var/lib/kiln2/releases/",
+            "/var/lib/kiln2/releases/abc/",
+            "/var/lib/kiln2/releases/a\nb",
+            "/tmp/evil",
+            "/var/lib/kiln2/cas/abc-kiln2",
+        ] {
+            assert!(
+                store_entry_dir(bad).is_err(),
+                "store_entry_dir accepted forbidden path {bad:?}"
+            );
+        }
     }
 }

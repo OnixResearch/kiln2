@@ -13,10 +13,13 @@
 #   nu scripts/kiln2_ca_release.nu rollout-with-rollback --store-dir <path> [--metric-gate] [--max-error-spans 0] [--max-p95-ratio-bps 12500] [--probe-requests 5] [--allow-rollback-exit-zero] [--json]
 #   nu scripts/kiln2_ca_release.nu metric-gate-eval --before-p95-us <n> --after-p95-us <n> --after-error-spans <n> [--max-error-spans 0] [--max-p95-ratio-bps 12500] [--json]
 #   nu scripts/kiln2_ca_release.nu metric-gate-probe [--endpoint http://127.0.0.1:8096] [--probe-requests 5] [--json]   (read-only, no flip)
-#   nu scripts/kiln2_ca_release.nu remote-rollout-quic --peer <EP>@<ADDR> --store-dir <path> [--dry-run] [--json]   (zero SSH, /onix/kiln2-ctrl/1)
+#   nu scripts/kiln2_ca_release.nu remote-rollout-quic --peer <EP>@<ADDR> --staged-path /var/lib/kiln2/cas/<staged> --target-blake3 <64-hex> --store-dir /var/lib/kiln2/releases/<hash>-kiln2 [--skip-promote] [--trusted-pubkey <hex>] [--secret-key-file /etc/kiln2/iroh-raft.key] [--dry-run] [--json]   (zero SSH, /onix/kiln2-ctrl/1)
 
 const DEFAULT_SEAL_CAS_DIR = "/var/lib/kiln-mantle/cas"
 const DEFAULT_DEPLOY_CAS_DIR = "/var/lib/kiln2/cas"
+const DEFAULT_REMOTE_RELEASES_DIR = "/var/lib/kiln2/releases"
+const DEFAULT_TRUSTED_PUBKEYS_FILE = "/etc/molten/trusted-source-gate-pubkeys.json"
+const DEFAULT_IROH_SECRET_KEY_FILE = "/etc/kiln2/iroh-raft.key"
 const DEFAULT_ENDPOINT = "http://127.0.0.1:8096"
 const DEFAULT_SOCKET = "/run/kiln2/kiln2.sock"
 const DEFAULT_REMOTE_HOST = "aspen3"
@@ -799,7 +802,79 @@ def run-metric-probes [base_url: string, probe_requests: int]: nothing -> record
     { sent: $sent, failed: $failed }
 }
 
+def resolve-trusted-pubkey [explicit: string]: nothing -> string {
+    let trimmed = ($explicit | str trim)
+    let raw = if ($trimmed | is-not-empty) {
+        $trimmed
+    } else if ($DEFAULT_TRUSTED_PUBKEYS_FILE | path exists) {
+        let doc = (try { open --raw $DEFAULT_TRUSTED_PUBKEYS_FILE | from json } catch { {} })
+        $doc.ed25519_public_keys? | default [] | get -o 0 | default "" | into string | str trim
+    } else {
+        ""
+    }
+    if ($raw | is-empty) {
+        error make { msg: $"trusted_pubkey is required: pass --trusted-pubkey or populate ($DEFAULT_TRUSTED_PUBKEYS_FILE)" }
+    }
+    normalize-hex64 $raw "trusted_pubkey"
+}
+
+def resolve-secret-key-file [explicit: string]: nothing -> string {
+    let trimmed = ($explicit | str trim)
+    if ($trimmed | is-not-empty) {
+        $trimmed
+    } else if ($DEFAULT_IROH_SECRET_KEY_FILE | path exists) {
+        $DEFAULT_IROH_SECRET_KEY_FILE
+    } else {
+        ""
+    }
+}
+
+# Sandboxed remote release store dir under /var/lib/kiln2/releases/<hash>-kiln2
+# (writable under ProtectSystem=strict + ReadWritePaths=/var/lib/kiln2).
+def remote-release-store-dir [entry: string]: nothing -> string {
+    let clean = ($entry | str trim | str trim --char '/')
+    if ($clean | is-empty) {
+        error make { msg: "remote release store entry name must not be empty" }
+    }
+    let name = if ($clean | str ends-with "-kiln2") { $clean } else { $"($clean)-kiln2" }
+    $"($DEFAULT_REMOTE_RELEASES_DIR)/($name)"
+}
+
+def eval-canary-gate-rust [
+    before_p95_us: int
+    after_p95_us: int
+    after_error_spans: int
+    max_error_spans: int
+    max_p95_ratio_bps: int
+]: nothing -> record {
+    let kiln2_bin = (find-kiln2-cli)
+    if ($kiln2_bin | is-empty) {
+        return { used_rust: false }
+    }
+    let res = (try {
+        ^$kiln2_bin autonomous-fsm canary-gate --before-samples 1 --before-p95 ($before_p95_us | into string) --after-samples 1 --after-p95 ($after_p95_us | into string) --after-errors ($after_error_spans | into string) --min-samples 1 --max-errors ($max_error_spans | into string) --max-ratio-bps ($max_p95_ratio_bps | into string) | complete
+    } catch {
+        { exit_code: 127, stdout: "", stderr: "" }
+    })
+    let parsed = (try { $res.stdout | str trim | from json } catch { null })
+    if ($parsed == null) or ($parsed.passed? == null) {
+        return { used_rust: false }
+    }
+    let verdict = ($parsed.verdict? | default "" | into string)
+    if not ($verdict in ["promote_leader", "rollback_metric_regression"]) {
+        return { used_rust: false }
+    }
+    {
+        used_rust: true
+        passed: ($parsed.passed | into bool)
+        verdict: $verdict
+        reason: ($parsed.reason? | default "" | into string)
+    }
+}
+
 # Pure metric-regression verdict: error spans above ceiling, or p95 above ratio ceiling (skipped when BEFORE p95 == 0).
+# Prefers compiled Rust `kiln2 autonomous-fsm canary-gate` when supported by the installed binary,
+# falling back identically to pure Nu math on older binaries.
 def evaluate-metric-gate [
     before: record
     after: record
@@ -809,17 +884,28 @@ def evaluate-metric-gate [
     probes: record
 ]: nothing -> record {
     mut reasons = []
+    mut evaluator = "nu:fallback"
+    mut rust_passed = null
     if not $after.available {
         $reasons = ($reasons | append $"AFTER /v1/otel/spans unavailable: ($after.error)")
+    } else if not $after.has_error_span_count {
+        $reasons = ($reasons | append "AFTER /v1/otel/spans lacks error_span_count (candidate predates the otel bottleneck summary); failing closed")
     } else {
-        if not $after.has_error_span_count {
-            $reasons = ($reasons | append "AFTER /v1/otel/spans lacks error_span_count (candidate predates the otel bottleneck summary); failing closed")
-        }
-        if $after.error_span_count > $max_error_spans {
-            $reasons = ($reasons | append $"after error_span_count ($after.error_span_count) > max_error_spans ($max_error_spans)")
-        }
-        if ($before.top_p95_us > 0) and (($after.top_p95_us * 10000) > ($before.top_p95_us * $max_p95_ratio_bps)) {
-            $reasons = ($reasons | append $"after top_p95_us ($after.top_p95_us) exceeds ($max_p95_ratio_bps) bps of before top_p95_us ($before.top_p95_us)")
+        let rust = (eval-canary-gate-rust $before.top_p95_us $after.top_p95_us $after.error_span_count $max_error_spans $max_p95_ratio_bps)
+        if $rust.used_rust {
+            $evaluator = "rust:kiln2-autonomous-fsm"
+            $rust_passed = $rust.passed
+            if not $rust.passed {
+                let msg = if ($rust.reason | is-not-empty) { $rust.reason } else { $"canary-gate verdict: ($rust.verdict)" }
+                $reasons = ($reasons | append $msg)
+            }
+        } else {
+            if $after.error_span_count > $max_error_spans {
+                $reasons = ($reasons | append $"after error_span_count ($after.error_span_count) > max_error_spans ($max_error_spans)")
+            }
+            if ($before.top_p95_us > 0) and (($after.top_p95_us * 10000) > ($before.top_p95_us * $max_p95_ratio_bps)) {
+                $reasons = ($reasons | append $"after top_p95_us ($after.top_p95_us) exceeds ($max_p95_ratio_bps) bps of before top_p95_us ($before.top_p95_us)")
+            }
         }
     }
     let ratio_bps = if $before.top_p95_us > 0 {
@@ -827,10 +913,12 @@ def evaluate-metric-gate [
     } else {
         null
     }
+    let passed = if $rust_passed != null { $rust_passed } else { ($reasons | is-empty) }
     {
         schema: $METRIC_GATE_SCHEMA
         enabled: true
-        passed: ($reasons | is-empty)
+        passed: $passed
+        evaluator: $evaluator
         before_p95_us: $before.top_p95_us
         after_p95_us: $after.top_p95_us
         before_top_stage: $before.top_stage
@@ -845,7 +933,7 @@ def evaluate-metric-gate [
         probe_requests: $probe_requests
         probes_sent: $probes.sent
         probes_failed: $probes.failed
-        reason: (if ($reasons | is-empty) { "all metric thresholds satisfied" } else { $reasons | str join "; " })
+        reason: (if $passed { "all metric thresholds satisfied" } else { $reasons | str join "; " })
     }
 }
 
@@ -1091,19 +1179,23 @@ def quic-wait-health [peer: string, secret_key_file: string, timeout_secs: int]:
 }
 
 # Zero-SSH remote rollout over Iroh QUIC `/onix/kiln2-ctrl/1`: promote-store -> flip-gen -> QUIC health,
-# with automatic QUIC rollback to prior_store_dir when post-flip health fails.
+# with automatic QUIC rollback to prior_store_dir when post-flip health or metric-gate fails.
+# Default remote release dir layout: /var/lib/kiln2/releases/<hash>-kiln2
+# (writable under ProtectSystem=strict + ReadWritePaths=/var/lib/kiln2).
 def "main remote-rollout-quic" [
-    --peer: string                       # <ENDPOINT_ID_HEX>@<IP:PORT> of the remote kiln2 control plane
-    --store-dir: string                  # Remote store dir of the candidate generation
+    --peer: string                                       # <ENDPOINT_ID_HEX>@<IP:PORT> of the remote kiln2 control plane
+    --store-dir: string                                  # Remote release store dir, e.g. /var/lib/kiln2/releases/<hash>-kiln2
+    --staged-path: string = ""                           # Remote staged binary path under /var/lib/kiln2/cas/... (required unless --skip-promote)
+    --target-blake3: string = ""                         # Expected 64-hex BLAKE3 digest of staged binary (required unless --skip-promote)
+    --skip-promote                                       # Skip promote-store step and only run flip-gen -> health -> metric-gate
     --link: string = $DEFAULT_CURRENT_GEN_LINK
     --prev-link: string = $DEFAULT_PREV_GEN_LINK
-    --service: string = "kiln2.service"
-    --trusted-pubkey: string = ""
-    --secret-key-file: string = ""
+    --trusted-pubkey: string = ""                        # Auto-resolved from /etc/molten/trusted-source-gate-pubkeys.json if empty (fail-closed)
+    --secret-key-file: string = ""                       # Defaults to /etc/kiln2/iroh-raft.key if empty and present
     --health-timeout-secs: int = 15
     --timeout-ms: int = 30000
-    --metric-gate                        # Gate the QUIC flip on BEFORE/AFTER GET /v1/otel/spans of --metric-endpoint
-    --metric-endpoint: string = ""       # Remote kiln2 HTTP base (read-only GETs, no SSH), e.g. http://100.108.13.4:8096
+    --metric-gate                                        # Gate the QUIC flip on BEFORE/AFTER GET /v1/otel/spans of --metric-endpoint
+    --metric-endpoint: string = ""                       # Remote kiln2 HTTP base (read-only GETs, no SSH), e.g. http://100.108.13.4:8096
     --max-error-spans: int = $DEFAULT_MAX_ERROR_SPANS
     --max-p95-ratio-bps: int = $DEFAULT_MAX_P95_RATIO_BPS
     --probe-requests: int = $DEFAULT_PROBE_REQUESTS
@@ -1113,10 +1205,44 @@ def "main remote-rollout-quic" [
     if $metric_gate and ($metric_endpoint | str trim | is-empty) {
         error make { msg: "--metric-gate requires --metric-endpoint <remote kiln2 HTTP base>" }
     }
+    let store_dir_trimmed = ($store_dir | str trim)
+    if ($store_dir_trimmed | is-empty) {
+        error make { msg: "--store-dir is required (e.g. /var/lib/kiln2/releases/<hash>-kiln2)" }
+    }
+    let staged_path_trimmed = ($staged_path | str trim)
+    let target_b3_raw = ($target_blake3 | str trim)
+    let target_b3_hex = if $skip_promote {
+        ""
+    } else {
+        if ($staged_path_trimmed | is-empty) {
+            error make { msg: "--staged-path is required unless --skip-promote is set" }
+        }
+        if ($target_b3_raw | is-empty) {
+            error make { msg: "--target-blake3 is required unless --skip-promote is set" }
+        }
+        normalize-hex64 $target_b3_raw "target_blake3"
+    }
     let metric_base = ($metric_endpoint | str trim | str trim --right --char '/')
-    let pubkey_trimmed = ($trusted_pubkey | str trim)
-    let promote_payload = ({ store_dir: $store_dir } | merge (if ($pubkey_trimmed | is-not-empty) { { trusted_pubkey: $pubkey_trimmed } } else { {} }))
-    let flip_payload = ({ store_dir: $store_dir, link: $link, prev_link: $prev_link, service: $service, restart: true } | merge (if ($pubkey_trimmed | is-not-empty) { { trusted_pubkey: $pubkey_trimmed } } else { {} }))
+    let pubkey = (resolve-trusted-pubkey $trusted_pubkey)
+    let resolved_secret_key = (resolve-secret-key-file $secret_key_file)
+
+    let promote_payload = if $skip_promote {
+        null
+    } else {
+        {
+            staged_path: $staged_path_trimmed
+            store_dir: $store_dir_trimmed
+            trusted_pubkey: $pubkey
+            target_blake3: $target_b3_hex
+        }
+    }
+    let flip_payload = {
+        store_dir: $store_dir_trimmed
+        trusted_pubkey: $pubkey
+        restart_service: true
+        link_path: $link
+        prev_link_path: $prev_link
+    }
 
     if $dry_run {
         let plan = {
@@ -1126,8 +1252,11 @@ def "main remote-rollout-quic" [
             transport: "iroh-quic /onix/kiln2-ctrl/1"
             ssh_invocations: 0
             peer: $peer
+            skip_promote: $skip_promote
+            secret_key_file: $resolved_secret_key
+            default_remote_releases_dir: $DEFAULT_REMOTE_RELEASES_DIR
             plan: [
-                { step: 1, action: "promote-store", payload: $promote_payload }
+                { step: 1, action: "promote-store", skipped: $skip_promote, payload: $promote_payload }
                 { step: 2, action: "flip-gen", payload: $flip_payload }
                 { step: 3, action: "health", gate: "status == ok && redb_durable == true", timeout_secs: $health_timeout_secs }
                 { step: 4, action: "metric-gate", enabled: $metric_gate, endpoint: $metric_base, max_error_spans: $max_error_spans, max_p95_ratio_bps: $max_p95_ratio_bps, probe_requests: $probe_requests }
@@ -1140,7 +1269,11 @@ def "main remote-rollout-quic" [
     }
 
     let before_snapshot = if $metric_gate { capture-otel-snapshot $metric_base } else { null }
-    let promote = (quic-ctrl-call $peer "promote-store" $promote_payload $secret_key_file $timeout_ms)
+    let promote = if $skip_promote {
+        { ok: true, data: { skipped: true }, error: "" }
+    } else {
+        quic-ctrl-call $peer "promote-store" $promote_payload $resolved_secret_key $timeout_ms
+    }
     if not $promote.ok {
         let report = {
             schema: "kiln2.ca-release-remote-rollout-quic.v1"
@@ -1149,7 +1282,7 @@ def "main remote-rollout-quic" [
             rolled_back: false
             ssh_invocations: 0
             peer: $peer
-            candidate_store_dir: $store_dir
+            candidate_store_dir: $store_dir_trimmed
             error: $promote.error
             non_claims: $RELEASE_NON_CLAIMS
         }
@@ -1157,7 +1290,7 @@ def "main remote-rollout-quic" [
         error make { msg: $"remote promote-store over QUIC failed: ($promote.error)" }
     }
 
-    let flip = (quic-ctrl-call $peer "flip-gen" $flip_payload $secret_key_file $timeout_ms)
+    let flip = (quic-ctrl-call $peer "flip-gen" $flip_payload $resolved_secret_key $timeout_ms)
     if not $flip.ok {
         let report = {
             schema: "kiln2.ca-release-remote-rollout-quic.v1"
@@ -1166,7 +1299,7 @@ def "main remote-rollout-quic" [
             rolled_back: false
             ssh_invocations: 0
             peer: $peer
-            candidate_store_dir: $store_dir
+            candidate_store_dir: $store_dir_trimmed
             promote_store: $promote.data
             error: $flip.error
             non_claims: $RELEASE_NON_CLAIMS
@@ -1181,7 +1314,7 @@ def "main remote-rollout-quic" [
         | str trim
     )
 
-    let health = (quic-wait-health $peer $secret_key_file $health_timeout_secs)
+    let health = (quic-wait-health $peer $resolved_secret_key $health_timeout_secs)
     let gate = if not $metric_gate {
         metric-gate-disabled
     } else if not $health.ok {
@@ -1203,7 +1336,7 @@ def "main remote-rollout-quic" [
             nix_invocations: $NIX_INVOCATIONS
             transport: "iroh-quic /onix/kiln2-ctrl/1"
             peer: $peer
-            candidate_store_dir: $store_dir
+            candidate_store_dir: $store_dir_trimmed
             prior_store_dir: (if ($prior_store_dir | is-not-empty) { $prior_store_dir } else { null })
             promote_store: $promote.data
             flip_gen: $flip.data
@@ -1211,7 +1344,7 @@ def "main remote-rollout-quic" [
             metric_gate: $gate
             non_claims: $RELEASE_NON_CLAIMS
         }
-        if $json { print ($report | to json -i 2) } else { print $"remote-rollout-quic OK: ($peer) active on ($store_dir) \(ssh_invocations=0\)" }
+        if $json { print ($report | to json -i 2) } else { print $"remote-rollout-quic OK: ($peer) active on ($store_dir_trimmed) \(ssh_invocations=0\)" }
         return
     }
 
@@ -1224,7 +1357,7 @@ def "main remote-rollout-quic" [
             rollback_succeeded: false
             ssh_invocations: 0
             peer: $peer
-            candidate_store_dir: $store_dir
+            candidate_store_dir: $store_dir_trimmed
             prior_store_dir: null
             error: $"candidate failed QUIC health and remote flip-gen returned no prior_store_dir to roll back to: ($health.error)"
             non_claims: $RELEASE_NON_CLAIMS
@@ -1233,9 +1366,15 @@ def "main remote-rollout-quic" [
         error make { msg: $report.error }
     }
 
-    let rb_payload = ({ store_dir: $prior_store_dir, link: $link, prev_link: $prev_link, service: $service, restart: true } | merge (if ($pubkey_trimmed | is-not-empty) { { trusted_pubkey: $pubkey_trimmed } } else { {} }))
-    let rb_flip = (quic-ctrl-call $peer "flip-gen" $rb_payload $secret_key_file $timeout_ms)
-    let rb_health = if $rb_flip.ok { quic-wait-health $peer $secret_key_file $health_timeout_secs } else { { ok: false, data: {}, error: $rb_flip.error } }
+    let rb_payload = {
+        store_dir: $prior_store_dir
+        trusted_pubkey: $pubkey
+        restart_service: true
+        link_path: $link
+        prev_link_path: $prev_link
+    }
+    let rb_flip = (quic-ctrl-call $peer "flip-gen" $rb_payload $resolved_secret_key $timeout_ms)
+    let rb_health = if $rb_flip.ok { quic-wait-health $peer $resolved_secret_key $health_timeout_secs } else { { ok: false, data: {}, error: $rb_flip.error } }
     let report = {
         schema: "kiln2.ca-release-remote-rollout-quic.v1"
         ok: false
@@ -1247,7 +1386,7 @@ def "main remote-rollout-quic" [
         nix_invocations: $NIX_INVOCATIONS
         transport: "iroh-quic /onix/kiln2-ctrl/1"
         peer: $peer
-        candidate_store_dir: $store_dir
+        candidate_store_dir: $store_dir_trimmed
         prior_store_dir: $prior_store_dir
         candidate_health_error: $health.error
         metric_gate: $gate
@@ -1258,7 +1397,7 @@ def "main remote-rollout-quic" [
         non_claims: $RELEASE_NON_CLAIMS
     }
     if $json { print ($report | to json -i 2) } else { print $"remote-rollout-quic FAILED health -> QUIC rollback to ($prior_store_dir) \(rollback_succeeded=($rb_health.ok), ssh_invocations=0\)" }
-    error make { msg: $"candidate ($store_dir) failed QUIC health on ($peer); rolled back to ($prior_store_dir) \(rollback_succeeded=($rb_health.ok)\)" }
+    error make { msg: $"candidate ($store_dir_trimmed) failed QUIC health on ($peer); rolled back to ($prior_store_dir) \(rollback_succeeded=($rb_health.ok)\)" }
 }
 
 def main [] {

@@ -36,7 +36,7 @@ subcmd! {
         RisingTideCheck(cmd::RisingTideCheckArgs), OuroborosCheck(cmd::OuroborosCheckArgs), OracleReceipt(cmd::OracleReceiptArgs), CasPlan(cmd::CasPlanArgs),
         RsiGate(cmd::RsiGateArgs), CairnBuildGate(cmd::CairnBuildGateArgs), CairnBudget(cmd::CairnBudgetArgs), OuroborosDaemon(ouroboros_daemon::OuroborosDaemonArgs),
         ReviewInversionGate(ouroboros_daemon::ReviewInversionGateArgs),
-        CutoverGate(cmd::CutoverGateArgs), EpistemicCockpit(cmd::EpistemicCockpitArgs), CockpitSteer(cmd::CockpitSteerArgs), TriadStatus, McpDescribe, McpServe { #[arg(long)] dev_domain: bool, #[arg(long)] shadow_readonly: bool }, FleetServe(Box<server::FleetServerConfig>), VaultVerify(vault::VaultVerifyArgs), PqcVerify(vault::PqcVerifyArgs), CapMint(vault::CapMintArgs), UdsReq(vault::UdsReqArgs), IrohRpc(iroh_transport::IrohRpcArgs), EventBus(hotpath_cli::EventBusArgs), ProllyGc(hotpath_cli::ProllyGcArgs), SiliconRoute(hotpath_cli::SiliconRouteArgs), TrainDispatch { #[arg(long)] input: String }, ComputePlace { #[arg(long)] input: String }, ChangeList { #[arg(long, default_value = "/run/kiln2/kiln2.sock")] socket: String }, ChangeDecide { #[arg(long)] change_id: String, #[arg(long)] decision: String, #[arg(long)] operator_id: String, #[arg(long)] expected_head_digest: String, #[arg(long)] note: Option<String>, #[arg(long, default_value = "/run/kiln2/kiln2.sock")] socket: String },
+        CutoverGate(cmd::CutoverGateArgs), EpistemicCockpit(cmd::EpistemicCockpitArgs), CockpitSteer(cmd::CockpitSteerArgs), TriadStatus, McpDescribe, McpServe { #[arg(long)] dev_domain: bool, #[arg(long)] shadow_readonly: bool }, FleetServe(Box<server::FleetServerConfig>), VaultVerify(vault::VaultVerifyArgs), PqcVerify(vault::PqcVerifyArgs), CapMint(vault::CapMintArgs), UdsReq(vault::UdsReqArgs), IrohRpc(iroh_transport::IrohRpcArgs), EventBus(hotpath_cli::EventBusArgs), ProllyGc(hotpath_cli::ProllyGcArgs), SiliconRoute(hotpath_cli::SiliconRouteArgs), AutonomousFsm(hotpath_cli::AutonomousFsmArgs), TrainDispatch { #[arg(long)] input: String }, ComputePlace { #[arg(long)] input: String }, ChangeList { #[arg(long, default_value = "/run/kiln2/kiln2.sock")] socket: String }, ChangeDecide { #[arg(long)] change_id: String, #[arg(long)] decision: String, #[arg(long)] operator_id: String, #[arg(long)] expected_head_digest: String, #[arg(long)] note: Option<String>, #[arg(long, default_value = "/run/kiln2/kiln2.sock")] socket: String },
     }
 }
 cmd::plain_struct! { DispatchOutput { stdout: String, exit_code: ExitCode } }
@@ -66,7 +66,7 @@ cmd::def_fns! {
             Command::McpServe { dev_domain, shadow_readonly } => { if l.is_live() { server::FleetTransportClient::new(l, 1)?.fetch_snapshot(&c)?; } let dom = if dev_domain { DevEphemeral } else { Production }; let mut st = if shadow_readonly { mcp::McpServerState::new_with_mode(&c, dom, 1, mcp::McpWriteMode::ShadowReadOnly)? } else { mcp::McpServerState::new(&c, dom, 1)? }; st.live_endpoint = std::env::var("KILN2_ENDPOINT").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()); st.live_uds_socket = std::env::var("KILN2_UDS_SOCKET").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).or_else(|| st.live_endpoint.as_deref().filter(|ep| ep.contains(":8096")).map(|_| "/run/kiln2/kiln2.sock".into())); let handled = mcp::run_mcp_stdio_loop(io::stdin().lock(), &mut io::stdout().lock(), &mut st)?; if st.live_endpoint.is_some() { Ok(cmd::mk! { DispatchOutput { stdout: String::new(), exit_code: ExitCode::SUCCESS } }) } else { out(&serde_json::json!({ "handled": handled }), true) } },
             Command::FleetServe(cfg) => out(&server::serve_fleet_http(&cfg, &l, &c)?, true), Command::VaultVerify(a) => out(&vault::run_vault_verify(&a)?, true), Command::PqcVerify(a) => out(&vault::run_pqc_verify(&a)?, true), Command::CapMint(a) => out(&vault::run_cap_mint(&a, &c)?, true), Command::UdsReq(a) => out(&vault::run_uds_req(&a)?, true),
             Command::IrohRpc(a) => { let (v, ok) = iroh_transport::run_iroh_rpc_cli(&a)?; out(&v, ok) },
-            Command::EventBus(a) => { let (v, ok) = hotpath_cli::run_event_bus(&a)?; out(&v, ok) }, Command::ProllyGc(a) => { let (v, ok) = hotpath_cli::run_prolly_gc(&a)?; out(&v, ok) }, Command::SiliconRoute(a) => { let (v, ok) = hotpath_cli::run_silicon_route(&a)?; out(&v, ok) },
+            Command::EventBus(a) => { let (v, ok) = hotpath_cli::run_event_bus(&a)?; out(&v, ok) }, Command::ProllyGc(a) => { let (v, ok) = hotpath_cli::run_prolly_gc(&a)?; out(&v, ok) }, Command::SiliconRoute(a) => { let (v, ok) = hotpath_cli::run_silicon_route(&a)?; out(&v, ok) }, Command::AutonomousFsm(a) => { let (v, ok) = hotpath_cli::run_autonomous_fsm(&a); out(&v, ok) },
             Command::TrainDispatch { input } => { let (c, b) = server::eval_train_dispatch_json(&server::read_json_arg(&input)?); Ok(cmd::mk! { DispatchOutput { stdout: b, exit_code: if c == 200 { ExitCode::SUCCESS } else { ExitCode::FAILURE } } }) },
             Command::ComputePlace { input } => { let (c, b) = server::eval_compute_place_json(&server::read_json_arg(&input)?); Ok(cmd::mk! { DispatchOutput { stdout: b, exit_code: if c == 200 { ExitCode::SUCCESS } else { ExitCode::FAILURE } } }) },
             Command::ChangeList { socket } => { let r = vault::run_uds_req(&cmd::mk! { vault::UdsReqArgs { socket, method: "GET".into(), path: "/v1/changes".into(), body: None } })?; out(r.get("body").unwrap_or(&r), r.get("status").and_then(serde_json::Value::as_u64) == Some(200)) },
@@ -812,6 +812,120 @@ mod tests {
             ])?)
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cli_autonomous_fsm_subcommands_parse_and_dispatch_end_to_end() -> TestResult {
+        let cf = dispatch(Cli::try_parse_from([
+            "kiln2",
+            "autonomous-fsm",
+            "classify-failure",
+            "--exit-code",
+            "-1",
+            "--stderr-tail",
+            "Connection refused",
+        ])?)?;
+        assert_eq!(cf.exit_code, ExitCode::SUCCESS);
+        let cf_doc: serde_json::Value = serde_json::from_str(&cf.stdout)?;
+        assert_eq!(cf_doc["class"], "infra-retryable");
+        assert_eq!(cf_doc["should_quarantine"], false);
+        assert_eq!(cf_doc["action"], "retry-same-budget");
+
+        let et = dispatch(Cli::try_parse_from([
+            "kiln2",
+            "autonomous-fsm",
+            "extract-tail",
+            "--stdout",
+            "Compiling foo\nerror[E0308]: mismatched types",
+            "--stderr",
+            "",
+            "--max-bytes",
+            "32",
+        ])?)?;
+        assert_eq!(et.exit_code, ExitCode::SUCCESS);
+        let et_doc: serde_json::Value = serde_json::from_str(&et.stdout)?;
+        assert!(
+            et_doc["tail"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("error[E0308]") && s.len() <= 32)
+        );
+
+        let cg_ok = dispatch(Cli::try_parse_from([
+            "kiln2",
+            "autonomous-fsm",
+            "canary-gate",
+            "--before-samples",
+            "10",
+            "--before-p95",
+            "0",
+            "--after-samples",
+            "10",
+            "--after-p95",
+            "400",
+            "--after-errors",
+            "0",
+        ])?)?;
+        assert_eq!(cg_ok.exit_code, ExitCode::SUCCESS);
+        let cg_ok_doc: serde_json::Value = serde_json::from_str(&cg_ok.stdout)?;
+        assert_eq!(cg_ok_doc["verdict"], "promote_leader");
+        assert_eq!(cg_ok_doc["passed"], true);
+
+        let cg_fail = dispatch(Cli::try_parse_from([
+            "kiln2",
+            "autonomous-fsm",
+            "canary-gate",
+            "--before-samples",
+            "10",
+            "--before-p95",
+            "0",
+            "--after-samples",
+            "10",
+            "--after-p95",
+            "400",
+            "--after-errors",
+            "1",
+        ])?)?;
+        assert_eq!(cg_fail.exit_code, ExitCode::FAILURE);
+        let cg_fail_doc: serde_json::Value = serde_json::from_str(&cg_fail.stdout)?;
+        assert_eq!(cg_fail_doc["verdict"], "rollback_metric_regression");
+        assert_eq!(cg_fail_doc["passed"], false);
+
+        let b5_ok = dispatch(Cli::try_parse_from([
+            "kiln2",
+            "autonomous-fsm",
+            "ban5-card",
+            "--prod-loc-delta",
+            "-15",
+            "--test-count-delta",
+            "0",
+            "--clippy-warnings",
+            "0",
+            "--critic-passed",
+            "--tpm2-attested",
+        ])?)?;
+        assert_eq!(b5_ok.exit_code, ExitCode::SUCCESS);
+        let b5_ok_doc: serde_json::Value = serde_json::from_str(&b5_ok.stdout)?;
+        assert_eq!(b5_ok_doc["ok"], true);
+        assert!(b5_ok_doc["error"].is_null());
+
+        let b5_deny = dispatch(Cli::try_parse_from([
+            "kiln2",
+            "autonomous-fsm",
+            "ban5-card",
+            "--prod-loc-delta",
+            "10",
+            "--test-count-delta",
+            "0",
+            "--clippy-warnings",
+            "0",
+            "--critic-passed",
+            "--tpm2-attested",
+        ])?)?;
+        assert_eq!(b5_deny.exit_code, ExitCode::FAILURE);
+        let b5_deny_doc: serde_json::Value = serde_json::from_str(&b5_deny.stdout)?;
+        assert_eq!(b5_deny_doc["ok"], false);
+        assert_eq!(b5_deny_doc["error"], "production growth requires new tests");
         Ok(())
     }
 }

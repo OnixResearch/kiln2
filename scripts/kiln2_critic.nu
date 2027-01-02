@@ -39,9 +39,12 @@ const RUST_PROD_PATTERNS = [
     { kind: "panic_macro", re: '\bpanic!\s*\(' }
     { kind: "todo_macro", re: '\btodo!\s*\(' }
     { kind: "unimplemented_macro", re: '\bunimplemented!\s*\(' }
-    { kind: "std_mutex", re: '\bStdMutex\b' }
-    { kind: "std_rwlock", re: '\bStdRwLock\b' }
-    { kind: "async_mutex", re: '\bAsyncMutex\b' }
+    { kind: "std_mutex", re: '(\bStdMutex\b|\bstd::sync::(?:\{[^}]*\b)?Mutex\b)' }
+    { kind: "std_rwlock", re: '(\bStdRwLock\b|\bstd::sync::(?:\{[^}]*\b)?RwLock\b)' }
+    { kind: "async_mutex", re: '(\bAsyncMutex\b|\btokio::sync::(?:\{[^}]*\b)?Mutex\b)' }
+    { kind: "async_rwlock", re: '\btokio::sync::(?:\{[^}]*\b)?RwLock\b' }
+    { kind: "parking_lot_mutex", re: '\bparking_lot::(?:\{[^}]*\b)?Mutex\b' }
+    { kind: "parking_lot_rwlock", re: '\bparking_lot::(?:\{[^}]*\b)?RwLock\b' }
 ]
 
 const BUG_CLASS_LINT_RE = '(unwrap|expect|panic|too_many_arguments|catch_all|ignored_result|sentinel|unbounded|explicit_defaults|unchecked|overflow|indexing_slicing|arithmetic_side_effects|must_use|ambiguous_params|numeric_units|exhaustiveness|cast_|unsafe|todo|unimplemented|type_complexity|await_holding|unreachable)'
@@ -71,9 +74,21 @@ def count-char [line: string, ch: string]: nothing -> int {
     (($line | split row $ch | length) - 1)
 }
 
+# Strip string/char literals first so `//` inside URLs (e.g. "http://...") or `{`/`}`
+# inside string/char literals never corrupt brace depth or truncate production code.
+def strip-code-literals-and-comments [line: string]: nothing -> string {
+    (
+        $line
+        | str replace --all --regex 'r#".*?"#' '""'
+        | str replace --all --regex 'r"[^"]*"' '""'
+        | str replace --all --regex '"(?:\\.|[^"\\])*"' '""'
+        | str replace --all --regex "'(?:\\\\.|[^'\\\\])'" "''"
+        | str replace --regex '//.*$' ''
+    )
+}
+
 def strip-line-comment [line: string]: nothing -> string {
-    let idx = ($line | str index-of '//')
-    if $idx >= 0 { $line | str substring 0..<$idx } else { $line }
+    strip-code-literals-and-comments $line
 }
 
 def is-test-path [path: string]: nothing -> bool {
@@ -92,10 +107,11 @@ def is-code-path [path: string]: nothing -> bool {
 }
 
 def is-test-attr [trimmed: string]: nothing -> bool {
-    ($trimmed | str starts-with "#[cfg(test)]") or ($trimmed =~ '^#\[(test|tokio::test|rstest|async_std::test)(\]|\()')
+    ($trimmed =~ '^#\[cfg\(\s*(?:test|all\(\s*test\b|any\(\s*test\b)') or ($trimmed =~ '^#\[(test|tokio::test|rstest|async_std::test)(\]|\()')
 }
 
-# Compute 1-based inclusive [start, end] line ranges covered by test-only Rust items.
+# Compute 1-based inclusive [start, end] line ranges covered by test-only Rust items
+# from the full file text at the inspected revision (never relying on -U3 diff hunk context).
 def rust-test-ranges [text: string]: nothing -> list<record<start: int, end: int>> {
     let lines = ($text | lines)
     let total = ($lines | length)
@@ -111,7 +127,7 @@ def rust-test-ranges [text: string]: nothing -> list<record<start: int, end: int
             mut end_ln = $total
             while $j < $total {
                 let raw = ($lines | get $j)
-                let code = (strip-line-comment $raw)
+                let code = (strip-code-literals-and-comments $raw)
                 let opens = (count-char $code "{")
                 let closes = (count-char $code "}")
                 if $opens > 0 { $seen_open = true }
@@ -121,7 +137,7 @@ def rust-test-ranges [text: string]: nothing -> list<record<start: int, end: int
                     break
                 }
                 let ct = ($code | str trim)
-                if (not $seen_open) and ($j > $i) and ($ct | str ends-with ";") and not ($ct | str contains "fn ") {
+                if (not $seen_open) and ($ct | str ends-with ";") and not ($ct | str contains "fn ") {
                     $end_ln = ($j + 1)
                     break
                 }
@@ -246,7 +262,7 @@ def audit-rows [repo_dir: string, base_rev: string, head_rev: string, parsed: re
         } else if $is_rs {
             let side = if $r.kind == "add" { $head_rev } else { $base_rev }
             let key = $"($side):($path)"
-            let ranges = if ($cache | get -o $key | is-not-empty) {
+            let ranges = if ($key in ($cache | columns)) {
                 $cache | get $key
             } else {
                 let shown = (git-run $repo_dir ["show" $"($side):($path)"])
@@ -415,8 +431,14 @@ def "main review" [
         let sock = ($socket | str trim)
         let put = if ($sock | path exists) {
             try {
-                let kiln2_bin = (which kiln2 | get -o 0.path | default "")
-                if ($kiln2_bin | is-empty) { error make { msg: "kiln2 binary not found in PATH" } }
+                let home = ($env.HOME? | default "" | str trim)
+                let home_bin = if ($home | is-empty) { "" } else { $home | path join ".local" "bin" "kiln2" }
+                let kiln2_bin = if ($home_bin | is-not-empty) and ($home_bin | path exists) {
+                    $home_bin
+                } else {
+                    which kiln2 | get -o 0.path | default ""
+                }
+                if ($kiln2_bin | is-empty) { error make { msg: "kiln2 binary not found in ~/.local/bin or PATH" } }
                 let res = (^$kiln2_bin uds-req --socket $sock --method POST --path "/v1/cas/put" --body ($report | to json --raw) | complete)
                 if $res.exit_code != 0 { error make { msg: ($res.stderr | str trim) } }
                 let parsed_put = ($res.stdout | from json)

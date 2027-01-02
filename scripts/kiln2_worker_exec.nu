@@ -287,10 +287,44 @@ def extract-failure-tail [stdout: string, stderr: string, max_chars: int = 1600]
     }
 }
 
+# Try compiled Rust `kiln2 autonomous-fsm classify-failure` as single source of truth;
+# returns "" if the installed kiln2 binary predates `autonomous-fsm`.
+def classify-failure-rust [text: string, exit_code: int]: nothing -> string {
+    let kiln2_bin = (resolve-kiln2-bin)
+    if ($kiln2_bin | is-empty) {
+        return ""
+    }
+    let chars = ($text | split chars)
+    let bounded = if ($chars | length) > 4096 { $chars | first 4096 | str join } else { $text }
+    let res = (try {
+        ^$kiln2_bin autonomous-fsm classify-failure --exit-code ($exit_code | into string) $"--stderr-tail=($bounded)" | complete
+    } catch {
+        { exit_code: 127, stdout: "", stderr: "" }
+    })
+    if $res.exit_code != 0 {
+        return ""
+    }
+    let parsed = (try { $res.stdout | str trim | from json } catch { null })
+    if $parsed == null {
+        return ""
+    }
+    let raw_cls = ($parsed.class? | default "" | into string | str trim | str lowercase)
+    match $raw_cls {
+        "timeout-extendable" | "timeout_extendable" => "timeout_extendable"
+        "infra-retryable" | "infra_retryable" => "infra_retryable"
+        "code-self-heal" | "code_self_heal" | "poison-pill" | "poison_pill" | "code_failure" => "code_failure"
+        _ => ""
+    }
+}
+
 # Classify a failure tail into exactly one of FAILURE_CLASSES.
-# Order: timeout markers, then definitive rustc `error[E....]` compile errors (always code),
-# then infra markers, else code_failure.
-def classify-failure-text [text: string]: nothing -> string {
+# Prefers compiled Rust `kiln2 autonomous-fsm classify-failure` when available,
+# falling back identically to the local Nu classifier on older kiln2 binaries.
+def classify-failure-text [text: string, exit_code: int = 1]: nothing -> string {
+    let rust_cls = (classify-failure-rust $text $exit_code)
+    if ($rust_cls in $FAILURE_CLASSES) {
+        return $rust_cls
+    }
     let lower = ($text | str lowercase)
     let cls = if ($TIMEOUT_EXTENDABLE_PATTERNS | any {|p| $lower | str contains $p }) {
         "timeout_extendable"
@@ -305,6 +339,52 @@ def classify-failure-text [text: string]: nothing -> string {
         error make { msg: $"classifier produced unknown failure class: ($cls)" }
     }
     $cls
+}
+
+# Run the sovereign adversarial critic gate (`scripts/kiln2_critic.nu review`) against HEAD vs HEAD~1
+# and store its proof receipt in kiln2 CAS over UDS. Fails closed on reject or unparseable output.
+def run-adversarial-critic [kiln2_root: string, wt_path: string, socket: string]: nothing -> record {
+    let critic_script = ($kiln2_root | path join "scripts" "kiln2_critic.nu")
+    let res = (try {
+        ^nu $critic_script review --repo-dir $wt_path --rev HEAD --base HEAD~1 --store-cas --socket $socket --json | complete
+    } catch {|e|
+        { exit_code: 127, stdout: "", stderr: ($e.msg? | default "kiln2_critic.nu invocation failed") }
+    })
+    let doc = (try { $res.stdout | str trim | from json } catch { null })
+    let verdict = if $doc != null { ($doc.verdict? | default "reject" | into string) } else { "reject" }
+    let findings = if $doc != null { ($doc.findings? | default []) } else { [] }
+    let findings_count = ($findings | length)
+    let critic_cas_hash = if $doc != null { ($doc.critic_cas_hash? | default "" | into string) } else { "" }
+    let receipt_digest = if $doc != null { ($doc.receipt_digest? | default "" | into string) } else { "" }
+    let passed = (($res.exit_code == 0) and ($verdict == "pass"))
+    let err_msg = if $passed {
+        ""
+    } else {
+        let reject_details = (
+            $findings
+            | where {|f| ($f.severity? | default "") == "reject" }
+            | each {|f| $"($f.kind? | default 'finding')@($f.path? | default ''):($f.line? | default 0): ($f.detail? | default '')" }
+            | str join "; "
+        )
+        let detail = if ($reject_details | is-not-empty) {
+            $reject_details
+        } else {
+            $"exit=($res.exit_code) ($res.stderr | str trim)"
+        }
+        $"adversarial critic rejected commit [verdict=($verdict), findings=($findings_count)]: ($detail)"
+    }
+    {
+        ok: $passed
+        exit_code: $res.exit_code
+        critic_verdict: {
+            verdict: $verdict
+            findings_count: $findings_count
+            critic_cas_hash: $critic_cas_hash
+            receipt_digest: $receipt_digest
+            findings: $findings
+        }
+        error: $err_msg
+    }
 }
 
 def failure-class-is-transient [cls: string]: nothing -> bool {
@@ -415,7 +495,7 @@ def run-stage6-gates [
     mut test_ms = $test_res.elapsed_ms
     if $test_res.exit_code != 0 {
         let tail = (extract-failure-tail $test_res.stdout $test_res.stderr $FAILURE_TAIL_MAX_CHARS)
-        let cls = (classify-failure-text $tail)
+        let cls = (classify-failure-text $tail $test_res.exit_code)
         if ($cls != "code_failure") or (not $allow_self_heal) {
             return (stage6-result false "test" $cls $tail $test_res $empty_gate $test_ms 0 $heal)
         }
@@ -425,14 +505,14 @@ def run-stage6-gates [
         $test_ms = ($test_ms + $test_res.elapsed_ms)
         if $test_res.exit_code != 0 {
             let tail2 = (extract-failure-tail $test_res.stdout $test_res.stderr $FAILURE_TAIL_MAX_CHARS)
-            return (stage6-result false "test" (classify-failure-text $tail2) $tail2 $test_res $empty_gate $test_ms 0 $heal)
+            return (stage6-result false "test" (classify-failure-text $tail2 $test_res.exit_code) $tail2 $test_res $empty_gate $test_ms 0 $heal)
         }
     }
     mut clippy_res = (run-cargo-gate $wt_path $cargo_env "clippy")
     mut clippy_ms = $clippy_res.elapsed_ms
     if $clippy_res.exit_code != 0 {
         let tail = (extract-failure-tail $clippy_res.stdout $clippy_res.stderr $FAILURE_TAIL_MAX_CHARS)
-        let cls = (classify-failure-text $tail)
+        let cls = (classify-failure-text $tail $clippy_res.exit_code)
         if ($cls != "code_failure") or (not $allow_self_heal) or $heal.attempted {
             return (stage6-result false "clippy" $cls $tail $test_res $clippy_res $test_ms $clippy_ms $heal)
         }
@@ -443,13 +523,13 @@ def run-stage6-gates [
         $test_ms = ($test_ms + $test_res.elapsed_ms)
         if $test_res.exit_code != 0 {
             let tail2 = (extract-failure-tail $test_res.stdout $test_res.stderr $FAILURE_TAIL_MAX_CHARS)
-            return (stage6-result false "test" (classify-failure-text $tail2) $tail2 $test_res $clippy_res $test_ms $clippy_ms $heal)
+            return (stage6-result false "test" (classify-failure-text $tail2 $test_res.exit_code) $tail2 $test_res $clippy_res $test_ms $clippy_ms $heal)
         }
         $clippy_res = (run-cargo-gate $wt_path $cargo_env "clippy")
         $clippy_ms = ($clippy_ms + $clippy_res.elapsed_ms)
         if $clippy_res.exit_code != 0 {
             let tail2 = (extract-failure-tail $clippy_res.stdout $clippy_res.stderr $FAILURE_TAIL_MAX_CHARS)
-            return (stage6-result false "clippy" (classify-failure-text $tail2) $tail2 $test_res $clippy_res $test_ms $clippy_ms $heal)
+            return (stage6-result false "clippy" (classify-failure-text $tail2 $clippy_res.exit_code) $tail2 $test_res $clippy_res $test_ms $clippy_ms $heal)
         }
     }
     let final_heal = if $heal.attempted { $heal | upsert reverify_ok true } else { $heal }
@@ -1776,6 +1856,7 @@ def "main run" [
     mut test_receipt_cache_key = ""
     mut test_receipt_cache_hit = false
     mut test_receipt_cas_b3 = ""
+    mut critic_verdict = null
 
     let exec_result = (try {
         # Stage 4: Create (or cleanly reset) isolated ephemeral worktree via onix-worktree-gc
@@ -1786,7 +1867,7 @@ def "main run" [
         } else {
             let wt_res = (^onix-worktree-gc new $cand.repo $wt_slug $base_branch --no-rust-cache --json | complete)
             if $wt_res.exit_code != 0 {
-                $failure_class = (classify-failure-text $"($wt_res.stdout)\n($wt_res.stderr)")
+                $failure_class = (classify-failure-text $"($wt_res.stdout)\n($wt_res.stderr)" $wt_res.exit_code)
                 error make { msg: $"onix-worktree-gc new failed: ($wt_res.stdout) ($wt_res.stderr)" }
             }
             let wt_doc = ($wt_res.stdout | from json)
@@ -1824,7 +1905,7 @@ def "main run" [
                     if $rr.agy_exit_code != 0 {
                         $agy_ms = ((now-ms) - $agy_t0)
                         $failure_tail = (extract-failure-tail $rr.agy_stdout_tail $rr.agy_stderr_tail $FAILURE_TAIL_MAX_CHARS)
-                        $failure_class = (classify-failure-text $failure_tail)
+                        $failure_class = (classify-failure-text $failure_tail $rr.agy_exit_code)
                         error make { msg: $"remote agy worker on ($placement_host) exited ($rr.agy_exit_code) [($failure_class)]: ($failure_tail)" }
                     }
                     if ($rr.patch | str trim | is-not-empty) {
@@ -1850,7 +1931,7 @@ def "main run" [
                 if $agy_res.exit_code != 0 {
                     $agy_ms = ((now-ms) - $agy_t0)
                     $failure_tail = (extract-failure-tail $agy_res.stdout $agy_res.stderr $FAILURE_TAIL_MAX_CHARS)
-                    $failure_class = (classify-failure-text $failure_tail)
+                    $failure_class = (classify-failure-text $failure_tail $agy_res.exit_code)
                     error make { msg: $"headless agy worker exited ($agy_res.exit_code) [($failure_class)]: ($failure_tail)" }
                 }
             }
@@ -1980,7 +2061,7 @@ def "main run" [
             if $rep_res.exit_code != 0 {
                 $self_heal_ms = ($self_heal_ms + ((now-ms) - $heal_t0))
                 $failure_tail = (extract-failure-tail $rep_res.stdout $rep_res.stderr $FAILURE_TAIL_MAX_CHARS)
-                $failure_class = (classify-failure-text $failure_tail)
+                $failure_class = (classify-failure-text $failure_tail $rep_res.exit_code)
                 error make { msg: $"pre-commit self-heal worker exited ($rep_res.exit_code) [($failure_class)]: ($failure_tail); original gate error: (extract-failure-tail $gate_err '' 600)" }
             }
             let _fmt2 = (do { cd $wt_path; with-env $cargo_env { ^cargo fmt --all | complete } })
@@ -1993,7 +2074,7 @@ def "main run" [
             if $test_res.exit_code != 0 {
                 $self_heal_ms = ($self_heal_ms + ((now-ms) - $heal_t0))
                 $failure_tail = (extract-failure-tail $test_res.stdout $test_res.stderr $FAILURE_TAIL_MAX_CHARS)
-                $failure_class = (classify-failure-text $failure_tail)
+                $failure_class = (classify-failure-text $failure_tail $test_res.exit_code)
                 error make { msg: $"post-repair cargo test FAILED [($failure_class)]: ($failure_tail)" }
             }
             $test_digest = (blake3-text $"($test_res.stdout)\n($test_res.stderr)")
@@ -2006,7 +2087,7 @@ def "main run" [
             if $clippy_res.exit_code != 0 {
                 $self_heal_ms = ($self_heal_ms + ((now-ms) - $heal_t0))
                 $failure_tail = (extract-failure-tail $clippy_res.stdout $clippy_res.stderr $FAILURE_TAIL_MAX_CHARS)
-                $failure_class = (classify-failure-text $failure_tail)
+                $failure_class = (classify-failure-text $failure_tail $clippy_res.exit_code)
                 error make { msg: $"post-repair cargo clippy FAILED [($failure_class)]: ($failure_tail)" }
             }
             $clippy_digest = (blake3-text $"($clippy_res.stdout)\n($clippy_res.stderr)")
@@ -2017,7 +2098,7 @@ def "main run" [
             $self_heal_ms = ($self_heal_ms + ((now-ms) - $heal_t0))
             if $cmt_res.exit_code != 0 {
                 $failure_tail = (extract-failure-tail $cmt_res.stdout $cmt_res.stderr $FAILURE_TAIL_MAX_CHARS)
-                $failure_class = (classify-failure-text $failure_tail)
+                $failure_class = (classify-failure-text $failure_tail $cmt_res.exit_code)
                 error make { msg: $"git commit failed after pre-commit self-heal [($failure_class)]: ($failure_tail)" }
             }
         }
@@ -2027,6 +2108,15 @@ def "main run" [
         mut workspace_tree_b3 = (compute-workspace-tree-b3 $wt_path $changed_files)
         # Quantitative diff stats for the proof card (computed before any worktree pruning).
         let diff_numstat = (compute-diff-numstat $wt_path)
+
+        # Stage 7b: Sovereign Adversarial Critic gate (fail-closed BEFORE merge-verdict or Ban-5 staging!)
+        let critic_run = (run-adversarial-critic $kiln2_root $wt_path $socket)
+        $critic_verdict = $critic_run.critic_verdict
+        if (not $critic_run.ok) or (($critic_verdict.verdict? | default "reject") == "reject") {
+            $failure_class = "code_failure"
+            $failure_tail = $critic_run.error
+            error make { msg: $critic_run.error }
+        }
 
         # Post cryptographic proof receipt to LIVE POST /v1/merge-verdicts over UDS (replicated to aspen3!)
         let mv_t0 = (now-ms)
@@ -2102,7 +2192,7 @@ def "main run" [
                 if $test_res.exit_code != 0 {
                     $land_ms = ((now-ms) - $land_t0)
                     $failure_tail = (extract-failure-tail $test_res.stdout $test_res.stderr $FAILURE_TAIL_MAX_CHARS)
-                    $failure_class = (classify-failure-text $failure_tail)
+                    $failure_class = (classify-failure-text $failure_tail $test_res.exit_code)
                     error make { msg: $"post-rebase cargo test FAILED [($failure_class)]: ($failure_tail)" }
                 }
                 $test_digest = (blake3-text $"($test_res.stdout)\n($test_res.stderr)")
@@ -2113,7 +2203,7 @@ def "main run" [
                 if $clippy_res.exit_code != 0 {
                     $land_ms = ((now-ms) - $land_t0)
                     $failure_tail = (extract-failure-tail $clippy_res.stdout $clippy_res.stderr $FAILURE_TAIL_MAX_CHARS)
-                    $failure_class = (classify-failure-text $failure_tail)
+                    $failure_class = (classify-failure-text $failure_tail $clippy_res.exit_code)
                     error make { msg: $"post-rebase cargo clippy FAILED [($failure_class)]: ($failure_tail)" }
                 }
                 $clippy_digest = (blake3-text $"($clippy_res.stdout)\n($clippy_res.stderr)")
@@ -2121,6 +2211,14 @@ def "main run" [
                 let reb_stat = (^git -C $wt_path show --stat HEAD)
                 $final_commit_b3 = (blake3-text $"($cand.repo)\n($final_head_sha)\n($reb_stat)")
                 $workspace_tree_b3 = (compute-workspace-tree-b3 $wt_path $changed_files)
+                let reb_critic = (run-adversarial-critic $kiln2_root $wt_path $socket)
+                $critic_verdict = $reb_critic.critic_verdict
+                if (not $reb_critic.ok) or (($critic_verdict.verdict? | default "reject") == "reject") {
+                    $land_ms = ((now-ms) - $land_t0)
+                    $failure_class = "code_failure"
+                    $failure_tail = $reb_critic.error
+                    error make { msg: $"post-rebase ($reb_critic.error)" }
+                }
                 let mv2_body = ({
                     entry: { change_id: $change_id, repo: $cand.repo, head_digest: $final_commit_b3, priority: 1 }
                     changed_files: $changed_files
@@ -2214,6 +2312,7 @@ def "main run" [
             delivery_status: $delivery_status
             github_pr_used: false
             proof_card: $proof_card
+            critic_verdict: $critic_verdict
             test_receipt_cas_b3: $test_receipt_cas_b3
             test_receipt_cache_hit: $test_receipt_cache_hit
             execution_host: $executed_on_host
@@ -2292,6 +2391,7 @@ def "main run" [
             change_request_note: $cr_out.change_request_note
             mneme_lab_ingest: $mneme_ingest
             proof_card: $proof_card
+            critic_verdict: $critic_verdict
         }
     } catch {|e|
         {
@@ -2438,6 +2538,7 @@ def "main run" [
         change_request_note: $exec_result.change_request_note
         mneme_lab_ingest: $exec_result.mneme_lab_ingest
         proof_card: $exec_result.proof_card
+        critic_verdict: $critic_verdict
         test_receipt_cache_key: $test_receipt_cache_key
         test_receipt_cache_hit: $test_receipt_cache_hit
         test_receipt_cas_b3: $test_receipt_cas_b3

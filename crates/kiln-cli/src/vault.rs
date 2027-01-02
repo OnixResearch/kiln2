@@ -134,9 +134,9 @@ def_fns! {
     pub fn decode_b64_standard(raw: &str) -> Option<Vec<u8>> { let s: Vec<u8> = raw.bytes().filter(|b| !b.is_ascii_whitespace()).collect(); if s.is_empty() || !s.len().is_multiple_of(4) { return None; } let val = |c: u8| match c { b'A'..=b'Z' => Some(c - b'A'), b'a'..=b'z' => Some(c - b'a' + 26), b'0'..=b'9' => Some(c - b'0' + 52), b'+' => Some(62), b'/' => Some(63), _ => None }; let mut out = Vec::with_capacity((s.len() / 4) * 3); for ch in s.chunks_exact(4) { let (a, b, c2, c3) = (val(*ch.first()?)?, val(*ch.get(1)?)?, *ch.get(2)?, *ch.get(3)?); out.push((a << 2) | (b >> 4)); if c2 != b'=' { let c = val(c2)?; out.push((b << 4) | (c >> 2)); if c3 != b'=' { out.push((c << 6) | val(c3)?); } } } Some(out) }
     fn parse_hex_bytes(raw: &str) -> Option<Vec<u8>> { let h = raw.trim(); if h.is_empty() || !h.len().is_multiple_of(2) { return None; } let nib = |c: u8| match c { b'0'..=b'9' => Some(c - b'0'), b'a'..=b'f' => Some(c - b'a' + 10), b'A'..=b'F' => Some(c - b'A' + 10), _ => None }; let mut out = Vec::with_capacity(h.len() / 2); for ch in h.as_bytes().chunks_exact(2) { out.push((nib(*ch.first()?)? << 4) | nib(*ch.get(1)?)?); } Some(out) }
     fn parse_vault_fetch_http(raw: &[u8], secret_id: &str) -> VRes<String> { let ua = |m: &str| VaultError::VaultUnavailable(m.into()); let (head, rbody) = std::str::from_utf8(raw).map_err(|_| ua("UTF8"))?.split_once("\r\n\r\n").ok_or_else(|| ua("HTTP"))?; if head.lines().next().and_then(|l| l.split_whitespace().nth(1)).is_none_or(|c| c != "200") { return Err(ua("aspen-vault fetch denied")); } let val: serde_json::Value = serde_json::from_str(rbody).map_err(|_| ru("invalid vault fetch JSON"))?; let sec = if let Some(b64) = val.get("plaintext_b64").and_then(serde_json::Value::as_str) { String::from_utf8(decode_b64_standard(b64).ok_or_else(|| ua("invalid vault plaintext_b64"))?).map_err(|_| ua("vault secret not UTF-8"))? } else { val.get("value").or_else(|| val.get("plaintext")).and_then(serde_json::Value::as_str).map(str::to_owned).ok_or_else(|| ua("vault response missing secret value"))? }; cache_vault_secret(secret_id, sec.clone()); Ok(sec) }
-    fn vault_cache() -> &'static std::sync::RwLock<std::collections::BTreeMap<String, String>> { static CACHE: std::sync::OnceLock<std::sync::RwLock<std::collections::BTreeMap<String, String>>> = std::sync::OnceLock::new(); CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::BTreeMap::new())) }
-    pub fn cache_vault_secret(secret_id: &str, value: String) { if let Ok(mut g) = vault_cache().write() { g.insert(secret_id.to_owned(), value); } }
-    pub fn cached_vault_secret(secret_id: &str) -> Option<String> { vault_cache().read().ok().and_then(|g| g.get(secret_id).cloned()) }
+    fn vault_cache() -> &'static tokio::sync::watch::Sender<std::sync::Arc<std::collections::BTreeMap<String, String>>> { static CACHE: std::sync::OnceLock<tokio::sync::watch::Sender<std::sync::Arc<std::collections::BTreeMap<String, String>>>> = std::sync::OnceLock::new(); CACHE.get_or_init(|| tokio::sync::watch::channel(std::sync::Arc::new(std::collections::BTreeMap::new())).0) }
+    pub fn cache_vault_secret(secret_id: &str, value: String) { vault_cache().send_modify(|m| { let mut next = (**m).clone(); next.insert(secret_id.to_owned(), value); *m = std::sync::Arc::new(next); }); }
+    pub fn cached_vault_secret(secret_id: &str) -> Option<String> { vault_cache().borrow().get(secret_id).cloned() }
     pub fn fetch_secret_from_vault_http(raw_url: &str, secret_id: &str, unit: &str, machine: &str) -> VRes<String> { screen_all(&[raw_url, secret_id, unit, machine])?; let (addr, un) = (loopback_vault_addr(raw_url)?, |e: std::io::Error| VaultError::VaultUnavailable(e.to_string())); let body = serde_json::to_vec(&json!({ "id": secret_id, "unit": unit, "machine": machine })).map_err(|_| ru("vault req JSON"))?; let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(un)?; let _ = (s.set_read_timeout(Some(Duration::from_secs(2))), s.set_write_timeout(Some(Duration::from_secs(2)))); s.write_all(format!("POST /v1/secrets/fetch HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).map_err(un)?; s.write_all(&body).map_err(un)?; let mut raw = Vec::new(); s.take(MAX_VAULT_RESP_BYTES).read_to_end(&mut raw).map_err(un)?; parse_vault_fetch_http(&raw, secret_id) }
     pub async fn fetch_secret_from_vault_uds(sock_path: &str, secret_id: &str, unit: &str, machine: &str) -> VRes<String> { use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _}; screen_all(&[sock_path, secret_id, unit, machine])?; let (body, ua) = (serde_json::to_vec(&json!({ "id": secret_id, "unit": unit, "machine": machine })).map_err(|_| ru("vault req JSON"))?, |m: &str| VaultError::VaultUnavailable(m.into())); let req = format!("POST /v1/secrets/fetch HTTP/1.1\r\nHost: aspen-vault\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()); let mut stream = tokio::time::timeout(Duration::from_secs(2), tokio::net::UnixStream::connect(sock_path)).await.map_err(|_| ua("vault UDS timeout"))?.map_err(|e| ua(&e.to_string()))?; stream.write_all(req.as_bytes()).await.map_err(|e| ua(&e.to_string()))?; stream.write_all(&body).await.map_err(|e| ua(&e.to_string()))?; let mut raw = Vec::new(); tokio::time::timeout(Duration::from_secs(2), stream.take(MAX_VAULT_RESP_BYTES).read_to_end(&mut raw)).await.map_err(|_| ua("vault UDS read timeout"))?.map_err(|e| ua(&e.to_string()))?; parse_vault_fetch_http(&raw, secret_id) }
     pub fn load_capability_pubkeys(path: &str) -> Vec<[u8; 32]> { let Ok(raw) = fs::read_to_string(path) else { return Vec::new(); }; let mut out = Vec::new(); let mut push_hex = |s: &str| { let t = s.trim().strip_prefix("ed25519:").unwrap_or(s.trim()); if t.len() == 64 && let Some(b) = parse_hex_bytes(t) && let Ok(a) = <[u8; 32]>::try_from(b) && !out.contains(&a) { out.push(a); } }; if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) { if let Some(arr) = v.as_array() { for x in arr { if let Some(s) = x.as_str() { push_hex(s); } } } else if let Some(obj) = v.as_object() { for (k, val) in obj { push_hex(k); if let Some(s) = val.as_str() { push_hex(s); } else if let Some(arr) = val.as_array() { for x in arr { if let Some(s) = x.as_str() { push_hex(s); } else if let Some(h) = x.get("pubkey_hex").or_else(|| x.get("public_key_hex")).or_else(|| x.get("verifying_key_hex")).and_then(serde_json::Value::as_str) { push_hex(h); } } } } } } else { for line in raw.lines() { push_hex(line); } } out }
@@ -307,6 +307,43 @@ pub(crate) mod tests {
         assert_eq!(
             err.err().map(|e| e.violation_code()),
             Some("vault_unavailable")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn vault_secret_cache_is_lockfree_and_thread_safe() -> TestResult {
+        assert_eq!(cached_vault_secret("w50-nonexistent-secret-key"), None);
+        cache_vault_secret("w50-test-secret-key", "v1-secret-value".to_owned());
+        assert_eq!(
+            cached_vault_secret("w50-test-secret-key").as_deref(),
+            Some("v1-secret-value")
+        );
+        cache_vault_secret("w50-test-secret-key", "v2-secret-value".to_owned());
+        assert_eq!(
+            cached_vault_secret("w50-test-secret-key").as_deref(),
+            Some("v2-secret-value")
+        );
+
+        let mut threads = Vec::new();
+        for t in 0..4usize {
+            threads.push(std::thread::spawn(move || {
+                for i in 0..16usize {
+                    let k = format!("w50-conc-{t}-{i}");
+                    let v = format!("val-{t}-{i}");
+                    cache_vault_secret(&k, v.clone());
+                    assert_eq!(cached_vault_secret(&k), Some(v));
+                }
+            }));
+        }
+        for th in threads {
+            if th.join().is_err() {
+                return Err("concurrent vault cache worker panicked".into());
+            }
+        }
+        assert_eq!(
+            cached_vault_secret("w50-conc-3-15").as_deref(),
+            Some("val-3-15")
         );
         Ok(())
     }

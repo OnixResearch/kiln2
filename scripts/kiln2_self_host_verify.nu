@@ -220,46 +220,29 @@ def check-f2 [ep: string, socket: string]: nothing -> record {
         }
 
         if ($claim_id | is-not-empty) {
-            # 2a. Touch
-            let touch_req = ({
-                claim_id: $claim_id
-                paths: [$"($probe_unit)/probe.md"]
-            } | to json -r)
-            let touch = (http-call "POST" "http://localhost/v1/claims/touch" --socket $socket --body $touch_req)
-            if $touch.status != 200 {
-                $errs = ($errs | append $"touch http=($touch.status)")
-            } else {
-                let tj = (try-parse-json $touch.body)
-                $fence = ($tj.lease?.fence? | default $fence)
+            # 2a-2c. Commuting claim mutations (touch, renew, widen) in parallel to leverage
+            #        server-side Raft write batching & Wave 50 pipelining before narrow.
+            let cid_snap = $claim_id
+            let mut_results = ([
+                { kind: "touch", url: "http://localhost/v1/claims/touch", body: ({ claim_id: $cid_snap, paths: [$"($probe_unit)/probe.md"] } | to json -r) }
+                { kind: "renew", url: "http://localhost/v1/claims/renew", body: ({ claim_id: $cid_snap, extra_secs: 120 } | to json -r) }
+                { kind: "widen", url: "http://localhost/v1/claims/widen", body: ({ claim_id: $cid_snap, scopes: [{ target: "OnixResearch/kiln2", unit: $probe_extra_unit }] } | to json -r) }
+            ] | par-each --threads 3 --keep-order {|m|
+                { kind: $m.kind, resp: (http-call "POST" $m.url --socket $socket --body $m.body) }
+            })
+            for mr in $mut_results {
+                if $mr.resp.status != 200 {
+                    $errs = ($errs | append $"($mr.kind) http=($mr.resp.status)")
+                } else {
+                    let mj = (try-parse-json $mr.resp.body)
+                    let mf = ($mj.lease?.fence? | default 0)
+                    if $mf > $fence {
+                        $fence = $mf
+                    }
+                }
             }
 
-            # 2b. Renew
-            let renew_req = ({
-                claim_id: $claim_id
-                extra_secs: 120
-            } | to json -r)
-            let renew = (http-call "POST" "http://localhost/v1/claims/renew" --socket $socket --body $renew_req)
-            if $renew.status != 200 {
-                $errs = ($errs | append $"renew http=($renew.status)")
-            } else {
-                let rj = (try-parse-json $renew.body)
-                $fence = ($rj.lease?.fence? | default $fence)
-            }
-
-            # 2c. Widen
-            let widen_req = ({
-                claim_id: $claim_id
-                scopes: [{ target: "OnixResearch/kiln2", unit: $probe_extra_unit }]
-            } | to json -r)
-            let widen = (http-call "POST" "http://localhost/v1/claims/widen" --socket $socket --body $widen_req)
-            if $widen.status != 200 {
-                $errs = ($errs | append $"widen http=($widen.status)")
-            } else {
-                let wj = (try-parse-json $widen.body)
-                $fence = ($wj.lease?.fence? | default $fence)
-            }
-
-            # 2d. Narrow (retain kiln2.service for step 4 conflict check)
+            # 2d. Narrow (must run after widen; retains kiln2.service for step 4 conflict check)
             let narrow_req = ({
                 claim_id: $claim_id
                 scopes: [
@@ -277,7 +260,6 @@ def check-f2 [ep: string, socket: string]: nothing -> record {
 
             # 3-5. Independent negative-deny probes in parallel:
             #      stale fence release -> 409, rival system overlap -> 409, secret-screen purpose -> 400
-            let cid_snap = $claim_id
             let stale_fence = if $fence > 0 { $fence - 1 } else { 0 }
             let probe_secret = $"("ghp")_("123456789012345678901234567890123456")"
             let neg_results = ([
@@ -356,72 +338,85 @@ def check-f2 [ep: string, socket: string]: nothing -> record {
 }
 
 def check-f3 [ep: string, socket: string]: nothing -> record {
-    mut errs = []
-
-    let sp = (http-call "GET" $"($ep)/v1/state/preserves" --binary)
-    if $sp.status != 200 {
-        $errs = ($errs | append $"state/preserves http=($sp.status)")
-    } else {
-        let ct = ($sp.headers | get -o "content-type" | default "")
-        let root = ($sp.headers | get -o "x-kiln2-prolly-root" | default "")
-        if not ($ct | str contains "application/vnd.preserves.packed") {
-            $errs = ($errs | append $"state/preserves content-type=($ct)")
-        }
-        if ($root | is-empty) {
-            $errs = ($errs | append "state/preserves missing X-Kiln2-Prolly-Root")
-        }
-    }
-
-    let pd = (http-call "GET" $"($ep)/v1/prolly/diff")
-    let pdj = (try-parse-json $pd.body)
-    if $pd.status != 200 or $pdj == null {
-        $errs = ($errs | append $"prolly/diff http=($pd.status)")
-    } else {
-        let pr = ($pdj.prolly_root? | default "")
-        let bc = ($pdj.block_count? | default 0)
-        if ($pr | is-empty) { $errs = ($errs | append "prolly/diff missing prolly_root") }
-        if $bc < 1 { $errs = ($errs | append $"prolly/diff block_count=($bc)") }
-    }
-
-    let cp = (http-call "GET" $"($ep)/v1/claims?format=preserves" --binary)
-    if $cp.status != 200 {
-        $errs = ($errs | append $"claims?format=preserves http=($cp.status)")
-    }
-
-    let fa = (http-call "GET" $"($ep)/v1/fabric/assertions" --binary)
-    if $fa.status != 200 {
-        $errs = ($errs | append $"fabric/assertions http=($fa.status)")
-    }
-
-    let cr = (http-call "GET" $"($ep)/v1/cas/roots")
-    if $cr.status != 200 {
-        $errs = ($errs | append $"cas/roots http=($cr.status)")
-    }
-
     let payload = "kiln2-self-host-verify-cas-probe-payload-v1"
     let expected_hex = (blake3-hex $payload)
-    let put = (http-call "POST" "http://localhost/v1/cas/put" --socket $socket --body $payload --content-type "application/octet-stream")
-    let putj = (try-parse-json $put.body)
-    if $put.status != 200 or $putj == null {
-        $errs = ($errs | append $"cas/put http=($put.status)")
-    } else {
-        let got_hex = ($putj.hex? | default "")
-        if $got_hex != $expected_hex {
-            $errs = ($errs | append $"cas/put hex mismatch got=($got_hex) want=($expected_hex)")
-        } else {
-            let blk = (http-call "GET" $"($ep)/v1/cas/block/($got_hex)" --binary)
-            if $blk.status != 200 {
-                $errs = ($errs | append $"cas/block http=($blk.status)")
-            } else if ($blk.body | into binary) != ($payload | encode utf-8) {
-                $errs = ($errs | append "cas/block payload byte mismatch")
+    let tasks = [
+        "state_preserves"
+        "prolly_diff"
+        "claims_preserves"
+        "fabric_assertions"
+        "cas_roots"
+        "cas_roundtrip"
+        "cas_bad_hash"
+    ]
+    let errs = ($tasks | par-each --threads 7 --keep-order {|task|
+        mut task_errs = []
+        if $task == "state_preserves" {
+            let sp = (http-call "GET" $"($ep)/v1/state/preserves" --binary)
+            if $sp.status != 200 {
+                $task_errs = ($task_errs | append $"state/preserves http=($sp.status)")
+            } else {
+                let ct = ($sp.headers | get -o "content-type" | default "")
+                let root = ($sp.headers | get -o "x-kiln2-prolly-root" | default "")
+                if not ($ct | str contains "application/vnd.preserves.packed") {
+                    $task_errs = ($task_errs | append $"state/preserves content-type=($ct)")
+                }
+                if ($root | is-empty) {
+                    $task_errs = ($task_errs | append "state/preserves missing X-Kiln2-Prolly-Root")
+                }
+            }
+        } else if $task == "prolly_diff" {
+            let pd = (http-call "GET" $"($ep)/v1/prolly/diff")
+            let pdj = (try-parse-json $pd.body)
+            if $pd.status != 200 or $pdj == null {
+                $task_errs = ($task_errs | append $"prolly/diff http=($pd.status)")
+            } else {
+                let pr = ($pdj.prolly_root? | default "")
+                let bc = ($pdj.block_count? | default 0)
+                if ($pr | is-empty) { $task_errs = ($task_errs | append "prolly/diff missing prolly_root") }
+                if $bc < 1 { $task_errs = ($task_errs | append $"prolly/diff block_count=($bc)") }
+            }
+        } else if $task == "claims_preserves" {
+            let cp = (http-call "GET" $"($ep)/v1/claims?format=preserves" --binary)
+            if $cp.status != 200 {
+                $task_errs = ($task_errs | append $"claims?format=preserves http=($cp.status)")
+            }
+        } else if $task == "fabric_assertions" {
+            let fa = (http-call "GET" $"($ep)/v1/fabric/assertions" --binary)
+            if $fa.status != 200 {
+                $task_errs = ($task_errs | append $"fabric/assertions http=($fa.status)")
+            }
+        } else if $task == "cas_roots" {
+            let cr = (http-call "GET" $"($ep)/v1/cas/roots")
+            if $cr.status != 200 {
+                $task_errs = ($task_errs | append $"cas/roots http=($cr.status)")
+            }
+        } else if $task == "cas_roundtrip" {
+            let put = (http-call "POST" "http://localhost/v1/cas/put" --socket $socket --body $payload --content-type "application/octet-stream")
+            let putj = (try-parse-json $put.body)
+            if $put.status != 200 or $putj == null {
+                $task_errs = ($task_errs | append $"cas/put http=($put.status)")
+            } else {
+                let got_hex = ($putj.hex? | default "")
+                if $got_hex != $expected_hex {
+                    $task_errs = ($task_errs | append $"cas/put hex mismatch got=($got_hex) want=($expected_hex)")
+                } else {
+                    let blk = (http-call "GET" $"($ep)/v1/cas/block/($got_hex)" --binary)
+                    if $blk.status != 200 {
+                        $task_errs = ($task_errs | append $"cas/block http=($blk.status)")
+                    } else if ($blk.body | into binary) != ($payload | encode utf-8) {
+                        $task_errs = ($task_errs | append "cas/block payload byte mismatch")
+                    }
+                }
+            }
+        } else if $task == "cas_bad_hash" {
+            let bad = (http-call "GET" $"($ep)/v1/cas/block/not-a-hash")
+            if $bad.status != 400 {
+                $task_errs = ($task_errs | append $"cas/block/not-a-hash expected 400 got ($bad.status)")
             }
         }
-    }
-
-    let bad = (http-call "GET" $"($ep)/v1/cas/block/not-a-hash")
-    if $bad.status != 400 {
-        $errs = ($errs | append $"cas/block/not-a-hash expected 400 got ($bad.status)")
-    }
+        $task_errs
+    } | flatten)
 
     if ($errs | is-empty) {
         { passed: true, detail: $"preserves+prolly+cas roundtrip ok hex=($expected_hex | str substring 0..16) bad_hash=400" }
@@ -495,59 +490,68 @@ def check-f4 [ep: string, since_turn: int]: nothing -> record {
 }
 
 def check-f5 [ep: string, socket: string]: nothing -> record {
-    mut errs = []
-
-    let ch = (http-call "GET" $"($ep)/v1/changes")
-    let chj = (try-parse-json $ch.body)
-    if $ch.status != 200 or $chj == null {
-        $errs = ($errs | append $"GET /v1/changes http=($ch.status)")
-    }
-
-    let mv = (http-call "GET" $"($ep)/v1/merge-verdicts")
-    if $mv.status != 200 {
-        $errs = ($errs | append $"GET /v1/merge-verdicts http=($mv.status)")
-    }
-
     let valid_gate = (blake3-text "self-host-verify-gate-digest")
     let valid_bundle = (blake3-text "self-host-verify-cas-bundle")
     let valid_head = (blake3-text "self-host-verify-head-digest")
     let placeholder_head = $"b3:('1' | fill -a left -c '1' -w 64)"
-
     let ts = (date now | format date "%s%9f")
-    # Negative-deny: placeholder head_digest -> 400
-    let bad_placeholder = ({
-        change_id: $"self-host-placeholder-probe-($ts)"
-        repo: "OnixResearch/kiln2"
-        tier: "core-infra"
-        base_branch: "main"
-        head_sha: "0123456789abcdef0123456789abcdef01234567"
-        head_digest: $placeholder_head
-        route_kind: "auto_merge_ready"
-        gate_digest: $valid_gate
-        cas_bundle_hash: $valid_bundle
-        changed_files: ["docs/self-host-probe.md"]
-        status: "open"
-        updated_at_ms: 0
-    } | to json -r)
-    let p_resp = (http-call "POST" "http://localhost/v1/changes" --socket $socket --body $bad_placeholder)
-    if $p_resp.status != 400 {
-        $errs = ($errs | append $"placeholder head_digest expected 400 got ($p_resp.status)")
-    }
 
-    # Negative-deny: existing change_id with different repo -> 409
-    let existing = if $chj != null { $chj.changes? | default [] } else { [] }
-    mut collision_checked = false
-    if ($existing | is-not-empty) {
-        let first_id = ($existing | first | get -o change_id | default "")
-        if ($first_id | is-not-empty) {
-            $collision_checked = true
-            let collision_req = ({
-                change_id: $first_id
-                repo: "OnixResearch/self-host-collision-probe"
+    let tasks = [
+        "changes_and_collision"
+        "merge_verdicts"
+        "placeholder_deny"
+        "cli_list"
+    ]
+    let results = ($tasks | par-each --threads 4 --keep-order {|task|
+        mut task_errs = []
+        mut changes_count = 0
+        mut collision_checked = false
+        if $task == "changes_and_collision" {
+            let ch = (http-call "GET" $"($ep)/v1/changes")
+            let chj = (try-parse-json $ch.body)
+            if $ch.status != 200 or $chj == null {
+                $task_errs = ($task_errs | append $"GET /v1/changes http=($ch.status)")
+            } else {
+                let existing = ($chj.changes? | default [])
+                $changes_count = ($existing | length)
+                if ($existing | is-not-empty) {
+                    let first_id = ($existing | first | get -o change_id | default "")
+                    if ($first_id | is-not-empty) {
+                        $collision_checked = true
+                        let collision_req = ({
+                            change_id: $first_id
+                            repo: "OnixResearch/self-host-collision-probe"
+                            tier: "core-infra"
+                            base_branch: "main"
+                            head_sha: "0123456789abcdef0123456789abcdef01234567"
+                            head_digest: $valid_head
+                            route_kind: "auto_merge_ready"
+                            gate_digest: $valid_gate
+                            cas_bundle_hash: $valid_bundle
+                            changed_files: ["docs/self-host-probe.md"]
+                            status: "open"
+                            updated_at_ms: 0
+                        } | to json -r)
+                        let c_resp = (http-call "POST" "http://localhost/v1/changes" --socket $socket --body $collision_req)
+                        if $c_resp.status != 409 {
+                            $task_errs = ($task_errs | append $"change_id collision expected 409 got ($c_resp.status)")
+                        }
+                    }
+                }
+            }
+        } else if $task == "merge_verdicts" {
+            let mv = (http-call "GET" $"($ep)/v1/merge-verdicts")
+            if $mv.status != 200 {
+                $task_errs = ($task_errs | append $"GET /v1/merge-verdicts http=($mv.status)")
+            }
+        } else if $task == "placeholder_deny" {
+            let bad_placeholder = ({
+                change_id: $"self-host-placeholder-probe-($ts)"
+                repo: "OnixResearch/kiln2"
                 tier: "core-infra"
                 base_branch: "main"
                 head_sha: "0123456789abcdef0123456789abcdef01234567"
-                head_digest: $valid_head
+                head_digest: $placeholder_head
                 route_kind: "auto_merge_ready"
                 gate_digest: $valid_gate
                 cas_bundle_hash: $valid_bundle
@@ -555,20 +559,24 @@ def check-f5 [ep: string, socket: string]: nothing -> record {
                 status: "open"
                 updated_at_ms: 0
             } | to json -r)
-            let c_resp = (http-call "POST" "http://localhost/v1/changes" --socket $socket --body $collision_req)
-            if $c_resp.status != 409 {
-                $errs = ($errs | append $"change_id collision expected 409 got ($c_resp.status)")
+            let p_resp = (http-call "POST" "http://localhost/v1/changes" --socket $socket --body $bad_placeholder)
+            if $p_resp.status != 400 {
+                $task_errs = ($task_errs | append $"placeholder head_digest expected 400 got ($p_resp.status)")
+            }
+        } else if $task == "cli_list" {
+            let cli = (^nu scripts/kiln2_cockpit_changes.nu list --json | complete)
+            if $cli.exit_code != 0 {
+                $task_errs = ($task_errs | append $"kiln2_cockpit_changes list exit=($cli.exit_code)")
             }
         }
-    }
+        { task: $task, errs: $task_errs, changes_count: $changes_count, collision_checked: $collision_checked }
+    })
 
-    let cli = (^nu scripts/kiln2_cockpit_changes.nu list --json | complete)
-    if $cli.exit_code != 0 {
-        $errs = ($errs | append $"kiln2_cockpit_changes list exit=($cli.exit_code)")
-    }
+    let by_task = ($results | reduce -f {} {|it, acc| $acc | upsert $it.task $it })
+    let errs = ($results | each {|r| $r.errs } | flatten)
 
     if ($errs | is-empty) {
-        { passed: true, detail: $"changes=($existing | length) placeholder=400 collision_409=($collision_checked) cli_list=ok" }
+        { passed: true, detail: $"changes=($by_task.changes_and_collision.changes_count) placeholder=400 collision_409=($by_task.changes_and_collision.collision_checked) cli_list=ok" }
     } else {
         { passed: false, detail: ($errs | str join "; ") }
     }
@@ -770,11 +778,23 @@ def check-f10 [ep: string]: nothing -> record {
             if $met.status != 200 or ($metj.telemetry?.schema? | default "") != "kiln2.telemetry.v1" {
                 $task_errs = ($task_errs | append $"metrics telemetry.schema=($metj.telemetry?.schema? | default '')")
             } else {
+                mut metrics_parts = []
+                let rc_bps = ($metj | get -o read_cache_hit_bps)
+                if $rc_bps != null {
+                    $metrics_parts = ($metrics_parts | append $"read_cache_hit_bps=($rc_bps | into int)")
+                }
                 let bs = ($metj.telemetry?.bottleneck_summary? | default null)
                 let top_stage = if $bs != null { $bs.top_stage? | default "" | into string } else { "" }
                 if ($top_stage | is-not-empty) {
                     let top_p95 = ($bs.top_p95_us? | default 0 | into int)
-                    $bottleneck_suffix = $" top_bottleneck=($top_stage)\(($top_p95)us\)"
+                    $metrics_parts = ($metrics_parts | append $"top_bottleneck=($top_stage)\(($top_p95)us\)")
+                }
+                let hp_max = ($metj.telemetry?.stages?.http_parse?.max_us? | default ($metj.http_parse?.max_us? | default null))
+                if $hp_max != null {
+                    $metrics_parts = ($metrics_parts | append $"http_parse_max_us=($hp_max | into int)")
+                }
+                if ($metrics_parts | is-not-empty) {
+                    $bottleneck_suffix = $" ($metrics_parts | str join ' ')"
                 }
             }
         } else if $task == "host_preflight_self_test" {

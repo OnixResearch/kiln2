@@ -81,11 +81,11 @@ pub use actor::{
 };
 pub use authority::{
     AuthorityBridgeError, CAIRN_PACK_ADMISSION_DOMAIN, CairnPackAdmissionReceipt,
-    DRAIN_FSM_DEFAULT_MAX_RESTARTS, DRAIN_FSM_NON_CLAIMS, DrainStagesStatus, DrainSupervisionFault,
-    HostDrainServiceFsm, SdlcDevAuthority, SdlcProductionAuthority, ServiceFsmDrainReceipt,
-    admit_cairn_operation_pack, admit_cairn_profile_export, aspen_ref_to_blake3,
-    blake3_to_aspen_ref, issue_cluster_join_token, reviewed_cairn_component_profile,
-    reviewed_cairn_effects_profile,
+    DRAIN_FSM_DEFAULT_MAX_RESTARTS, DRAIN_FSM_NON_CLAIMS, DrainDecision, DrainFsmState,
+    DrainStagesStatus, DrainSupervisionFault, HostDrainServiceFsm, SdlcDevAuthority,
+    SdlcProductionAuthority, ServiceFsmDrainReceipt, admit_cairn_operation_pack,
+    admit_cairn_profile_export, aspen_ref_to_blake3, blake3_to_aspen_ref, issue_cluster_join_token,
+    reviewed_cairn_component_profile, reviewed_cairn_effects_profile,
 };
 pub use fabric::{
     ASPEN_EVIDENCE_SCHEMA, KILN_FABRIC_COMPONENT_NAME, KilnFabricComponent, KilnFabricReply,

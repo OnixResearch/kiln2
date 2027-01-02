@@ -103,28 +103,41 @@ def resolve-kiln2-bin []: nothing -> string {
     (which kiln2 | get -o 0.path | default "")
 }
 
+def count-unchecked-tasks-in-raw [raw: string]: nothing -> int {
+    if not ($raw | str contains "- [ ]") {
+        return 0
+    }
+    $raw
+    | lines
+    | where {|l| ($l | str trim | str starts-with "- [ ]") }
+    | length
+}
+
+def parse-unchecked-tasks-from-raw [raw: string]: nothing -> list<record> {
+    if not ($raw | str contains "- [ ]") {
+        return []
+    }
+    $raw
+    | lines
+    | enumerate
+    | where {|e| ($e.item | str trim | str starts-with "- [ ]") }
+    | enumerate
+    | each {|row|
+        let trimmed = ($row.item.item | str trim)
+        {
+            task_index: ($row.index + 1)
+            line_number: ($row.item.index + 1)
+            text: ($trimmed | str substring 5.. | str trim)
+        }
+    }
+}
+
 def parse-unchecked-tasks [tasks_path: string]: nothing -> list<record> {
     if not ($tasks_path | path exists) {
         return []
     }
     let raw = (try { open --raw $tasks_path } catch { "" })
-    mut out = []
-    mut idx = 0
-    mut line_no = 0
-    for line in ($raw | lines) {
-        $line_no = ($line_no + 1)
-        let trimmed = ($line | str trim)
-        if ($trimmed | str starts-with "- [ ]") {
-            $idx = ($idx + 1)
-            let text = ($trimmed | str replace --regex '^- \[ \]\s*' '' | str trim)
-            $out = ($out | append {
-                task_index: $idx
-                line_number: $line_no
-                text: $text
-            })
-        }
-    }
-    $out
+    parse-unchecked-tasks-from-raw $raw
 }
 
 def build-disjoint-slices [
@@ -146,36 +159,40 @@ def build-disjoint-slices [
     } else {
         $safe_max
     }
-    let groups = ($tasks | chunks $chunk_size)
-    mut slices = []
-    mut slice_idx = 0
-    for g in $groups {
-        $slice_idx = ($slice_idx + 1)
-        $slices = ($slices | append {
+    $tasks
+    | chunks $chunk_size
+    | enumerate
+    | each {|row|
+        let slice_idx = ($row.index + 1)
+        let g = $row.item
+        {
             slice_index: $slice_idx
             slice_slug: $"($slug)-part-($slice_idx)"
             task_count: ($g | length)
             task_indices: ($g | get task_index)
             tasks: ($g | get text)
-        })
+        }
     }
-    $slices
 }
 
 def analyze-cairn-with-stats [
     repo: string
     slug: string
-    tasks_path: string
+    unchecked: list<record>
     crate_count: int
     rs_file_count: int
     max_tasks_per_slice: int
     kiln2_bin: string = ""
+    --budget: any = null
 ]: nothing -> record {
-    let unchecked = (parse-unchecked-tasks $tasks_path)
     let unchecked_count = ($unchecked | length)
     let est_compile_secs = (($crate_count * 45) + ($rs_file_count * 2))
-    let budget = (classify-cairn-budget $unchecked_count $crate_count $est_compile_secs $kiln2_bin)
-    let slices = (build-disjoint-slices $slug $unchecked $max_tasks_per_slice $budget.split_recommended $budget.suggested_slices)
+    let resolved_budget = if $budget != null {
+        $budget
+    } else {
+        classify-cairn-budget $unchecked_count $crate_count $est_compile_secs $kiln2_bin
+    }
+    let slices = (build-disjoint-slices $slug $unchecked $max_tasks_per_slice $resolved_budget.split_recommended $resolved_budget.suggested_slices)
     let covered_indices = ($slices | each {|s| $s.task_indices } | flatten)
     let disjoint_ok = (($covered_indices | length) == $unchecked_count) and (($covered_indices | uniq | length) == $unchecked_count)
 
@@ -189,11 +206,11 @@ def analyze-cairn-with-stats [
         rs_file_count: $rs_file_count
         est_compile_secs: $est_compile_secs
         max_tasks_per_slice: (if $max_tasks_per_slice < 1 { 1 } else { $max_tasks_per_slice })
-        verdict: $budget.verdict
-        split_recommended: $budget.split_recommended
-        suggested_slices: $budget.suggested_slices
-        reason: $budget.reason
-        classifier: $budget.classifier
+        verdict: $resolved_budget.verdict
+        split_recommended: $resolved_budget.split_recommended
+        suggested_slices: $resolved_budget.suggested_slices
+        reason: $resolved_budget.reason
+        classifier: $resolved_budget.classifier
         slice_count: ($slices | length)
         disjoint_verified: $disjoint_ok
         slices: $slices
@@ -213,11 +230,12 @@ def analyze-cairn [repo: string, slug: string, max_tasks_per_slice: int]: nothin
     if not ($tasks_path | path exists) {
         error make { msg: $"tasks.md not found for ($repo):($slug) at ($tasks_path)" }
     }
+    let unchecked = (parse-unchecked-tasks $tasks_path)
     let crate_count = (count-workspace-crates $repo_dir)
     let rs_file_count = (count-rust-files $repo_dir)
     let candidate_bin = (resolve-kiln2-bin)
     let active_bin = if (probe-kiln2-cairn-budget $candidate_bin) { $candidate_bin } else { "" }
-    analyze-cairn-with-stats $repo $slug $tasks_path $crate_count $rs_file_count $max_tasks_per_slice $active_bin
+    analyze-cairn-with-stats $repo $slug $unchecked $crate_count $rs_file_count $max_tasks_per_slice $active_bin
 }
 
 # Analyze a single Cairn change and emit a deterministic read-only split plan.
@@ -246,37 +264,104 @@ def "main scan" [
     let candidate_bin = (resolve-kiln2-bin)
     let active_bin = if (probe-kiln2-cairn-budget $candidate_bin) { $candidate_bin } else { "" }
 
-    mut scanned = 0
-    mut ready_count = 0
-    mut oversized = []
-
-    for rdir in $repo_dirs {
-        let changes_dir = ($rdir | path join ".cairn" "changes")
-        if not ($changes_dir | path exists) { continue }
-        let slug_dirs = (try { ls $changes_dir | where {|e| $e.type == "dir" } | get name | sort } catch { [] })
-        if ($slug_dirs | is-empty) { continue }
-        let repo_name = ($rdir | path basename)
-        let repo = $"OnixResearch/($repo_name)"
-        let crate_count = (count-workspace-crates $rdir)
-        let rs_file_count = (count-rust-files $rdir)
-        for sdir in $slug_dirs {
-            let tasks_path = ($sdir | path join "tasks.md")
-            if not ($tasks_path | path exists) { continue }
-            let slug = ($sdir | path basename)
-            let unchecked = (parse-unchecked-tasks $tasks_path)
-            if ($unchecked | is-empty) { continue }
-            $scanned = ($scanned + 1)
-            let plan = (analyze-cairn-with-stats $repo $slug $tasks_path $crate_count $rs_file_count $max_tasks_per_slice $active_bin)
-            if $plan.split_recommended {
-                $oversized = ($oversized | append $plan)
-            } else {
-                $ready_count = ($ready_count + 1)
+    let candidates = (
+        $repo_dirs
+        | par-each {|rdir|
+            let changes_dir = ($rdir | path join ".cairn" "changes")
+            if not ($changes_dir | path exists) {
+                return []
             }
+            let slug_dirs = (try { ls $changes_dir | where {|e| $e.type == "dir" } | get name | sort } catch { [] })
+            if ($slug_dirs | is-empty) {
+                return []
+            }
+            let open_slugs = (
+                $slug_dirs
+                | each {|sdir|
+                    let tasks_path = ($sdir | path join "tasks.md")
+                    if not ($tasks_path | path exists) {
+                        return null
+                    }
+                    let raw = (try { open --raw $tasks_path } catch { "" })
+                    let unchecked_tasks = (count-unchecked-tasks-in-raw $raw)
+                    if $unchecked_tasks == 0 {
+                        return null
+                    }
+                    {
+                        slug: ($sdir | path basename)
+                        raw: $raw
+                        unchecked_tasks: $unchecked_tasks
+                    }
+                }
+                | compact
+            )
+            if ($open_slugs | is-empty) {
+                return []
+            }
+            let repo_name = ($rdir | path basename)
+            let repo = $"OnixResearch/($repo_name)"
+            let crate_count = (count-workspace-crates $rdir)
+            let rs_file_count = (count-rust-files $rdir)
+            let est_compile_secs = (($crate_count * 45) + ($rs_file_count * 2))
+            $open_slugs | each {|o|
+                {
+                    repo: $repo
+                    slug: $o.slug
+                    raw: $o.raw
+                    unchecked_tasks: $o.unchecked_tasks
+                    crate_count: $crate_count
+                    rs_file_count: $rs_file_count
+                    est_compile_secs: $est_compile_secs
+                    budget_key: $"($o.unchecked_tasks):($crate_count):($est_compile_secs)"
+                }
+            }
+        }
+        | flatten
+    )
+
+    let unique_budgets = if ($candidates | is-empty) {
+        {}
+    } else {
+        $candidates
+        | select budget_key unchecked_tasks crate_count est_compile_secs
+        | uniq-by budget_key
+        | par-each {|u|
+            {
+                key: $u.budget_key
+                budget: (classify-cairn-budget $u.unchecked_tasks $u.crate_count $u.est_compile_secs $active_bin)
+            }
+        }
+        | reduce -f {} {|it, acc| $acc | upsert $it.key $it.budget }
+    }
+
+    let classified = (
+        $candidates
+        | each {|c|
+            let b = ($unique_budgets | get $c.budget_key)
+            $c | upsert budget $b | upsert split_recommended $b.split_recommended
+        }
+    )
+
+    let scanned = ($classified | length)
+    let oversized_candidates = ($classified | where split_recommended)
+    let ready_count = ($scanned - ($oversized_candidates | length))
+
+    let sorted_oversized = ($oversized_candidates | sort-by repo slug | sort-by -r unchecked_tasks crate_count est_compile_secs)
+    let emitted_candidates = if $limit > 0 { ($sorted_oversized | first $limit) } else { $sorted_oversized }
+    let emitted_oversized = if ($emitted_candidates | length) > 1 {
+        $emitted_candidates
+        | par-each --keep-order {|c|
+            let unchecked = (parse-unchecked-tasks-from-raw $c.raw)
+            analyze-cairn-with-stats $c.repo $c.slug $unchecked $c.crate_count $c.rs_file_count $max_tasks_per_slice $active_bin --budget $c.budget
+        }
+    } else {
+        $emitted_candidates
+        | each {|c|
+            let unchecked = (parse-unchecked-tasks-from-raw $c.raw)
+            analyze-cairn-with-stats $c.repo $c.slug $unchecked $c.crate_count $c.rs_file_count $max_tasks_per_slice $active_bin --budget $c.budget
         }
     }
 
-    let sorted_oversized = ($oversized | sort-by repo slug | sort-by -r unchecked_tasks crate_count est_compile_secs)
-    let emitted_oversized = if $limit > 0 { ($sorted_oversized | first $limit) } else { $sorted_oversized }
     let out = {
         schema: $SPLIT_SCAN_SCHEMA
         observed_at_secs: (date now | format date "%s" | into int)

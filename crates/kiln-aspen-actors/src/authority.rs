@@ -138,10 +138,37 @@ impl SdlcDevAuthority {
     );
 }
 
+copy_enum! { pub DrainDecision { Pending, Pass, Deny } }
+
+def_fns! {
+    #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum DrainFsmState { Uninitialized, Initialized, StartupLocked, ServiceLockHeld, Serving, Draining, Stopped, StaleLockRecoveryPending, StaleLockRecovered, Failed }
+    impl DrainFsmState {
+        pub const ALL: [Self; 10] = [Self::Uninitialized, Self::Initialized, Self::StartupLocked, Self::ServiceLockHeld, Self::Serving, Self::Draining, Self::Stopped, Self::StaleLockRecoveryPending, Self::StaleLockRecovered, Self::Failed];
+        pub const fn as_str(self) -> &'static str { map_match!(self => { Self::Uninitialized => "uninitialized", Self::Initialized => "initialized", Self::StartupLocked => "startup-locked", Self::ServiceLockHeld => "service-lock-held", Self::Serving => "serving", Self::Draining => "draining", Self::Stopped => "stopped", Self::StaleLockRecoveryPending => "stale-lock-recovery-pending", Self::StaleLockRecovered => "stale-lock-recovered", Self::Failed => "failed" }) }
+        pub fn parse_wire(raw: &str) -> SRes<Self> { map_match!(raw => { "uninitialized" => Ok(Self::Uninitialized), "initialized" => Ok(Self::Initialized), "startup-locked" => Ok(Self::StartupLocked), "service-lock-held" => Ok(Self::ServiceLockHeld), "serving" => Ok(Self::Serving), "draining" => Ok(Self::Draining), "stopped" => Ok(Self::Stopped), "stale-lock-recovery-pending" => Ok(Self::StaleLockRecoveryPending), "stale-lock-recovered" => Ok(Self::StaleLockRecovered), "failed" => Ok(Self::Failed), _ => Err(ServiceFsmError::NodeFsm(format!("unsupported drain FSM state `{raw}`"))) }) }
+    }
+    impl DrainDecision {
+        pub const ALL: [Self; 3] = [Self::Pending, Self::Pass, Self::Deny];
+        pub const fn as_str(self) -> &'static str { map_match!(self => { Self::Pending => "pending", Self::Pass => "pass", Self::Deny => "deny" }) }
+        pub fn parse_wire(raw: &str) -> SRes<Self> { map_match!(raw => { "pending" => Ok(Self::Pending), "pass" => Ok(Self::Pass), "deny" => Ok(Self::Deny), _ => Err(ServiceFsmError::Lifecycle(format!("unsupported drain decision `{raw}`"))) }) }
+    }
+}
+
+macro_rules! impl_wire_enum_cmp {
+    ($($t:ty),+ $(,)?) => {$(
+        impl core::fmt::Display for $t { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str(self.as_str()) } }
+        impl PartialEq<&str> for $t { fn eq(&self, other: &&str) -> bool { self.as_str() == *other } }
+        impl PartialEq<str> for $t { fn eq(&self, other: &str) -> bool { self.as_str() == other } }
+    )+};
+}
+impl_wire_enum_cmp!(DrainFsmState, DrainDecision);
+
 dto! {
     pub CairnPackAdmissionReceipt { pub pack_id: String, pub component_ref: String, pub wit_ref: String, pub profile_ref: String, pub runtime_configuration_ref: String, pub imports: Vec<String>, pub capabilities: Vec<String>, pub admission_digest: Blake3Hex64 }
     // r[impl kiln2.triad_native.aspen_service_fsm_host_drain]
-    pub ServiceFsmDrainReceipt { pub host: String, pub fsm_state: String, pub fsm_transition_ref: String, pub phase_receipt_ref: String, pub lifecycle_receipt_ref: String, pub supervision_report_ref: Option<String>, pub decision: String, pub diagnostics: Vec<String>, pub receipt_digest: Blake3Hex64, pub non_claims: Vec<String> }
+    pub ServiceFsmDrainReceipt { pub host: String, pub fsm_state: DrainFsmState, pub fsm_transition_ref: String, pub phase_receipt_ref: String, pub lifecycle_receipt_ref: String, pub supervision_report_ref: Option<String>, pub decision: DrainDecision, pub diagnostics: Vec<String>, pub receipt_digest: Blake3Hex64, pub non_claims: Vec<String> }
 }
 
 pub fn reviewed_cairn_component_profile() -> Rp {
@@ -242,7 +269,12 @@ impl HostDrainServiceFsm {
         let r =
             phases::transition_receipt(&c.phase_in(Ps::Degraded, Pa::Degrade, "sdlc.drain.start"))?;
         c.phase = Ps::Degraded;
-        c.finish_ok("stop", &r.receipt_ref, &r.decision, r.diagnostics)?;
+        c.finish_ok(
+            "stop",
+            &r.receipt_ref,
+            DrainDecision::parse_wire(&r.decision)?,
+            r.diagnostics,
+        )?;
         Ok(c)
     }
 
@@ -271,7 +303,7 @@ impl HostDrainServiceFsm {
         self.finish_ok(
             "status",
             &phases::trace_event(&inp)?.event_ref,
-            "pass",
+            DrainDecision::Pass,
             Vec::new(),
         )
     }
@@ -284,14 +316,19 @@ impl HostDrainServiceFsm {
             "sdlc.drain.transfer-claims",
         ))?;
         self.phase = Ps::Stopping;
-        self.finish_ok("stop", &r.receipt_ref, &r.decision, r.diagnostics)
+        self.finish_ok(
+            "stop",
+            &r.receipt_ref,
+            DrainDecision::parse_wire(&r.decision)?,
+            r.diagnostics,
+        )
     }
 
     pub fn verify_evacuation(&mut self, rem: usize, stages: DrainStagesStatus) -> SRes<Dsr> {
         self.step = self.step.saturating_add(1);
         let ev = mk! { fsm::Event { pending_inbox: u64::try_from(rem).unwrap_or(u64::MAX), drain_bound: 0, ..base_event("drain-complete", &self.fsm_state) } };
         let tr = fsm::evaluate_transition(&self.fsm_state, &ev)?;
-        let ok = tr.decision == "pass"
+        let ok = DrainDecision::parse_wire(&tr.decision)? == DrainDecision::Pass
             && stages == DrainStagesStatus::Complete
             && self.supervision_healthy;
         let to = if ok { Ps::Stopped } else { self.phase };
@@ -309,7 +346,11 @@ impl HostDrainServiceFsm {
         self.finish_ok(
             "stop",
             &r.receipt_ref,
-            if ok { "pass" } else { "deny" },
+            if ok {
+                DrainDecision::Pass
+            } else {
+                DrainDecision::Deny
+            },
             diag,
         )
     }
@@ -328,7 +369,7 @@ impl HostDrainServiceFsm {
         self.finish(
             "fail",
             &r.receipt_ref,
-            "deny",
+            DrainDecision::Deny,
             Some(rep.clone()),
             vec![rep, sup],
             diag,
@@ -343,7 +384,13 @@ impl HostDrainServiceFsm {
         mk! { phases::TransitionInput { entity_kind: Ek::Service, entity_id: self.service_id.clone(), from_state: self.phase, to_state, action, cause: cause.to_string(), policy_refs: vec![self.tag("policy")], resource_refs: vec![self.tag("resource")], evidence_refs: vec![self.last_fsm_ref.clone()], supervisor_ref: None, logical_step: self.step } }
     }
 
-    fn finish_ok(&mut self, op: &str, p_ref: &str, dec: &str, diag: Vec<String>) -> SRes<Dsr> {
+    fn finish_ok(
+        &mut self,
+        op: &str,
+        p_ref: &str,
+        dec: DrainDecision,
+        diag: Vec<String>,
+    ) -> SRes<Dsr> {
         self.finish(op, p_ref, dec, None, Vec::new(), diag)
     }
 
@@ -351,21 +398,22 @@ impl HostDrainServiceFsm {
         &mut self,
         op: &str,
         p_ref: &str,
-        dec: &str,
+        dec: DrainDecision,
         sup_r: Option<String>,
         sup: Vec<String>,
         diag: Vec<String>,
     ) -> SRes<Dsr> {
+        let fsm_state = DrainFsmState::parse_wire(&self.fsm_state.state_name)?;
         let val = roster::service_lifecycle_receipt_value(
-            &mk! { roster::ServiceLifecycleReceiptInput { operation: op.to_string(), decision: dec.to_string(), service_id: self.service_id.clone(), manifest_ref: Some(self.manifest_ref.clone()), status_ref: None, authority_refs: vec![self.tag("authority")], resource_refs: vec![self.tag("resource")], effect_profile_refs: vec![self.tag("effect")], supervision_refs: sup, diagnostics: diag.clone() } },
+            &mk! { roster::ServiceLifecycleReceiptInput { operation: op.to_string(), decision: dec.as_str().to_string(), service_id: self.service_id.clone(), manifest_ref: Some(self.manifest_ref.clone()), status_ref: None, authority_refs: vec![self.tag("authority")], resource_refs: vec![self.tag("resource")], effect_profile_refs: vec![self.tag("effect")], supervision_refs: sup, diagnostics: diag.clone() } },
         )?;
         let lc = pb::canonical_hash(&val);
         let nc: Vec<String> = DRAIN_FSM_NON_CLAIMS
             .iter()
             .map(|s| (*s).to_string())
             .collect();
-        let packed = rec!["kiln2.aspen.service-fsm-drain-receipt.v1"; pb::string(&self.host), pb::string(&self.fsm_state.state_name), pb::string(&self.last_fsm_ref), pb::string(p_ref), pb::string(&lc), pb::string(sup_r.as_deref().unwrap_or("none")), pb::string(dec), pb::sequence(diag.iter().map(pb::string).collect()), pb::sequence(nc.iter().map(pb::string).collect())];
-        let rcpt = mk! { ServiceFsmDrainReceipt { host: self.host.clone(), fsm_state: self.fsm_state.state_name.clone(), fsm_transition_ref: self.last_fsm_ref.clone(), phase_receipt_ref: p_ref.to_string(), lifecycle_receipt_ref: lc, supervision_report_ref: sup_r, decision: dec.to_string(), diagnostics: diag, receipt_digest: Blake3Hex64::hash_bytes(&encode_canonical(&packed)), non_claims: nc } };
+        let packed = rec!["kiln2.aspen.service-fsm-drain-receipt.v1"; pb::string(&self.host), pb::string(fsm_state.as_str()), pb::string(&self.last_fsm_ref), pb::string(p_ref), pb::string(&lc), pb::string(sup_r.as_deref().unwrap_or("none")), pb::string(dec.as_str()), pb::sequence(diag.iter().map(pb::string).collect()), pb::sequence(nc.iter().map(pb::string).collect())];
+        let rcpt = mk! { ServiceFsmDrainReceipt { host: self.host.clone(), fsm_state, fsm_transition_ref: self.last_fsm_ref.clone(), phase_receipt_ref: p_ref.to_string(), lifecycle_receipt_ref: lc, supervision_report_ref: sup_r, decision: dec, diagnostics: diag, receipt_digest: Blake3Hex64::hash_bytes(&encode_canonical(&packed)), non_claims: nc } };
         self.last_receipt = rcpt.clone();
         Ok(rcpt)
     }
@@ -406,7 +454,7 @@ fn bootstrap_draining_fsm(
     res: &str,
 ) -> SRes<(fsm::State, String)> {
     let [start_r, lock_r, shut_r] = ["startup", "lock", "shutdown"].map(|k| fsm_ref(k, host, pid));
-    let mut st = mk! { fsm::State { state_name: "uninitialized".to_string(), state_ref: fsm_ref("init-state", host, pid), startup_ref: None, service_lock_ref: None, supervisor_policy_ref: None, heartbeat_count: 0, restart_count: 0 } };
+    let mut st = mk! { fsm::State { state_name: DrainFsmState::Uninitialized.as_str().to_string(), state_ref: fsm_ref("init-state", host, pid), startup_ref: None, service_lock_ref: None, supervisor_policy_ref: None, heartbeat_count: 0, restart_count: 0 } };
     let steps = [
         raw_event("init", None, None),
         raw_event("startup", Some(start_r.clone()), None),
@@ -433,7 +481,7 @@ fn raw_event(n: &str, s: Option<String>, l: Option<String>) -> fsm::Event {
     mk! { fsm::Event { event_name: n.to_string(), startup_ref: s, service_lock_ref: l, supervisor_policy_ref: None, heartbeat_tick: 0, max_heartbeat_gap: 1, pending_inbox: 0, drain_bound: 0, max_restarts: DRAIN_FSM_DEFAULT_MAX_RESTARTS, stale_lock_observed: false, duplicate_runner_observed: false, shutdown_ref: None, authority_refs: Vec::new(), policy_refs: Vec::new(), resource_refs: Vec::new() } }
 }
 fn empty_receipt(h: &str) -> Dsr {
-    mk! { ServiceFsmDrainReceipt { host: h.to_string(), fsm_state: String::new(), fsm_transition_ref: String::new(), phase_receipt_ref: String::new(), lifecycle_receipt_ref: String::new(), supervision_report_ref: None, decision: String::new(), diagnostics: Vec::new(), receipt_digest: Blake3Hex64::hash_bytes(&[]), non_claims: DRAIN_FSM_NON_CLAIMS.iter().map(|s| (*s).to_string()).collect() } }
+    mk! { ServiceFsmDrainReceipt { host: h.to_string(), fsm_state: DrainFsmState::Uninitialized, fsm_transition_ref: String::new(), phase_receipt_ref: String::new(), lifecycle_receipt_ref: String::new(), supervision_report_ref: None, decision: DrainDecision::Pending, diagnostics: Vec::new(), receipt_digest: Blake3Hex64::hash_bytes(&[]), non_claims: DRAIN_FSM_NON_CLAIMS.iter().map(|s| (*s).to_string()).collect() } }
 }
 fn fsm_ref(k: &str, h: &str, t: &str) -> String {
     pb::canonical_hash(&rec!["kiln2-drain-fsm-ref"; pb::string(k), pb::string(h), pb::string(t)])
@@ -445,4 +493,260 @@ fn fault_label(fault: &Fault) -> String {
         Fault::RestartBudgetExhausted { attempts, max_attempts } => format!("restart-budget-exhausted:{attempts}/{max_attempts}"),
         Fault::OutOfOrderPhaseTransition { from, to } => format!("out-of-order-phase-transition:{from}->{to}"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::{
+        Deserialize, Serialize, Serializer,
+        de::value::{Error as DeErr, StrDeserializer},
+        ser::Impossible,
+    };
+
+    use super::*;
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    struct WireSerErr(String);
+    impl core::fmt::Display for WireSerErr {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+    impl core::error::Error for WireSerErr {}
+    impl serde::ser::Error for WireSerErr {
+        fn custom<T: core::fmt::Display>(msg: T) -> Self {
+            Self(msg.to_string())
+        }
+    }
+
+    struct WireVariantSer;
+    impl WireVariantSer {
+        fn unsupported<T>() -> Result<T, WireSerErr> {
+            Err(WireSerErr("expected unit enum variant".to_string()))
+        }
+    }
+    impl Serializer for WireVariantSer {
+        type Ok = String;
+        type Error = WireSerErr;
+        type SerializeSeq = Impossible<String, WireSerErr>;
+        type SerializeTuple = Impossible<String, WireSerErr>;
+        type SerializeTupleStruct = Impossible<String, WireSerErr>;
+        type SerializeTupleVariant = Impossible<String, WireSerErr>;
+        type SerializeMap = Impossible<String, WireSerErr>;
+        type SerializeStruct = Impossible<String, WireSerErr>;
+        type SerializeStructVariant = Impossible<String, WireSerErr>;
+
+        fn serialize_bool(self, _: bool) -> Result<String, WireSerErr> {
+            Self::unsupported()
+        }
+        fn serialize_i8(self, _: i8) -> Result<String, WireSerErr> {
+            Self::unsupported()
+        }
+        fn serialize_i16(self, _: i16) -> Result<String, WireSerErr> {
+            Self::unsupported()
+        }
+        fn serialize_i32(self, _: i32) -> Result<String, WireSerErr> {
+            Self::unsupported()
+        }
+        fn serialize_i64(self, _: i64) -> Result<String, WireSerErr> {
+            Self::unsupported()
+        }
+        fn serialize_u8(self, _: u8) -> Result<String, WireSerErr> {
+            Self::unsupported()
+        }
+        fn serialize_u16(self, _: u16) -> Result<String, WireSerErr> {
+            Self::unsupported()
+        }
+        fn serialize_u32(self, _: u32) -> Result<String, WireSerErr> {
+            Self::unsupported()
+        }
+        fn serialize_u64(self, _: u64) -> Result<String, WireSerErr> {
+            Self::unsupported()
+        }
+        fn serialize_f32(self, _: f32) -> Result<String, WireSerErr> {
+            Self::unsupported()
+        }
+        fn serialize_f64(self, _: f64) -> Result<String, WireSerErr> {
+            Self::unsupported()
+        }
+        fn serialize_char(self, _: char) -> Result<String, WireSerErr> {
+            Self::unsupported()
+        }
+        fn serialize_str(self, v: &str) -> Result<String, WireSerErr> {
+            Ok(v.to_string())
+        }
+        fn serialize_bytes(self, _: &[u8]) -> Result<String, WireSerErr> {
+            Self::unsupported()
+        }
+        fn serialize_none(self) -> Result<String, WireSerErr> {
+            Self::unsupported()
+        }
+        fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<String, WireSerErr> {
+            Self::unsupported()
+        }
+        fn serialize_unit(self) -> Result<String, WireSerErr> {
+            Self::unsupported()
+        }
+        fn serialize_unit_struct(self, _: &'static str) -> Result<String, WireSerErr> {
+            Self::unsupported()
+        }
+        fn serialize_unit_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            variant: &'static str,
+        ) -> Result<String, WireSerErr> {
+            Ok(variant.to_string())
+        }
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: &T,
+        ) -> Result<String, WireSerErr> {
+            Self::unsupported()
+        }
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: &T,
+        ) -> Result<String, WireSerErr> {
+            Self::unsupported()
+        }
+        fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, WireSerErr> {
+            Self::unsupported()
+        }
+        fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, WireSerErr> {
+            Self::unsupported()
+        }
+        fn serialize_tuple_struct(
+            self,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeTupleStruct, WireSerErr> {
+            Self::unsupported()
+        }
+        fn serialize_tuple_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeTupleVariant, WireSerErr> {
+            Self::unsupported()
+        }
+        fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, WireSerErr> {
+            Self::unsupported()
+        }
+        fn serialize_struct(
+            self,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeStruct, WireSerErr> {
+            Self::unsupported()
+        }
+        fn serialize_struct_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeStructVariant, WireSerErr> {
+            Self::unsupported()
+        }
+    }
+
+    #[test]
+    fn drain_fsm_state_and_decision_serde_and_parse_wire_roundtrip() -> SRes<()> {
+        for state in DrainFsmState::ALL {
+            let wire = state.as_str();
+            assert!(!wire.is_empty());
+            assert_eq!(DrainFsmState::parse_wire(wire)?, state);
+            assert_eq!(state.to_string(), wire);
+            assert_eq!(state, wire);
+            let encoded = state
+                .serialize(WireVariantSer)
+                .map_err(|e| ServiceFsmError::NodeFsm(e.0))?;
+            assert_eq!(encoded, wire);
+            let decoded = DrainFsmState::deserialize(StrDeserializer::<DeErr>::new(&encoded))
+                .map_err(|e| ServiceFsmError::NodeFsm(e.to_string()))?;
+            assert_eq!(decoded, state);
+        }
+
+        for invalid in [
+            "",
+            "unknown",
+            "Draining",
+            "startup_locked",
+            "running",
+            "degraded",
+        ] {
+            assert!(matches!(
+                DrainFsmState::parse_wire(invalid),
+                Err(ServiceFsmError::NodeFsm(_))
+            ));
+            assert!(DrainFsmState::deserialize(StrDeserializer::<DeErr>::new(invalid)).is_err());
+        }
+
+        for dec in DrainDecision::ALL {
+            let wire = dec.as_str();
+            assert!(!wire.is_empty());
+            assert_eq!(DrainDecision::parse_wire(wire)?, dec);
+            assert_eq!(dec.to_string(), wire);
+            assert_eq!(dec, wire);
+            let encoded = dec
+                .serialize(WireVariantSer)
+                .map_err(|e| ServiceFsmError::Lifecycle(e.0))?;
+            assert_eq!(encoded, wire);
+            let decoded = DrainDecision::deserialize(StrDeserializer::<DeErr>::new(&encoded))
+                .map_err(|e| ServiceFsmError::Lifecycle(e.to_string()))?;
+            assert_eq!(decoded, dec);
+        }
+
+        for invalid in ["", "unknown", "PASS", "allow", "error"] {
+            assert!(matches!(
+                DrainDecision::parse_wire(invalid),
+                Err(ServiceFsmError::Lifecycle(_))
+            ));
+            assert!(DrainDecision::deserialize(StrDeserializer::<DeErr>::new(invalid)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn empty_receipt_has_typed_non_placeholder_defaults_and_deterministic_digest() -> SRes<()> {
+        let init = empty_receipt("aspen1");
+        assert_eq!(init.fsm_state, DrainFsmState::Uninitialized);
+        assert_eq!(init.fsm_state, "uninitialized");
+        assert!(!init.fsm_state.as_str().is_empty());
+        assert_eq!(init.decision, DrainDecision::Pending);
+        assert_eq!(init.decision, "pending");
+        assert!(!init.decision.as_str().is_empty());
+
+        let plan_id = Blake3Hex64::hash_bytes(b"drain-digest-parity");
+        let fsm = HostDrainServiceFsm::start("aspen1", &plan_id)?;
+        let rcpt = fsm.last_receipt();
+        assert_eq!(rcpt.fsm_state, DrainFsmState::Draining);
+        assert_eq!(rcpt.fsm_state, "draining");
+        assert_eq!(rcpt.decision, DrainDecision::Pass);
+        assert_eq!(rcpt.decision, "pass");
+
+        let packed = rec!["kiln2.aspen.service-fsm-drain-receipt.v1";
+            pb::string(&rcpt.host),
+            pb::string(rcpt.fsm_state.as_str()),
+            pb::string(&rcpt.fsm_transition_ref),
+            pb::string(&rcpt.phase_receipt_ref),
+            pb::string(&rcpt.lifecycle_receipt_ref),
+            pb::string(rcpt.supervision_report_ref.as_deref().unwrap_or("none")),
+            pb::string(rcpt.decision.as_str()),
+            pb::sequence(rcpt.diagnostics.iter().map(pb::string).collect()),
+            pb::sequence(rcpt.non_claims.iter().map(pb::string).collect()),
+        ];
+        assert_eq!(
+            rcpt.receipt_digest,
+            Blake3Hex64::hash_bytes(&encode_canonical(&packed))
+        );
+        Ok(())
+    }
 }

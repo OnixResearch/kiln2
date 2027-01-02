@@ -2540,7 +2540,7 @@ mod live_diff_oracle {
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
@@ -2550,6 +2550,7 @@ mod live_diff_oracle {
     use kiln_domain::{
         Blake3Hex64, ClaimError, ClaimId, ClaimLease, ClaimRequest, ClaimScope, HolderId,
     };
+    use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
 
     use super::{DetRng, TestResult, assert_no_overlapping_claims, err_msg, make_scope};
@@ -2589,6 +2590,7 @@ mod live_diff_oracle {
     struct MockMantleCasServer {
         addr: SocketAddr,
         store: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+        tampered: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
         shutdown: Arc<AtomicBool>,
         handle: Option<JoinHandle<()>>,
     }
@@ -2598,8 +2600,10 @@ mod live_diff_oracle {
             let listener = TcpListener::bind("127.0.0.1:0")?;
             let addr = listener.local_addr()?;
             let store = Arc::new(Mutex::new(BTreeMap::new()));
+            let tampered = Arc::new(Mutex::new(BTreeMap::new()));
             let shutdown = Arc::new(AtomicBool::new(false));
             let store_bg = Arc::clone(&store);
+            let tampered_bg = Arc::clone(&tampered);
             let shutdown_bg = Arc::clone(&shutdown);
 
             let handle = thread::spawn(move || {
@@ -2610,13 +2614,14 @@ mod live_diff_oracle {
                     let Ok(mut stream) = incoming else {
                         break;
                     };
-                    let _ = handle_mock_cas_conn(&mut stream, &store_bg);
+                    let _ = handle_mock_cas_conn(&mut stream, &store_bg, &tampered_bg);
                 }
             });
 
             Ok(Self {
                 addr,
                 store,
+                tampered,
                 shutdown,
                 handle: Some(handle),
             })
@@ -2638,6 +2643,24 @@ mod live_diff_oracle {
             guard.insert(hex, bytes);
             Ok(())
         }
+
+        fn inject_tampered(&self, hex: String, corrupted: Vec<u8>) -> TestResult {
+            let mut guard = self
+                .tampered
+                .lock()
+                .map_err(|_| err_msg("mock mantle-cas tampered mutex poisoned"))?;
+            guard.insert(hex, corrupted);
+            Ok(())
+        }
+
+        fn clear_tampered(&self, hex: &str) -> TestResult {
+            let mut guard = self
+                .tampered
+                .lock()
+                .map_err(|_| err_msg("mock mantle-cas tampered mutex poisoned"))?;
+            guard.remove(hex);
+            Ok(())
+        }
     }
 
     impl Drop for MockMantleCasServer {
@@ -2648,6 +2671,120 @@ mod live_diff_oracle {
                 let _ = handle.join();
             }
         }
+    }
+
+    struct MockRaftPeerServer {
+        addr: SocketAddr,
+        inject_next_503: Arc<AtomicBool>,
+        injected_503_count: Arc<AtomicUsize>,
+        append_ok_count: Arc<AtomicUsize>,
+        shutdown: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl MockRaftPeerServer {
+        fn start() -> Result<Self, Box<dyn Error>> {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let addr = listener.local_addr()?;
+            let inject_next_503 = Arc::new(AtomicBool::new(false));
+            let injected_503_count = Arc::new(AtomicUsize::new(0));
+            let append_ok_count = Arc::new(AtomicUsize::new(0));
+            let shutdown = Arc::new(AtomicBool::new(false));
+
+            let f_503 = Arc::clone(&inject_next_503);
+            let c_503 = Arc::clone(&injected_503_count);
+            let c_ok = Arc::clone(&append_ok_count);
+            let shutdown_bg = Arc::clone(&shutdown);
+
+            let handle = thread::spawn(move || {
+                for incoming in listener.incoming() {
+                    if shutdown_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(mut stream) = incoming else {
+                        break;
+                    };
+                    let _ = handle_mock_raft_conn(&mut stream, &f_503, &c_503, &c_ok);
+                }
+            });
+
+            Ok(Self {
+                addr,
+                inject_next_503,
+                injected_503_count,
+                append_ok_count,
+                shutdown,
+                handle: Some(handle),
+            })
+        }
+
+        fn base_url(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+
+        fn arm_transient_503(&self) {
+            self.inject_next_503.store(true, Ordering::Release);
+        }
+
+        fn injected_503_count(&self) -> usize {
+            self.injected_503_count.load(Ordering::Acquire)
+        }
+
+        fn append_ok_count(&self) -> usize {
+            self.append_ok_count.load(Ordering::Acquire)
+        }
+    }
+
+    impl Drop for MockRaftPeerServer {
+        fn drop(&mut self) {
+            self.shutdown.store(true, Ordering::Release);
+            let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn handle_mock_raft_conn(
+        stream: &mut TcpStream,
+        inject_next_503: &AtomicBool,
+        injected_503_count: &AtomicUsize,
+        append_ok_count: &AtomicUsize,
+    ) -> Option<()> {
+        let (head, _body) = read_http_framed(stream)?;
+        let mut req_line = head.lines().next()?.split_whitespace();
+        let method = req_line.next()?;
+        let raw_path = req_line.next()?;
+        let path = raw_path.split('?').next().unwrap_or(raw_path);
+        let (status, reason, body) = match (method, path) {
+            ("GET", "/v1/raft/log") => (200u16, "OK", r#"{"entries":[]}"#),
+            ("POST", "/v1/raft/append") => {
+                if inject_next_503.swap(false, Ordering::AcqRel) {
+                    injected_503_count.fetch_add(1, Ordering::AcqRel);
+                    (
+                        503u16,
+                        "Service Unavailable",
+                        r#"{"ok":false,"error":"injected_transient_503"}"#,
+                    )
+                } else {
+                    append_ok_count.fetch_add(1, Ordering::AcqRel);
+                    (
+                        200u16,
+                        "OK",
+                        r#"{"ok":true,"term":1,"applied":1,"follower_redb_us":4200}"#,
+                    )
+                }
+            }
+            ("POST", "/v1/multiraft/frame") => (200u16, "OK", r#"{"ok":true,"replies":[]}"#),
+            _ => (200u16, "OK", r#"{"ok":true}"#),
+        };
+        let resp = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+        Some(())
     }
 
     fn read_http_framed(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
@@ -2692,6 +2829,7 @@ mod live_diff_oracle {
     fn handle_mock_cas_conn(
         stream: &mut TcpStream,
         store: &Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+        tampered: &Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     ) -> Option<()> {
         let (head, body) = read_http_framed(stream)?;
         let mut req_line = head.lines().next()?.split_whitespace();
@@ -2715,7 +2853,11 @@ mod live_diff_oracle {
                 );
             }
             "GET" => {
-                let found = store.lock().ok().and_then(|m| m.get(hex).cloned());
+                let found = tampered
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(hex).cloned())
+                    .or_else(|| store.lock().ok().and_then(|m| m.get(hex).cloned()));
                 if let Some(bytes) = found {
                     let hdr = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -2793,41 +2935,55 @@ mod live_diff_oracle {
             cas_dir: &Path,
             mantle_cas_url: &str,
         ) -> Result<Self, Box<dyn Error>> {
-            let kiln2_bin = locate_kiln2_binary()?;
-            let seed_actor = SdlcDataspaceActor::new(DIFF_CLUSTER, DIFF_ACTOR_ID, 1)?;
-            let seed_snap = seed_actor.snapshot();
-            let snap_blake3 = Blake3Hex64::hash_bytes(&serde_json::to_vec(&seed_snap)?).to_wire();
-            let log_digest = Blake3Hex64::hash_bytes(b"wave49-diff-oracle-genesis-log").to_wire();
-            let seed_env = json!({
-                "schema": "molten-raft-runtime.edge.v1",
-                "cluster_id": DIFF_CLUSTER,
-                "generation": 1,
-                "leader_node_id": "diff-leader",
-                "hard_state": {
-                    "term": 1,
-                    "voted_for": "diff-leader",
-                    "commit_index": 1,
-                    "applied_index": 1,
-                    "prevote_enabled": true,
-                    "transfer_leadership_supported": true,
-                    "storage_backend": "redb",
-                    "quorum": "healthy",
-                    "current_term": 1,
-                    "leader_id": "diff-leader",
-                    "leader_lease_until_ms": 0
-                },
-                "log_digest": log_digest,
-                "snapshot_blake3": snap_blake3,
-                "snapshot": seed_snap,
-                "non_claims": ["wave 49 differential seed does not prove WAN partition tolerance"]
-            });
+            Self::spawn_with_peer(temp_dir, cas_dir, mantle_cas_url, None, true)
+        }
 
+        fn spawn_with_peer(
+            temp_dir: &Path,
+            cas_dir: &Path,
+            mantle_cas_url: &str,
+            replication_peer: Option<&str>,
+            write_seed: bool,
+        ) -> Result<Self, Box<dyn Error>> {
+            let kiln2_bin = locate_kiln2_binary()?;
             let seed_path = temp_dir.join("seed.json");
             let redb_path = temp_dir.join("state.redb");
             let token_path = temp_dir.join("write.token");
-            fs::write(&seed_path, serde_json::to_vec(&seed_env)?)?;
-            fs::write(&token_path, WRITE_TOKEN)?;
-            fs::create_dir_all(cas_dir)?;
+
+            if write_seed {
+                let seed_actor = SdlcDataspaceActor::new(DIFF_CLUSTER, DIFF_ACTOR_ID, 1)?;
+                let seed_snap = seed_actor.snapshot();
+                let snap_blake3 =
+                    Blake3Hex64::hash_bytes(&serde_json::to_vec(&seed_snap)?).to_wire();
+                let log_digest =
+                    Blake3Hex64::hash_bytes(b"wave49-diff-oracle-genesis-log").to_wire();
+                let seed_env = json!({
+                    "schema": "molten-raft-runtime.edge.v1",
+                    "cluster_id": DIFF_CLUSTER,
+                    "generation": 1,
+                    "leader_node_id": "diff-leader",
+                    "hard_state": {
+                        "term": 1,
+                        "voted_for": "diff-leader",
+                        "commit_index": 1,
+                        "applied_index": 1,
+                        "prevote_enabled": true,
+                        "transfer_leadership_supported": true,
+                        "storage_backend": "redb",
+                        "quorum": "healthy",
+                        "current_term": 1,
+                        "leader_id": "diff-leader",
+                        "leader_lease_until_ms": 0
+                    },
+                    "log_digest": log_digest,
+                    "snapshot_blake3": snap_blake3,
+                    "snapshot": seed_snap,
+                    "non_claims": ["wave 49 differential seed does not prove WAN partition tolerance"]
+                });
+                fs::write(&seed_path, serde_json::to_vec(&seed_env)?)?;
+                fs::write(&token_path, WRITE_TOKEN)?;
+                fs::create_dir_all(cas_dir)?;
+            }
 
             let probe = TcpListener::bind("127.0.0.1:0")?;
             let addr = probe.local_addr()?;
@@ -2837,8 +2993,8 @@ mod live_diff_oracle {
             let local_id = Blake3Hex64::hash_bytes(b"wave49-diff-local-id").to_hex();
             let fabric_peer = format!("iroh://{peer_id}@10.42.0.12:7781");
 
-            let child = Command::new(&kiln2_bin)
-                .arg("--cluster")
+            let mut cmd = Command::new(&kiln2_bin);
+            cmd.arg("--cluster")
                 .arg(DIFF_CLUSTER)
                 .arg("--fabric-peer")
                 .arg(&fabric_peer)
@@ -2864,10 +3020,11 @@ mod live_diff_oracle {
                 .arg("--local-node-id")
                 .arg(&local_id)
                 .arg("--local-write-token-file")
-                .arg(&token_path)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()?;
+                .arg(&token_path);
+            if let Some(peer_url) = replication_peer {
+                cmd.arg("--replication-peer").arg(peer_url);
+            }
+            let child = cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
 
             let mut srv = Self {
                 addr,
@@ -2964,6 +3121,51 @@ mod live_diff_oracle {
             Ok((status, val))
         }
 
+        fn keepalive_two_health_requests(
+            &self,
+            idle_sleep: Duration,
+        ) -> Result<(u16, u16), Box<dyn Error>> {
+            let mut stream = TcpStream::connect_timeout(&self.addr, Duration::from_secs(3))?;
+            stream.set_nodelay(true)?;
+            stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+
+            let req1 = format!(
+                "GET /v1/health HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive\r\n\r\n",
+                self.addr
+            );
+            stream.write_all(req1.as_bytes())?;
+            stream.flush()?;
+            let (head1, body1) = read_http_framed(&mut stream)
+                .ok_or_else(|| err_msg("keep-alive request 1 failed to read HTTP response"))?;
+            let status1 = head1
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|c| c.parse::<u16>().ok())
+                .ok_or_else(|| err_msg(format!("malformed keep-alive status 1: {head1}")))?;
+            let _: Value = serde_json::from_slice(&body1)?;
+
+            thread::sleep(idle_sleep);
+
+            let req2 = format!(
+                "GET /v1/health HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                self.addr
+            );
+            stream.write_all(req2.as_bytes())?;
+            stream.flush()?;
+            let (head2, body2) = read_http_framed(&mut stream)
+                .ok_or_else(|| err_msg("keep-alive request 2 failed to read HTTP response"))?;
+            let status2 = head2
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|c| c.parse::<u16>().ok())
+                .ok_or_else(|| err_msg(format!("malformed keep-alive status 2: {head2}")))?;
+            let _: Value = serde_json::from_slice(&body2)?;
+            Ok((status1, status2))
+        }
+
         fn shutdown(mut self) {
             let _ = self.child.kill();
             let _ = self.child.wait();
@@ -2977,14 +3179,73 @@ mod live_diff_oracle {
         }
     }
 
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct RefProjectQualityFlags {
+        #[serde(default)]
+        cairn_enabled: bool,
+        #[serde(default)]
+        vein_octet_enabled: bool,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct RefProjectRuntimeFlags {
+        #[serde(default)]
+        mneme_enabled: bool,
+        #[serde(default)]
+        mantle_native: bool,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct RefEnrolledProject {
+        repo: String,
+        vcs: String,
+        default_branch: String,
+        #[serde(default)]
+        claim_units: Vec<String>,
+        #[serde(flatten)]
+        quality: RefProjectQualityFlags,
+        #[serde(flatten)]
+        runtime: RefProjectRuntimeFlags,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tier: Option<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct RefChangeRequestRecord {
+        change_id: String,
+        repo: String,
+        tier: String,
+        base_branch: String,
+        head_sha: String,
+        head_digest: Blake3Hex64,
+        route_kind: String,
+        gate_digest: String,
+        cas_bundle_hash: String,
+        #[serde(default)]
+        changed_files: Vec<String>,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decided_by: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decision_note: Option<String>,
+        #[serde(default)]
+        updated_at_ms: u64,
+    }
+
     struct ReferenceLiveModel {
         actor: SdlcDataspaceActor,
+        projects: BTreeMap<String, RefEnrolledProject>,
+        changes: Vec<RefChangeRequestRecord>,
+        ext_sequence: u64,
     }
 
     impl ReferenceLiveModel {
         fn new() -> Result<Self, Box<dyn Error>> {
             Ok(Self {
                 actor: SdlcDataspaceActor::new(DIFF_CLUSTER, DIFF_ACTOR_ID, 1)?,
+                projects: BTreeMap::new(),
+                changes: Vec::new(),
+                ext_sequence: 0,
             })
         }
 
@@ -3166,9 +3427,81 @@ mod live_diff_oracle {
             self.actor.claims().active_claims().cloned().collect()
         }
 
-        fn verify_parity_with_mutation(&self, resp: &Value, step: &str) -> TestResult {
-            let snap = self.actor.snapshot();
-            let expected_digest = snap.state_digest.to_wire();
+        fn enroll_project(&mut self, project: RefEnrolledProject) {
+            self.projects.insert(project.repo.clone(), project);
+            self.ext_sequence = self.ext_sequence.saturating_add(1);
+        }
+
+        fn upsert_change(&mut self, cr: RefChangeRequestRecord) {
+            if let Some(slot) = self
+                .changes
+                .iter_mut()
+                .find(|x| x.change_id == cr.change_id)
+            {
+                *slot = cr;
+            } else {
+                self.changes.push(cr);
+            }
+            self.ext_sequence = self.ext_sequence.saturating_add(1);
+        }
+
+        fn decide_change(
+            &mut self,
+            change_id: &str,
+            status: &str,
+            operator_id: &str,
+            note: Option<String>,
+            updated_at_ms: u64,
+        ) -> TestResult {
+            let slot = self
+                .changes
+                .iter_mut()
+                .find(|c| c.change_id == change_id)
+                .ok_or_else(|| err_msg(format!("model missing change_id {change_id}")))?;
+            status.clone_into(&mut slot.status);
+            slot.decided_by = Some(operator_id.to_owned());
+            slot.decision_note = note;
+            slot.updated_at_ms = updated_at_ms;
+            self.ext_sequence = self.ext_sequence.saturating_add(1);
+            Ok(())
+        }
+
+        fn effective_sequence(&self) -> u64 {
+            self.actor
+                .snapshot()
+                .sequence
+                .saturating_add(self.ext_sequence)
+        }
+
+        fn effective_digest(&self) -> Result<Blake3Hex64, Box<dyn Error>> {
+            let base = self.actor.snapshot().state_digest;
+            if self.projects.is_empty() && self.changes.is_empty() {
+                return Ok(base);
+            }
+            let pj = serde_json::to_vec(&self.projects)?;
+            let fj = b"[]";
+            let mut tail = Vec::with_capacity(pj.len() + 64);
+            tail.push(b',');
+            tail.extend_from_slice(&pj);
+            tail.push(b',');
+            tail.extend_from_slice(fj);
+            if !self.changes.is_empty() {
+                tail.extend_from_slice(b",\"cr\",");
+                tail.extend_from_slice(&serde_json::to_vec(&self.changes)?);
+            }
+            tail.push(b']');
+            let base_wire = base.to_wire();
+            Ok(Blake3Hex64::hash_slices(&[
+                b"[\"",
+                base_wire.as_bytes(),
+                b"\"",
+                &tail,
+            ]))
+        }
+
+        fn verify_parity_ext_mutation(&self, resp: &Value, step: &str) -> TestResult {
+            let expected_digest = self.effective_digest()?.to_wire();
+            let expected_seq = self.effective_sequence();
             let got_digest = resp
                 .get("state_digest")
                 .and_then(Value::as_str)
@@ -3177,29 +3510,33 @@ mod live_diff_oracle {
                 .get("sequence")
                 .and_then(Value::as_u64)
                 .ok_or_else(|| err_msg(format!("{step}: missing sequence in {resp}")))?;
-            let got_fence = resp
-                .get("current_fence")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| err_msg(format!("{step}: missing current_fence in {resp}")))?;
-
             if got_digest != expected_digest {
                 return Err(err_msg(format!(
                     "{step}: state_digest mismatch ref={expected_digest} live={got_digest}"
                 )));
             }
-            if got_seq != snap.sequence {
+            if got_seq != expected_seq {
                 return Err(err_msg(format!(
-                    "{step}: sequence mismatch ref={} live={got_seq}",
-                    snap.sequence
+                    "{step}: sequence mismatch ref={expected_seq} live={got_seq}"
                 )));
             }
+            assert_no_overlapping_claims(&self.actor.snapshot().active_claims, step)?;
+            Ok(())
+        }
+
+        fn verify_parity_with_mutation(&self, resp: &Value, step: &str) -> TestResult {
+            self.verify_parity_ext_mutation(resp, step)?;
+            let snap = self.actor.snapshot();
+            let got_fence = resp
+                .get("current_fence")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| err_msg(format!("{step}: missing current_fence in {resp}")))?;
             if got_fence != snap.current_fence {
                 return Err(err_msg(format!(
                     "{step}: current_fence mismatch ref={} live={got_fence}",
                     snap.current_fence
                 )));
             }
-            assert_no_overlapping_claims(&snap.active_claims, step)?;
             Ok(())
         }
 
@@ -4003,9 +4340,732 @@ mod live_diff_oracle {
         );
         Ok(())
     }
+
+    fn exec_acquire_expect_repl(
+        model: &mut ReferenceLiveModel,
+        server: &LiveKilnServer,
+        spec: &AcquireSpec<'_>,
+        expected_repl_ok: usize,
+        step: &str,
+    ) -> Result<ClaimLease, Box<dyn Error>> {
+        let scopes: BTreeSet<ClaimScope> = spec
+            .units
+            .iter()
+            .map(|u| make_scope(DIFF_REPO, u))
+            .collect();
+        let req_scopes: Vec<Value> = scopes
+            .iter()
+            .map(|s| json!({"target": s.target, "unit": s.unit}))
+            .collect();
+        let body = json!({
+            "holder": {"session_id": spec.session, "host": spec.host},
+            "scopes": req_scopes,
+            "lease_secs": spec.lease_secs,
+            "now_secs": spec.now_secs,
+            "purpose": spec.purpose,
+        });
+        let lease = model
+            .acquire(
+                spec.session,
+                spec.host,
+                scopes,
+                spec.lease_secs,
+                spec.now_secs,
+                spec.purpose,
+            )
+            .map_err(|code| err_msg(format!("{step}: reference acquire denied with {code}")))?;
+        let (code, resp) = server.json_req("POST", "/v1/claims/acquire", Some(&body))?;
+        assert_eq!(
+            code, 200,
+            "{step}: expected 200 acquire, got {code}: {resp}"
+        );
+        assert_eq!(
+            resp.get("redb_durable").and_then(Value::as_bool),
+            Some(true),
+            "{step}: expected redb_durable=true: {resp}"
+        );
+        assert_eq!(
+            resp.get("replicated_peers_ok").and_then(Value::as_u64),
+            Some(u64::try_from(expected_repl_ok).unwrap_or(0)),
+            "{step}: replicated_peers_ok mismatch: {resp}"
+        );
+        model.verify_parity_with_mutation(&resp, step)?;
+        Ok(lease)
+    }
+
+    fn run_w50_fault_injected_claims_phase(
+        model: &mut ReferenceLiveModel,
+        server: &LiveKilnServer,
+        mock_raft: &MockRaftPeerServer,
+        sim_secs: &mut u64,
+    ) -> Result<ClaimLease, Box<dyn Error>> {
+        let c1 = exec_acquire_expect_repl(
+            model,
+            server,
+            &AcquireSpec {
+                session: "sess-w50-alpha",
+                host: "host-a",
+                units: &["crates/domain"],
+                lease_secs: 900,
+                now_secs: *sim_secs,
+                purpose: "wave50 alpha normal replicated acquire",
+            },
+            1,
+            "w50-step-01-acquire-normal",
+        )?;
+        *sim_secs += 10;
+
+        // Fault injection: transient 503 from mock Raft peer on 1 write.
+        // Leader must commit durably to redb, maintain exact parity, and report 0 replicated peers.
+        mock_raft.arm_transient_503();
+        let c2 = exec_acquire_expect_repl(
+            model,
+            server,
+            &AcquireSpec {
+                session: "sess-w50-beta",
+                host: "host-b",
+                units: &["crates/cli"],
+                lease_secs: 900,
+                now_secs: *sim_secs,
+                purpose: "wave50 beta under transient raft 503",
+            },
+            0,
+            "w50-step-02-acquire-raft-503",
+        )?;
+        *sim_secs += 10;
+        assert_eq!(
+            mock_raft.injected_503_count(),
+            1,
+            "expected mock Raft peer to inject exactly 1 transient 503"
+        );
+
+        // Next write recovers cleanly with replicated_peers_ok == 1.
+        let c3 = exec_acquire_expect_repl(
+            model,
+            server,
+            &AcquireSpec {
+                session: "sess-w50-gamma",
+                host: "host-c",
+                units: &["crates/forge"],
+                lease_secs: 900,
+                now_secs: *sim_secs,
+                purpose: "wave50 gamma recovery after raft 503",
+            },
+            1,
+            "w50-step-03-acquire-recovery",
+        )?;
+        *sim_secs += 10;
+
+        run_w50_claim_mutations_and_negatives(model, server, &c1, &c3, sim_secs)?;
+        Ok(c2)
+    }
+
+    fn run_w50_claim_mutations_and_negatives(
+        model: &mut ReferenceLiveModel,
+        server: &LiveKilnServer,
+        c1: &ClaimLease,
+        c3: &ClaimLease,
+        sim_secs: &mut u64,
+    ) -> TestResult {
+        let conflict = exec_acquire(
+            model,
+            server,
+            &AcquireSpec {
+                session: "sess-w50-delta",
+                host: "host-d",
+                units: &["crates/domain/claims"],
+                lease_secs: 600,
+                now_secs: *sim_secs,
+                purpose: "wave50 overlap conflict check",
+            },
+            "w50-step-04-conflict-409",
+        )?;
+        assert!(conflict.is_none(), "expected 409 overlap conflict");
+
+        exec_touch(
+            model,
+            server,
+            &c1.id.0,
+            c1.fence,
+            &["crates/domain/claims.rs"],
+            "w50-step-05-touch-c1",
+        )?;
+        exec_touch(
+            model,
+            server,
+            &c1.id.0,
+            c1.fence.saturating_add(55),
+            &["crates/domain/lib.rs"],
+            "w50-step-06-touch-stale-409",
+        )?;
+
+        let old_fence = c1.fence;
+        let c1_renewed = exec_renew(
+            model,
+            server,
+            &c1.id.0,
+            old_fence,
+            1_200,
+            *sim_secs,
+            "w50-step-07-renew-c1",
+        )?
+        .ok_or_else(|| err_msg("w50-step-07 renew failed"))?;
+        *sim_secs += 10;
+        let stale_rel = exec_release(
+            model,
+            server,
+            &c1.id.0,
+            old_fence,
+            "w50-step-08-release-stale-409",
+        )?;
+        assert!(!stale_rel, "expected stale-fence 409 on release");
+
+        run_directed_resize_phase(model, server, &c1_renewed)?;
+        assert!(exec_release(
+            model,
+            server,
+            &c3.id.0,
+            c3.fence,
+            "w50-step-12-release-c3"
+        )?);
+        Ok(())
+    }
+
+    fn run_w50_projects_enroll_phase(
+        model: &mut ReferenceLiveModel,
+        server: &LiveKilnServer,
+    ) -> TestResult {
+        let flags_q = RefProjectQualityFlags {
+            cairn_enabled: true,
+            vein_octet_enabled: true,
+        };
+        let flags_r = RefProjectRuntimeFlags {
+            mneme_enabled: true,
+            mantle_native: true,
+        };
+        let projects_to_enroll = [
+            RefEnrolledProject {
+                repo: "OnixResearch/kiln2".to_owned(),
+                vcs: "jj".to_owned(),
+                default_branch: "main".to_owned(),
+                claim_units: vec![
+                    "crates/kiln-cli".to_owned(),
+                    "crates/kiln-domain".to_owned(),
+                ],
+                quality: flags_q.clone(),
+                runtime: flags_r.clone(),
+                tier: Some("tier1".to_owned()),
+            },
+            RefEnrolledProject {
+                repo: "OnixResearch/lattice".to_owned(),
+                vcs: "jj".to_owned(),
+                default_branch: "main".to_owned(),
+                claim_units: vec!["crates/lattice-core".to_owned()],
+                quality: flags_q,
+                runtime: flags_r,
+                tier: Some("tier1".to_owned()),
+            },
+        ];
+
+        for (idx, proj) in projects_to_enroll.into_iter().enumerate() {
+            let step = format!("w50-step-enroll-{idx}");
+            let payload = serde_json::to_value(&proj)?;
+            let (code, resp) = server.json_req("POST", "/v1/projects/enroll", Some(&payload))?;
+            assert_eq!(code, 200, "{step}: enroll failed: {resp}");
+            assert_eq!(resp.get("ok").and_then(Value::as_bool), Some(true));
+            model.enroll_project(proj);
+            model.verify_parity_ext_mutation(&resp, &step)?;
+        }
+        Ok(())
+    }
+
+    fn run_w50_changes_phase(
+        model: &mut ReferenceLiveModel,
+        server: &LiveKilnServer,
+    ) -> Result<Blake3Hex64, Box<dyn Error>> {
+        let head_digest = Blake3Hex64::hash_bytes(b"wave50-cr-head-v1");
+        let wrong_digest = Blake3Hex64::hash_bytes(b"wave50-cr-head-wrong");
+        let gate_digest = Blake3Hex64::hash_bytes(b"wave50-cr-gate-v1").to_wire();
+        let cas_bundle_hash = Blake3Hex64::hash_bytes(b"wave50-cr-cas-bundle-v1").to_wire();
+
+        // Negative-deny: invalid ChangeTier must be rejected fail-closed with 400.
+        let bad_tier_body = json!({
+            "change_id": "cr-w50-bad-tier",
+            "repo": "OnixResearch/kiln2",
+            "tier": "not-a-valid-tier",
+            "base_branch": "main",
+            "head_sha": "abcdef0123456789",
+            "head_digest": head_digest.to_wire(),
+            "route_kind": "human_ban5_approval_required",
+            "gate_digest": gate_digest,
+            "cas_bundle_hash": cas_bundle_hash,
+            "changed_files": ["crates/kiln-cli/src/server.rs"]
+        });
+        let (bad_code, bad_resp) = server.json_req("POST", "/v1/changes", Some(&bad_tier_body))?;
+        assert_eq!(
+            bad_code, 400,
+            "w50-step-15: invalid ChangeTier must return 400, got {bad_code}: {bad_resp}"
+        );
+
+        let submit_body = json!({
+            "change_id": "cr-w50-alpha",
+            "repo": "OnixResearch/kiln2",
+            "tier": "core-infra",
+            "base_branch": "main",
+            "head_sha": "deadbeef5050cafe",
+            "head_digest": head_digest.to_wire(),
+            "route_kind": "human_ban5_approval_required",
+            "gate_digest": gate_digest,
+            "cas_bundle_hash": cas_bundle_hash,
+            "changed_files": ["crates/kiln-cli/src/server.rs", "crates/kiln-cli/src/telemetry.rs"]
+        });
+        let (sub_code, sub_resp) = server.json_req("POST", "/v1/changes", Some(&submit_body))?;
+        assert_eq!(
+            sub_code, 200,
+            "w50-step-16: POST /v1/changes failed: {sub_resp}"
+        );
+        let returned_cr: RefChangeRequestRecord = serde_json::from_value(
+            sub_resp
+                .get("change")
+                .cloned()
+                .ok_or_else(|| err_msg(format!("missing change in {sub_resp}")))?,
+        )?;
+        assert_eq!(returned_cr.change_id, "cr-w50-alpha");
+        assert_eq!(returned_cr.tier, "core-infra");
+        assert_eq!(returned_cr.route_kind, "human_ban5_approval_required");
+        assert_eq!(returned_cr.status, "open");
+        model.upsert_change(returned_cr);
+        model.verify_parity_ext_mutation(&sub_resp, "w50-step-16-change-submit")?;
+
+        // Negative-deny: wrong expected_head_digest on decide -> 409 TOCTOU guard.
+        let wrong_decide = json!({
+            "change_id": "cr-w50-alpha",
+            "decision": "approve_ban5",
+            "operator_id": "brittonr",
+            "expected_head_digest": wrong_digest.to_wire(),
+            "note": "wrong digest check"
+        });
+        let (wd_code, wd_resp) =
+            server.json_req("POST", "/v1/changes/decide", Some(&wrong_decide))?;
+        assert_eq!(
+            wd_code, 409,
+            "w50-step-17: wrong expected_head_digest must return 409, got {wd_code}: {wd_resp}"
+        );
+
+        let approve_body = json!({
+            "change_id": "cr-w50-alpha",
+            "decision": "approve_ban5",
+            "operator_id": "brittonr",
+            "expected_head_digest": head_digest.to_wire(),
+            "note": "wave50 ban5 verified"
+        });
+        let (ap_code, ap_resp) =
+            server.json_req("POST", "/v1/changes/decide", Some(&approve_body))?;
+        assert_eq!(
+            ap_code, 200,
+            "w50-step-18: POST /v1/changes/decide failed: {ap_resp}"
+        );
+        let updated_ts = ap_resp
+            .pointer("/change/updated_at_ms")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| err_msg(format!("missing change.updated_at_ms in {ap_resp}")))?;
+        assert_eq!(
+            ap_resp.pointer("/change/status").and_then(Value::as_str),
+            Some("approved_ban5")
+        );
+        model.decide_change(
+            "cr-w50-alpha",
+            "approved_ban5",
+            "brittonr",
+            Some("wave50 ban5 verified".to_owned()),
+            updated_ts,
+        )?;
+        model.verify_parity_ext_mutation(&ap_resp, "w50-step-18-change-approve")?;
+        Ok(head_digest)
+    }
+
+    fn run_w50_cas_and_tamper_phase(
+        server: &LiveKilnServer,
+        mock_cas: &MockMantleCasServer,
+        cas_dir: &Path,
+    ) -> Result<(String, Vec<u8>), Box<dyn Error>> {
+        let blob_a = b"wave50-cas-immutable-cached-blob-alpha-deterministic-01";
+        verify_cas_put_and_get(
+            server,
+            mock_cas,
+            cas_dir,
+            blob_a,
+            false,
+            "w50-step-19-cas-put-a",
+        )?;
+        verify_cas_put_and_get(
+            server,
+            mock_cas,
+            cas_dir,
+            blob_a,
+            true,
+            "w50-step-20-cas-put-a-dup",
+        )?;
+
+        let remote_blob = b"wave50-remote-only-valid-mantle-cas-blob";
+        let remote_hex = Blake3Hex64::hash_bytes(remote_blob).to_hex();
+        mock_cas.insert_bytes(remote_hex.clone(), remote_blob.to_vec())?;
+        let (rt_code, rt_bytes) = server.request(
+            "GET",
+            &format!("/v1/cas/block/{remote_hex}"),
+            None,
+            "application/octet-stream",
+        )?;
+        assert_eq!(rt_code, 200, "w50-step-21: remote read-through GET failed");
+        assert_eq!(rt_bytes.as_slice(), remote_blob);
+
+        // Tampered remote blob fault injection: kiln2 MUST fail closed 500 and NEVER poison local CAS.
+        let valid_target = b"wave50-expected-authentic-payload-for-tamper-test";
+        let tampered_hex = Blake3Hex64::hash_bytes(valid_target).to_hex();
+        mock_cas.inject_tampered(
+            tampered_hex.clone(),
+            b"CORRUPTED-TAMPERED-MANTLE-BLOB-BYTES".to_vec(),
+        )?;
+        let (tamper_code, tamper_resp) = server.request(
+            "GET",
+            &format!("/v1/cas/block/{tampered_hex}"),
+            None,
+            "application/octet-stream",
+        )?;
+        assert_eq!(
+            tamper_code,
+            500,
+            "w50-step-22: tampered remote blob must fail closed with 500, got {tamper_code}: {}",
+            String::from_utf8_lossy(&tamper_resp)
+        );
+        let shard = tampered_hex.get(..2).unwrap_or("00");
+        let poisoned_path = cas_dir.join(format!("objects/{shard}/{tampered_hex}"));
+        assert!(
+            !poisoned_path.exists(),
+            "w50-step-22: tampered blob must NEVER poison local sharded CAS at {}",
+            poisoned_path.display()
+        );
+        assert_eq!(count_stale_tmp_files(cas_dir)?, 0);
+
+        // Clear tamper and serve authentic bytes: subsequent GET must succeed cleanly (proving zero cache poisoning).
+        mock_cas.clear_tampered(&tampered_hex)?;
+        mock_cas.insert_bytes(tampered_hex.clone(), valid_target.to_vec())?;
+        let (heal_code, heal_bytes) = server.request(
+            "GET",
+            &format!("/v1/cas/block/{tampered_hex}"),
+            None,
+            "application/octet-stream",
+        )?;
+        assert_eq!(
+            heal_code, 200,
+            "w50-step-22b: authentic blob fetch after tamper rejection failed"
+        );
+        assert_eq!(heal_bytes.as_slice(), valid_target);
+
+        let hex_a = Blake3Hex64::hash_bytes(blob_a).to_hex();
+        Ok((hex_a, blob_a.to_vec()))
+    }
+
+    fn run_w50_partition_cache_burst_and_keepalive(
+        model: &mut ReferenceLiveModel,
+        server: &LiveKilnServer,
+        hex_a: &str,
+        expected_blob_a: &[u8],
+        sim_secs: &mut u64,
+    ) -> TestResult {
+        let c_burst = exec_acquire_expect_repl(
+            model,
+            server,
+            &AcquireSpec {
+                session: "sess-w50-burst",
+                host: "host-burst",
+                units: &["crates/burst"],
+                lease_secs: 900,
+                now_secs: *sim_secs,
+                purpose: "wave50 partition cache isolation burst",
+            },
+            1,
+            "w50-burst-acquire",
+        )?;
+        *sim_secs += 10;
+
+        // Interleave 6 claim writes (which bump ONLY Claims + Global) with
+        // 60x GET /v1/projects + 60x GET /v1/changes + 60x GET /v1/cas/block/<hex_a>.
+        for round in 0..6usize {
+            let touched_path = format!("crates/burst/round_{round}.rs");
+            exec_touch(
+                model,
+                server,
+                &c_burst.id.0,
+                c_burst.fence,
+                &[&touched_path],
+                &format!("w50-burst-write-{round}"),
+            )?;
+            for _ in 0..10 {
+                let (pc, pv) = server.json_req("GET", "/v1/projects", None)?;
+                assert_eq!(pc, 200);
+                assert_eq!(pv.get("count").and_then(Value::as_u64), Some(2));
+
+                let (cc, cv) = server.json_req("GET", "/v1/changes", None)?;
+                assert_eq!(cc, 200);
+                assert_eq!(cv.get("count").and_then(Value::as_u64), Some(1));
+
+                let (bc, bb) = server.request(
+                    "GET",
+                    &format!("/v1/cas/block/{hex_a}"),
+                    None,
+                    "application/octet-stream",
+                )?;
+                assert_eq!(bc, 200);
+                assert_eq!(bb.as_slice(), expected_blob_a);
+            }
+        }
+
+        assert!(exec_release(
+            model,
+            server,
+            &c_burst.id.0,
+            c_burst.fence,
+            "w50-burst-release"
+        )?);
+
+        // Keep-alive idle isolation: 150ms sleep between two requests on the same socket
+        // must NOT inflate telemetry.stages.http_parse.max_us.
+        let (ka_c1, ka_c2) = server.keepalive_two_health_requests(Duration::from_millis(150))?;
+        assert_eq!(ka_c1, 200, "keep-alive request 1 failed");
+        assert_eq!(ka_c2, 200, "keep-alive request 2 failed");
+
+        let (mc, metrics) = server.json_req("GET", "/v1/metrics", None)?;
+        assert_eq!(mc, 200, "GET /v1/metrics failed");
+
+        let hit_bps = metrics
+            .get("read_cache_hit_bps")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        assert!(
+            hit_bps >= 9_000,
+            "expected read_cache_hit_bps >= 9000 (>90%) across mixed read/write burst, got {hit_bps}: {metrics}"
+        );
+        for part in ["projects", "changes", "immutable_cas"] {
+            let hits = metrics
+                .pointer(&format!("/read_cache_partitions/{part}/hits"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            assert!(
+                hits > 0,
+                "expected read_cache_partitions.{part}.hits > 0, got {hits} in {metrics}"
+            );
+        }
+
+        let http_parse_max_us = metrics
+            .pointer("/telemetry/stages/http_parse/max_us")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| err_msg(format!("missing http_parse.max_us in {metrics}")))?;
+        assert!(
+            http_parse_max_us < 100_000,
+            "keep-alive 150ms idle wait polluted http_parse.max_us={http_parse_max_us} (>= 100_000us)"
+        );
+
+        for stage in ["follower_redb_commit", "quic_rtt"] {
+            let count = metrics
+                .pointer(&format!("/telemetry/stages/{stage}/count"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            assert!(
+                count > 0,
+                "expected telemetry.stages.{stage}.count > 0, got {count} in {metrics}"
+            );
+        }
+        assert!(
+            metrics
+                .get("replicated_writes_err")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                >= 1,
+            "expected replicated_writes_err >= 1 after injected Raft 503: {metrics}"
+        );
+        Ok(())
+    }
+
+    fn verify_w50_restart_recovery(
+        model: &mut ReferenceLiveModel,
+        restarted: &LiveKilnServer,
+        hex_a: &str,
+        expected_blob_a: &[u8],
+        expected_head_digest: &Blake3Hex64,
+    ) -> TestResult {
+        let (hc, health) = restarted.json_req("GET", "/v1/health", None)?;
+        assert_eq!(hc, 200, "post-restart /v1/health failed");
+        model.verify_parity_with_mutation(&health, "w50-post-restart-health")?;
+        let active_cnt = health
+            .get("active_claim_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let expected_active = u64::try_from(model.active_claims().len()).unwrap_or(0);
+        assert!(
+            expected_active > 0 && active_cnt == expected_active,
+            "post-restart active_claim_count mismatch: live={active_cnt} ref={expected_active}"
+        );
+        assert_eq!(
+            health.get("enrolled_project_count").and_then(Value::as_u64),
+            Some(u64::try_from(model.projects.len()).unwrap_or(0)),
+            "post-restart enrolled_project_count mismatch: {health}"
+        );
+
+        let (pc, projects_resp) = restarted.json_req("GET", "/v1/projects", None)?;
+        assert_eq!(pc, 200);
+        assert_eq!(
+            projects_resp.get("count").and_then(Value::as_u64),
+            Some(2),
+            "post-restart projects count mismatch: {projects_resp}"
+        );
+
+        let (cc, changes_resp) = restarted.json_req("GET", "/v1/changes", None)?;
+        assert_eq!(cc, 200);
+        assert_eq!(changes_resp.get("count").and_then(Value::as_u64), Some(1));
+        assert_eq!(
+            changes_resp.get("approved_count").and_then(Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            changes_resp
+                .pointer("/changes/0/change_id")
+                .and_then(Value::as_str),
+            Some("cr-w50-alpha")
+        );
+        assert_eq!(
+            changes_resp
+                .pointer("/changes/0/tier")
+                .and_then(Value::as_str),
+            Some("core-infra")
+        );
+        assert_eq!(
+            changes_resp
+                .pointer("/changes/0/route_kind")
+                .and_then(Value::as_str),
+            Some("human_ban5_approval_required")
+        );
+        assert_eq!(
+            changes_resp
+                .pointer("/changes/0/head_digest")
+                .and_then(Value::as_str),
+            Some(expected_head_digest.to_wire().as_str())
+        );
+
+        let (bc, got_blob) = restarted.request(
+            "GET",
+            &format!("/v1/cas/block/{hex_a}"),
+            None,
+            "application/octet-stream",
+        )?;
+        assert_eq!(bc, 200, "post-restart CAS block GET failed");
+        assert_eq!(got_blob.as_slice(), expected_blob_a);
+
+        // Execute 1 live mutation after restart to verify durable read/write continuity.
+        if let Some(first_active) = model.active_claims().into_iter().next() {
+            assert!(exec_release(
+                model,
+                restarted,
+                &first_active.id.0,
+                first_active.fence,
+                "w50-post-restart-release"
+            )?);
+        }
+        Ok(())
+    }
+
+    pub fn run_wave50() -> TestResult {
+        let temp = TempDirGuard::new("kiln2-w50-diff-oracle")?;
+        let cas_dir = temp.path().join("cas");
+        let mock_cas = MockMantleCasServer::start()?;
+        let mock_raft = MockRaftPeerServer::start()?;
+        let raft_url = mock_raft.base_url();
+        let cas_url = mock_cas.base_url();
+
+        let server = LiveKilnServer::spawn_with_peer(
+            temp.path(),
+            &cas_dir,
+            &cas_url,
+            Some(&raft_url),
+            true,
+        )?;
+        let mut model = ReferenceLiveModel::new()?;
+        let mut sim_secs = 1_810_000_000u64;
+
+        model.verify_parity_via_health(&server, "w50-step-00-genesis")?;
+        let _c2 =
+            run_w50_fault_injected_claims_phase(&mut model, &server, &mock_raft, &mut sim_secs)?;
+        run_w50_projects_enroll_phase(&mut model, &server)?;
+        let head_digest = run_w50_changes_phase(&mut model, &server)?;
+        let (hex_a, blob_a) = run_w50_cas_and_tamper_phase(&server, &mock_cas, &cas_dir)?;
+        run_randomized_phase(&mut model, &server, &mock_cas, &cas_dir, &mut sim_secs)?;
+        if model.active_claims().is_empty() {
+            let _ = exec_acquire_expect_repl(
+                &mut model,
+                &server,
+                &AcquireSpec {
+                    session: "sess-w50-survivor",
+                    host: "host-survivor",
+                    units: &["crates/survivor"],
+                    lease_secs: 900,
+                    now_secs: sim_secs,
+                    purpose: "wave50 restart survivor claim",
+                },
+                1,
+                "w50-ensure-survivor-claim",
+            )?;
+            sim_secs += 10;
+        }
+        run_w50_partition_cache_burst_and_keepalive(
+            &mut model,
+            &server,
+            &hex_a,
+            &blob_a,
+            &mut sim_secs,
+        )?;
+        assert!(
+            mock_raft.append_ok_count() > 0 && mock_raft.injected_503_count() == 1,
+            "unexpected mock Raft stats: ok={} 503={}",
+            mock_raft.append_ok_count(),
+            mock_raft.injected_503_count()
+        );
+
+        // Live restart recovery against the exact same state.redb and cas_dir.
+        server.shutdown();
+        let restarted = LiveKilnServer::spawn_with_peer(
+            temp.path(),
+            &cas_dir,
+            &cas_url,
+            Some(&raft_url),
+            false,
+        )?;
+        verify_w50_restart_recovery(&mut model, &restarted, &hex_a, &blob_a, &head_digest)?;
+
+        assert_eq!(
+            count_stale_tmp_files(&cas_dir)?,
+            0,
+            "expected 0 stale .tmp. files in cas_dir before shutdown"
+        );
+        restarted.shutdown();
+        drop(mock_raft);
+        drop(mock_cas);
+        let temp_path = temp.path().to_path_buf();
+        drop(temp);
+        assert!(
+            !temp_path.exists(),
+            "temp dir was not deleted on exit: {}",
+            temp_path.display()
+        );
+        Ok(())
+    }
 }
 
 #[test]
 fn wave49_differential_domain_vs_live_server_claims_and_cas_oracle() -> TestResult {
     live_diff_oracle::run()
+}
+
+#[test]
+fn wave50_differential_fault_injected_live_server_and_partition_cache_oracle() -> TestResult {
+    live_diff_oracle::run_wave50()
 }

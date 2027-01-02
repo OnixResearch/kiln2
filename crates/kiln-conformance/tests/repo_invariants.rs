@@ -1438,3 +1438,361 @@ fn wave49_typed_trace_turn_kind_and_write_authority_mode() -> Result<(), Conform
     );
     Ok(())
 }
+
+fn contains_standalone_token(tokens: &str, needle: &str, forbid_preceding: Option<&str>) -> bool {
+    let mut offset = 0usize;
+    while let Some(slice) = tokens.get(offset..) {
+        let Some(pos) = slice.find(needle) else {
+            return false;
+        };
+        let abs = offset.saturating_add(pos);
+        let prev_is_ident = abs
+            .checked_sub(1)
+            .and_then(|i| tokens.as_bytes().get(i))
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+        let next_is_ident = tokens
+            .as_bytes()
+            .get(abs.saturating_add(needle.len()))
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+        let allowed_prefix = forbid_preceding.is_some_and(|prefix| {
+            tokens
+                .get(..abs)
+                .is_some_and(|before| before.ends_with(prefix))
+        });
+        if !prev_is_ident && !next_is_ident && !allowed_prefix {
+            return true;
+        }
+        offset = abs.saturating_add(needle.len());
+    }
+    false
+}
+
+fn scan_kiln_cli_forbidden_locks(path: &Path, source: &str) -> Vec<String> {
+    let mut hits = Vec::new();
+    for line in extract_production_lines(source) {
+        let tokens = line.code_tokens_only.as_str();
+        for (rule, matched) in [
+            (
+                "StdMutex",
+                contains_standalone_token(tokens, "StdMutex", None),
+            ),
+            (
+                "StdRwLock",
+                contains_standalone_token(tokens, "StdRwLock", None),
+            ),
+            (
+                "std::sync::Mutex",
+                contains_standalone_token(tokens, "std::sync::Mutex", None),
+            ),
+            (
+                "std::sync::RwLock",
+                contains_standalone_token(tokens, "std::sync::RwLock", None),
+            ),
+            (
+                "Mutex::new",
+                contains_standalone_token(tokens, "Mutex::new", None),
+            ),
+            (
+                "RwLock::new",
+                contains_standalone_token(tokens, "RwLock::new", Some("tokio::sync::")),
+            ),
+            (
+                "tokio::sync::Mutex",
+                contains_standalone_token(tokens, "tokio::sync::Mutex", None),
+            ),
+        ] {
+            if matched {
+                hits.push(format!(
+                    "{}:{}: forbidden blocking or async Mutex lock `{rule}` in kiln-cli production code",
+                    path.display(),
+                    line.line_number
+                ));
+            }
+        }
+    }
+    hits
+}
+
+fn collect_rs_files_under(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), ConformanceError> {
+    let entries = fs::read_dir(dir).map_err(|err| ConformanceError::Io {
+        path: dir.to_path_buf(),
+        message: err.to_string(),
+    })?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| ConformanceError::Io {
+            path: dir.to_path_buf(),
+            message: err.to_string(),
+        })?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs_files_under(&path, out)?;
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+    out.sort();
+    Ok(())
+}
+
+#[test]
+fn wave50_zero_std_mutex_and_rwlock_in_kiln_cli_prod() -> Result<(), ConformanceError> {
+    // Negative-DENY self-test: verify all 7 banned lock forms are rejected in prod lines,
+    // while tokio::sync::RwLock / AsyncRwLock and #[cfg(test)] locks remain permitted.
+    let synthetic = "\
+use tokio::sync::RwLock as AsyncRwLock;
+pub fn allowed_async_rwlock() {
+    let _a = AsyncRwLock::new(1u64);
+    let _b = tokio::sync::RwLock::new(2u64);
+}
+pub fn bad_locks() {
+    let _c = StdMutex::new(1u64);
+    let _d = StdRwLock::new(1u64);
+    let _e = std::sync::Mutex::new(1u64);
+    let _f = std::sync::RwLock::new(1u64);
+    let _g = Mutex::new(1u64);
+    let _h = RwLock::new(1u64);
+    let _i = tokio::sync::Mutex::new(1u64);
+}
+#[cfg(test)]
+mod tests {
+    fn ok_in_tests() {
+        let _x = std::sync::Mutex::new(0u64);
+        let _y = StdRwLock::new(0u64);
+    }
+}
+";
+    let synth_hits = scan_kiln_cli_forbidden_locks(Path::new("synthetic_locks.rs"), synthetic);
+    for expected_rule in [
+        "StdMutex",
+        "StdRwLock",
+        "std::sync::Mutex",
+        "std::sync::RwLock",
+        "Mutex::new",
+        "RwLock::new",
+        "tokio::sync::Mutex",
+    ] {
+        assert!(
+            synth_hits.iter().any(|h| h.contains(expected_rule)),
+            "expected synthetic lock scanner to catch `{expected_rule}`, got: {synth_hits:?}"
+        );
+    }
+    assert!(
+        synth_hits
+            .iter()
+            .all(|h| !h.contains("synthetic_locks.rs:3:") && !h.contains("synthetic_locks.rs:4:")),
+        "AsyncRwLock::new and tokio::sync::RwLock::new must be allowed: {synth_hits:?}"
+    );
+    assert!(
+        synth_hits.iter().all(|h| !h.contains("synthetic_locks.rs:18:")
+            && !h.contains("synthetic_locks.rs:19:")),
+        "#[cfg(test)] locks must be ignored by prod scanner: {synth_hits:?}"
+    );
+
+    let root = workspace_root()?;
+    let cli_src = root.join("crates/kiln-cli/src");
+    let mut files = Vec::new();
+    collect_rs_files_under(&cli_src, &mut files)?;
+    assert!(
+        !files.is_empty(),
+        "expected Rust source files under {}",
+        cli_src.display()
+    );
+
+    let mut violations = Vec::new();
+    for file in files {
+        if file.file_name().and_then(|n| n.to_str()) == Some("tests.rs") {
+            continue;
+        }
+        let src = fs::read_to_string(&file).map_err(|err| ConformanceError::Io {
+            path: file.clone(),
+            message: err.to_string(),
+        })?;
+        violations.extend(scan_kiln_cli_forbidden_locks(&file, &src));
+    }
+    assert!(
+        violations.is_empty(),
+        "Wave 50 zero-lock violation in crates/kiln-cli/src production code: {violations:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn wave50_twelve_otel_stages_and_per_partition_cache() -> Result<(), ConformanceError> {
+    let telemetry_rs = read_repo_file("crates/kiln-cli/src/telemetry.rs")?;
+    let telemetry_lines = extract_production_lines(&telemetry_rs);
+    let telemetry_tokens: String = telemetry_lines
+        .iter()
+        .map(|l| l.code_tokens_only.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let stage_enum_body = telemetry_tokens
+        .split("enum ComponentStage")
+        .nth(1)
+        .and_then(|rest| rest.split_once('{').map(|(_, b)| b))
+        .and_then(|rest| rest.split_once('}').map(|(b, _)| b))
+        .ok_or_else(|| {
+            ConformanceError::InvariantViolation(
+                "crates/kiln-cli/src/telemetry.rs missing `enum ComponentStage { ... }`".into(),
+            )
+        })?;
+
+    let expected_twelve = [
+        "HttpParse",
+        "AuthCheck",
+        "ActorQueue",
+        "StateApply",
+        "ProllySync",
+        "RedbCommit",
+        "IrohReplicate",
+        "FollowerRedbCommit",
+        "QuicRtt",
+        "CasLocalIo",
+        "MantleCasHttp",
+        "TotalRequest",
+    ];
+    let mut last_pos = 0usize;
+    for variant in expected_twelve {
+        let Some(rel_pos) = stage_enum_body
+            .get(last_pos..)
+            .and_then(|s| s.find(variant))
+        else {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "ComponentStage missing or out-of-order Wave 50 variant `{variant}` in: {stage_enum_body}"
+            )));
+        };
+        last_pos = last_pos
+            .saturating_add(rel_pos)
+            .saturating_add(variant.len());
+    }
+
+    let server_rs = read_repo_file("crates/kiln-cli/src/server.rs")?;
+    let server_lines = extract_production_lines(&server_rs);
+    let server_tokens: String = server_lines
+        .iter()
+        .map(|l| l.code_tokens_only.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let server_code: String = server_lines
+        .iter()
+        .map(|l| l.code_no_comments.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let cache_part_body = server_tokens
+        .split("enum CachePartition")
+        .nth(1)
+        .and_then(|rest| rest.split_once('{').map(|(_, b)| b))
+        .and_then(|rest| rest.split_once('}').map(|(b, _)| b))
+        .ok_or_else(|| {
+            ConformanceError::InvariantViolation(
+                "crates/kiln-cli/src/server.rs missing `enum CachePartition { ... }`".into(),
+            )
+        })?;
+    for variant in ["Claims", "Projects", "Changes", "ImmutableCas", "Global"] {
+        assert!(
+            cache_part_body.contains(variant),
+            "CachePartition missing variant `{variant}` in: {cache_part_body}"
+        );
+    }
+    assert!(
+        server_code.contains("read_cache_partitions"),
+        "crates/kiln-cli/src/server.rs must expose `read_cache_partitions` in /v1/metrics"
+    );
+    Ok(())
+}
+
+#[test]
+fn wave50_typed_drain_receipt_and_change_tier_route() -> Result<(), ConformanceError> {
+    // Compile-time type proof: DrainFsmState and DrainDecision are real exported enums.
+    let fsm_state: kiln_aspen_actors::DrainFsmState =
+        kiln_aspen_actors::DrainFsmState::Uninitialized;
+    let drain_decision: kiln_aspen_actors::DrainDecision =
+        kiln_aspen_actors::DrainDecision::Pending;
+    assert_eq!(fsm_state, "uninitialized");
+    assert_eq!(drain_decision, "pending");
+
+    let authority_rs = read_repo_file("crates/kiln-aspen-actors/src/authority.rs")?;
+    let auth_tokens: String = extract_production_lines(&authority_rs)
+        .iter()
+        .map(|l| l.code_tokens_only.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    assert!(
+        auth_tokens.contains("enum DrainFsmState")
+            || auth_tokens.contains("copy_enum! { pub DrainFsmState"),
+        "crates/kiln-aspen-actors/src/authority.rs must define `DrainFsmState` enum"
+    );
+    assert!(
+        auth_tokens.contains("enum DrainDecision")
+            || auth_tokens.contains("copy_enum! { pub DrainDecision"),
+        "crates/kiln-aspen-actors/src/authority.rs must define `DrainDecision` enum"
+    );
+    let drain_rec_body = auth_tokens
+        .split("pub ServiceFsmDrainReceipt")
+        .nth(1)
+        .or_else(|| auth_tokens.split("struct ServiceFsmDrainReceipt").nth(1))
+        .and_then(|rest| rest.split_once('{').map(|(_, b)| b))
+        .and_then(|rest| rest.split_once('}').map(|(b, _)| b))
+        .ok_or_else(|| {
+            ConformanceError::InvariantViolation(
+                "crates/kiln-aspen-actors/src/authority.rs missing `ServiceFsmDrainReceipt { ... }`"
+                    .into(),
+            )
+        })?;
+    assert!(
+        drain_rec_body.contains("pub fsm_state: DrainFsmState"),
+        "ServiceFsmDrainReceipt must use `pub fsm_state: DrainFsmState`, found: {drain_rec_body}"
+    );
+    assert!(
+        drain_rec_body.contains("pub decision: DrainDecision"),
+        "ServiceFsmDrainReceipt must use `pub decision: DrainDecision`, found: {drain_rec_body}"
+    );
+    assert!(
+        !drain_rec_body.contains("pub fsm_state: String")
+            && !drain_rec_body.contains("pub decision: String"),
+        "ServiceFsmDrainReceipt must NOT use untyped `String` for fsm_state or decision"
+    );
+
+    let server_rs = read_repo_file("crates/kiln-cli/src/server.rs")?;
+    let server_tokens: String = extract_production_lines(&server_rs)
+        .iter()
+        .map(|l| l.code_tokens_only.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    assert!(
+        server_tokens.contains("enum ChangeTier"),
+        "crates/kiln-cli/src/server.rs must define `enum ChangeTier`"
+    );
+    assert!(
+        server_tokens.contains("enum ChangeRouteKind"),
+        "crates/kiln-cli/src/server.rs must define `enum ChangeRouteKind`"
+    );
+    let change_rec_body = server_tokens
+        .split("pub ChangeRequestRecord")
+        .nth(1)
+        .or_else(|| server_tokens.split("struct ChangeRequestRecord").nth(1))
+        .and_then(|rest| rest.split_once('{').map(|(_, b)| b))
+        .and_then(|rest| rest.split_once('}').map(|(b, _)| b))
+        .ok_or_else(|| {
+            ConformanceError::InvariantViolation(
+                "crates/kiln-cli/src/server.rs missing `ChangeRequestRecord { ... }`".into(),
+            )
+        })?;
+    assert!(
+        change_rec_body.contains("pub tier: ChangeTier"),
+        "ChangeRequestRecord must use `pub tier: ChangeTier`, found: {change_rec_body}"
+    );
+    assert!(
+        change_rec_body.contains("pub route_kind: ChangeRouteKind"),
+        "ChangeRequestRecord must use `pub route_kind: ChangeRouteKind`, found: {change_rec_body}"
+    );
+    assert!(
+        !change_rec_body.contains("pub tier: String")
+            && !change_rec_body.contains("pub route_kind: String"),
+        "ChangeRequestRecord must NOT use untyped `String` for tier or route_kind"
+    );
+    Ok(())
+}

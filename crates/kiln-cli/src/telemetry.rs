@@ -13,11 +13,11 @@ use crate::commands::def_fns;
 def_fns! {
     pub const MAX_RETAINED_SPANS: usize = 256;
     pub const SPAN_ACTOR_CAPACITY: usize = 512;
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)] #[serde(rename_all = "snake_case")] #[repr(usize)] pub enum ComponentStage { HttpParse, AuthCheck, ActorQueue, StateApply, ProllySync, RedbCommit, IrohReplicate, CasLocalIo, MantleCasHttp, TotalRequest }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)] #[serde(rename_all = "snake_case")] #[repr(usize)] pub enum ComponentStage { HttpParse, AuthCheck, ActorQueue, StateApply, ProllySync, RedbCommit, IrohReplicate, FollowerRedbCommit, QuicRtt, CasLocalIo, MantleCasHttp, TotalRequest }
     impl ComponentStage {
-        pub const ALL: [Self; 10] = [Self::HttpParse, Self::AuthCheck, Self::ActorQueue, Self::StateApply, Self::ProllySync, Self::RedbCommit, Self::IrohReplicate, Self::CasLocalIo, Self::MantleCasHttp, Self::TotalRequest];
+        pub const ALL: [Self; 12] = [Self::HttpParse, Self::AuthCheck, Self::ActorQueue, Self::StateApply, Self::ProllySync, Self::RedbCommit, Self::IrohReplicate, Self::FollowerRedbCommit, Self::QuicRtt, Self::CasLocalIo, Self::MantleCasHttp, Self::TotalRequest];
         pub const fn index(self) -> usize { self as usize }
-        pub const fn as_str(self) -> &'static str { match self { Self::HttpParse => "http_parse", Self::AuthCheck => "auth_check", Self::ActorQueue => "actor_queue", Self::StateApply => "state_apply", Self::ProllySync => "prolly_sync", Self::RedbCommit => "redb_commit", Self::IrohReplicate => "iroh_replicate", Self::CasLocalIo => "cas_local_io", Self::MantleCasHttp => "mantle_cas_http", Self::TotalRequest => "total_request" } }
+        pub const fn as_str(self) -> &'static str { match self { Self::HttpParse => "http_parse", Self::AuthCheck => "auth_check", Self::ActorQueue => "actor_queue", Self::StateApply => "state_apply", Self::ProllySync => "prolly_sync", Self::RedbCommit => "redb_commit", Self::IrohReplicate => "iroh_replicate", Self::FollowerRedbCommit => "follower_redb_commit", Self::QuicRtt => "quic_rtt", Self::CasLocalIo => "cas_local_io", Self::MantleCasHttp => "mantle_cas_http", Self::TotalRequest => "total_request" } }
     }
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)] pub struct StageLatencySummary { pub count: u64, pub avg_us: u64, pub p50_us: u64, pub p95_us: u64, pub p99_us: u64, pub max_us: u64 }
     #[derive(Default)] pub struct StageHistogram { buckets: [AtomicU64; 24], count: AtomicU64, sum: AtomicU64, max: AtomicU64 }
@@ -27,7 +27,7 @@ def_fns! {
     }
     #[derive(Debug, Clone, PartialEq, Eq, Serialize)] pub struct OtelSpan { pub trace_id: String, pub span_id: String, pub parent_span_id: Option<String>, pub name: String, pub stage: ComponentStage, pub start_unix_ns: u64, pub duration_us: u64, pub status_code: String, pub attributes: Value }
     fn push_span_to_watch(tx: &watch::Sender<Arc<VecDeque<OtelSpan>>>, span: OtelSpan) { tx.send_modify(|arc| { let ring = Arc::make_mut(arc); while ring.len() >= MAX_RETAINED_SPANS { let _ = ring.pop_front(); } ring.push_back(span); }); }
-    pub struct TelemetryRegistry { stages: [StageHistogram; 10], spans_tx: Arc<watch::Sender<Arc<VecDeque<OtelSpan>>>>, span_actor_tx: OnceLock<mpsc::Sender<OtelSpan>>, seq: AtomicU64 }
+    pub struct TelemetryRegistry { stages: [StageHistogram; 12], spans_tx: Arc<watch::Sender<Arc<VecDeque<OtelSpan>>>>, span_actor_tx: OnceLock<mpsc::Sender<OtelSpan>>, seq: AtomicU64 }
     impl Default for TelemetryRegistry { fn default() -> Self { let (spans_tx, _) = watch::channel(Arc::new(VecDeque::with_capacity(MAX_RETAINED_SPANS))); let reg = Self { stages: std::array::from_fn(|_| StageHistogram::default()), spans_tx: Arc::new(spans_tx), span_actor_tx: OnceLock::new(), seq: AtomicU64::new(0) }; let _ = reg.spawn_span_actor(); reg } }
     impl TelemetryRegistry {
         pub fn spawn_span_actor(&self) -> bool { let Ok(handle) = tokio::runtime::Handle::try_current() else { return false; }; let mut started = false; let _ = self.span_actor_tx.get_or_init(|| { let (tx, mut rx) = mpsc::channel::<OtelSpan>(SPAN_ACTOR_CAPACITY); let wtx = Arc::clone(&self.spans_tx); handle.spawn(async move { while let Some(span) = rx.recv().await { push_span_to_watch(&wtx, span); } }); started = true; tx }); started }
@@ -145,10 +145,13 @@ mod tests {
             (ComponentStage::ProllySync, "prolly_sync"),
             (ComponentStage::RedbCommit, "redb_commit"),
             (ComponentStage::IrohReplicate, "iroh_replicate"),
+            (ComponentStage::FollowerRedbCommit, "follower_redb_commit"),
+            (ComponentStage::QuicRtt, "quic_rtt"),
             (ComponentStage::CasLocalIo, "cas_local_io"),
             (ComponentStage::MantleCasHttp, "mantle_cas_http"),
             (ComponentStage::TotalRequest, "total_request"),
         ];
+        assert_eq!(all.len(), 12);
         assert_eq!(all.len(), ComponentStage::ALL.len());
         for (idx, (stage, expected_name)) in all.iter().enumerate() {
             assert_eq!(stage.index(), idx);
@@ -414,5 +417,61 @@ mod tests {
         drop(actor_reg);
         rt.shutdown_background();
         Ok(())
+    }
+
+    #[test]
+    fn bottleneck_summary_includes_follower_redb_and_quic_rtt() {
+        let reg = TelemetryRegistry::default();
+        reg.record_stage(ComponentStage::TotalRequest, 99_999);
+        // QuicRtt leads on p95 (bucket 1024, clamped to max 900).
+        reg.record_stage(ComponentStage::QuicRtt, 900);
+        // FollowerRedbCommit and IrohReplicate tie on p95 (bucket 512 -> 512),
+        // with FollowerRedbCommit having higher avg_us (450 vs 380).
+        reg.record_stage(ComponentStage::FollowerRedbCommit, 512);
+        reg.record_stage(ComponentStage::FollowerRedbCommit, 388);
+        reg.record_stage(ComponentStage::IrohReplicate, 512);
+        reg.record_stage(ComponentStage::IrohReplicate, 248);
+
+        let snap = reg.snapshot_json();
+        assert_eq!(
+            snap.get("stages").and_then(Value::as_object).map(Map::len),
+            Some(12)
+        );
+        let bs = snap.get("bottleneck_summary");
+        assert!(bs.is_some());
+        if let Some(bs) = bs {
+            assert_eq!(
+                bs.get("top_stage").and_then(Value::as_str),
+                Some("quic_rtt")
+            );
+            assert_eq!(bs.get("top_p95_us").and_then(Value::as_u64), Some(900));
+            assert_eq!(bs.get("top_avg_us").and_then(Value::as_u64), Some(900));
+            let ranked = bs.get("ranked").and_then(Value::as_array);
+            assert!(ranked.is_some());
+            if let Some(ranked) = ranked {
+                let order: Vec<&str> = ranked
+                    .iter()
+                    .filter_map(|row| row.get("stage").and_then(Value::as_str))
+                    .collect();
+                assert_eq!(
+                    order,
+                    vec!["quic_rtt", "follower_redb_commit", "iroh_replicate"]
+                );
+                assert_eq!(
+                    ranked
+                        .get(1)
+                        .and_then(|r| r.get("avg_us"))
+                        .and_then(Value::as_u64),
+                    Some(450)
+                );
+                assert_eq!(
+                    ranked
+                        .get(2)
+                        .and_then(|r| r.get("avg_us"))
+                        .and_then(Value::as_u64),
+                    Some(380)
+                );
+            }
+        }
     }
 }

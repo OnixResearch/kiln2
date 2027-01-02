@@ -1075,13 +1075,25 @@ def "main review" [
         let sock = ($socket | str trim)
         let put = if ($sock | path exists) {
             try {
-                let kiln2_bin = (resolve-bin "kiln2")
-                if ($kiln2_bin | is-empty) { error make { msg: "kiln2 binary not found in ~/.local/bin or PATH" } }
-                let res = (^$kiln2_bin uds-req --socket $sock --method POST --path "/v1/cas/put" --body ($report | to json --raw) | complete)
-                if $res.exit_code != 0 { error make { msg: ($res.stderr | str trim) } }
-                let parsed_put = ($res.stdout | from json)
-                if ($parsed_put.status? | default 0) != 200 { error make { msg: $"cas/put http=($parsed_put.status? | default 0)" } }
-                { ok: true, hash: ($parsed_put.body.hash? | default ""), error: "" }
+                let payload = ($report | to json --raw)
+                let curl_bin = (resolve-bin "curl")
+                if ($curl_bin | is-not-empty) {
+                    let res = ($payload | ^$curl_bin --silent --show-error --unix-socket $sock -X POST -H "Content-Type: application/json" --data-binary "@-" "http://localhost/v1/cas/put" -w "\n%{http_code}" | complete)
+                    if $res.exit_code != 0 { error make { msg: ($res.stderr | str trim) } }
+                    let parts = ($res.stdout | lines)
+                    let http_code = ($parts | last | str trim | into int)
+                    let resp_body = ($parts | drop 1 | str join "\n" | from json)
+                    if $http_code != 200 { error make { msg: $"cas/put http=($http_code)" } }
+                    { ok: true, hash: ($resp_body.hash? | default ""), error: "" }
+                } else {
+                    let kiln2_bin = (resolve-bin "kiln2")
+                    if ($kiln2_bin | is-empty) { error make { msg: "neither curl nor kiln2 binary found in PATH" } }
+                    let res = (^$kiln2_bin uds-req --socket $sock --method POST --path "/v1/cas/put" --body $payload | complete)
+                    if $res.exit_code != 0 { error make { msg: ($res.stderr | str trim) } }
+                    let parsed_put = ($res.stdout | from json)
+                    if ($parsed_put.status? | default 0) != 200 { error make { msg: $"cas/put http=($parsed_put.status? | default 0)" } }
+                    { ok: true, hash: ($parsed_put.body.hash? | default ""), error: "" }
+                }
             } catch {|e|
                 { ok: false, hash: "", error: ($e.msg? | default "cas put failed") }
             }

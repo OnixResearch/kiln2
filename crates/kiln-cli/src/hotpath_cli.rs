@@ -3,10 +3,10 @@ use crate::commands::{CliError, consts, def_fns, map_match, mk};
 def_fns! {
     use std::{fs::{self, File}, io::{Read, Write}, net::{TcpStream, ToSocketAddrs}, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
     use clap::{Args, Subcommand}; use kiln_domain::{self as dom, Blake3Hex64}; use serde_json::{Value, json};
-    type Res<T> = Result<T, CliError>;
+    type Res<T> = Result<T, CliError>; type LiveRoots = (bool, bool, usize, usize, usize, usize, Vec<String>);
 }
 consts! {
-    DEFAULT_ENDPOINT: &str = "http://127.0.0.1:8096", DEFAULT_CAS_DIR: &str = "/var/lib/kiln2/cas", MAX_HOTPATH_HTTP_BYTES: u64 = 1_048_576,
+    DEFAULT_ENDPOINT: &str = "http://127.0.0.1:8096", DEFAULT_CAS_DIR: &str = "/var/lib/kiln2/cas", PINNED_STORE_DIR: &str = "/mantle/store", MAX_HOTPATH_HTTP_BYTES: u64 = 1_048_576,
     BUS_NC: [&str; 3] = ["event bus deduplicates event digests locally in a bounded 256-entry ring ledger and dispatches targeted plans without mutating remote git repositories or restarting systemd services", "SSE endpoint availability check confirms HTTP 200 text/event-stream frame delivery at observation time and does not hold a persistent daemon subscription", "verify-bus validates deduplication, silicon routing, autonomous-loop dispatch, and SSE availability on synthetic test events and restores the prior dedup ledger on exit"],
     GC_NC: [&str; 3] = ["reachability walk covers live /v1/cas/roots, /v1/trace/export, pinned /mantle/store/*-kiln2 binaries, and readable CAS JSON blobs; unreadable blobs owned by another user are not parsed for nested child pointers", "dry-run GC and isolated temp-dir verify-gc do not mutate live /var/lib/kiln2/cas state or pause live Raft writes", "local host CAS reachability does not prove remote aspen3 replica CAS retention or cross-host compaction"],
     ROUTER_NC: [&str; 3] = ["silicon router consumes point-in-time Iroh QUIC offers from kiln2 (/v1/iroh/offers) with zero SSH invocations and does not acquire compute reservations or mutate remote hosts", "emitted molten compute reserve argv is an execution plan bound to observed inventory and does not prove cgroup v2 delegation or remote host liveness after observation time", "verify-router validates deterministic routing across all 5 workload classes against live hardware offers and does not execute remote builds or GPU/NPU kernels"],
@@ -52,13 +52,13 @@ def_fns! {
             Some(SiliconRouteAction::VerifyRouter) | None => Ok((json!({}), false)),
         }
     }
-    fn collect_live_roots(ep: &str) -> (bool, bool, usize, usize, usize, usize, Vec<String>) {
+    fn collect_live_roots(ep: &str, store: &Path, is_gc: bool) -> Res<LiveRoots> {
         let ((r_ok, _, r), (t_ok, _, t), (c_ok, _, c)) = (http_get_json_opt(ep, "/v1/cas/roots"), http_get_json_opt(ep, "/v1/trace/export"), http_get_json_opt(ep, "/v1/claims")); let (mut cr, mut th, mut ch, mut turns_n, mut pinned) = (Vec::new(), Vec::new(), Vec::new(), 0usize, Vec::new());
         if r_ok { for k in ["state_root", "projects_root", "claims_root", "forge_root", "trace_head_hash"] { if let Some(h) = dom::normalize_hex64(&s_at(&r, k)) { cr.push(h); } } }
         if t_ok { for k in ["final_state_digest", "capsule_digest"] { if let Some(h) = dom::normalize_hex64(&s_at(&t, k)) { th.push(h); } } let base = t.get("base_envelope").unwrap_or(&Value::Null); for k in ["log_digest", "snapshot_blake3"] { if let Some(h) = dom::normalize_hex64(&s_at(base, k)) { th.push(h); } } let snap = base.get("snapshot").unwrap_or(&Value::Null); for k in ["dataspace_snapshot_ref", "state_digest"] { if let Some(h) = dom::normalize_hex64(&s_at(snap, k)) { th.push(h); } } if let Some(turns) = t.get("turns").and_then(Value::as_array) { turns_n = turns.len(); for tn in turns { for k in ["turn_hash", "pre_state_digest", "post_state_digest"] { if let Some(h) = dom::normalize_hex64(&s_at(tn, k)) { th.push(h); } } } } }
-        if c_ok && let Some(sd) = dom::normalize_hex64(&s_at(&c, "state_digest")) { ch.push(sd); }
-        if let Ok(rd) = fs::read_dir("/mantle/store") { for e in rd.flatten() { if e.file_name().to_str().is_some_and(|n| n.ends_with("-kiln2")) && let Ok(b) = fs::read(e.path().join("bin/kiln2")) { pinned.push(Blake3Hex64::hash_bytes(&b).to_hex()); } } }
-        let (cr_n, th_n, pin_n) = (cr.len(), th.len(), pinned.len()); let mut seeds = cr; seeds.extend(th); seeds.extend(ch); seeds.extend(pinned); (r_ok, t_ok, cr_n, turns_n, th_n, pin_n, seeds)
+        (!is_gc || (r_ok && t_ok)).then_some(()).ok_or(dom::HotpathError::IncompleteRootEnumeration)?; if c_ok && let Some(sd) = dom::normalize_hex64(&s_at(&c, "state_digest")) { ch.push(sd); }
+        if let Ok(rd) = fs::read_dir(store) { for e in rd.flatten() { if e.file_name().to_str().is_some_and(|n| n.ends_with("-kiln2")) && let Ok(b) = fs::read(e.path().join("bin/kiln2")) { pinned.push(Blake3Hex64::hash_bytes(&b).to_hex()); } } }
+        let (cr_n, th_n, pin_n) = (cr.len(), th.len(), pinned.len()); let mut seeds = cr; seeds.extend(th); seeds.extend(ch); seeds.extend(pinned); Ok((r_ok, t_ok, cr_n, turns_n, th_n, pin_n, seeds))
     }
     fn scan_cas_dir(cas_dir: &Path, seeds: &[String], now: u64, keep_days: u64) -> Res<(dom::ProllyGcPlan, usize)> {
         let rd = fs::read_dir(cas_dir).map_err(|e| CliError::Transport(format!("CAS dir {}: {e}", cas_dir.display())))?; let (mut blobs, mut unreadable) = (Vec::new(), 0usize);
@@ -80,11 +80,11 @@ def_fns! {
         })();
         let _ = fs::remove_dir_all(&tmp); let payload = work?; let passed = payload.get("passed").and_then(Value::as_bool).unwrap_or(false); Ok((finalize(payload)?, passed))
     }
-    pub fn run_prolly_gc(a: &ProllyGcArgs) -> Res<(Value, bool)> {
+    pub fn run_prolly_gc(a: &ProllyGcArgs) -> Res<(Value, bool)> { run_prolly_gc_in(a, Path::new(PINNED_STORE_DIR)) } fn run_prolly_gc_in(a: &ProllyGcArgs, store: &Path) -> Res<(Value, bool)> {
         if dom::has_forbidden_host_path(&a.endpoint) || dom::has_forbidden_host_path(&a.cas_dir) { return Err(dom::HotpathError::ForbiddenHostPath.into()); }
         if a.verify || matches!(a.action, Some(ProllyGcAction::VerifyGc)) { return run_prolly_gc_verify(); }
-        let is_gc = matches!(a.action, Some(ProllyGcAction::Gc)) || (a.action.is_none() && a.dry_run); let (r_ok, t_ok, cr_n, turns_n, th_n, pin_n, seeds) = collect_live_roots(&a.endpoint);
-        if is_gc && (!r_ok || !t_ok) { return Err(dom::HotpathError::IncompleteRootEnumeration.into()); } let (plan, unreadable) = scan_cas_dir(Path::new(&a.cas_dir), &seeds, now_secs(), a.keep_days)?;
+        let is_gc = matches!(a.action, Some(ProllyGcAction::Gc)) || (a.action.is_none() && a.dry_run); let (r_ok, t_ok, cr_n, turns_n, th_n, pin_n, seeds) = collect_live_roots(&a.endpoint, store, is_gc)?;
+        let (plan, unreadable) = scan_cas_dir(Path::new(&a.cas_dir), &seeds, now_secs(), a.keep_days)?;
         if !is_gc { return Ok((finalize(json!({ "schema": dom::PROLLY_GC_RECEIPT_SCHEMA, "action": "audit", "endpoint": a.endpoint, "cas_dir": a.cas_dir, "keep_days": a.keep_days, "roots_api_ok": r_ok, "trace_api_ok": t_ok, "cas_root_count": cr_n, "trace_turn_count": turns_n, "trace_digest_count": th_n, "pinned_binary_count": pin_n, "total_blobs": plan.total_blobs, "total_bytes": plan.total_bytes, "reachable_count": plan.reachable_in_cas.len(), "orphan_count": plan.orphan_hashes.len(), "retained_by_grace_count": plan.retained_by_grace_count, "reclaimable_count": plan.reclaimable_hashes.len(), "reclaimable_bytes": plan.reclaimable_bytes, "unreadable_blob_count": unreadable, "nix_invocations": 0, "non_claims": GC_NC }))?, true)); }
         let (mut del_n, mut del_b, mut del_errs) = (0usize, 0u64, Vec::new()); if !a.dry_run { for h in &plan.reclaimable_hashes { let p = Path::new(&a.cas_dir).join(h); let sz = fs::metadata(&p).map_or(0, |m| m.len()); match fs::remove_file(&p) { Ok(()) => { del_n = del_n.saturating_add(1); del_b = del_b.saturating_add(sz); } Err(e) => del_errs.push(format!("{h}: {e}")) } } }
         Ok((finalize(json!({ "schema": dom::PROLLY_GC_RECEIPT_SCHEMA, "action": if a.dry_run { "gc-dry-run" } else { "gc" }, "dry_run": a.dry_run, "endpoint": a.endpoint, "cas_dir": a.cas_dir, "keep_days": a.keep_days, "total_blobs": plan.total_blobs, "total_bytes": plan.total_bytes, "reachable_count": plan.reachable_in_cas.len(), "orphan_count": plan.orphan_hashes.len(), "retained_by_grace_count": plan.retained_by_grace_count, "reclaimable_count": plan.reclaimable_hashes.len(), "reclaimable_bytes": plan.reclaimable_bytes, "deleted_count": del_n, "deleted_bytes": del_b, "delete_errors": del_errs, "nix_invocations": 0, "non_claims": GC_NC }))?, del_errs.is_empty()))
@@ -232,6 +232,22 @@ mod tests {
         Ok((ep, handle))
     }
 
+    /// Writes a content-addressed blob; `aged` backdates mtime past the 7-day GC grace window.
+    fn write_cas_blob(dir: &Path, bytes: &[u8], aged: bool) -> Result<String, Box<dyn Error>> {
+        let hash = Blake3Hex64::hash_bytes(bytes).to_hex();
+        fs::write(dir.join(&hash), bytes)?;
+        if aged {
+            let old = SystemTime::now()
+                .checked_sub(Duration::from_hours(240))
+                .unwrap_or(UNIX_EPOCH);
+            File::options()
+                .write(true)
+                .open(dir.join(&hash))?
+                .set_modified(old)?;
+        }
+        Ok(hash)
+    }
+
     #[test]
     fn hotpath_cli_prolly_gc_verify_and_audit_and_fail_closed() -> TestResult {
         let (v, ok) = run_prolly_gc(&ProllyGcArgs {
@@ -265,51 +281,62 @@ mod tests {
             action: Some(ProllyGcAction::Gc),
         });
         assert!(aborted.is_err());
+        assert!(matches!(
+            aborted,
+            Err(CliError::Hotpath(
+                dom::HotpathError::IncompleteRootEnumeration
+            ))
+        ));
 
-        // Live loopback audit + dry-run GC against mock endpoint.
+        // Live loopback audit + dry-run GC against mock endpoint, with a hermetic pinned-binary
+        // store so the test never BLAKE3-hashes the host's real /mantle/store/*-kiln2 binaries.
         let tmp = std::env::temp_dir().join(format!("kiln2-gc-cli-test-{}", now_ms()));
-        fs::create_dir_all(&tmp)?;
-        let live_s = r#"{"kind":"root"}"#;
-        let live_h = Blake3Hex64::hash_bytes(live_s.as_bytes()).to_hex();
-        let stale_s = r#"{"kind":"stale"}"#;
-        let stale_h = Blake3Hex64::hash_bytes(stale_s.as_bytes()).to_hex();
-        fs::write(tmp.join(&live_h), live_s)?;
-        fs::write(tmp.join(&stale_h), stale_s)?;
-        if let Ok(f) = File::options().write(true).open(tmp.join(&stale_h)) {
-            let _ = f.set_modified(
-                SystemTime::now()
-                    .checked_sub(Duration::from_hours(240))
-                    .unwrap_or(UNIX_EPOCH),
-            );
+        let (cas_dir, pin_store) = (tmp.join("cas"), tmp.join("pinned-store"));
+        let pinned_b: &[u8] = b"\x7fELF pinned kiln2 release binary";
+        for (entry, bytes) in [
+            ("aaaa-kiln2", pinned_b),
+            ("bbbb-other", &b"not a kiln2 pin"[..]),
+        ] {
+            fs::create_dir_all(pin_store.join(entry).join("bin"))?;
+            fs::write(pin_store.join(entry).join("bin/kiln2"), bytes)?;
         }
-        let (ep, h) = spawn_mock_kiln2(6, live_h.clone(), sample_offers_json(0))?;
-        let cas_str = tmp.to_string_lossy().into_owned();
-        let (audit, a_ok) = run_prolly_gc(&ProllyGcArgs {
+        fs::create_dir_all(&cas_dir)?;
+        let live_h = write_cas_blob(&cas_dir, br#"{"kind":"root"}"#, false)?;
+        let stale_h = write_cas_blob(&cas_dir, br#"{"kind":"stale"}"#, true)?;
+        let (ep, h) = spawn_mock_kiln2(9, live_h, sample_offers_json(0))?;
+        let audit_args = ProllyGcArgs {
             verify: false,
             dry_run: false,
             keep_days: 7,
-            endpoint: ep.clone(),
-            cas_dir: cas_str.clone(),
+            endpoint: ep,
+            cas_dir: cas_dir.to_string_lossy().into_owned(),
             json: true,
             action: Some(ProllyGcAction::Audit),
-        })?;
+        };
+        let (audit, a_ok) = run_prolly_gc_in(&audit_args, &pin_store)?;
         assert!(a_ok);
         assert_eq!(audit["reachable_count"], 1);
         assert_eq!(audit["reclaimable_count"], 1);
+        assert_eq!(audit["pinned_binary_count"], 1);
 
-        let (gc_dry, g_ok) = run_prolly_gc(&ProllyGcArgs {
-            verify: false,
+        let gc_args = ProllyGcArgs {
             dry_run: true,
-            keep_days: 7,
-            endpoint: ep,
-            cas_dir: cas_str,
-            json: true,
             action: Some(ProllyGcAction::Gc),
-        })?;
+            ..audit_args.clone()
+        };
+        let (gc_dry, g_ok) = run_prolly_gc_in(&gc_args, &pin_store)?;
         assert!(g_ok);
         assert_eq!(gc_dry["action"], "gc-dry-run");
         assert_eq!(gc_dry["deleted_count"], 0);
-        assert!(tmp.join(&stale_h).exists());
+        assert!(cas_dir.join(&stale_h).exists());
+
+        // A pinned `*-kiln2/bin/kiln2` binary keeps its expired CAS blob reachable.
+        write_cas_blob(&cas_dir, pinned_b, true)?;
+        let (pinned_audit, p_ok) = run_prolly_gc_in(&audit_args, &pin_store)?;
+        assert!(p_ok);
+        assert_eq!(pinned_audit["reachable_count"], 2);
+        assert_eq!(pinned_audit["reclaimable_count"], 1);
+        assert_eq!(pinned_audit["pinned_binary_count"], 1);
         let _ = h.join();
         let _ = fs::remove_dir_all(&tmp);
         Ok(())

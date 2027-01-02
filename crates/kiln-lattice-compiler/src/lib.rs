@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Pure SDLC workflow compiler, DAG scheduler, wave-frontier compiler, and Lattice bridge for `OnixResearch/kiln2`.
 
+pub mod autonomous_fsm;
 pub mod compiler;
 pub mod dag;
 pub mod host_topology;
@@ -11,6 +12,7 @@ pub mod rising_tide_mandate;
 pub mod speculative_dispatch;
 pub mod wave_dispatch;
 
+pub use autonomous_fsm::*;
 pub use compiler::{
     CairnVerificationSpec, CompiledWorkflow, CompilerError, DEFAULT_WORKFLOW_PLATFORM,
     HostDrainCompileOptions, MergeTrainBatchSpec, SDLC_MAX_EDGES, SDLC_MAX_LOG_READ_BYTES,

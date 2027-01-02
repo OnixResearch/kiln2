@@ -45,6 +45,8 @@ consts! {
     pub IROH_COMPUTE_OFFER_SCHEMA: &str = "kiln2.iroh-compute-offer.v1",
     pub IROH_DRIFT_SNAPSHOT_SCHEMA: &str = "kiln2.iroh-drift-snapshot.v1",
     pub IROH_PULL_CAS_SCHEMA: &str = "kiln2.iroh-pull-cas.v1",
+    pub IROH_PROMOTE_STORE_SCHEMA: &str = "kiln2.iroh-promote-store.v1", pub IROH_FLIP_GEN_SCHEMA: &str = "kiln2.iroh-flip-gen.v1",
+    DEFAULT_GEN_LINK: &str = "/var/lib/kiln2/current-gen", DEFAULT_PREV_GEN_LINK: &str = "/var/lib/kiln2/prev-gen",
     pub DEFAULT_COMPUTE_OFFER_PATH: &str = "/run/molten/compute-offer.v1.json",
     pub MAX_IROH_FRAME_BYTES: usize = 2 * 1024 * 1024, pub RAFT_RPC_TIMEOUT: Duration = Duration::from_secs(3),
     pub RAFT_WIRE_V2_MAGIC: &[u8; 4] = b"K2R2",
@@ -63,8 +65,10 @@ def_fns! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)] pub enum IrohAlpn { Raft, Ctrl }
     #[derive(Clone, Debug, Eq, PartialEq)] pub struct IrohPeerSpec { pub endpoint_id: EndpointId, pub endpoint_id_hex: String, pub addr: SocketAddr }
     #[derive(Clone, Debug, Deserialize)] #[serde(deny_unknown_fields)] pub struct PullCasRequest { #[serde(default)] pub action: Option<String>, pub source_addr: String, pub source_endpoint_id: String, pub target_blake3: String, #[serde(default)] pub basis_path: Option<String>, pub dest_path: String, #[serde(default)] pub executable: bool, #[serde(default)] pub min_savings_bps: u64, #[serde(default)] pub max_payload_bytes: Option<u64> }
-    #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)] pub enum IrohRpcAction { Health, CasRoots, ComputeOffer, DriftSnapshot, PullCas }
-    impl IrohRpcAction { pub const fn as_str(self) -> &'static str { match self { Self::Health => "health", Self::CasRoots => "cas-roots", Self::ComputeOffer => "compute-offer", Self::DriftSnapshot => "drift-snapshot", Self::PullCas => "pull-cas" } } }
+    #[derive(Clone, Debug, Deserialize)] #[serde(deny_unknown_fields)] pub struct PromoteStoreRequest { #[serde(default)] pub action: Option<String>, pub staged_path: String, pub store_dir: String, pub trusted_pubkey: String, pub target_blake3: String }
+    #[derive(Clone, Debug, Deserialize)] #[serde(deny_unknown_fields)] pub struct FlipGenRequest { #[serde(default)] pub action: Option<String>, pub store_dir: String, #[serde(default)] pub trusted_pubkey: String, #[serde(default)] pub restart_service: bool, #[serde(default)] pub link_path: Option<String>, #[serde(default)] pub prev_link_path: Option<String> }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)] pub enum IrohRpcAction { Health, CasRoots, ComputeOffer, DriftSnapshot, PullCas, PromoteStore, FlipGen }
+    impl IrohRpcAction { pub const fn as_str(self) -> &'static str { match self { Self::Health => "health", Self::CasRoots => "cas-roots", Self::ComputeOffer => "compute-offer", Self::DriftSnapshot => "drift-snapshot", Self::PullCas => "pull-cas", Self::PromoteStore => "promote-store", Self::FlipGen => "flip-gen" } } }
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum, Deserialize)] #[serde(rename_all = "snake_case")]
     pub enum IrohTlsKexPolicyArg {
         #[default] #[value(name = "hybrid-pq-preferred", alias = "hybrid-x25519-mlkem768-preferred")] HybridPqPreferred,
@@ -149,7 +153,8 @@ def_fns! {
     fn pooled_cached_timeout(timeout: Duration) -> Duration { let half = timeout / 2; let upper = Duration::from_millis(750).min(half); let lower = Duration::from_millis(250).min(upper); (timeout / 3).clamp(lower, upper).max(Duration::from_millis(1).min(timeout)) }
     async fn exchange_pooled_frame(pc: PooledClient, peer: &IrohPeerSpec, payload: &[u8], timeout: Duration) -> Result<Vec<u8>, String> { let (key, sn) = ((peer.endpoint_id, pc.alpn_tag), encode_server_name(peer.endpoint_id)); let cached_timeout = pooled_cached_timeout(timeout); tokio::time::timeout(timeout, async { let retried = match pc.pool.get(key).await { PoolLookup::Hit(conn) => { if let Ok(Ok(resp)) = tokio::time::timeout(cached_timeout, roundtrip_on_conn(&conn, payload)).await { pc.stats.pool_hits.fetch_add(1, Ordering::Relaxed); return Ok(resp); } conn.close(1u32.into(), b"stale_evict"); pc.pool.evict(key, conn.stable_id()).await; true } PoolLookup::EvictedClosed => true, PoolLookup::Miss => false }; let conn = pc.endpoint.connect_with(pc.client_cfg, peer.addr, &sn).map_err(|e| format!("quic connect_with: {e}"))?.await.map_err(|e| format!("quic handshake failed: {e}"))?; pc.stats.pool_connects.fetch_add(1, Ordering::Relaxed); if retried { pc.stats.pool_reconnects.fetch_add(1, Ordering::Relaxed); } let sid = conn.stable_id(); pc.pool.put(key, conn.clone()).await; match roundtrip_on_conn(&conn, payload).await { Ok(resp) => Ok::<Vec<u8>, String>(resp), Err(e) => { conn.close(1u32.into(), b"rpc_err"); pc.pool.evict(key, sid).await; Err(e) } } }).await.map_err(|_| format!("quic RPC timed out after {}ms", timeout.as_millis()))? }
     async fn handle_inbound_connection(incoming: noq::Incoming, allowed: Arc<BTreeSet<EndpointId>>, tx: mpsc::UnboundedSender<InboundIrohCall>) { let Ok(Ok(conn)) = tokio::time::timeout(RAFT_RPC_TIMEOUT, incoming).await else { return; }; let Some(remote_id) = verified_remote_endpoint_id(&conn) else { conn.close(403u32.into(), b"unauthenticated"); return; }; if !allowed.contains(&remote_id) { conn.close(403u32.into(), b"peer_not_allowlisted"); return; } let Some(alpn) = negotiated_alpn(&conn) else { conn.close(400u32.into(), b"unsupported_alpn"); return; }; let remote_hex = remote_id.to_string(); while let Ok((mut send, mut recv)) = conn.accept_bi().await { let (tx_c, rem_c) = (tx.clone(), remote_hex.clone()); tokio::spawn(async move { let Ok(payload) = read_frame(&mut recv, MAX_IROH_FRAME_BYTES).await else { return; }; let reply_bytes = if alpn == IrohAlpn::Ctrl && let Some(direct) = try_handle_stateless_ctrl(&payload).await { direct } else { let (rtx, rrx) = oneshot::channel(); if tx_c.send(mk! { InboundIrohCall { alpn, remote_endpoint_id: rem_c, payload, reply: rtx } }).is_err() { json!({"ok": false, "error": "server shutting down"}).to_string().into_bytes() } else { tokio::time::timeout(Duration::from_secs(10), rrx).await.ok().and_then(Result::ok).unwrap_or_else(|| json!({"ok": false, "error": "handler timed out"}).to_string().into_bytes()) } }; let _ = write_frame(&mut send, &reply_bytes).await; }); } }
-    async fn try_handle_stateless_ctrl(payload: &[u8]) -> Option<Vec<u8>> { let val: Value = serde_json::from_slice(payload).ok()?; match val.get("action").and_then(Value::as_str)? { "compute-offer" => Some(tokio::task::spawn_blocking(|| read_local_compute_offer_cached(DEFAULT_COMPUTE_OFFER_PATH, false)).await.unwrap_or_else(|e| json!({"ok": false, "error": e.to_string()})).to_string().into_bytes()), "pull-cas" => { let req = match serde_json::from_value::<PullCasRequest>(val) { Ok(r) => r, Err(e) => return Some(json!({"schema": IROH_PULL_CAS_SCHEMA, "ok": false, "transport": IROH_TRANSPORT_TAG, "ssh_invocations": 0, "error": format!("invalid pull-cas request: {e}")}).to_string().into_bytes()) }; Some(tokio::task::spawn_blocking(move || execute_local_pull_cas(&req)).await.unwrap_or_else(|e| json!({"schema": IROH_PULL_CAS_SCHEMA, "ok": false, "error": e.to_string()})).to_string().into_bytes()) } _ => None } }
+    async fn try_handle_stateless_ctrl(payload: &[u8]) -> Option<Vec<u8>> { let val: Value = serde_json::from_slice(payload).ok()?; match val.get("action").and_then(Value::as_str)? { "compute-offer" => Some(tokio::task::spawn_blocking(|| read_local_compute_offer_cached(DEFAULT_COMPUTE_OFFER_PATH, false)).await.unwrap_or_else(|e| json!({"ok": false, "error": e.to_string()})).to_string().into_bytes()), "pull-cas" => { let req = match serde_json::from_value::<PullCasRequest>(val) { Ok(r) => r, Err(e) => return Some(json!({"schema": IROH_PULL_CAS_SCHEMA, "ok": false, "transport": IROH_TRANSPORT_TAG, "ssh_invocations": 0, "error": format!("invalid pull-cas request: {e}")}).to_string().into_bytes()) }; Some(tokio::task::spawn_blocking(move || execute_local_pull_cas(&req)).await.unwrap_or_else(|e| json!({"schema": IROH_PULL_CAS_SCHEMA, "ok": false, "error": e.to_string()})).to_string().into_bytes()) } "promote-store" => Some(ctrl_blocking(val, IROH_PROMOTE_STORE_SCHEMA, execute_local_promote_store).await), "flip-gen" => Some(ctrl_blocking(val, IROH_FLIP_GEN_SCHEMA, execute_local_flip_gen).await), _ => None } }
+    async fn ctrl_blocking<T: serde::de::DeserializeOwned + Send + 'static>(val: Value, schema: &'static str, f: fn(&T) -> Result<Value, String>) -> Vec<u8> { let out = match serde_json::from_value::<T>(val) { Ok(r) => tokio::task::spawn_blocking(move || f(&r)).await.unwrap_or_else(|e| Err(e.to_string())), Err(e) => Err(format!("invalid request: {e}")) }; out.unwrap_or_else(|e| json!({"schema": schema, "ok": false, "transport": IROH_TRANSPORT_TAG, "ssh_invocations": 0, "error": e})).to_string().into_bytes() }
     impl IrohRuntimeHandle {
         pub fn start(secret_key_file: &str, bind_raw: Option<&str>, peer_args: &[String], tls_kex_policy: TlsKexPolicy) -> Result<(Self, mpsc::UnboundedReceiver<InboundIrohCall>), CliError> {
             let (secret, bind_addr): (SecretKey, SocketAddr) = (load_secret_key_file(secret_key_file)?, bind_raw.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("127.0.0.1:0").parse().map_err(|e| te(format!("invalid --iroh-bind socket address: {e}")))?);
@@ -215,11 +220,33 @@ def_fns! {
     fn run_checked_command_timeout(exe: &str, args: &[&str], timeout: Duration) -> std::io::Result<std::process::Output> { let mut cmd = Command::new(exe); cmd.args(args); cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()); let mut child = cmd.spawn()?; let out_t = child.stdout.take().map(|mut r| std::thread::spawn(move || { let mut b = Vec::new(); let _ = r.read_to_end(&mut b); b })); let err_t = child.stderr.take().map(|mut r| std::thread::spawn(move || { let mut b = Vec::new(); let _ = r.read_to_end(&mut b); b })); let start = Instant::now(); loop { match child.try_wait()? { Some(status) => return Ok(std::process::Output { status, stdout: out_t.and_then(|t| t.join().ok()).unwrap_or_default(), stderr: err_t.and_then(|t| t.join().ok()).unwrap_or_default() }), None if start.elapsed() >= timeout => { let _ = child.kill(); let _ = child.wait(); return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "subprocess timed out")); } None => std::thread::sleep(Duration::from_millis(20)) } } }
     fn query_local_systemd_services() -> Vec<Value> { let mut args = vec!["show"]; args.extend(CORE_DRIFT_SERVICES); args.push("--property=Id,ActiveState,SubState,NRestarts,FragmentPath,DropInPaths,ExecStart"); let Ok(out) = run_checked_command("systemctl", &args) else { return Vec::new(); }; if !out.status.success() { return Vec::new(); } String::from_utf8_lossy(&out.stdout).trim().split("\n\n").filter(|b| !b.trim().is_empty()).map(parse_systemd_block).collect() }
     fn parse_systemd_block(block: &str) -> Value { let (mut id, mut active, mut sub, mut n_restarts, mut frag, mut dropin, mut exec) = (String::new(), String::new(), String::new(), -1i64, String::new(), String::new(), String::new()); for (k, v) in block.lines().filter_map(|l| l.trim().split_once('=')) { match k { "Id" => v.clone_into(&mut id), "ActiveState" => v.clone_into(&mut active), "SubState" => v.clone_into(&mut sub), "NRestarts" => n_restarts = v.parse::<i64>().unwrap_or(-1), "FragmentPath" => v.clone_into(&mut frag), "DropInPaths" => v.clone_into(&mut dropin), "ExecStart" => v.clone_into(&mut exec), _ => {} } } json!({ "id": id, "active_state": active, "sub_state": sub, "n_restarts": n_restarts, "fragment_path": frag, "dropin_paths": dropin, "exec_start": exec }) }
-    fn validate_cas_allowed_path(raw: &str, label: &str) -> Result<String, String> { let t = raw.trim(); let (fh, fu) = (concat!("/", "home", "/"), concat!("/", "Users", "/")); if t.is_empty() || has_secret(t) || has_forbidden_control_byte(t.as_bytes()) || t.contains("..") || t.contains('\\') || t.contains(fh) || t.contains(fu) { return Err(format!("invalid or forbidden {label} path")); } else if !t.starts_with("/mantle/store/") && !t.starts_with("/var/lib/kiln2/cas/") { return Err(format!("{label} must be under /mantle/store/ or /var/lib/kiln2/cas/")); } else if !Path::new(t).components().all(|c| matches!(c, Component::RootDir | Component::Normal(_))) { return Err(format!("{label} contains disallowed path components")); } Ok(SafeAbsPath::parse(t).map_err(|_| format!("{label} failed SafeAbsPath check"))?.as_str().to_owned()) }
+    fn validate_cas_allowed_path(raw: &str, label: &str) -> Result<String, String> { safe_path_under(raw, label, &["/mantle/store/", "/var/lib/kiln2/cas/"]) }
+    fn safe_path_under(raw: &str, label: &str, prefixes: &[&str]) -> Result<String, String> { let t = raw.trim(); let (fh, fu) = (concat!("/", "home", "/"), concat!("/", "Users", "/")); if t.is_empty() || has_secret(t) || has_forbidden_control_byte(t.as_bytes()) || t.contains("..") || t.contains('\\') || t.contains(fh) || t.contains(fu) { return Err(format!("invalid or forbidden {label} path")); } else if !prefixes.iter().any(|p| t.starts_with(p) && t.len() > p.len()) { return Err(format!("{label} must be under {}", prefixes.join(" or "))); } else if !Path::new(t).components().all(|c| matches!(c, Component::RootDir | Component::Normal(_))) { return Err(format!("{label} contains disallowed path components")); } Ok(SafeAbsPath::parse(t).map_err(|_| format!("{label} failed SafeAbsPath check"))?.as_str().to_owned()) }
+    fn store_entry_dir(raw: &str) -> Result<String, String> { let p = safe_path_under(raw, "store_dir", &["/mantle/store/"])?; match p.strip_prefix("/mantle/store/") { Some(e) if !e.starts_with(['.', '-']) && e.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._+".contains(&b)) => Ok(p), _ => Err("store_dir must be a single /mantle/store/<entry> directory".to_owned()) } }
+    fn parse_hex64(raw: &str, label: &str) -> Result<String, String> { Blake3Hex64::parse(raw.trim()).ok().filter(|h| !h.is_repeated_byte_placeholder()).map(|h| h.to_hex()).ok_or_else(|| format!("invalid or placeholder 64-hex {label}")) }
+    fn verify_digest(bytes: &[u8], target_hex: &str) -> Result<String, String> { let got = Blake3Hex64::hash_bytes(bytes).to_hex(); if got == target_hex { Ok(got) } else { Err(format!("BLAKE3 mismatch: expected {target_hex}, got {got}")) } }
+    fn mantle_bin() -> &'static str { if Path::new("/run/current-system/sw/bin/mantle").is_file() { "/run/current-system/sw/bin/mantle" } else { "mantle" } }
+    fn run_ok(exe: &str, args: &[&str]) -> Result<String, String> { let o = run_checked_command_timeout(exe, args, Duration::from_secs(30)).map_err(|e| format!("{exe} spawn failed: {e}"))?; let txt = format!("{} {}", String::from_utf8_lossy(&o.stdout).trim(), String::from_utf8_lossy(&o.stderr).trim()).trim().to_owned(); if o.status.success() { Ok(txt) } else { Err(format!("{exe} failed: {txt}")) } }
+    fn verify_provenance(bin: &str, pk_hex: &str) -> Result<(), String> { let o = run_checked_command_timeout(mantle_bin(), &["elf", "verify-provenance", bin, "--trusted-pubkey", pk_hex, "--json"], Duration::from_secs(30)).map_err(|e| format!("mantle spawn failed: {e}"))?; let verified = serde_json::from_slice::<Value>(&o.stdout).ok().and_then(|v| v.get("verified").and_then(Value::as_bool)) == Some(true); if o.status.success() && verified { Ok(()) } else { Err(format!("mantle elf verify-provenance did not verify {bin}: {} {}", String::from_utf8_lossy(&o.stderr).trim(), String::from_utf8_lossy(&o.stdout).trim())) } }
+    fn swap_symlink(target: &str, link: &str) -> Result<(), String> { let tmp = format!("{link}.flip-tmp"); let _ = fs::remove_file(&tmp); run_ok("ln", &["-s", "--", target, &tmp])?; run_ok("mv", &["-Tf", "--", &tmp, link]).map(drop) }
+    fn check_action(got: Option<&str>, want: &str) -> Result<(), String> { if got.is_some_and(|a| a != want) { Err(format!("invalid {want} action")) } else { Ok(()) } }
+    pub fn execute_local_promote_store(r: &PromoteStoreRequest) -> Result<Value, String> {
+        check_action(r.action.as_deref(), "promote-store")?; let (staged, store, target, pk) = (safe_path_under(&r.staged_path, "staged_path", &["/var/lib/kiln2/cas/"])?, store_entry_dir(&r.store_dir)?, parse_hex64(&r.target_blake3, "target_blake3")?, parse_hex64(&r.trusted_pubkey, "trusted_pubkey")?);
+        let bytes = fs::read(&staged).map_err(|e| format!("read staged_path failed: {e}"))?; let verified = verify_digest(&bytes, &target)?; let (tmp, dst) = (format!("{store}/bin/.kiln2.promote-{verified}"), format!("{store}/bin/kiln2"));
+        let installed = fs::create_dir_all(format!("{store}/bin")).and_then(|()| fs::write(&tmp, &bytes)).map_err(|e| format!("stage {tmp} failed: {e}")).and_then(|()| run_ok("chmod", &["0755", &tmp])).and_then(|_| verify_provenance(&tmp, &pk)).and_then(|()| fs::rename(&tmp, &dst).map_err(|e| format!("atomic rename failed: {e}")));
+        if let Err(e) = installed { let _ = fs::remove_file(&tmp); return Err(e); } let (pin_ok, pin_output) = match run_ok(mantle_bin(), &["store", "pin", &store, "--owner", "kiln2", "--reason", "kiln2-iroh-promote"]) { Ok(o) => (true, o), Err(e) => (false, e) };
+        Ok(json!({ "schema": IROH_PROMOTE_STORE_SCHEMA, "ok": true, "transport": IROH_TRANSPORT_TAG, "ssh_invocations": 0, "store_dir": store, "binary_path": dst, "verified_blake3": verified, "provenance_verified": true, "pin_ok": pin_ok, "pin_output": pin_output, "error": Value::Null }))
+    }
+    pub fn execute_local_flip_gen(r: &FlipGenRequest) -> Result<Value, String> {
+        check_action(r.action.as_deref(), "flip-gen")?; let (store, link, prev, pk) = (store_entry_dir(&r.store_dir)?, safe_path_under(r.link_path.as_deref().unwrap_or(DEFAULT_GEN_LINK), "link_path", &["/var/lib/kiln2/"])?, safe_path_under(r.prev_link_path.as_deref().unwrap_or(DEFAULT_PREV_GEN_LINK), "prev_link_path", &["/var/lib/kiln2/"])?, Some(r.trusted_pubkey.trim()).filter(|s| !s.is_empty()).map(|s| parse_hex64(s, "trusted_pubkey")).transpose()?);
+        let bin = format!("{store}/bin/kiln2"); if link == prev { return Err("link_path and prev_link_path must differ".to_owned()); } else if !Path::new(&bin).is_file() { return Err(format!("{bin} does not exist")); } else if let Some(pk) = pk.as_deref() { verify_provenance(&bin, pk)?; }
+        let prior = fs::read_link(&link).ok().map(|p| p.to_string_lossy().into_owned()); if let Some(p) = prior.as_deref() { swap_symlink(p, &prev)?; } swap_symlink(&store, &link)?; let restart_scheduled = r.restart_service && run_ok("systemctl", &["restart", "--no-block", "kiln2.service"]).is_ok();
+        Ok(json!({ "schema": IROH_FLIP_GEN_SCHEMA, "ok": restart_scheduled || !r.restart_service, "transport": IROH_TRANSPORT_TAG, "ssh_invocations": 0, "unit_mutations": 0, "store_dir": store, "prior_store_dir": prior, "link_path": link, "prev_link_path": prev, "restart_scheduled": restart_scheduled, "error": Value::Null }))
+    }
     fn pull_cas_err(dest: &str, target: &str, exec: bool, err: impl Into<String>) -> Value { json!({ "schema": IROH_PULL_CAS_SCHEMA, "ok": false, "transport": IROH_TRANSPORT_TAG, "ssh_invocations": 0, "dest_path": dest, "target_blake3": target, "verified_blake3": Value::Null, "bytes": 0, "executable": exec, "mantle_output": Value::Null, "error": err.into() }) }
     struct ValidatedPullCas { dest: String, target_hex: String, ep_hex: String, source_addr: SocketAddr, basis: Option<String> }
     fn validate_pull_cas(req: &PullCasRequest) -> Result<ValidatedPullCas, String> { if req.action.as_deref().is_some_and(|a| a != "pull-cas") { return Err("invalid pull-cas action".to_owned()); } let (dest, target_hex, ep_hex, source_addr) = (validate_cas_allowed_path(&req.dest_path, "dest_path")?, Blake3Hex64::parse(req.target_blake3.trim()).map(|h| h.to_hex()).map_err(|_| "invalid or placeholder 64-hex target_blake3".to_owned())?, Blake3Hex64::parse(req.source_endpoint_id.trim()).map(|h| h.to_hex()).map_err(|_| "invalid or placeholder 64-hex source_endpoint_id".to_owned())?, req.source_addr.trim().parse().map_err(|e| format!("invalid source_addr: {e}"))?); let basis = match req.basis_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) { Some(bp) => { let valid = validate_cas_allowed_path(bp, "basis_path")?; if !Path::new(&valid).is_file() { return Err("basis_path does not exist".to_owned()); } Some(valid) } None => None }; Ok(mk! { ValidatedPullCas { dest, target_hex, ep_hex, source_addr, basis } }) }
-    fn invoke_mantle_pull(v: &ValidatedPullCas, req: &PullCasRequest) -> Result<Value, String> { if let Some(parent) = Path::new(&v.dest).parent() { fs::create_dir_all(parent).map_err(|e| format!("mkdir parent failed: {e}"))?; } let mantle_bin = if Path::new("/run/current-system/sw/bin/mantle").is_file() { "/run/current-system/sw/bin/mantle" } else { "mantle" }; let (from_str, min_bps_str, max_bytes_str) = (v.source_addr.to_string(), req.min_savings_bps.to_string(), req.max_payload_bytes.unwrap_or(DEFAULT_MAX_PAYLOAD_BYTES).to_string()); if ArgvSafe::parse(&from_str).is_err() || ArgvSafe::parse(&v.ep_hex).is_err() || ArgvSafe::parse(&v.target_hex).is_err() { return Err("unsafe pull-cas argv".to_owned()); } let mut argv = vec!["store", "delta", "pull", "--transport", "quic", "--from", &from_str, "--endpoint-id", &v.ep_hex, "--target-digest", &v.target_hex, "--output", &v.dest, "--min-savings-bps", &min_bps_str, "--max-payload-bytes", &max_bytes_str, "--json"]; if let Some(bp) = v.basis.as_deref() { argv.push("--base"); argv.push(bp); } let output = run_checked_command_timeout(mantle_bin, &argv, Duration::from_secs(30)).map_err(|e| format!("mantle spawn failed: {e}"))?; if !output.status.success() { return Err(format!("mantle pull failed: {} {}", String::from_utf8_lossy(&output.stderr).trim(), String::from_utf8_lossy(&output.stdout).trim())); } let s = String::from_utf8_lossy(&output.stdout); Ok(serde_json::from_str::<Value>(s.trim()).unwrap_or_else(|_| Value::String(s.trim().to_owned()))) }
+    fn invoke_mantle_pull(v: &ValidatedPullCas, req: &PullCasRequest) -> Result<Value, String> { if let Some(parent) = Path::new(&v.dest).parent() { fs::create_dir_all(parent).map_err(|e| format!("mkdir parent failed: {e}"))?; } let mantle_bin = mantle_bin(); let (from_str, min_bps_str, max_bytes_str) = (v.source_addr.to_string(), req.min_savings_bps.to_string(), req.max_payload_bytes.unwrap_or(DEFAULT_MAX_PAYLOAD_BYTES).to_string()); if ArgvSafe::parse(&from_str).is_err() || ArgvSafe::parse(&v.ep_hex).is_err() || ArgvSafe::parse(&v.target_hex).is_err() { return Err("unsafe pull-cas argv".to_owned()); } let mut argv = vec!["store", "delta", "pull", "--transport", "quic", "--from", &from_str, "--endpoint-id", &v.ep_hex, "--target-digest", &v.target_hex, "--output", &v.dest, "--min-savings-bps", &min_bps_str, "--max-payload-bytes", &max_bytes_str, "--json"]; if let Some(bp) = v.basis.as_deref() { argv.push("--base"); argv.push(bp); } let output = run_checked_command_timeout(mantle_bin, &argv, Duration::from_secs(30)).map_err(|e| format!("mantle spawn failed: {e}"))?; if !output.status.success() { return Err(format!("mantle pull failed: {} {}", String::from_utf8_lossy(&output.stderr).trim(), String::from_utf8_lossy(&output.stdout).trim())); } let s = String::from_utf8_lossy(&output.stdout); Ok(serde_json::from_str::<Value>(s.trim()).unwrap_or_else(|_| Value::String(s.trim().to_owned()))) }
     pub fn execute_local_pull_cas(req: &PullCasRequest) -> Value { let v = match validate_pull_cas(req) { Ok(v) => v, Err(e) => return pull_cas_err(&req.dest_path, &req.target_blake3, req.executable, e) }; let mantle_output = match invoke_mantle_pull(&v, req) { Ok(out) => out, Err(e) => return pull_cas_err(&v.dest, &v.target_hex, req.executable, e) }; let bytes = match fs::read(&v.dest) { Ok(b) => b, Err(e) => return pull_cas_err(&v.dest, &v.target_hex, req.executable, format!("read pulled artifact failed: {e}")) }; let verified = Blake3Hex64::hash_bytes(&bytes).to_hex(); if verified != v.target_hex { let _ = fs::remove_file(&v.dest); return pull_cas_err(&v.dest, &v.target_hex, req.executable, format!("BLAKE3 mismatch: expected {}, got {verified}", v.target_hex)); } else if req.executable { let _ = run_checked_command("chmod", &["0755", &v.dest]); } else if let Ok(meta) = fs::metadata(&v.dest) { let mut perms = meta.permissions(); perms.set_readonly(true); let _ = fs::set_permissions(&v.dest, perms); } json!({ "schema": IROH_PULL_CAS_SCHEMA, "ok": true, "transport": IROH_TRANSPORT_TAG, "ssh_invocations": 0, "dest_path": v.dest, "target_blake3": v.target_hex, "verified_blake3": verified, "bytes": bytes.len(), "executable": req.executable, "mantle_output": mantle_output, "error": Value::Null }) }
     pub fn run_iroh_rpc_cli(args: &IrohRpcArgs) -> Result<(Value, bool), CliError> { let (peer, secret) = (parse_iroh_peer(&args.peer)?, match args.secret_key_file.as_deref() { Some(path) => load_secret_key_file(path)?, None => SecretKey::generate() }); let mut req_obj = match args.payload_json.as_deref() { Some(raw) => { if has_secret(raw) { return Err(te("secret-bearing --payload-json rejected")); } match serde_json::from_str::<Value>(raw)? { Value::Object(map) => map, _ => return Err(te("--payload-json must be a JSON object")) } } None => serde_json::Map::new() }; req_obj.insert("action".to_owned(), Value::String(args.action.as_str().to_owned())); let (payload, client_cfg, bind_addr, timeout) = (serde_json::to_vec(&Value::Object(req_obj))?, build_client_config(&secret, IROH_CTRL_ALPN, args.tls_kex_policy.into_domain())?, match peer.addr.ip() { IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0), IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0) }, Duration::from_millis(args.timeout_ms.max(100))); let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().map_err(|e| te(format!("tokio runtime init failed: {e}")))?; let resp_res = rt.block_on(async { let ep = noq::Endpoint::client(bind_addr).map_err(|e| format!("create client QUIC endpoint: {e}"))?; let out = exchange_bi_frame(&ep, client_cfg, &peer, &payload, timeout).await; ep.close(0u32.into(), b"done"); out }); rt.shutdown_background(); let val: Value = serde_json::from_slice(&resp_res.map_err(te)?)?; let ok = val.get("ok").and_then(Value::as_bool).unwrap_or_else(|| val.get("status").and_then(Value::as_str) == Some("ok") || val.get("error").is_none()); Ok((val, ok)) }
 }
@@ -408,6 +435,164 @@ mod tests {
         drop(h2_new);
         drop(h1);
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    fn promote_req(staged: &str, store: &str, target: &str, pk: &str) -> PromoteStoreRequest {
+        PromoteStoreRequest {
+            action: Some("promote-store".to_owned()),
+            staged_path: staged.to_owned(),
+            store_dir: store.to_owned(),
+            trusted_pubkey: pk.to_owned(),
+            target_blake3: target.to_owned(),
+        }
+    }
+
+    fn flip_req(store: &str, link: Option<&str>, prev: Option<&str>) -> FlipGenRequest {
+        FlipGenRequest {
+            action: Some("flip-gen".to_owned()),
+            store_dir: store.to_owned(),
+            trusted_pubkey: String::new(),
+            restart_service: false,
+            link_path: link.map(str::to_owned),
+            prev_link_path: prev.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn wave55_iroh_rpc_action_as_str_roundtrips_through_value_enum() {
+        for action in IrohRpcAction::value_variants() {
+            assert_eq!(IrohRpcAction::from_str(action.as_str(), false), Ok(*action));
+        }
+        assert_eq!(IrohRpcAction::PromoteStore.as_str(), "promote-store");
+        assert_eq!(IrohRpcAction::FlipGen.as_str(), "flip-gen");
+    }
+
+    #[test]
+    fn wave55_release_paths_accept_valid_and_reject_traversal_or_foreign_roots() {
+        assert_eq!(
+            store_entry_dir("/mantle/store/0123abcd-kiln2").as_deref(),
+            Ok("/mantle/store/0123abcd-kiln2")
+        );
+        for bad in [
+            "/mantle/store/../etc",
+            "/mantle/store/",
+            "/mantle/store/a/b",
+            "/mantle/store/.hidden",
+            "/mantle/store/-flag",
+            "/var/lib/kiln2/cas/x",
+            "/etc/kiln2",
+            "",
+        ] {
+            assert!(store_entry_dir(bad).is_err(), "store_dir {bad:?} accepted");
+        }
+        let gen_ok = safe_path_under(DEFAULT_GEN_LINK, "link_path", &["/var/lib/kiln2/"]);
+        assert_eq!(gen_ok.as_deref(), Ok(DEFAULT_GEN_LINK));
+        for bad in [
+            "/etc/systemd/system/kiln2.service",
+            "/var/lib/kiln2/../../etc/systemd/system/kiln2.service",
+            "/var/lib/kiln2/",
+            "var/lib/kiln2/current-gen",
+        ] {
+            assert!(safe_path_under(bad, "link_path", &["/var/lib/kiln2/"]).is_err());
+        }
+        assert!(validate_cas_allowed_path("/var/lib/kiln2/cas/k", "p").is_ok());
+        assert!(validate_cas_allowed_path("/tmp/k", "p").is_err());
+    }
+
+    #[test]
+    fn wave55_promote_store_denies_forged_digest_traversal_and_foreign_store() {
+        let good = Blake3Hex64::hash_bytes(b"kiln2-w55-good").to_hex();
+        let pk = Blake3Hex64::hash_bytes(b"kiln2-w55-pk").to_hex();
+        assert_eq!(
+            verify_digest(b"kiln2-w55-good", &good).as_deref(),
+            Ok(good.as_str())
+        );
+        assert!(
+            verify_digest(b"kiln2-w55-forged", &good).is_err_and(|e| e.contains("BLAKE3 mismatch"))
+        );
+        let cas = "/var/lib/kiln2/cas/w55-nonexistent";
+        let store = "/mantle/store/w55-nonexistent-kiln2";
+        let cases = [
+            (
+                promote_req(cas, store, &"0".repeat(64), &pk),
+                "target_blake3",
+            ),
+            (promote_req(cas, store, "zz-not-hex", &pk), "target_blake3"),
+            (promote_req(cas, store, &good, "short"), "trusted_pubkey"),
+            (
+                promote_req("/var/lib/kiln2/cas/../../etc/shadow", store, &good, &pk),
+                "staged_path",
+            ),
+            (
+                promote_req("/mantle/store/x/bin/kiln2", store, &good, &pk),
+                "staged_path",
+            ),
+            (promote_req(cas, "/opt/kiln2", &good, &pk), "store_dir"),
+            (
+                promote_req(cas, "/mantle/store/../../etc", &good, &pk),
+                "store_dir",
+            ),
+        ];
+        for (req, label) in cases {
+            let err = execute_local_promote_store(&req).err().unwrap_or_default();
+            assert!(err.contains(label), "expected {label} denial, got {err:?}");
+        }
+        let missing = execute_local_promote_store(&promote_req(cas, store, &good, &pk));
+        assert!(missing.is_err_and(|e| e.contains("read staged_path failed")));
+    }
+
+    #[test]
+    fn wave55_flip_gen_denies_unit_paths_and_missing_store_binary() {
+        let store = "/mantle/store/w55-nonexistent-kiln2";
+        let unit = "/etc/systemd/system/kiln2.service";
+        for (req, label) in [
+            (flip_req(store, Some(unit), None), "link_path"),
+            (flip_req(store, None, Some(unit)), "prev_link_path"),
+            (
+                flip_req(store, Some("/var/lib/kiln2/../x"), None),
+                "link_path",
+            ),
+            (flip_req("/opt/store/abc-kiln2", None, None), "store_dir"),
+            (
+                flip_req(store, Some(DEFAULT_GEN_LINK), Some(DEFAULT_GEN_LINK)),
+                "must differ",
+            ),
+            (flip_req(store, None, None), "does not exist"),
+        ] {
+            let err = execute_local_flip_gen(&req).err().unwrap_or_default();
+            assert!(err.contains(label), "expected {label} denial, got {err:?}");
+        }
+        let mut bad_pk = flip_req(store, None, None);
+        bad_pk.trusted_pubkey = "f".repeat(64);
+        let err = execute_local_flip_gen(&bad_pk).err().unwrap_or_default();
+        assert!(err.contains("trusted_pubkey"), "got {err:?}");
+    }
+
+    #[test]
+    fn wave55_stateless_ctrl_dispatches_release_rpcs_fail_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        for (payload, schema) in [
+            (
+                json!({"action": "promote-store", "staged_path": "/tmp/x"}),
+                IROH_PROMOTE_STORE_SCHEMA,
+            ),
+            (
+                json!({"action": "flip-gen", "store_dir": "/etc", "link_path": "/etc/systemd/system/kiln2.service"}),
+                IROH_FLIP_GEN_SCHEMA,
+            ),
+        ] {
+            let reply = rt
+                .block_on(try_handle_stateless_ctrl(&serde_json::to_vec(&payload)?))
+                .ok_or("expected stateless ctrl reply")?;
+            let val: Value = serde_json::from_slice(&reply)?;
+            assert_eq!(val.get("schema").and_then(Value::as_str), Some(schema));
+            assert_eq!(val.get("ok").and_then(Value::as_bool), Some(false));
+            assert_eq!(val.get("ssh_invocations").and_then(Value::as_u64), Some(0));
+        }
         Ok(())
     }
 }

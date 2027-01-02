@@ -10,6 +10,10 @@
 #   nu scripts/kiln2_ca_release.nu seal [--bin <path>] [--cockpit-dir <path>] [--actor-wasm <path>] [--cas-dir /var/lib/kiln-mantle/cas] [--endpoint http://127.0.0.1:8096] [--socket /run/kiln2/kiln2.sock] [--pin] [--json]
 #   nu scripts/kiln2_ca_release.nu deploy-quic [--bin <new_bin>] [--basis <prev_bin>] [--remote-host aspen3] [--dest <store_bin_path>] [--cas-dir /var/lib/kiln2/cas] [--json]
 #   nu scripts/kiln2_ca_release.nu flip-gen --store-dir <path> [--link /var/lib/kiln2/current-gen] [--prev-link /var/lib/kiln2/prev-gen] [--trusted-pubkey <hex>] [--dry-run] [--json]
+#   nu scripts/kiln2_ca_release.nu rollout-with-rollback --store-dir <path> [--metric-gate] [--max-error-spans 0] [--max-p95-ratio-bps 12500] [--probe-requests 5] [--allow-rollback-exit-zero] [--json]
+#   nu scripts/kiln2_ca_release.nu metric-gate-eval --before-p95-us <n> --after-p95-us <n> --after-error-spans <n> [--max-error-spans 0] [--max-p95-ratio-bps 12500] [--json]
+#   nu scripts/kiln2_ca_release.nu metric-gate-probe [--endpoint http://127.0.0.1:8096] [--probe-requests 5] [--json]   (read-only, no flip)
+#   nu scripts/kiln2_ca_release.nu remote-rollout-quic --peer <EP>@<ADDR> --store-dir <path> [--dry-run] [--json]   (zero SSH, /onix/kiln2-ctrl/1)
 
 const DEFAULT_SEAL_CAS_DIR = "/var/lib/kiln-mantle/cas"
 const DEFAULT_DEPLOY_CAS_DIR = "/var/lib/kiln2/cas"
@@ -20,11 +24,17 @@ const DEFAULT_CURRENT_GEN_LINK = "/var/lib/kiln2/current-gen"
 const DEFAULT_PREV_GEN_LINK = "/var/lib/kiln2/prev-gen"
 const DEFAULT_SERVICE_NAME = "kiln2.service"
 const NIX_INVOCATIONS = 0
+const DEFAULT_MAX_ERROR_SPANS = 0
+const DEFAULT_MAX_P95_RATIO_BPS = 12500
+const DEFAULT_PROBE_REQUESTS = 5
+const METRIC_GATE_SCHEMA = "kiln2.ca-release-metric-gate.v1"
 
 const RELEASE_NON_CLAIMS = [
     "sealing a composefs/fs-verity CA release manifest proves local closure integrity and CAS persistence but does not itself restart systemd services or prove multi-host cutover"
     "deploy-quic transmits zero tar|ssh or scp payload bytes and verifies remote BLAKE3 parity over Iroh QUIC FastCDC delta transfer, but does not mutate systemd unit files"
     "flip-gen --dry-run validates store-dir binary presence and optional Ed25519 provenance without mutating symlinks on disk"
+    "the metric gate compares point-in-time OTel p95/error-span snapshots taken around a short synthetic probe burst; it detects gross regressions, not statistically significant performance changes, and AFTER spans reset on service restart"
+    "remote-rollout-quic requires the remote kiln2 /onix/kiln2-ctrl/1 handler to implement promote-store, flip-gen and health actions and authorize this operator EndpointId; the client reports fail-closed errors when the remote build lacks them"
 ]
 
 def resolve-repo-root []: nothing -> string {
@@ -728,8 +738,178 @@ def wait-health-ok [health_url: string, service: string, timeout_secs: int]: not
     { ok: false, http_status: $last_http, service_active: $last_active, body: $last_body }
 }
 
+def base-url-from-health [health_url: string]: nothing -> string {
+    $health_url | str trim | str replace -r '/v1/health/?$' '' | str trim --right --char '/'
+}
+
+def http-get-json [url: string, timeout_secs: int = 3]: nothing -> record {
+    let out = (^curl -sS -m $timeout_secs -w "\n%{http_code}" $url | complete)
+    if $out.exit_code != 0 {
+        return { ok: false, http_status: 0, body: null, error: ($out.stderr | str trim) }
+    }
+    let lines = ($out.stdout | lines)
+    let status = (try { $lines | last | str trim | into int } catch { 0 })
+    let text = ($lines | drop 1 | str join "\n")
+    let parsed = (try { $text | from json } catch { null })
+    {
+        ok: (($status == 200) and ($parsed != null))
+        http_status: $status
+        body: $parsed
+        error: (if $status == 200 { "" } else { $"HTTP ($status)" })
+    }
+}
+
+# Capture `error_span_count` and `bottleneck_summary` from GET /v1/otel/spans.
+def capture-otel-snapshot [base_url: string]: nothing -> record {
+    let r = (http-get-json $"($base_url)/v1/otel/spans")
+    if not $r.ok {
+        return {
+            available: false
+            has_error_span_count: false
+            error_span_count: 0
+            top_p95_us: 0
+            top_stage: null
+            error: $r.error
+        }
+    }
+    let b = $r.body
+    {
+        available: true
+        has_error_span_count: ($b.error_span_count? != null)
+        error_span_count: ($b.error_span_count? | default 0 | into int)
+        top_p95_us: ($b.bottleneck_summary?.top_p95_us? | default 0 | into int)
+        top_stage: ($b.bottleneck_summary?.top_stage? | default null)
+        error: ""
+    }
+}
+
+# Issue live requests against /v1/health and /v1/claims so the candidate records fresh spans.
+def run-metric-probes [base_url: string, probe_requests: int]: nothing -> record {
+    mut sent = 0
+    mut failed = 0
+    for _ in 0..<$probe_requests {
+        for route in ["/v1/health" "/v1/claims"] {
+            let r = (http-get-json $"($base_url)($route)")
+            $sent = $sent + 1
+            if not $r.ok {
+                $failed = $failed + 1
+            }
+        }
+    }
+    { sent: $sent, failed: $failed }
+}
+
+# Pure metric-regression verdict: error spans above ceiling, or p95 above ratio ceiling (skipped when BEFORE p95 == 0).
+def evaluate-metric-gate [
+    before: record
+    after: record
+    max_error_spans: int
+    max_p95_ratio_bps: int
+    probe_requests: int
+    probes: record
+]: nothing -> record {
+    mut reasons = []
+    if not $after.available {
+        $reasons = ($reasons | append $"AFTER /v1/otel/spans unavailable: ($after.error)")
+    } else {
+        if not $after.has_error_span_count {
+            $reasons = ($reasons | append "AFTER /v1/otel/spans lacks error_span_count (candidate predates the otel bottleneck summary); failing closed")
+        }
+        if $after.error_span_count > $max_error_spans {
+            $reasons = ($reasons | append $"after error_span_count ($after.error_span_count) > max_error_spans ($max_error_spans)")
+        }
+        if ($before.top_p95_us > 0) and (($after.top_p95_us * 10000) > ($before.top_p95_us * $max_p95_ratio_bps)) {
+            $reasons = ($reasons | append $"after top_p95_us ($after.top_p95_us) exceeds ($max_p95_ratio_bps) bps of before top_p95_us ($before.top_p95_us)")
+        }
+    }
+    let ratio_bps = if $before.top_p95_us > 0 {
+        ($after.top_p95_us * 10000) // $before.top_p95_us
+    } else {
+        null
+    }
+    {
+        schema: $METRIC_GATE_SCHEMA
+        enabled: true
+        passed: ($reasons | is-empty)
+        before_p95_us: $before.top_p95_us
+        after_p95_us: $after.top_p95_us
+        before_top_stage: $before.top_stage
+        after_top_stage: $after.top_stage
+        before_available: $before.available
+        before_error_span_count: $before.error_span_count
+        after_error_span_count: $after.error_span_count
+        p95_ratio_bps: $ratio_bps
+        ratio_check_skipped: ($before.top_p95_us == 0)
+        max_error_spans: $max_error_spans
+        max_p95_ratio_bps: $max_p95_ratio_bps
+        probe_requests: $probe_requests
+        probes_sent: $probes.sent
+        probes_failed: $probes.failed
+        reason: (if ($reasons | is-empty) { "all metric thresholds satisfied" } else { $reasons | str join "; " })
+    }
+}
+
+def metric-gate-disabled []: nothing -> record {
+    {
+        schema: $METRIC_GATE_SCHEMA
+        enabled: false
+        passed: null
+        before_p95_us: null
+        after_p95_us: null
+        after_error_span_count: null
+        reason: "metric gate not enabled (pass --metric-gate)"
+    }
+}
+
+def metric-gate-skipped [before: record, reason: string]: nothing -> record {
+    {
+        schema: $METRIC_GATE_SCHEMA
+        enabled: true
+        passed: false
+        before_p95_us: $before.top_p95_us
+        after_p95_us: null
+        after_error_span_count: null
+        reason: $reason
+    }
+}
+
+# Pure metric-gate verdict over explicit numbers (no network); exits 1 when the gate fails.
+def "main metric-gate-eval" [
+    --before-p95-us: int
+    --after-p95-us: int
+    --after-error-spans: int
+    --max-error-spans: int = $DEFAULT_MAX_ERROR_SPANS
+    --max-p95-ratio-bps: int = $DEFAULT_MAX_P95_RATIO_BPS
+    --json
+] {
+    let before = { available: true, has_error_span_count: true, error_span_count: 0, top_p95_us: $before_p95_us, top_stage: null, error: "" }
+    let after = { available: true, has_error_span_count: true, error_span_count: $after_error_spans, top_p95_us: $after_p95_us, top_stage: null, error: "" }
+    let verdict = (evaluate-metric-gate $before $after $max_error_spans $max_p95_ratio_bps 0 { sent: 0, failed: 0 })
+    if $json { print ($verdict | to json -i 2) } else { print $"metric gate passed=($verdict.passed): ($verdict.reason)" }
+    if not $verdict.passed { exit 1 }
+}
+
+# Read-only metric gate probe against a live endpoint: BEFORE snapshot, live probes, AFTER snapshot, verdict. Never flips or restarts.
+def "main metric-gate-probe" [
+    --endpoint: string = "http://127.0.0.1:8096"
+    --max-error-spans: int = $DEFAULT_MAX_ERROR_SPANS
+    --max-p95-ratio-bps: int = $DEFAULT_MAX_P95_RATIO_BPS
+    --probe-requests: int = $DEFAULT_PROBE_REQUESTS
+    --json
+] {
+    let base = ($endpoint | str trim --right --char '/')
+    let before = (capture-otel-snapshot $base)
+    let probes = (run-metric-probes $base $probe_requests)
+    let after = (capture-otel-snapshot $base)
+    let verdict = (evaluate-metric-gate $before $after $max_error_spans $max_p95_ratio_bps $probe_requests $probes)
+    let report = ($verdict | merge { mutated: false, unit_mutations: 0, endpoint: $base, non_claims: $RELEASE_NON_CLAIMS })
+    if $json { print ($report | to json -i 2) } else { print $"metric gate passed=($verdict.passed): ($verdict.reason)" }
+    if not $verdict.passed { exit 1 }
+}
+
 # Atomically flip current-gen to a candidate store-dir, restart the systemd unit, verify health,
-# and automatically roll back to prev-gen (with zero unit mutations) if the candidate fails health.
+# and automatically roll back to prev-gen (with zero unit mutations) if the candidate fails health
+# or (with --metric-gate) regresses live OTel metrics versus the pre-flip baseline.
 # Exits non-zero when rolled back unless --allow-rollback-exit-zero is explicitly passed.
 def "main rollout-with-rollback" [
     --store-dir: string
@@ -739,12 +919,20 @@ def "main rollout-with-rollback" [
     --prev-link: string = $DEFAULT_PREV_GEN_LINK
     --trusted-pubkey: string = ""
     --health-timeout-secs: int = 8
+    --metric-gate                                        # Gate on BEFORE/AFTER GET /v1/otel/spans regressions
+    --max-error-spans: int = $DEFAULT_MAX_ERROR_SPANS    # Max allowed AFTER error_span_count
+    --max-p95-ratio-bps: int = $DEFAULT_MAX_P95_RATIO_BPS # Max AFTER/BEFORE top_p95_us ratio in bps (12500 = 1.25x)
+    --probe-requests: int = $DEFAULT_PROBE_REQUESTS      # Live probe rounds (health + claims each) before AFTER snapshot
     --allow-rollback-exit-zero
     --json
 ] {
     let prior_target = (read-symlink-target $link)
     let self_script = ($env.CURRENT_FILE | path expand)
     let pubkey_trimmed = ($trusted_pubkey | str trim)
+    let base_url = (base-url-from-health $health_url)
+
+    # BEFORE baseline is captured against the still-running prior generation.
+    let before_snapshot = if $metric_gate { capture-otel-snapshot $base_url } else { null }
 
     mut flip_args = [$self_script "flip-gen" "--store-dir" $store_dir "--link" $link "--prev-link" $prev_link "--json"]
     if ($pubkey_trimmed | is-not-empty) {
@@ -763,7 +951,18 @@ def "main rollout-with-rollback" [
         { ok: false, http_status: 0, service_active: "failed", body: ($restart_out.stderr | str trim) }
     }
 
-    if $candidate_health.ok {
+    let gate = if not $metric_gate {
+        metric-gate-disabled
+    } else if not $candidate_health.ok {
+        metric-gate-skipped $before_snapshot "skipped: candidate failed semantic health before metric probes"
+    } else {
+        let probes = (run-metric-probes $base_url $probe_requests)
+        let after_snapshot = (capture-otel-snapshot $base_url)
+        evaluate-metric-gate $before_snapshot $after_snapshot $max_error_spans $max_p95_ratio_bps $probe_requests $probes
+    }
+    let gate_ok = (not $metric_gate) or ($gate.passed == true)
+
+    if $candidate_health.ok and $gate_ok {
         let report = {
             schema: "kiln2.ca-release-rollout.v1"
             ok: true
@@ -778,16 +977,18 @@ def "main rollout-with-rollback" [
             prior_store_dir: (if ($prior_target | is-not-empty) { $prior_target } else { null })
             active_store_dir: (read-symlink-target $link)
             candidate_health: $candidate_health
+            metric_gate: $gate
             flip_gen: $flip_json
             non_claims: $RELEASE_NON_CLAIMS
         }
-        if $json { print ($report | to json -i 2) } else { print $"rollout OK: ($service) active on ($store_dir) \(unit_mutations=0\)" }
+        if $json { print ($report | to json -i 2) } else { print $"rollout OK: ($service) active on ($store_dir) \(unit_mutations=0, metric_gate=($gate.enabled)\)" }
         return
     }
 
+    let failure_reason = if not $candidate_health.ok { "candidate failed semantic health" } else { $"candidate failed metric gate: ($gate.reason)" }
     let rollback_target = (read-symlink-target $prev_link)
     if ($rollback_target | is-empty) or (not ($rollback_target | path exists)) {
-        error make { msg: $"candidate failed health and no valid prev-gen symlink target exists at ($prev_link)" }
+        error make { msg: $"($failure_reason) and no valid prev-gen symlink target exists at ($prev_link)" }
     }
 
     mut rb_flip_args = [$self_script "flip-gen" "--store-dir" $rollback_target "--link" $link "--prev-link" $prev_link "--json"]
@@ -812,6 +1013,7 @@ def "main rollout-with-rollback" [
         rolled_back: true
         rollback_succeeded: $rb_health.ok
         rollback_provenance_checked: ($pubkey_trimmed | is-not-empty)
+        rollback_reason: $failure_reason
         unit_mutations: 0
         nix_invocations: $NIX_INVOCATIONS
         service: $service
@@ -820,20 +1022,243 @@ def "main rollout-with-rollback" [
         prior_store_dir: $rollback_target
         active_store_dir: (read-symlink-target $link)
         candidate_health: $candidate_health
+        metric_gate: $gate
         rollback_health: $rb_health
         non_claims: $RELEASE_NON_CLAIMS
     }
     if $json {
         print ($report | to json -i 2)
     } else {
-        print $"rollout FAILED candidate ($store_dir) -> auto-rolled back to ($rollback_target) \(rollback_succeeded=($rb_health.ok), unit_mutations=0\)"
+        print $"rollout FAILED candidate ($store_dir) \(($failure_reason)\) -> auto-rolled back to ($rollback_target) \(rollback_succeeded=($rb_health.ok), unit_mutations=0\)"
     }
     if not $rb_health.ok {
         error make { msg: $"automatic rollback to ($rollback_target) failed health check: ($rb_health | to json -r)" }
     }
     if not $allow_rollback_exit_zero {
-        error make { msg: $"candidate ($store_dir) failed health and was rolled back to ($rollback_target)" }
+        error make { msg: $"candidate ($store_dir) rolled back to ($rollback_target): ($failure_reason)" }
     }
+}
+
+def find-kiln2-cli []: nothing -> string {
+    let home = ($env.HOME? | default "" | str trim)
+    let local_hit = if ($home | is-empty) { "" } else {
+        let cand = ($home | path join ".local" "bin" "kiln2")
+        if ($cand | path exists) { $cand } else { "" }
+    }
+    if ($local_hit | is-not-empty) { return $local_hit }
+    (which kiln2 | get -o 0.path | default "")
+}
+
+# One `kiln2 iroh-rpc` call over /onix/kiln2-ctrl/1; never shells out to ssh.
+def quic-ctrl-call [peer: string, action: string, payload: record, secret_key_file: string, timeout_ms: int]: nothing -> record {
+    let kiln2_bin = (find-kiln2-cli)
+    if ($kiln2_bin | is-empty) {
+        return { ok: false, data: {}, error: "kiln2 binary not found for iroh-rpc" }
+    }
+    mut args = ["iroh-rpc" "--peer" $peer "--action" $action "--timeout-ms" ($timeout_ms | into string)]
+    if ($payload | columns | is-not-empty) {
+        $args = ($args | append ["--payload-json" ($payload | to json -r)])
+    }
+    if ($secret_key_file | is-not-empty) {
+        $args = ($args | append ["--secret-key-file" $secret_key_file])
+    }
+    let out = (^$kiln2_bin ...$args | complete)
+    if $out.exit_code != 0 {
+        return { ok: false, data: {}, error: $"kiln2 iroh-rpc ($action) failed \(exit=($out.exit_code)\): ($out.stderr | str trim) ($out.stdout | str trim)" }
+    }
+    let parsed = (try { $out.stdout | str trim | from json } catch { null })
+    if $parsed == null {
+        return { ok: false, data: {}, error: $"invalid JSON from kiln2 iroh-rpc ($action)" }
+    }
+    if ($parsed.ok? | default true) == false {
+        return { ok: false, data: $parsed, error: ($parsed.error? | default $"iroh-rpc ($action) returned ok=false") }
+    }
+    { ok: true, data: $parsed, error: "" }
+}
+
+def quic-wait-health [peer: string, secret_key_file: string, timeout_secs: int]: nothing -> record {
+    let attempts = ([$timeout_secs 1] | math max)
+    mut last = { ok: false, data: {}, error: "no attempt" }
+    for _ in 0..<$attempts {
+        let r = (quic-ctrl-call $peer "health" {} $secret_key_file 3000)
+        $last = $r
+        if $r.ok and (($r.data.status? | default "ok") == "ok") and (($r.data.redb_durable? | default true) == true) {
+            return { ok: true, data: $r.data, error: "" }
+        }
+        sleep 1sec
+    }
+    { ok: false, data: $last.data, error: $last.error }
+}
+
+# Zero-SSH remote rollout over Iroh QUIC `/onix/kiln2-ctrl/1`: promote-store -> flip-gen -> QUIC health,
+# with automatic QUIC rollback to prior_store_dir when post-flip health fails.
+def "main remote-rollout-quic" [
+    --peer: string                       # <ENDPOINT_ID_HEX>@<IP:PORT> of the remote kiln2 control plane
+    --store-dir: string                  # Remote store dir of the candidate generation
+    --link: string = $DEFAULT_CURRENT_GEN_LINK
+    --prev-link: string = $DEFAULT_PREV_GEN_LINK
+    --service: string = "kiln2.service"
+    --trusted-pubkey: string = ""
+    --secret-key-file: string = ""
+    --health-timeout-secs: int = 15
+    --timeout-ms: int = 30000
+    --metric-gate                        # Gate the QUIC flip on BEFORE/AFTER GET /v1/otel/spans of --metric-endpoint
+    --metric-endpoint: string = ""       # Remote kiln2 HTTP base (read-only GETs, no SSH), e.g. http://100.108.13.4:8096
+    --max-error-spans: int = $DEFAULT_MAX_ERROR_SPANS
+    --max-p95-ratio-bps: int = $DEFAULT_MAX_P95_RATIO_BPS
+    --probe-requests: int = $DEFAULT_PROBE_REQUESTS
+    --dry-run
+    --json
+] {
+    if $metric_gate and ($metric_endpoint | str trim | is-empty) {
+        error make { msg: "--metric-gate requires --metric-endpoint <remote kiln2 HTTP base>" }
+    }
+    let metric_base = ($metric_endpoint | str trim | str trim --right --char '/')
+    let pubkey_trimmed = ($trusted_pubkey | str trim)
+    let promote_payload = ({ store_dir: $store_dir } | merge (if ($pubkey_trimmed | is-not-empty) { { trusted_pubkey: $pubkey_trimmed } } else { {} }))
+    let flip_payload = ({ store_dir: $store_dir, link: $link, prev_link: $prev_link, service: $service, restart: true } | merge (if ($pubkey_trimmed | is-not-empty) { { trusted_pubkey: $pubkey_trimmed } } else { {} }))
+
+    if $dry_run {
+        let plan = {
+            schema: "kiln2.ca-release-remote-rollout-quic.v1"
+            ok: true
+            dry_run: true
+            transport: "iroh-quic /onix/kiln2-ctrl/1"
+            ssh_invocations: 0
+            peer: $peer
+            plan: [
+                { step: 1, action: "promote-store", payload: $promote_payload }
+                { step: 2, action: "flip-gen", payload: $flip_payload }
+                { step: 3, action: "health", gate: "status == ok && redb_durable == true", timeout_secs: $health_timeout_secs }
+                { step: 4, action: "metric-gate", enabled: $metric_gate, endpoint: $metric_base, max_error_spans: $max_error_spans, max_p95_ratio_bps: $max_p95_ratio_bps, probe_requests: $probe_requests }
+                { step: 5, action: "flip-gen", on: "health or metric-gate failure", payload: "prior_store_dir returned by step 2 (automatic QUIC rollback)" }
+            ]
+            non_claims: $RELEASE_NON_CLAIMS
+        }
+        if $json { print ($plan | to json -i 2) } else { print $"remote-rollout-quic dry-run: 5 QUIC steps to ($peer), ssh_invocations=0" }
+        return
+    }
+
+    let before_snapshot = if $metric_gate { capture-otel-snapshot $metric_base } else { null }
+    let promote = (quic-ctrl-call $peer "promote-store" $promote_payload $secret_key_file $timeout_ms)
+    if not $promote.ok {
+        let report = {
+            schema: "kiln2.ca-release-remote-rollout-quic.v1"
+            ok: false
+            stage: "promote-store"
+            rolled_back: false
+            ssh_invocations: 0
+            peer: $peer
+            candidate_store_dir: $store_dir
+            error: $promote.error
+            non_claims: $RELEASE_NON_CLAIMS
+        }
+        if $json { print ($report | to json -i 2) }
+        error make { msg: $"remote promote-store over QUIC failed: ($promote.error)" }
+    }
+
+    let flip = (quic-ctrl-call $peer "flip-gen" $flip_payload $secret_key_file $timeout_ms)
+    if not $flip.ok {
+        let report = {
+            schema: "kiln2.ca-release-remote-rollout-quic.v1"
+            ok: false
+            stage: "flip-gen"
+            rolled_back: false
+            ssh_invocations: 0
+            peer: $peer
+            candidate_store_dir: $store_dir
+            promote_store: $promote.data
+            error: $flip.error
+            non_claims: $RELEASE_NON_CLAIMS
+        }
+        if $json { print ($report | to json -i 2) }
+        error make { msg: $"remote flip-gen over QUIC failed: ($flip.error)" }
+    }
+    let prior_store_dir = (
+        $flip.data.prior_store_dir?
+        | default ($flip.data.links?.observed_current_target? | default ($promote.data.prior_store_dir? | default ""))
+        | into string
+        | str trim
+    )
+
+    let health = (quic-wait-health $peer $secret_key_file $health_timeout_secs)
+    let gate = if not $metric_gate {
+        metric-gate-disabled
+    } else if not $health.ok {
+        metric-gate-skipped $before_snapshot "skipped: candidate failed QUIC health before metric probes"
+    } else {
+        let probes = (run-metric-probes $metric_base $probe_requests)
+        let after_snapshot = (capture-otel-snapshot $metric_base)
+        evaluate-metric-gate $before_snapshot $after_snapshot $max_error_spans $max_p95_ratio_bps $probe_requests $probes
+    }
+    let gate_ok = (not $metric_gate) or ($gate.passed == true)
+    if $health.ok and $gate_ok {
+        let report = {
+            schema: "kiln2.ca-release-remote-rollout-quic.v1"
+            ok: true
+            rolled_back: false
+            rollback_succeeded: false
+            ssh_invocations: 0
+            unit_mutations: 0
+            nix_invocations: $NIX_INVOCATIONS
+            transport: "iroh-quic /onix/kiln2-ctrl/1"
+            peer: $peer
+            candidate_store_dir: $store_dir
+            prior_store_dir: (if ($prior_store_dir | is-not-empty) { $prior_store_dir } else { null })
+            promote_store: $promote.data
+            flip_gen: $flip.data
+            candidate_health: $health.data
+            metric_gate: $gate
+            non_claims: $RELEASE_NON_CLAIMS
+        }
+        if $json { print ($report | to json -i 2) } else { print $"remote-rollout-quic OK: ($peer) active on ($store_dir) \(ssh_invocations=0\)" }
+        return
+    }
+
+    if ($prior_store_dir | is-empty) {
+        let report = {
+            schema: "kiln2.ca-release-remote-rollout-quic.v1"
+            ok: false
+            stage: "health"
+            rolled_back: false
+            rollback_succeeded: false
+            ssh_invocations: 0
+            peer: $peer
+            candidate_store_dir: $store_dir
+            prior_store_dir: null
+            error: $"candidate failed QUIC health and remote flip-gen returned no prior_store_dir to roll back to: ($health.error)"
+            non_claims: $RELEASE_NON_CLAIMS
+        }
+        if $json { print ($report | to json -i 2) }
+        error make { msg: $report.error }
+    }
+
+    let rb_payload = ({ store_dir: $prior_store_dir, link: $link, prev_link: $prev_link, service: $service, restart: true } | merge (if ($pubkey_trimmed | is-not-empty) { { trusted_pubkey: $pubkey_trimmed } } else { {} }))
+    let rb_flip = (quic-ctrl-call $peer "flip-gen" $rb_payload $secret_key_file $timeout_ms)
+    let rb_health = if $rb_flip.ok { quic-wait-health $peer $secret_key_file $health_timeout_secs } else { { ok: false, data: {}, error: $rb_flip.error } }
+    let report = {
+        schema: "kiln2.ca-release-remote-rollout-quic.v1"
+        ok: false
+        candidate_ok: false
+        rolled_back: true
+        rollback_succeeded: $rb_health.ok
+        ssh_invocations: 0
+        unit_mutations: 0
+        nix_invocations: $NIX_INVOCATIONS
+        transport: "iroh-quic /onix/kiln2-ctrl/1"
+        peer: $peer
+        candidate_store_dir: $store_dir
+        prior_store_dir: $prior_store_dir
+        candidate_health_error: $health.error
+        metric_gate: $gate
+        rollback_reason: (if not $health.ok { "candidate failed QUIC health" } else { $"candidate failed metric gate: ($gate.reason)" })
+        rollback_flip_gen: $rb_flip.data
+        rollback_health: $rb_health.data
+        rollback_error: $rb_health.error
+        non_claims: $RELEASE_NON_CLAIMS
+    }
+    if $json { print ($report | to json -i 2) } else { print $"remote-rollout-quic FAILED health -> QUIC rollback to ($prior_store_dir) \(rollback_succeeded=($rb_health.ok), ssh_invocations=0\)" }
+    error make { msg: $"candidate ($store_dir) failed QUIC health on ($peer); rolled back to ($prior_store_dir) \(rollback_succeeded=($rb_health.ok)\)" }
 }
 
 def main [] {

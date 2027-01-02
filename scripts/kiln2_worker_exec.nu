@@ -22,6 +22,19 @@
 #      in `kiln2` CAS (`POST /v1/cas/put`), lands `auto_merge_ready` via strict fast-forward to
 #      `main` (or stages TCB Cairns via `POST /v1/changes` awaiting Ban-5 operator steering), and
 #      runs best-effort post-land `mneme lab ingest` on `*-lab` repositories.
+#
+# Failure handling: cargo/agy failures are reported via `extract-failure-tail` (anchored on
+# `failures:` / `error:` / `FAILED`, never a blind head slice) and classified into
+# `infra_retryable` | `timeout_extendable` | `code_failure`. Only `code_failure` walks the
+# poison-pill quarantine ladder and is eligible for ONE bounded Stage 6 `agy` self-heal turn;
+# transient classes record short backoff (timeouts double the next agy budget, capped).
+#
+# Placement: with `--prefer-remote`, a healthy remote `placement_host` runs the agy turn in an
+# isolated remote worktree anchored at the exact local base commit and returns a patch; every
+# gate is then re-run locally. Fallbacks are explicit (`remote_fallback_reason`), never silent.
+#
+# Receipts carry a fail-closed Quantitative Proof Card (`kiln2.proof-card.v1`) and a best-effort
+# CAS test receipt (`kiln2.test-receipt.v1`, `test_receipt_cas_b3`).
 
 const WORKER_SCHEMA = "kiln2.autonomous-worker-exec.v1"
 const DELIVERY_BUNDLE_SCHEMA = "kiln2.change-delivery.v1"
@@ -52,6 +65,55 @@ const POISON_PILL_PATTERNS = [
     "hosted package job"
 ]
 const BACKOFF_SCHEDULE_SECS = [1800, 7200, 28800]
+const TEST_RECEIPT_SCHEMA = "kiln2.test-receipt.v1"
+const TEST_RECEIPT_INDEX_MAX = 256
+const PROOF_CARD_SCHEMA = "kiln2.proof-card.v1"
+const FAILURE_TAIL_MAX_CHARS = 1600
+const SELF_HEAL_TIMEOUT_SECS = 300
+# Adaptive agy timeout ladder: a `timeout_extendable` failure doubles the next attempt's
+# budget for that Cairn key (recorded in the quarantine table), capped here.
+const ADAPTIVE_TIMEOUT_CAP_SECS = 1800
+# Typed failure classes (exhaustive; every classifier branch returns one of these).
+const FAILURE_CLASSES = ["infra_retryable", "timeout_extendable", "code_failure"]
+# Transient backoff per class; never counts toward poison-pill quarantine.
+const TRANSIENT_BACKOFF_SECS = { infra_retryable: 300, timeout_extendable: 0 }
+const TIMEOUT_EXTENDABLE_PATTERNS = [
+    "print_timeout"
+    "print-timeout"
+    "deadline_exceeded"
+    "deadline exceeded"
+]
+# Bare "lock" is deliberately excluded: cargo prints "Blocking waiting for file lock" on every
+# contended build, which would misclassify genuine compile failures as infra.
+const INFRA_RETRYABLE_PATTERNS = [
+    "libz.so"
+    "no such file or directory"
+    "address already in use"
+    "could not acquire lock"
+    "failed to acquire lock"
+    "failed to lock"
+    "lock file"
+    "resource temporarily unavailable"
+    "connection refused"
+    "connection reset by peer"
+    "no space left on device"
+    "too many open files"
+    "spurious network error"
+]
+# Failure-tail anchors in priority order (first matching pattern wins).
+const FAILURE_ANCHOR_PATTERNS = [
+    '^failures:\s*$'
+    '^error(\[E[0-9]+\])?:'
+    'FAILED'
+    'panicked at'
+]
+const REMOTE_DISPATCH_MODES = [
+    "local_placement"
+    "local_remote_not_requested"
+    "remote_agy_patch_local_verify"
+    "local_fallback"
+]
+const DEFAULT_REMOTE_SSH_USER = "brittonr"
 const WORKER_NON_CLAIMS = [
     "autonomous worker lands only non-TCB auto_merge_ready Cairns; Ban-5/TCB changes staged via --allow-tcb-stage never push to main and require native kiln2 Ban-5 operator steering",
     "passing cargo test and clippy in an isolated worktree proves local compilation and unit/integration checks, not multi-host production soak",
@@ -194,6 +256,494 @@ def put-cas-json-best-effort [kiln2_bin: string, socket: string, doc: record]: n
     } catch {
         ""
     }
+}
+
+# Extract the actionable failure tail from cargo/agy output instead of a blind head slice.
+# Anchors on the first `failures:` / `error:` / `FAILED` / `panicked at` line (priority order)
+# and keeps `max_chars` from there; with no anchor, keeps the last `max_chars` chars.
+def extract-failure-tail [stdout: string, stderr: string, max_chars: int = 1600]: nothing -> string {
+    let cap = if $max_chars < 80 { 80 } else { $max_chars }
+    let all_lines = (($stdout | lines) | append ($stderr | lines))
+    if ($all_lines | is-empty) {
+        return ""
+    }
+    mut anchor = -1
+    for marker in $FAILURE_ANCHOR_PATTERNS {
+        if $anchor < 0 {
+            let hit = ($all_lines | enumerate | where {|row| $row.item =~ $marker } | get -o 0.index)
+            if $hit != null {
+                $anchor = $hit
+            }
+        }
+    }
+    if $anchor >= 0 {
+        let text = ($all_lines | skip $anchor | first 400 | str join "\n")
+        let chars = ($text | split chars)
+        if ($chars | length) > $cap { $chars | first $cap | str join } else { $text }
+    } else {
+        let text = ($all_lines | last 400 | str join "\n")
+        let chars = ($text | split chars)
+        if ($chars | length) > $cap { $chars | last $cap | str join } else { $text }
+    }
+}
+
+# Classify a failure tail into exactly one of FAILURE_CLASSES.
+# Order: timeout markers, then definitive rustc `error[E....]` compile errors (always code),
+# then infra markers, else code_failure.
+def classify-failure-text [text: string]: nothing -> string {
+    let lower = ($text | str lowercase)
+    let cls = if ($TIMEOUT_EXTENDABLE_PATTERNS | any {|p| $lower | str contains $p }) {
+        "timeout_extendable"
+    } else if ($text =~ 'error\[E[0-9]+\]') {
+        "code_failure"
+    } else if ($INFRA_RETRYABLE_PATTERNS | any {|p| $lower | str contains $p }) {
+        "infra_retryable"
+    } else {
+        "code_failure"
+    }
+    if not ($cls in $FAILURE_CLASSES) {
+        error make { msg: $"classifier produced unknown failure class: ($cls)" }
+    }
+    $cls
+}
+
+def failure-class-is-transient [cls: string]: nothing -> bool {
+    match $cls {
+        "infra_retryable" => true
+        "timeout_extendable" => true
+        "code_failure" => false
+        _ => (error make { msg: $"unknown failure class: ($cls)" })
+    }
+}
+
+def run-cargo-gate [wt_path: string, cargo_env: record, gate: string]: nothing -> record {
+    let t0 = (now-ms)
+    let res = match $gate {
+        "test" => (do { cd $wt_path; with-env $cargo_env { ^cargo test | complete } })
+        "clippy" => (do { cd $wt_path; with-env $cargo_env { ^cargo clippy --workspace --lib --bins -- -D warnings | complete } })
+        _ => (error make { msg: $"unknown cargo gate: ($gate)" })
+    }
+    {
+        exit_code: $res.exit_code
+        stdout: $res.stdout
+        stderr: $res.stderr
+        elapsed_ms: ((now-ms) - $t0)
+    }
+}
+
+def run-agy-turn [agy_bin: string, wt_path: string, agy_env: record, prompt: string, timeout_secs: int]: nothing -> record {
+    do {
+        cd $wt_path
+        with-env $agy_env {
+            ^$agy_bin --dangerously-skip-permissions --disable-slash-commands --new-project --print-timeout $"($timeout_secs)s" --output-format text $"-p=($prompt)" | complete
+        }
+    }
+}
+
+# Bounded 1-turn autonomous agy repair fed with the exact extracted failure tail.
+def stage6-self-heal [
+    agy_bin: string
+    wt_path: string
+    target_dir: string
+    holder: string
+    gate: string
+    failure_tail: string
+]: nothing -> record {
+    let t0 = (now-ms)
+    let prompt = (
+        "The independent kiln2 Stage 6 `cargo " + $gate + "` gate FAILED in " + $wt_path + ".\n"
+        + "Fix the ROOT CAUSE of every failure below with minimal, idiomatic Rust edits inside " + $wt_path + " only.\n"
+        + "Never add `#[allow(...)]` lint suppressions, never delete or #[ignore] failing tests, never weaken assertions.\n"
+        + "NEVER run nix commands, git commit, git push, or spawn background tasks.\n"
+        + "Iterate with fast targeted crate tests first (`cargo test -p <changed_crate>`), then run in foreground:\n"
+        + "  CARGO_TARGET_DIR=" + $target_dir + " CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo test\n"
+        + "  CARGO_TARGET_DIR=" + $target_dir + " CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo clippy --workspace --lib --bins -- -D warnings\n"
+        + "  cargo fmt --all\n"
+        + "kiln2 re-runs the full workspace gates independently after this turn.\n\n"
+        + "--- EXTRACTED FAILURE TAIL (cargo " + $gate + ") ---\n"
+        + $failure_tail + "\n"
+    )
+    let heal_env = (build-cargo-env $target_dir { KILN2_HOLDER: $holder })
+    let res = (run-agy-turn $agy_bin $wt_path $heal_env $prompt $SELF_HEAL_TIMEOUT_SECS)
+    {
+        attempted: true
+        gate: $gate
+        failure_tail_b3: (blake3-text $failure_tail)
+        agy_exit_code: $res.exit_code
+        agy_failure_tail: (if $res.exit_code == 0 { "" } else { extract-failure-tail $res.stdout $res.stderr 600 })
+        elapsed_ms: ((now-ms) - $t0)
+    }
+}
+
+def stage6-result [
+    ok: bool
+    failed_gate: string
+    failure_class: string
+    failure_tail: string
+    test_res: record
+    clippy_res: record
+    cargo_test_ms: int
+    cargo_clippy_ms: int
+    self_heal: record
+]: nothing -> record {
+    {
+        ok: $ok
+        failed_gate: $failed_gate
+        failure_class: $failure_class
+        failure_tail: $failure_tail
+        test_res: $test_res
+        clippy_res: $clippy_res
+        cargo_test_ms: $cargo_test_ms
+        cargo_clippy_ms: $cargo_clippy_ms
+        self_heal: $self_heal
+    }
+}
+
+# Stage 6: independent cargo test + clippy with a single bounded autonomous self-heal turn
+# shared across both gates, only for `code_failure` (never for infra/timeout classes).
+def run-stage6-gates [
+    wt_path: string
+    target_dir: string
+    cargo_env: record
+    agy_bin: string
+    holder: string
+    allow_self_heal: bool
+]: nothing -> record {
+    let empty_gate = { exit_code: -1, stdout: "", stderr: "", elapsed_ms: 0 }
+    mut heal = { attempted: false, gate: "", failure_tail_b3: "", agy_exit_code: 0, agy_failure_tail: "", elapsed_ms: 0, reverify_ok: false }
+    mut test_res = (run-cargo-gate $wt_path $cargo_env "test")
+    mut test_ms = $test_res.elapsed_ms
+    if $test_res.exit_code != 0 {
+        let tail = (extract-failure-tail $test_res.stdout $test_res.stderr $FAILURE_TAIL_MAX_CHARS)
+        let cls = (classify-failure-text $tail)
+        if ($cls != "code_failure") or (not $allow_self_heal) {
+            return (stage6-result false "test" $cls $tail $test_res $empty_gate $test_ms 0 $heal)
+        }
+        $heal = ((stage6-self-heal $agy_bin $wt_path $target_dir $holder "test" $tail) | upsert reverify_ok false)
+        let _fmt = (do { cd $wt_path; with-env $cargo_env { ^cargo fmt --all | complete } })
+        $test_res = (run-cargo-gate $wt_path $cargo_env "test")
+        $test_ms = ($test_ms + $test_res.elapsed_ms)
+        if $test_res.exit_code != 0 {
+            let tail2 = (extract-failure-tail $test_res.stdout $test_res.stderr $FAILURE_TAIL_MAX_CHARS)
+            return (stage6-result false "test" (classify-failure-text $tail2) $tail2 $test_res $empty_gate $test_ms 0 $heal)
+        }
+    }
+    mut clippy_res = (run-cargo-gate $wt_path $cargo_env "clippy")
+    mut clippy_ms = $clippy_res.elapsed_ms
+    if $clippy_res.exit_code != 0 {
+        let tail = (extract-failure-tail $clippy_res.stdout $clippy_res.stderr $FAILURE_TAIL_MAX_CHARS)
+        let cls = (classify-failure-text $tail)
+        if ($cls != "code_failure") or (not $allow_self_heal) or $heal.attempted {
+            return (stage6-result false "clippy" $cls $tail $test_res $clippy_res $test_ms $clippy_ms $heal)
+        }
+        $heal = ((stage6-self-heal $agy_bin $wt_path $target_dir $holder "clippy" $tail) | upsert reverify_ok false)
+        let _fmt = (do { cd $wt_path; with-env $cargo_env { ^cargo fmt --all | complete } })
+        # A repair may regress tests: re-verify BOTH gates independently.
+        $test_res = (run-cargo-gate $wt_path $cargo_env "test")
+        $test_ms = ($test_ms + $test_res.elapsed_ms)
+        if $test_res.exit_code != 0 {
+            let tail2 = (extract-failure-tail $test_res.stdout $test_res.stderr $FAILURE_TAIL_MAX_CHARS)
+            return (stage6-result false "test" (classify-failure-text $tail2) $tail2 $test_res $clippy_res $test_ms $clippy_ms $heal)
+        }
+        $clippy_res = (run-cargo-gate $wt_path $cargo_env "clippy")
+        $clippy_ms = ($clippy_ms + $clippy_res.elapsed_ms)
+        if $clippy_res.exit_code != 0 {
+            let tail2 = (extract-failure-tail $clippy_res.stdout $clippy_res.stderr $FAILURE_TAIL_MAX_CHARS)
+            return (stage6-result false "clippy" (classify-failure-text $tail2) $tail2 $test_res $clippy_res $test_ms $clippy_ms $heal)
+        }
+    }
+    let final_heal = if $heal.attempted { $heal | upsert reverify_ok true } else { $heal }
+    stage6-result true "" "" "" $test_res $clippy_res $test_ms $clippy_ms $final_heal
+}
+
+def count-tests [test_stdout: string]: nothing -> record {
+    let rows = (
+        $test_stdout
+        | lines
+        | where {|l| $l | str contains "test result:" }
+        | parse --regex 'test result: \w+\. (?P<passed>[0-9]+) passed; (?P<failed>[0-9]+) failed'
+    )
+    {
+        passed: (if ($rows | is-empty) { 0 } else { $rows | get passed | each {|v| $v | into int } | math sum })
+        failed: (if ($rows | is-empty) { 0 } else { $rows | get failed | each {|v| $v | into int } | math sum })
+    }
+}
+
+def count-clippy-warnings [clippy_stdout: string, clippy_stderr: string]: nothing -> int {
+    (($clippy_stdout | lines) | append ($clippy_stderr | lines))
+    | where {|l| ($l =~ '^warning: ') and (not ($l | str contains " generated ")) }
+    | length
+}
+
+def is-test-path [path: string]: nothing -> bool {
+    ($path | str starts-with "tests/") or ($path | str contains "/tests/") or ($path | str ends-with "_test.rs") or ($path | str ends-with "_tests.rs") or ($path | str ends-with "/tests.rs") or ($path | str starts-with "benches/") or ($path | str contains "/benches/")
+}
+
+def is-doc-or-spec-path [path: string]: nothing -> bool {
+    ($path | str starts-with ".cairn/") or ($path | str ends-with ".md")
+}
+
+# Quantitative diff stats from `git diff --numstat HEAD~1 HEAD` (falls back to `git show --numstat`
+# for a root commit). Binary files (`-`) count as 0 lines.
+def compute-diff-numstat [wt_path: string]: nothing -> record {
+    let res = (^git -C $wt_path diff --numstat HEAD~1 HEAD | complete)
+    let raw = if $res.exit_code == 0 {
+        $res.stdout
+    } else {
+        (^git -C $wt_path show --numstat --format= HEAD | complete | get stdout)
+    }
+    let rows = (
+        $raw
+        | lines
+        | where {|l| $l | str trim | is-not-empty }
+        | each {|l|
+            let cols = ($l | split row "\t")
+            let add_raw = ($cols | get -o 0 | default "0")
+            let del_raw = ($cols | get -o 1 | default "0")
+            {
+                path: ($cols | skip 2 | str join "\t")
+                added: (if ($add_raw =~ '^[0-9]+$') { $add_raw | into int } else { 0 })
+                removed: (if ($del_raw =~ '^[0-9]+$') { $del_raw | into int } else { 0 })
+            }
+        }
+    )
+    let tests = ($rows | where {|r| is-test-path $r.path })
+    let docs = ($rows | where {|r| (not (is-test-path $r.path)) and (is-doc-or-spec-path $r.path) })
+    let prod = ($rows | where {|r| (not (is-test-path $r.path)) and (not (is-doc-or-spec-path $r.path)) })
+    let sum_col = {|tbl, col| if ($tbl | is-empty) { 0 } else { $tbl | get $col | math sum } }
+    {
+        changed_file_count: ($rows | length)
+        prod_loc_added: (do $sum_col $prod "added")
+        prod_loc_removed: (do $sum_col $prod "removed")
+        test_loc_added: (do $sum_col $tests "added")
+        test_loc_removed: (do $sum_col $tests "removed")
+        doc_spec_loc_added: (do $sum_col $docs "added")
+    }
+}
+
+def build-proof-card [
+    numstat: record
+    test_stdout: string
+    clippy_stdout: string
+    clippy_stderr: string
+    rustc_store_path: string
+    elapsed_secs: int
+    test_receipt_cache_hit: bool
+    cached_tests_passed_total: int
+]: nothing -> record {
+    let counts = (count-tests $test_stdout)
+    let passed = if $test_receipt_cache_hit { $cached_tests_passed_total } else { $counts.passed }
+    let card = {
+        schema: $PROOF_CARD_SCHEMA
+        prod_loc_added: $numstat.prod_loc_added
+        prod_loc_removed: $numstat.prod_loc_removed
+        test_loc_added: $numstat.test_loc_added
+        test_loc_removed: $numstat.test_loc_removed
+        doc_spec_loc_added: $numstat.doc_spec_loc_added
+        tests_passed_total: $passed
+        tests_failed_total: $counts.failed
+        clippy_warnings: (count-clippy-warnings $clippy_stdout $clippy_stderr)
+        changed_file_count: $numstat.changed_file_count
+        rustc_store_path: $rustc_store_path
+        elapsed_secs: $elapsed_secs
+        test_receipt_cache_hit: $test_receipt_cache_hit
+    }
+    # Fail closed: a landed/staged proof card must attest a green gate.
+    if ($card.tests_failed_total != 0) or ($card.clippy_warnings != 0) {
+        error make { msg: $"proof card invariant violated: tests_failed_total=($card.tests_failed_total) clippy_warnings=($card.clippy_warnings)" }
+    }
+    $card
+}
+
+def test-receipt-cache-key [base_head_sha: string, workspace_tree_b3: string, rustc_store_path: string, changed_files: list<string>]: nothing -> string {
+    let files = ($changed_files | sort | str join "\n")
+    blake3-text $"($TEST_RECEIPT_SCHEMA)\n($base_head_sha)\n($workspace_tree_b3)\n($rustc_store_path)\n($files)"
+}
+
+def load-test-receipt-index [path: string]: nothing -> record {
+    if not ($path | path exists) {
+        return { schema: $"($TEST_RECEIPT_SCHEMA)-index", entries: [] }
+    }
+    try {
+        let doc = (open $path)
+        { schema: $"($TEST_RECEIPT_SCHEMA)-index", entries: ($doc.entries? | default []) }
+    } catch {
+        { schema: $"($TEST_RECEIPT_SCHEMA)-index", entries: [] }
+    }
+}
+
+# Best-effort lookup of a previously green gate receipt for the identical (base, tree, toolchain, files).
+def lookup-test-receipt [index_path: string, cache_key: string]: nothing -> record {
+    let idx = (load-test-receipt-index $index_path)
+    let hit = ($idx.entries | where {|e| ($e.cache_key? | default "") == $cache_key } | get -o 0)
+    if $hit == null {
+        return { hit: false }
+    }
+    let cas_b3 = ($hit.cas_b3? | default "")
+    if not ($cas_b3 =~ '^b3:[0-9a-f]{64}$') {
+        return { hit: false }
+    }
+    $hit | upsert hit true
+}
+
+def store-test-receipt [
+    kiln2_bin: string
+    socket: string
+    index_path: string
+    receipt: record
+]: nothing -> string {
+    let cas_b3 = (put-cas-json-best-effort $kiln2_bin $socket $receipt)
+    if ($cas_b3 | is-empty) {
+        return ""
+    }
+    try {
+        let idx = (load-test-receipt-index $index_path)
+        let entry = {
+            cache_key: $receipt.cache_key
+            cas_b3: $cas_b3
+            test_digest: $receipt.test_digest
+            clippy_digest: $receipt.clippy_digest
+            test_summary: $receipt.test_summary
+            tests_passed_total: $receipt.tests_passed_total
+            stored_at_secs: (date now | format date "%s" | into int)
+        }
+        let next = (
+            $idx.entries
+            | where {|e| ($e.cache_key? | default "") != $receipt.cache_key }
+            | append $entry
+            | last $TEST_RECEIPT_INDEX_MAX
+        )
+        write-json-atomic $index_path { schema: $"($TEST_RECEIPT_SCHEMA)-index", entries: $next }
+    } catch { }
+    $cas_b3
+}
+
+def resolve-local-host []: nothing -> string {
+    let h = (try { sys host | get -o hostname | default "" } catch { "" })
+    if ($h | is-empty) { ($env.HOSTNAME? | default "" | str trim) } else { $h | str trim }
+}
+
+def remote-nu-prelude [payload: record]: nothing -> string {
+    let b64 = ($payload | to json --raw | encode base64)
+    (
+        "$env.PATH = ($env.PATH | prepend [($env.HOME | path join '.local' 'bin') ($env.HOME | path join '.nix-profile' 'bin') '/run/current-system/sw/bin'])\n"
+        + "let p = ('" + $b64 + "' | decode base64 | decode utf-8 | from json)\n"
+        + "let parts = ($p.repo | split row '/')\n"
+        + "let c1 = ($env.HOME | path join 'git' ($parts | get 0) ($parts | get 1))\n"
+        + "let c2 = ($env.HOME | path join 'git' ($parts | get 1))\n"
+        + "let repo_dir = if ($c1 | path exists) { $c1 } else if ($c2 | path exists) { $c2 } else { '' }\n"
+        + "let agy_bin = ([($env.HOME | path join '.local' 'bin' 'agy') ($env.HOME | path join '.nix-profile' 'bin' 'agy')] | where {|x| $x | path exists } | get -o 0 | default (which agy | get -o 0.path | default ''))\n"
+        + "let gc_bin = (which onix-worktree-gc | get -o 0.path | default '')\n"
+    )
+}
+
+def run-remote-nu [ssh_target: string, script: string, connect_timeout_secs: int]: nothing -> record {
+    let res = (try {
+        $script | ^ssh -o BatchMode=yes -o $"ConnectTimeout=($connect_timeout_secs)" $ssh_target nu --no-config-file /dev/stdin | complete
+    } catch {
+        { exit_code: 255, stdout: "", stderr: "ssh invocation failed" }
+    })
+    if $res.exit_code != 0 {
+        return { ok: false, transport_error: (extract-failure-tail $res.stdout $res.stderr 400), doc: {} }
+    }
+    let doc = (try { $res.stdout | lines | where {|l| $l | str starts-with "{" } | last | from json } catch { null })
+    if $doc == null {
+        return { ok: false, transport_error: "invalid_remote_json", doc: {} }
+    }
+    { ok: true, transport_error: "", doc: $doc }
+}
+
+# Read-only viability probe: remote must have agy, onix-worktree-gc, and a repo checkout.
+def probe-remote-host [ssh_target: string, repo: string]: nothing -> record {
+    let script = (
+        (remote-nu-prelude { repo: $repo })
+        + "print ({ home: $env.HOME, repo_dir: $repo_dir, agy_bin: $agy_bin, gc_bin: $gc_bin } | to json --raw)\n"
+    )
+    let out = (run-remote-nu $ssh_target $script 5)
+    if not $out.ok {
+        return { viable: false, reason: $"remote_probe_ssh_failed: ($out.transport_error)", home: "", repo_dir: "" }
+    }
+    let d = $out.doc
+    let reason = if ($d.agy_bin? | default "" | is-empty) {
+        "remote_agy_missing"
+    } else if ($d.repo_dir? | default "" | is-empty) {
+        "remote_repo_checkout_missing"
+    } else if ($d.gc_bin? | default "" | is-empty) {
+        "remote_onix_worktree_gc_missing"
+    } else {
+        ""
+    }
+    { viable: ($reason | is-empty), reason: $reason, home: ($d.home? | default ""), repo_dir: ($d.repo_dir? | default "") }
+}
+
+# Remote agy implementation turn in an isolated remote worktree anchored at the exact local base
+# commit; returns a binary patch for LOCAL independent verification (never trusts remote gates).
+# `stage` distinguishes pre-agy infrastructure failures (eligible for clean local fallback) from
+# agy execution outcomes.
+def run-remote-agy-patch [
+    ssh_target: string
+    repo: string
+    slug: string
+    base_branch: string
+    base_sha: string
+    holder: string
+    prompt_template: string
+    timeout_secs: int
+]: nothing -> record {
+    let payload = {
+        repo: $repo
+        slug: $slug
+        base_branch: $base_branch
+        base_sha: $base_sha
+        holder: $holder
+        prompt_template: $prompt_template
+        timeout_secs: $timeout_secs
+    }
+    let out = (run-remote-nu $ssh_target (build-remote-agy-script $payload) 6)
+    if not $out.ok {
+        return { ok: false, stage: "remote_transport_failed", error: $out.transport_error, patch: "", agy_exit_code: -1, agy_stdout_tail: "", agy_stderr_tail: "" }
+    }
+    let d = $out.doc
+    let patch = (try { $d.patch_b64? | default "" | decode base64 | decode utf-8 } catch { "" })
+    {
+        ok: ($d.ok? | default false)
+        stage: ($d.stage? | default "remote_transport_failed")
+        error: ($d.error? | default "")
+        patch: $patch
+        agy_exit_code: ($d.agy_exit_code? | default (-1) | into int)
+        agy_stdout_tail: ($d.agy_stdout_tail? | default "")
+        agy_stderr_tail: ($d.agy_stderr_tail? | default "")
+    }
+}
+
+def build-remote-agy-script [payload: record]: nothing -> string {
+    (
+        (remote-nu-prelude $payload)
+        + "let wt_slug = ('kiln2-auto-' + $p.slug)\n"
+        + "let branch = ('kiln2/auto/' + $p.slug)\n"
+        + "let target_dir = ('/tmp/kiln2-remote-' + $p.slug + '-' + ($nu.pid | into string))\n"
+        + "def emit [rec: record] { print ($rec | to json --raw) }\n"
+        + "if ($repo_dir | is-empty) or ($agy_bin | is-empty) { emit { ok: false, stage: 'remote_prereq_missing', error: 'agy or repo checkout missing' }; exit 0 }\n"
+        + "let has_base = ((^git -C $repo_dir cat-file -e ($p.base_sha + '^{commit}') | complete).exit_code == 0)\n"
+        + "if not $has_base { let _f = (with-env { GIT_TERMINAL_PROMPT: '0' } { ^git -C $repo_dir fetch origin $p.base_branch | complete }) }\n"
+        + "if ((^git -C $repo_dir cat-file -e ($p.base_sha + '^{commit}') | complete).exit_code != 0) { emit { ok: false, stage: 'remote_base_commit_missing', error: ('base ' + $p.base_sha + ' absent on remote') }; exit 0 }\n"
+        + "let expected_wt = ($env.HOME | path join '.local' 'state' 'worktrees' $p.repo $wt_slug)\n"
+        + "let wt_path = if ($expected_wt | path exists) { $expected_wt } else { let r = (^onix-worktree-gc new $p.repo $wt_slug $p.base_branch --no-rust-cache --json | complete); if $r.exit_code != 0 { '' } else { ($r.stdout | from json | get -o worktree_path | default $expected_wt) } }\n"
+        + "if ($wt_path | is-empty) or (not ($wt_path | path exists)) { emit { ok: false, stage: 'remote_worktree_failed', error: 'onix-worktree-gc new failed on remote' }; exit 0 }\n"
+        + "let co = (^git -C $wt_path checkout -B $branch $p.base_sha | complete)\n"
+        + "if $co.exit_code != 0 { emit { ok: false, stage: 'remote_worktree_failed', error: ('checkout failed: ' + $co.stderr) }; exit 0 }\n"
+        + "let _cl = (^git -C $wt_path clean -fd | complete)\n"
+        + "let prompt = ($p.prompt_template | str replace --all '{{KILN2_WT_PATH}}' $wt_path | str replace --all '{{KILN2_TARGET_DIR}}' $target_dir)\n"
+        + "let agy_r = (do { cd $wt_path; with-env { KILN2_HOLDER: $p.holder, CARGO_TARGET_DIR: $target_dir, CARGO_INCREMENTAL: '0', TMPDIR: '/tmp' } { ^$agy_bin --dangerously-skip-permissions --disable-slash-commands --new-project --print-timeout (($p.timeout_secs | into string) + 's') --output-format text ('-p=' + $prompt) | complete } })\n"
+        + "let _add = (^git -C $wt_path add -A | complete)\n"
+        + "let patch = (^git -C $wt_path diff --cached --binary $p.base_sha | complete)\n"
+        + "let _rm = (^git -C $repo_dir worktree remove --force $wt_path | complete)\n"
+        + "let _rb = (^git -C $repo_dir branch -D $branch | complete)\n"
+        + "if ($target_dir | path exists) { try { rm -rf $target_dir } catch { } }\n"
+        + "let out_tail = ($agy_r.stdout | lines | last 40 | str join (char nl))\n"
+        + "let err_tail = ($agy_r.stderr | lines | last 40 | str join (char nl))\n"
+        + "emit { ok: ($agy_r.exit_code == 0), stage: 'agy_complete', agy_exit_code: $agy_r.exit_code, agy_stdout_tail: $out_tail, agy_stderr_tail: $err_tail, patch_b64: ($patch.stdout | encode base64), error: '' }\n"
+    )
 }
 
 def build-cargo-env [target_dir: string, extra: record = {}]: nothing -> record {
@@ -496,12 +1046,71 @@ def record-quarantine-failure [
         failure_count: $next_count
         backoff_secs: $backoff_secs
         retry_after_secs: ($now_secs + $backoff_secs)
-        last_error: ($err_msg | str substring 0..400)
+        last_error: ($err_msg | str substring 0..1200)
         updated_at_secs: $now_secs
     }
     let next_entries = ($entries | upsert $key $entry)
     let _saved = (save-quarantine $path $next_entries)
     $entry
+}
+
+# Transient (infra_retryable / timeout_extendable) failures NEVER poison-pill quarantine:
+# they keep the code-failure count untouched, preserve any prior quarantine verdict, record a
+# short class-specific backoff, and (for timeouts) double the next agy budget up to the cap.
+def record-transient-backoff [
+    path: string
+    repo: string
+    slug: string
+    failure_class: string
+    err_msg: string
+    attempted_timeout_secs: int
+]: nothing -> record {
+    if not (failure-class-is-transient $failure_class) {
+        error make { msg: $"record-transient-backoff called with non-transient class ($failure_class)" }
+    }
+    let now_secs = (date now | format date "%s" | into int)
+    let key = $"($repo):($slug)"
+    let qdoc = (load-quarantine $path)
+    let entries = ($qdoc.entries? | default {})
+    let prev = ($entries | get -o $key)
+    let prev_count = if ($prev == null) { 0 } else { ($prev.failure_count? | default 0 | into int) }
+    let prev_transient = if ($prev == null) { 0 } else { ($prev.transient_failure_count? | default 0 | into int) }
+    let prev_quarantined = if ($prev == null) { false } else { ($prev.quarantined? | default false) }
+    let prev_adaptive = if ($prev == null) { 0 } else { ($prev.adaptive_timeout_secs? | default 0 | into int) }
+    let backoff_secs = ($TRANSIENT_BACKOFF_SECS | get $failure_class)
+    let doubled = ($attempted_timeout_secs * 2)
+    let next_adaptive = if $failure_class == "timeout_extendable" {
+        if $doubled > $ADAPTIVE_TIMEOUT_CAP_SECS { $ADAPTIVE_TIMEOUT_CAP_SECS } else { $doubled }
+    } else {
+        $prev_adaptive
+    }
+    let entry = {
+        key: $key
+        repo: $repo
+        slug: $slug
+        quarantined: $prev_quarantined
+        reason: $"transient_($failure_class)_backoff"
+        failure_class: $failure_class
+        matched_patterns: []
+        failure_count: $prev_count
+        transient_failure_count: ($prev_transient + 1)
+        adaptive_timeout_secs: $next_adaptive
+        backoff_secs: $backoff_secs
+        retry_after_secs: ($now_secs + $backoff_secs)
+        last_error: ($err_msg | str substring 0..1200)
+        updated_at_secs: $now_secs
+    }
+    let next_entries = ($entries | upsert $key $entry)
+    let _saved = (save-quarantine $path $next_entries)
+    $entry
+}
+
+def adaptive-timeout-for-key [path: string, key: string, base_timeout_secs: int]: nothing -> int {
+    let qdoc = (load-quarantine $path)
+    let entry = (($qdoc.entries? | default {}) | get -o $key)
+    let recorded = if ($entry == null) { 0 } else { ($entry.adaptive_timeout_secs? | default 0 | into int) }
+    let capped = if $recorded > $ADAPTIVE_TIMEOUT_CAP_SECS { $ADAPTIVE_TIMEOUT_CAP_SECS } else { $recorded }
+    if $capped > $base_timeout_secs { $capped } else { $base_timeout_secs }
 }
 
 def clear-quarantine-key [path: string, key: string]: nothing -> nothing {
@@ -655,11 +1264,11 @@ def narrow-scopes-for-repo [repo: string, repo_dir: string]: nothing -> list<str
     $units
 }
 
-def build-worker-prompt [cand: record, wt_path: string, target_dir: string]: nothing -> string {
+def build-worker-prompt [cand: record, wt_path: string, target_dir: string, agents_dir: string = ""]: nothing -> string {
     let prop_path = ($cand.change_dir | path join "proposal.md")
     let tasks_path = ($cand.change_dir | path join "tasks.md")
     let spec_files = (try { glob ($cand.change_dir | path join "**" "spec.md") } catch { [] })
-    let agents_path = ($wt_path | path join "AGENTS.md")
+    let agents_path = ((if ($agents_dir | is-empty) { $wt_path } else { $agents_dir }) | path join "AGENTS.md")
 
     let prop_txt = (try { open --raw $prop_path } catch { "" })
     let tasks_txt = (try { open --raw $tasks_path } catch { "" })
@@ -680,7 +1289,11 @@ def build-worker-prompt [cand: record, wt_path: string, target_dir: string]: not
         + "2. Implement ALL unchecked tasks in .cairn/changes/" + $cand.slug + "/tasks.md cleanly in idiomatic Rust with zero unsafe, zero .py/.sh files, and thorough positive + negative-deny unit/integration tests.\n"
         + "3. Update .cairn/changes/" + $cand.slug + "/tasks.md to check off completed tasks using `- [x]`.\n"
         + "4. FORBIDDEN COMMANDS: NEVER run `nix build`, `nix develop`, `nix shell`, `nix flake`, or any `nix` command. NEVER spawn background processes, daemons, or detached tasks that outlive this turn.\n"
-        + "5. FOREGROUND VERIFICATION ONLY: Run ONLY foreground Cargo verification using isolated target dir:\n"
+        + "5. FOREGROUND VERIFICATION ONLY: Run ONLY foreground Cargo verification using isolated target dir.\n"
+        + "   FAST ITERATION FIRST: while iterating, run only the targeted tests of the crates you changed\n"
+        + "   (e.g. CARGO_TARGET_DIR=" + $target_dir + " CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo test -p <changed_crate>)\n"
+        + "   so each edit-compile-test loop stays fast. kiln2_worker_exec.nu independently re-runs the FULL\n"
+        + "   workspace gates after you exit, so finish with exactly ONE final full pass:\n"
         + "   CARGO_TARGET_DIR=" + $target_dir + " CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo test\n"
         + "   CARGO_TARGET_DIR=" + $target_dir + " CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo clippy --workspace --lib --bins -- -D warnings\n"
         + "   cargo fmt --all\n"
@@ -936,7 +1549,11 @@ def "main run" [
     --slug: string = ""                          # Optional explicit Cairn slug filter
     --socket: string = $DEFAULT_SOCKET           # kiln2 UDS socket (SO_PEERCRED)
     --endpoint: string = $DEFAULT_ENDPOINT       # kiln2 HTTP endpoint for read/placement
-    --max-timeout-secs: int = 900                # Max wall time for headless agy worker
+    --max-timeout-secs: int = 900                # Base max wall time for headless agy worker (>= 600; adaptively doubled per-Cairn after timeout_extendable failures, capped at 1800)
+    --prefer-remote                              # Honor a healthy remote placement_host: run the agy turn there, verify locally
+    --remote-ssh-user: string = $DEFAULT_REMOTE_SSH_USER # SSH user for remote placement hosts
+    --no-test-cache                              # Disable CAS test-receipt cache lookup (still stores receipts)
+    --no-self-heal                               # Disable bounded 1-turn Stage 6 agy self-heal on code_failure
     --land-main                                  # Fast-forward admitted auto_merge_ready change onto main and mirror to origin
     --allow-tcb-stage                            # Build-first TCB mode: implement, verify, CAS bundle + POST /v1/changes without pushing main
     --resume-dirty                               # Reuse existing uncommitted edits in worktree if present
@@ -957,6 +1574,8 @@ def "main run" [
     let quarantine_path = ($state_dir | path join "worker-quarantine.json")
     let receipt_path = ($state_dir | path join "worker-exec-latest.json")
     let telemetry_path = ($state_dir | path join "worker-telemetry.jsonl")
+    let test_receipt_index_path = ($state_dir | path join "test-receipt-index.json")
+    if $max_timeout_secs <= 0 { error make { msg: $"--max-timeout-secs must be positive, got ($max_timeout_secs)" } }
     let completed_keys = (load-completed-keys $completed_path)
     let claimed_repos = (fetch-claimed-repos $endpoint)
 
@@ -1036,6 +1655,29 @@ def "main run" [
     let placement_host = ($place_doc.rust_kernel.decision.admit.host_id? | default "britton-desktop")
     let placement_digest = ($place_doc.rust_kernel.placement_digest? | default "")
 
+    # Stage 2a: Honor placement_host. Remote dispatch runs only the agy implementation turn on the
+    # placed host; Stage 6+ verification always runs locally and independently. Every non-remote
+    # outcome records an explicit remote_fallback_reason (zero silent fallback).
+    let local_host = (resolve-local-host)
+    let effective_timeout_secs = (adaptive-timeout-for-key $quarantine_path $cand.key $max_timeout_secs)
+    let placement_is_remote = (($placement_host | is-not-empty) and ($placement_host != $local_host))
+    let remote_ssh_target = $"($remote_ssh_user)@($placement_host)"
+    let remote_plan = if not $placement_is_remote {
+        { mode: "local_placement", fallback_reason: "", probe: null }
+    } else if not $prefer_remote {
+        { mode: "local_remote_not_requested", fallback_reason: "prefer_remote_flag_not_set", probe: null }
+    } else {
+        let probe = (probe-remote-host $remote_ssh_target $cand.repo)
+        if $probe.viable {
+            { mode: "remote_agy_patch_local_verify", fallback_reason: "", probe: $probe }
+        } else {
+            { mode: "local_fallback", fallback_reason: $probe.reason, probe: $probe }
+        }
+    }
+    if not ($remote_plan.mode in $REMOTE_DISPATCH_MODES) {
+        error make { msg: $"unknown remote dispatch mode: ($remote_plan.mode)" }
+    }
+
     if $dry_run {
         let dry_preflight_ms = ((now-ms) - $run_start_ms)
         let dry = {
@@ -1055,6 +1697,13 @@ def "main run" [
             tcb_stage_mode: $is_tcb_stage
             placement_host: $placement_host
             placement_digest: $placement_digest
+            local_host: $local_host
+            execution_host: (if $remote_plan.mode == "remote_agy_patch_local_verify" { $placement_host } else { $local_host })
+            executed_on_host: ""
+            remote_dispatch_mode: $remote_plan.mode
+            remote_fallback_reason: $remote_plan.fallback_reason
+            remote_probe: $remote_plan.probe
+            effective_timeout_secs: $effective_timeout_secs
             rustc_store_path: $rustc_store_path
             newly_quarantined: ($cand.newly_quarantined? | default [])
             skipped_quarantined: ($cand.skipped_quarantined? | default [])
@@ -1083,7 +1732,7 @@ def "main run" [
     let reserve_body = ({
         view: "view:host-cpu-ram"
         pools: ["pool:host-ram=1073741824"]
-        ttl_secs: ($max_timeout_secs + 120)
+        ttl_secs: ($effective_timeout_secs + 120)
         consumer: $"kiln2-worker-($cand.slug)"
     } | to json --raw)
     let resv_out = (^$kiln2_bin uds-req --socket $socket --method POST --path "/v1/compute/reserve" --body $reserve_body | complete)
@@ -1117,6 +1766,16 @@ def "main run" [
     mut self_heal_ms = 0
     mut merge_verdict_ms = 0
     mut land_ms = 0
+    # Typed failure class of the failing stage ("" until a classified failure occurs).
+    mut failure_class = ""
+    mut failure_tail = ""
+    mut executed_on_host = ""
+    mut remote_dispatch_mode = $remote_plan.mode
+    mut remote_fallback_reason = $remote_plan.fallback_reason
+    mut stage6_self_heal = { attempted: false, gate: "", failure_tail_b3: "", agy_exit_code: 0, agy_failure_tail: "", elapsed_ms: 0, reverify_ok: false }
+    mut test_receipt_cache_key = ""
+    mut test_receipt_cache_hit = false
+    mut test_receipt_cas_b3 = ""
 
     let exec_result = (try {
         # Stage 4: Create (or cleanly reset) isolated ephemeral worktree via onix-worktree-gc
@@ -1127,12 +1786,14 @@ def "main run" [
         } else {
             let wt_res = (^onix-worktree-gc new $cand.repo $wt_slug $base_branch --no-rust-cache --json | complete)
             if $wt_res.exit_code != 0 {
+                $failure_class = (classify-failure-text $"($wt_res.stdout)\n($wt_res.stderr)")
                 error make { msg: $"onix-worktree-gc new failed: ($wt_res.stdout) ($wt_res.stderr)" }
             }
             let wt_doc = ($wt_res.stdout | from json)
             ($wt_doc.worktree_path? | default ($wt_doc.path? | default $expected_wt))
         }
         if ($wt_path | is-empty) or (not ($wt_path | path exists)) {
+            $failure_class = "infra_retryable"
             error make { msg: $"worktree path missing after onix-worktree-gc new: ($wt_path)" }
         }
         ensure-worktree-sibling-deps $cand.repo_dir $wt_path
@@ -1146,27 +1807,61 @@ def "main run" [
             # Switch to deterministic feature branch anchored cleanly at base_branch
             let br_res = (^git -C $wt_path checkout -B $branch_name $base_branch | complete)
             if $br_res.exit_code != 0 {
+                $failure_class = "infra_retryable"
                 error make { msg: $"git checkout -B ($branch_name) ($base_branch) failed: ($br_res.stderr)" }
             }
             let _clean = (^git -C $wt_path clean -fd | complete)
             $worktree_ms = ((now-ms) - $wt_t0)
 
-            # Stage 5: Invoke headless agy worker inside the isolated worktree
+            # Stage 5: Invoke headless agy worker (remote placement host when honored, else local)
             let agy_t0 = (now-ms)
-            let prompt = (build-worker-prompt $cand $wt_path $target_dir)
-            let agy_env = (build-cargo-env $target_dir { KILN2_HOLDER: $holder })
-            let agy_res = (do {
-                cd $wt_path
-                with-env $agy_env {
-                    ^$agy_bin --dangerously-skip-permissions --disable-slash-commands --new-project --print-timeout $"($max_timeout_secs)s" --output-format text $"-p=($prompt)" | complete
+            mut agy_done = false
+            if $remote_dispatch_mode == "remote_agy_patch_local_verify" {
+                let prompt_template = (build-worker-prompt $cand "{{KILN2_WT_PATH}}" "{{KILN2_TARGET_DIR}}" $cand.repo_dir)
+                let rr = (run-remote-agy-patch $remote_ssh_target $cand.repo $cand.slug $base_branch $head_sha $holder $prompt_template $effective_timeout_secs)
+                if $rr.stage == "agy_complete" {
+                    $executed_on_host = $placement_host
+                    if $rr.agy_exit_code != 0 {
+                        $agy_ms = ((now-ms) - $agy_t0)
+                        $failure_tail = (extract-failure-tail $rr.agy_stdout_tail $rr.agy_stderr_tail $FAILURE_TAIL_MAX_CHARS)
+                        $failure_class = (classify-failure-text $failure_tail)
+                        error make { msg: $"remote agy worker on ($placement_host) exited ($rr.agy_exit_code) [($failure_class)]: ($failure_tail)" }
+                    }
+                    if ($rr.patch | str trim | is-not-empty) {
+                        let ap = ($rr.patch | ^git -C $wt_path apply --binary --whitespace=nowarn - | complete)
+                        if $ap.exit_code != 0 {
+                            $agy_ms = ((now-ms) - $agy_t0)
+                            $failure_class = "infra_retryable"
+                            error make { msg: $"local git apply of remote ($placement_host) patch failed: ($ap.stderr | str substring 0..600)" }
+                        }
+                    }
+                    $agy_done = true
+                } else {
+                    # Pre-agy remote infrastructure failure: explicit, recorded local fallback.
+                    $remote_dispatch_mode = "local_fallback"
+                    $remote_fallback_reason = $"($rr.stage): ($rr.error | str substring 0..300)"
                 }
-            })
-            $agy_ms = ((now-ms) - $agy_t0)
-            if $agy_res.exit_code != 0 {
-                error make { msg: $"headless agy worker exited ($agy_res.exit_code): ($agy_res.stderr | str substring 0..500) ($agy_res.stdout | str substring 0..300)" }
             }
+            if not $agy_done {
+                $executed_on_host = $local_host
+                let prompt = (build-worker-prompt $cand $wt_path $target_dir)
+                let agy_env = (build-cargo-env $target_dir { KILN2_HOLDER: $holder })
+                let agy_res = (run-agy-turn $agy_bin $wt_path $agy_env $prompt $effective_timeout_secs)
+                if $agy_res.exit_code != 0 {
+                    $agy_ms = ((now-ms) - $agy_t0)
+                    $failure_tail = (extract-failure-tail $agy_res.stdout $agy_res.stderr $FAILURE_TAIL_MAX_CHARS)
+                    $failure_class = (classify-failure-text $failure_tail)
+                    error make { msg: $"headless agy worker exited ($agy_res.exit_code) [($failure_class)]: ($failure_tail)" }
+                }
+            }
+            $agy_ms = ((now-ms) - $agy_t0)
         } else {
             $worktree_ms = ((now-ms) - $wt_t0)
+            $executed_on_host = $local_host
+            if $remote_dispatch_mode == "remote_agy_patch_local_verify" {
+                $remote_dispatch_mode = "local_fallback"
+                $remote_fallback_reason = "resume_dirty_reused_local_edits_no_agy_turn"
+            }
         }
 
         # Stage 6: Independent deterministic verification gates (never trust agent self-report!)
@@ -1174,38 +1869,77 @@ def "main run" [
         let _fmt = (do { cd $wt_path; with-env $cargo_env { ^cargo fmt --all | complete } })
         let st_res = (^git -C $wt_path status --porcelain | complete)
         if $st_res.exit_code != 0 {
+            $failure_class = "infra_retryable"
             error make { msg: $"git status failed: ($st_res.stderr)" }
         }
         let status_out = ($st_res.stdout | str trim)
         if ($status_out | is-empty) {
+            $failure_class = "code_failure"
             error make { msg: "autonomous worker produced empty diff" }
         }
 
-        let test_t0 = (now-ms)
-        mut test_res = (do {
-            cd $wt_path
-            with-env $cargo_env {
-                ^cargo test | complete
-            }
-        })
-        $cargo_test_ms = ((now-ms) - $test_t0)
-        if $test_res.exit_code != 0 {
-            error make { msg: $"independent cargo test FAILED: ($test_res.stdout | str substring 0..800) ($test_res.stderr | str substring 0..800)" }
+        # Best-effort CAS test-receipt cache keyed by blake3(base + workspace tree + toolchain + files).
+        let _pre_add = (^git -C $wt_path add -A | complete)
+        let pre_files = (^git -C $wt_path diff --cached --name-only | lines | where {|l| ($l | str trim | is-not-empty) })
+        let pre_tree_b3 = (compute-workspace-tree-b3 $wt_path $pre_files)
+        $test_receipt_cache_key = if ($rustc_store_path | is-empty) { "" } else { test-receipt-cache-key $head_sha $pre_tree_b3 $rustc_store_path $pre_files }
+        let cached = if ($no_test_cache or ($test_receipt_cache_key | is-empty)) {
+            { hit: false }
+        } else {
+            lookup-test-receipt $test_receipt_index_path $test_receipt_cache_key
         }
-        mut test_digest = (blake3-text $"($test_res.stdout)\n($test_res.stderr)")
 
-        let clippy_t0 = (now-ms)
-        mut clippy_res = (do {
-            cd $wt_path
-            with-env $cargo_env {
-                ^cargo clippy --workspace --lib --bins -- -D warnings | complete
+        mut test_res = { exit_code: 0, stdout: "", stderr: "", elapsed_ms: 0 }
+        mut clippy_res = { exit_code: 0, stdout: "", stderr: "", elapsed_ms: 0 }
+        mut test_digest = ""
+        mut clippy_digest = ""
+        mut cached_tests_passed_total = 0
+        if $cached.hit {
+            $test_receipt_cache_hit = true
+            $test_receipt_cas_b3 = $cached.cas_b3
+            $test_digest = $cached.test_digest
+            $clippy_digest = $cached.clippy_digest
+            $cached_tests_passed_total = ($cached.tests_passed_total? | default 0 | into int)
+            $test_res = ($test_res | upsert stdout (($cached.test_summary? | default []) | str join "\n"))
+        } else {
+            let s6 = (run-stage6-gates $wt_path $target_dir $cargo_env $agy_bin $holder (not $no_self_heal))
+            $cargo_test_ms = $s6.cargo_test_ms
+            $cargo_clippy_ms = $s6.cargo_clippy_ms
+            $stage6_self_heal = $s6.self_heal
+            $self_heal_ms = ($s6.self_heal.elapsed_ms? | default 0 | into int)
+            if not $s6.ok {
+                $failure_class = $s6.failure_class
+                $failure_tail = $s6.failure_tail
+                let heal_note = if $s6.self_heal.attempted { " after bounded 1-turn self-heal" } else { "" }
+                error make { msg: $"independent cargo ($s6.failed_gate) FAILED($heal_note) [($s6.failure_class)]: ($s6.failure_tail)" }
             }
-        })
-        $cargo_clippy_ms = ((now-ms) - $clippy_t0)
-        if $clippy_res.exit_code != 0 {
-            error make { msg: $"independent cargo clippy FAILED: ($clippy_res.stderr | str substring 0..800)" }
+            $test_res = $s6.test_res
+            $clippy_res = $s6.clippy_res
+            $test_digest = (blake3-text $"($test_res.stdout)\n($test_res.stderr)")
+            $clippy_digest = (blake3-text $"($clippy_res.stdout)\n($clippy_res.stderr)")
+            if ($test_receipt_cache_key | is-not-empty) {
+                let post_add = (^git -C $wt_path add -A | complete)
+                let post_files = (^git -C $wt_path diff --cached --name-only | lines | where {|l| ($l | str trim | is-not-empty) })
+                let post_tree_b3 = (compute-workspace-tree-b3 $wt_path $post_files)
+                # A self-heal turn may have changed the tree: re-key to the verified tree.
+                $test_receipt_cache_key = (test-receipt-cache-key $head_sha $post_tree_b3 $rustc_store_path $post_files)
+                $test_receipt_cas_b3 = (store-test-receipt $kiln2_bin $socket $test_receipt_index_path {
+                    schema: $TEST_RECEIPT_SCHEMA
+                    cache_key: $test_receipt_cache_key
+                    repo: $cand.repo
+                    base_head_sha: $head_sha
+                    workspace_tree_b3: $post_tree_b3
+                    rustc_store_path: $rustc_store_path
+                    changed_files: $post_files
+                    test_digest: $test_digest
+                    clippy_digest: $clippy_digest
+                    test_summary: ($test_res.stdout | lines | where {|l| ($l | str contains "test result:") })
+                    tests_passed_total: (count-tests $test_res.stdout).passed
+                    verified_on_host: $local_host
+                    stored_at_secs: (date now | format date "%s" | into int)
+                })
+            }
         }
-        mut clippy_digest = (blake3-text $"($clippy_res.stdout)\n($clippy_res.stderr)")
 
         # Stage 7: Commit on feature branch with bounded 1-turn autonomous pre-commit self-heal
         let _add = (^git -C $wt_path add -A | complete)
@@ -1244,8 +1978,10 @@ def "main run" [
                 }
             })
             if $rep_res.exit_code != 0 {
-                $self_heal_ms = ((now-ms) - $heal_t0)
-                error make { msg: $"pre-commit self-heal worker exited ($rep_res.exit_code): ($rep_res.stderr | str substring 0..400); original gate error: ($gate_err | str substring 0..600)" }
+                $self_heal_ms = ($self_heal_ms + ((now-ms) - $heal_t0))
+                $failure_tail = (extract-failure-tail $rep_res.stdout $rep_res.stderr $FAILURE_TAIL_MAX_CHARS)
+                $failure_class = (classify-failure-text $failure_tail)
+                error make { msg: $"pre-commit self-heal worker exited ($rep_res.exit_code) [($failure_class)]: ($failure_tail); original gate error: (extract-failure-tail $gate_err '' 600)" }
             }
             let _fmt2 = (do { cd $wt_path; with-env $cargo_env { ^cargo fmt --all | complete } })
             $test_res = (do {
@@ -1255,8 +1991,10 @@ def "main run" [
                 }
             })
             if $test_res.exit_code != 0 {
-                $self_heal_ms = ((now-ms) - $heal_t0)
-                error make { msg: $"post-repair cargo test FAILED: ($test_res.stdout | str substring 0..800)" }
+                $self_heal_ms = ($self_heal_ms + ((now-ms) - $heal_t0))
+                $failure_tail = (extract-failure-tail $test_res.stdout $test_res.stderr $FAILURE_TAIL_MAX_CHARS)
+                $failure_class = (classify-failure-text $failure_tail)
+                error make { msg: $"post-repair cargo test FAILED [($failure_class)]: ($failure_tail)" }
             }
             $test_digest = (blake3-text $"($test_res.stdout)\n($test_res.stderr)")
             $clippy_res = (do {
@@ -1266,23 +2004,29 @@ def "main run" [
                 }
             })
             if $clippy_res.exit_code != 0 {
-                $self_heal_ms = ((now-ms) - $heal_t0)
-                error make { msg: $"post-repair cargo clippy FAILED: ($clippy_res.stderr | str substring 0..800)" }
+                $self_heal_ms = ($self_heal_ms + ((now-ms) - $heal_t0))
+                $failure_tail = (extract-failure-tail $clippy_res.stdout $clippy_res.stderr $FAILURE_TAIL_MAX_CHARS)
+                $failure_class = (classify-failure-text $failure_tail)
+                error make { msg: $"post-repair cargo clippy FAILED [($failure_class)]: ($failure_tail)" }
             }
             $clippy_digest = (blake3-text $"($clippy_res.stdout)\n($clippy_res.stderr)")
             let _add2 = (^git -C $wt_path add -A | complete)
             $changed_files = (^git -C $wt_path diff --cached --name-only | lines | where {|l| ($l | str trim | is-not-empty) })
             $commit_msg = $"($commit_title)\n\nDispatched-By: kiln2-worker-exec\nDispatch-Digest: ($dispatch_digest)\nPlacement-Digest: ($placement_digest)\nTest-Receipt-Digest: ($test_digest)\nClippy-Receipt-Digest: ($clippy_digest)"
             $cmt_res = (^git -C $wt_path commit -m $commit_msg | complete)
-            $self_heal_ms = ((now-ms) - $heal_t0)
+            $self_heal_ms = ($self_heal_ms + ((now-ms) - $heal_t0))
             if $cmt_res.exit_code != 0 {
-                error make { msg: $"git commit failed after pre-commit self-heal: ($cmt_res.stderr)" }
+                $failure_tail = (extract-failure-tail $cmt_res.stdout $cmt_res.stderr $FAILURE_TAIL_MAX_CHARS)
+                $failure_class = (classify-failure-text $failure_tail)
+                error make { msg: $"git commit failed after pre-commit self-heal [($failure_class)]: ($failure_tail)" }
             }
         }
         let new_head_sha = (^git -C $wt_path rev-parse HEAD | str trim)
         let commit_patch = (^git -C $wt_path show --stat HEAD)
         let commit_b3 = (blake3-text $"($cand.repo)\n($new_head_sha)\n($commit_patch)")
         mut workspace_tree_b3 = (compute-workspace-tree-b3 $wt_path $changed_files)
+        # Quantitative diff stats for the proof card (computed before any worktree pruning).
+        let diff_numstat = (compute-diff-numstat $wt_path)
 
         # Post cryptographic proof receipt to LIVE POST /v1/merge-verdicts over UDS (replicated to aspen3!)
         let mv_t0 = (now-ms)
@@ -1319,6 +2063,9 @@ def "main run" [
         let gate_digest = ($mv_doc.verdict.gate_digest? | default "")
         let mv_replicated = ($mv_doc.replicated_peers_ok? | default 0 | into int)
 
+        # Fail-closed Quantitative Proof Card BEFORE any landing (tests_failed_total == 0, clippy_warnings == 0).
+        let preland_proof_card = (build-proof-card $diff_numstat $test_res.stdout $clippy_res.stdout $clippy_res.stderr $rustc_store_path ((date now | format date "%s" | into int) - $started_secs) $test_receipt_cache_hit $cached_tests_passed_total)
+
         # Stage 8: Sovereign kiln2 merge-train landing (strict fast-forward to main for auto_merge_ready;
         # build-first Ban-5 staging for TCB Cairns -- NEVER push main for TCB!)
         mut final_head_sha = $new_head_sha
@@ -1354,7 +2101,9 @@ def "main run" [
                 })
                 if $test_res.exit_code != 0 {
                     $land_ms = ((now-ms) - $land_t0)
-                    error make { msg: $"post-rebase cargo test FAILED: ($test_res.stdout | str substring 0..600)" }
+                    $failure_tail = (extract-failure-tail $test_res.stdout $test_res.stderr $FAILURE_TAIL_MAX_CHARS)
+                    $failure_class = (classify-failure-text $failure_tail)
+                    error make { msg: $"post-rebase cargo test FAILED [($failure_class)]: ($failure_tail)" }
                 }
                 $test_digest = (blake3-text $"($test_res.stdout)\n($test_res.stderr)")
                 $clippy_res = (do {
@@ -1363,7 +2112,9 @@ def "main run" [
                 })
                 if $clippy_res.exit_code != 0 {
                     $land_ms = ((now-ms) - $land_t0)
-                    error make { msg: $"post-rebase cargo clippy FAILED: ($clippy_res.stderr | str substring 0..600)" }
+                    $failure_tail = (extract-failure-tail $clippy_res.stdout $clippy_res.stderr $FAILURE_TAIL_MAX_CHARS)
+                    $failure_class = (classify-failure-text $failure_tail)
+                    error make { msg: $"post-rebase cargo clippy FAILED [($failure_class)]: ($failure_tail)" }
                 }
                 $clippy_digest = (blake3-text $"($clippy_res.stdout)\n($clippy_res.stderr)")
                 $final_head_sha = (^git -C $wt_path rev-parse HEAD | str trim)
@@ -1451,11 +2202,26 @@ def "main run" [
 
         # Store sovereign proof-carrying delivery bundle in kiln2 CAS
         let test_summary_lines = ($test_res.stdout | lines | where {|l| ($l | str contains "test result:") })
+        let final_elapsed_secs = ((date now | format date "%s" | into int) - $started_secs)
+        let proof_card = (try {
+            build-proof-card $diff_numstat $test_res.stdout $clippy_res.stdout $clippy_res.stderr $rustc_store_path $final_elapsed_secs $test_receipt_cache_hit $cached_tests_passed_total
+        } catch {
+            $preland_proof_card | upsert elapsed_secs $final_elapsed_secs
+        })
         let delivery_bundle = ({
             schema: $DELIVERY_BUNDLE_SCHEMA
             delivered_at_secs: (date now | format date "%s" | into int)
             delivery_status: $delivery_status
             github_pr_used: false
+            proof_card: $proof_card
+            test_receipt_cas_b3: $test_receipt_cas_b3
+            test_receipt_cache_hit: $test_receipt_cache_hit
+            execution_host: $executed_on_host
+            executed_on_host: $executed_on_host
+            verified_on_host: $local_host
+            remote_dispatch_mode: $remote_dispatch_mode
+            remote_fallback_reason: $remote_fallback_reason
+            stage6_self_heal: $stage6_self_heal
             repo: $cand.repo
             tier: $cand.tier
             change_id: $change_id
@@ -1525,11 +2291,12 @@ def "main run" [
             change_request_status: $cr_out.change_request_status
             change_request_note: $cr_out.change_request_note
             mneme_lab_ingest: $mneme_ingest
+            proof_card: $proof_card
         }
     } catch {|e|
         {
             ok: false
-            error: ($e.rendered? | default ($e.msg? | default "autonomous worker execution failed"))
+            error: ($e.msg? | default ($e.rendered? | default "autonomous worker execution failed"))
             worktree_path: ""
             worktree_pruned: false
             branch: $branch_name
@@ -1552,6 +2319,7 @@ def "main run" [
             change_request_status: 0
             change_request_note: "execution_failed"
             mneme_lab_ingest: { attempted: false, reason: "execution_failed", ingested_count: 0, frontier_ok: false }
+            proof_card: null
         }
     })
 
@@ -1559,10 +2327,29 @@ def "main run" [
     let rel_res = (^nu $claim_hook release --claim $claim_id --fence $claim_fence | complete)
     let claim_released = ($rel_res.exit_code == 0)
 
-    # Record exponential backoff / quarantine on failure, or clear transient failure on success
+    # Typed failure classification: stage-assigned class wins; otherwise classify the error text.
+    let final_failure_class = if $exec_result.ok {
+        ""
+    } else if ($failure_class | is-not-empty) {
+        $failure_class
+    } else {
+        classify-failure-text $exec_result.error
+    }
+    let final_failure_tail = if $exec_result.ok {
+        ""
+    } else if ($failure_tail | is-not-empty) {
+        $failure_tail
+    } else {
+        extract-failure-tail $exec_result.error "" $FAILURE_TAIL_MAX_CHARS
+    }
+
+    # Success clears the key; code_failure walks the exponential backoff -> quarantine ladder;
+    # infra_retryable / timeout_extendable NEVER poison-pill quarantine (transient backoff only).
     let quarantine_update = if $exec_result.ok {
         clear-quarantine-key $quarantine_path $cand.key
         null
+    } else if (failure-class-is-transient $final_failure_class) {
+        record-transient-backoff $quarantine_path $cand.repo $cand.slug $final_failure_class $exec_result.error $effective_timeout_secs
     } else {
         record-quarantine-failure $quarantine_path $cand.repo $cand.slug $exec_result.error
     }
@@ -1588,6 +2375,9 @@ def "main run" [
         slug: $cand.slug
         delivery_status: $exec_result.delivery_status
         placement_host: $placement_host
+        executed_on_host: $executed_on_host
+        remote_dispatch_mode: $remote_dispatch_mode
+        failure_class: $final_failure_class
         rustc_store_path: $rustc_store_path
         workspace_tree_b3: $exec_result.workspace_tree_b3
         phase_timings_ms: $phase_timings_ms
@@ -1617,6 +2407,14 @@ def "main run" [
         rust_dispatch_digest: $dispatch_digest
         placement_host: $placement_host
         placement_digest: $placement_digest
+        local_host: $local_host
+        execution_host: $executed_on_host
+        executed_on_host: $executed_on_host
+        verified_on_host: $local_host
+        remote_dispatch_mode: $remote_dispatch_mode
+        remote_fallback_reason: $remote_fallback_reason
+        remote_probe: $remote_plan.probe
+        effective_timeout_secs: $effective_timeout_secs
         rustc_store_path: $rustc_store_path
         worktree_path: $exec_result.worktree_path
         worktree_pruned: $exec_result.worktree_pruned
@@ -1639,6 +2437,13 @@ def "main run" [
         change_request_status: $exec_result.change_request_status
         change_request_note: $exec_result.change_request_note
         mneme_lab_ingest: $exec_result.mneme_lab_ingest
+        proof_card: $exec_result.proof_card
+        test_receipt_cache_key: $test_receipt_cache_key
+        test_receipt_cache_hit: $test_receipt_cache_hit
+        test_receipt_cas_b3: $test_receipt_cas_b3
+        stage6_self_heal: $stage6_self_heal
+        failure_class: $final_failure_class
+        failure_tail: $final_failure_tail
         phase_timings_ms: $phase_timings_ms
         newly_quarantined: ($cand.newly_quarantined? | default [])
         quarantine_update: $quarantine_update

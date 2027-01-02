@@ -681,9 +681,198 @@ def "main reject" [
     submit-decision "reject" $change_id $expected_head_digest $operator $note $socket $json
 }
 
+const PROOF_CARD_SCHEMA = "kiln2.cockpit-change-proof-card.v1"
+const DEFAULT_PROOF_CARD_ENDPOINT = "http://127.0.0.1:8096"
+
+# Fetch a CAS delivery bundle over HTTP and verify its BLAKE3 digest fail-closed (never throws).
+def fetch-verified-bundle [base: string, raw_hash: string]: nothing -> record {
+    let trimmed = ($raw_hash | str trim | str lowercase)
+    if ($trimmed | is-empty) {
+        return { present: false, verified: false, hash: "", bytes: 0, bundle: null, error: "change has no cas_bundle_hash" }
+    }
+    if not ($trimmed =~ '^b3:[0-9a-f]{64}$') {
+        return { present: true, verified: false, hash: $trimmed, bytes: 0, bundle: null, error: "invalid_b3_digest_format" }
+    }
+    let hex = ($trimmed | str substring 3..)
+    let resp = (try {
+        http get --full --raw --allow-errors --max-time 15sec --redirect-mode error $"($base)/v1/cas/block/($hex)"
+    } catch {|e|
+        return { present: true, verified: false, hash: $trimmed, bytes: 0, bundle: null, error: ($e.msg? | default "cas_fetch_failed") }
+    })
+    let st = ($resp.status | into int)
+    if $st != 200 {
+        return { present: true, verified: false, hash: $trimmed, bytes: 0, bundle: null, error: $"cas_block_http_($st)" }
+    }
+    let raw_body = $resp.body
+    let computed_hex = ($raw_body | ^b3sum --no-names | str trim | str lowercase)
+    if $computed_hex != $hex {
+        return { present: true, verified: false, hash: $trimmed, bytes: 0, bundle: null, error: $"blake3_mismatch_got_($computed_hex)" }
+    }
+    let byte_len = if ($raw_body | describe) == "binary" { $raw_body | bytes length } else { $raw_body | str length }
+    let text = if ($raw_body | describe) == "binary" { $raw_body | decode utf-8 } else { $raw_body | into string }
+    let bundle = (try { $text | from json } catch { null })
+    if $bundle == null {
+        return { present: true, verified: false, hash: $trimmed, bytes: $byte_len, bundle: null, error: "bundle_not_valid_json" }
+    }
+    { present: true, verified: true, hash: $trimmed, bytes: $byte_len, bundle: $bundle, error: "" }
+}
+
+# Derive a compact proof summary from the delivery bundle's recorded test_summary lines.
+def derive-proof-card [bundle: record]: nothing -> record {
+    let lines = ($bundle.test_summary? | default [] | each {|l| $l | into string })
+    let parsed = ($lines | each {|l| $l | parse --regex 'test result: (?<res>\w+)\. (?<passed>\d+) passed; (?<failed>\d+) failed' | get -o 0 } | compact)
+    {
+        test_suites: ($parsed | length)
+        tests_passed: ($parsed | each {|p| $p.passed | into int } | math sum | default 0)
+        tests_failed: ($parsed | each {|p| $p.failed | into int } | math sum | default 0)
+        all_suites_ok: (($parsed | where res != "ok" | is-empty) and ($parsed | is-not-empty))
+        test_digest: ($bundle.test_digest? | default ($bundle.test_receipt_digest? | default "") | into string)
+        clippy_digest: ($bundle.clippy_digest? | default "" | into string)
+        rust_dispatch_route: ($bundle.rust_dispatch_route? | default "" | into string)
+        placement_host: ($bundle.placement_host? | default "" | into string)
+        placement_digest: ($bundle.placement_digest? | default "" | into string)
+    }
+}
+
+def build-proof-card [base: string, c: record]: nothing -> record {
+    let fetched = (fetch-verified-bundle $base ($c.cas_bundle_hash? | default "" | into string))
+    let bundle = if $fetched.verified { $fetched.bundle } else { {} }
+    let status = ($c.status? | default "" | into string | str lowercase)
+    let head_digest = ($c.head_digest? | default "" | into string)
+    let bundle_commit_digest = ($bundle.commit_digest? | default "" | into string)
+    let bundle_commit_sha = ($bundle.commit_sha? | default "" | into string)
+    let record_sha = ($c.head_sha? | default "" | into string)
+    let head_bound = ($fetched.verified and ($head_digest | is-not-empty) and ($head_digest == $bundle_commit_digest) and (($record_sha | is-empty) or ($record_sha == $bundle_commit_sha)))
+    let gate_digest = ($c.gate_digest? | default ($bundle.merge_verdict_gate_digest? | default "") | into string)
+    let critic = ($bundle.critic_verdict? | default null)
+    let critic_blocks = ($critic != null) and (($critic.verdict? | default "pass" | into string) == "reject")
+    let approvable = ($status == "open") and $head_bound and (not $critic_blocks)
+    let change_id = ($c.change_id? | default "" | into string)
+    let approve_command = if $approvable {
+        $"nu scripts/kiln2_cockpit_changes.nu approve --change-id ($change_id) --expected-head-digest ($head_digest) --operator <OPERATOR> --note \"<why>\""
+    } else {
+        null
+    }
+    let blocked_reason = if $approvable {
+        ""
+    } else if $status != "open" {
+        $"status is ($status), not open; nothing to approve"
+    } else if not $fetched.verified {
+        $"CAS bundle not verified: ($fetched.error)"
+    } else if not $head_bound {
+        "change head_digest/head_sha does not match the verified bundle commit_digest/commit_sha"
+    } else {
+        "attached critic verdict is reject"
+    }
+    {
+        schema: $PROOF_CARD_SCHEMA
+        ok: $fetched.verified
+        change_id: $change_id
+        repo: ($c.repo? | default ($bundle.repo? | default "") | into string)
+        tier: ($c.tier? | default "" | into string)
+        status: $status
+        route_kind: ($c.route_kind? | default "" | into string)
+        commit_sha: (if ($bundle_commit_sha | is-not-empty) { $bundle_commit_sha } else { $record_sha })
+        commit_digest: $bundle_commit_digest
+        expected_head_digest: $head_digest
+        head_digest_bound_to_bundle: $head_bound
+        gate_digest: $gate_digest
+        cas_bundle_hash: $fetched.hash
+        cas_verified: $fetched.verified
+        cas_error: $fetched.error
+        bundle_bytes: $fetched.bytes
+        delivery_status: ($bundle.delivery_status? | default "" | into string)
+        changed_files: ($bundle.changed_files? | default ($c.changed_files? | default []))
+        proof_card: ($bundle.proof_card? | default (if $fetched.verified { derive-proof-card $bundle } else { null }))
+        proof_card_source: (if ($bundle.proof_card? | default null) != null { "bundle" } else if $fetched.verified { "derived_from_test_summary" } else { "none" })
+        critic_verdict: $critic
+        approvable: $approvable
+        blocked_reason: $blocked_reason
+        approve_command: $approve_command
+        nix_invocations: $NIX_INVOCATIONS
+        non_claims: $COCKPIT_CHANGES_NON_CLAIMS
+    }
+}
+
+def render-proof-card [card: record] {
+    let pc = ($card.proof_card? | default null)
+    print $"=== Ban-5 Sign-Off Card: ($card.change_id) ==="
+    print $"  Repo / Tier   : ($card.repo) | ($card.tier) | status=($card.status) | route=($card.route_kind)"
+    print $"  Commit        : ($card.commit_sha) | ($card.commit_digest)"
+    print $"  Gate Digest   : ($card.gate_digest)"
+    print $"  CAS Bundle    : ($card.cas_bundle_hash) | verified=($card.cas_verified) | bytes=($card.bundle_bytes)(if ($card.cas_error | is-not-empty) { $' | error=($card.cas_error)' } else { '' })"
+    if $pc != null {
+        let summary = if ($pc.test_suites? | default null) != null {
+            $"suites=($pc.test_suites) passed=($pc.tests_passed) failed=($pc.tests_failed) all_ok=($pc.all_suites_ok) | tests=($pc.test_digest) | clippy=($pc.clippy_digest) | host=($pc.placement_host)"
+        } else {
+            $pc | to json --raw
+        }
+        print $"  Proof Card    : [($card.proof_card_source)] ($summary)"
+    } else {
+        print "  Proof Card    : none (CAS bundle unavailable)"
+    }
+    if $card.critic_verdict != null {
+        let cv = $card.critic_verdict
+        print $"  Critic        : verdict=($cv.verdict? | default '-') | digest=($cv.receipt_digest? | default '-') | findings=(($cv.findings? | default []) | length)"
+    } else {
+        print "  Critic        : none attached to bundle (run scripts/kiln2_critic.nu review --cas-hash <bundle>)"
+    }
+    print $"  Changed Files : ($card.changed_files | length)"
+    for f in $card.changed_files {
+        print $"    - ($f)"
+    }
+    if $card.approvable {
+        print "  Approve (Ban-5, bound to expected_head_digest):"
+        print $"    ($card.approve_command)"
+    } else {
+        print $"  Approve       : BLOCKED - ($card.blocked_reason)"
+    }
+}
+
+# Render proof-carrying Ban-5 sign-off cards for open / approved Change Requests (or one --change-id).
+def "main proof-card" [
+    --change-id: string = ""                              # Show this Change Request (any status); default: open + approved_ban5
+    --endpoint: string = $DEFAULT_PROOF_CARD_ENDPOINT     # kiln2 HTTP endpoint (read-only CAS + /v1/changes)
+    --json                                                # Emit a JSON array of cards
+] {
+    let base = (trim-slash $endpoint)
+    let live = (http-get-json-safe $"($base)/v1/changes")
+    if not $live.ok {
+        let msg = $"GET ($base)/v1/changes failed: http=($live.status) ($live.error)"
+        if $json { print ({ schema: $PROOF_CARD_SCHEMA, ok: false, error: $msg } | to json --indent 2) } else { print -e $"ERROR: ($msg)" }
+        exit 1
+    }
+    let all = ($live.body.changes? | default [])
+    let wanted = ($change_id | str trim)
+    let selected = if ($wanted | is-not-empty) {
+        $all | where {|c| ($c.change_id? | default "") == $wanted }
+    } else {
+        $all | where {|c| (($c.status? | default "" | into string | str lowercase) in ["open" "approved_ban5"]) }
+    }
+    if ($wanted | is-not-empty) and ($selected | is-empty) {
+        let msg = $"change ($wanted) not found at ($base)/v1/changes"
+        if $json { print ({ schema: $PROOF_CARD_SCHEMA, ok: false, error: $msg } | to json --indent 2) } else { print -e $"ERROR: ($msg)" }
+        exit 1
+    }
+    let cards = ($selected | each {|c| build-proof-card $base $c })
+    if $json {
+        print ($cards | to json --indent 2)
+    } else if ($cards | is-empty) {
+        print "No open or approved_ban5 Change Requests awaiting sign-off."
+    } else {
+        for card in $cards {
+            render-proof-card $card
+        }
+    }
+    if ($wanted | is-not-empty) and ($cards | any {|c| not $c.ok }) {
+        exit 1
+    }
+}
+
 # Sovereign kiln2 Cockpit Change Request Review CLI.
 def main [] {
-    print "Usage: nu scripts/kiln2_cockpit_changes.nu <list|show|repro|approve|reject> [options]"
+    print "Usage: nu scripts/kiln2_cockpit_changes.nu <list|show|repro|proof-card|approve|reject> [options]"
+    print "  proof-card [--change-id <ID>] [--endpoint http://127.0.0.1:8096] [--json]"
     print "  list    [--endpoint https://britton-desktop.bison-tailor.ts.net:8096] [--json]"
     print "  show    --cas-hash <b3:...> [--endpoint https://britton-desktop.bison-tailor.ts.net:8096] [--json]"
     print "  repro   --cas-hash <b3:...> [--endpoint https://britton-desktop.bison-tailor.ts.net:8096] [--json]"

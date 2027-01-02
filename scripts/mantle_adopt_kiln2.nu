@@ -21,6 +21,7 @@ const PIN_REASON = "kiln2-self-adopt"
 const MIN_ASPEN_LEASE_TTL_SECS = 1
 const DEFAULT_ASPEN_LEASE_TTL_SECS = 86400
 const MAX_ASPEN_LEASE_TTL_SECS = 2592000
+const TPM_DEVICE_PATH = "/sys/class/tpm/tpm0"
 
 def resolve-repo-root []: nothing -> string {
     let cwd = (pwd)
@@ -205,6 +206,43 @@ def resolve-ca-rustc [rust_target: string = ""]: nothing -> string {
     ""
 }
 
+# Resolve hardware root-of-trust attestation kind for `mantle adopt --hw-kind`.
+# `auto` selects `tpm2` when /sys/class/tpm/tpm0 exists and `mantle adopt` advertises `tpm2`,
+# otherwise falls back to `sw_ephemeral` and records the fallback reason. Explicit `tpm2` fails closed.
+def resolve-hw-kind [mantle_bin: string, requested: string]: nothing -> record {
+    let req = ($requested | str trim | str lowercase)
+    let help = (try { ^$mantle_bin adopt --help | complete | get stdout } catch { "" })
+    let flag_supported = ($help | str contains "--hw-kind")
+    let tpm2_supported = $flag_supported and ($help | str contains "tpm2")
+    let tpm_present = ($TPM_DEVICE_PATH | path exists)
+    let base = { requested: $req, tpm_device: $TPM_DEVICE_PATH, tpm_device_present: $tpm_present, mantle_hw_kind_flag_supported: $flag_supported, mantle_tpm2_supported: $tpm2_supported }
+    match $req {
+        "auto" => {
+            if $tpm_present and $tpm2_supported {
+                $base | merge { hw_attestation_kind: "tpm2", fallback_reason: null }
+            } else {
+                let reason = if not $tpm_present { $"($TPM_DEVICE_PATH) absent" } else { "mantle adopt does not advertise --hw-kind tpm2" }
+                $base | merge { hw_attestation_kind: "sw_ephemeral", fallback_reason: $reason }
+            }
+        }
+        "tpm2" => {
+            if not $tpm2_supported {
+                error make { msg: "--hw-kind tpm2 requested but mantle adopt does not advertise tpm2 support" }
+            }
+            if not $tpm_present {
+                error make { msg: $"--hw-kind tpm2 requested but ($TPM_DEVICE_PATH) is absent" }
+            }
+            $base | merge { hw_attestation_kind: "tpm2", fallback_reason: null }
+        }
+        "software_ephemeral" | "sw_ephemeral" => {
+            $base | merge { hw_attestation_kind: "sw_ephemeral", fallback_reason: "explicit software_ephemeral requested" }
+        }
+        _ => {
+            error make { msg: $"invalid --hw-kind ($requested): expected auto | tpm2 | software_ephemeral" }
+        }
+    }
+}
+
 # Build kiln2 release binary in isolated /tmp target dir, adopt into Mantle user store,
 # run offline `mantle verify`, and emit CycloneDX 1.5 SBOM + JSON summary.
 def "main adopt" [
@@ -214,6 +252,7 @@ def "main adopt" [
     --rust-target: string = "x86_64-unknown-linux-musl"
     --signing-key-file: string = ""
     --trusted-pubkey: string = ""
+    --hw-kind: string = "auto" # Hardware attestation kind: auto | tpm2 | software_ephemeral
     --keep-target
     --pin
     --json
@@ -223,6 +262,7 @@ def "main adopt" [
     let mantle_bin = (find-mantle)
     let dest_store = (resolve-dest-store $dest_store)
     let sbom_path = (resolve-sbom-path $dest_store $sbom_out "cyclonedx")
+    let hw = (resolve-hw-kind $mantle_bin $hw_kind)
 
     let outcome = (try {
         cd $repo_root
@@ -282,11 +322,14 @@ def "main adopt" [
 
         # 2. Adopt into Mantle content-addressed store (pure Rust $ORIGIN relocation + MANTLEPROV01).
         let sk_file = ($signing_key_file | str trim)
-        let adopt_args = if ($sk_file | is-empty) {
-            ["adopt", "--kind", "cargo-target-binary", "--name", $BINARY_NAME, "--dest-store", $dest_store, "--json", $built_bin]
-        } else {
-            ["adopt", "--kind", "cargo-target-binary", "--name", $BINARY_NAME, "--dest-store", $dest_store, "--signing-key-file", $sk_file, "--json", $built_bin]
-        }
+        let sk_args = if ($sk_file | is-empty) { [] } else { ["--signing-key-file", $sk_file] }
+        let hw_args = if $hw.mantle_hw_kind_flag_supported { ["--hw-kind", $hw.hw_attestation_kind] } else { [] }
+        let adopt_args = (
+            ["adopt", "--kind", "cargo-target-binary", "--name", $BINARY_NAME, "--dest-store", $dest_store]
+            | append $hw_args
+            | append $sk_args
+            | append ["--json", $built_bin]
+        )
         let adopt_out = (^$mantle_bin ...$adopt_args | complete)
         if $adopt_out.exit_code != 0 {
             error make { msg: $"mantle adopt failed: ($adopt_out.stderr | str trim)" }
@@ -401,6 +444,11 @@ def "main adopt" [
                     fallback_reason: (if $ca_rustc_supports_target { null } else { $"CA sysroot missing lib/rustlib/($rust_target)" })
                 }
                 store_pin: $store_pin
+                hw_attestation: ($hw | merge {
+                    adopted_hw_attestation_kind: ($adopted.hw_attestation_kind? | default $hw.hw_attestation_kind)
+                    provenance_hw_attestation_kind: $prov_check.hw_attestation_kind
+                })
+                hw_attestation_kind: ($adopted.hw_attestation_kind? | default $hw.hw_attestation_kind)
                 blake3_digest: {
                     content_blake3_hex: $content_blake3
                     sealed_blake3_hex: $sealed_blake3

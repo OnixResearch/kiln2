@@ -1255,6 +1255,141 @@ def "main land-approved" [
     }
 }
 
+# Partition ready Cairns into disjoint-footprint batches via batch-plan, execute the top batch in parallel
+# across kiln2_worker_exec.nu (or preview in --dry-run), and emit deterministic bisect-plan isolation on failure.
+def "main run-speculative-batch" [
+    --max-batch: int = $MAX_SPECULATIVE_BATCH_SIZE
+    --allow-tcb-stage
+    --prefer-remote
+    --max-timeout-secs: int = 600
+    --dry-run
+    --json
+] {
+    let kiln2_root = ($env.FILE_PWD | path dirname)
+    let worker_script = ($kiln2_root | path join "scripts" "kiln2_worker_exec.nu")
+    let self_script = ($kiln2_root | path join "scripts" "kiln2_merge_train.nu")
+    let capped = if $max_batch < 1 { 1 } else if $max_batch > $MAX_SPECULATIVE_BATCH_SIZE { $MAX_SPECULATIVE_BATCH_SIZE } else { $max_batch }
+
+    let bp_res = (^nu $self_script batch-plan --max-batch $capped --json | complete)
+    if $bp_res.exit_code != 0 {
+        error make { msg: $"batch-plan failed: ($bp_res.stderr) ($bp_res.stdout)" }
+    }
+    let bp_doc = ($bp_res.stdout | from json)
+    let batches = ($bp_doc.batches? | default [])
+    if ($batches | is-empty) {
+        let idle = (finalize-receipt {
+            schema: "kiln2.speculative-batch-exec.v1"
+            observed_at_secs: (date now | format date "%s" | into int)
+            ok: true
+            mode: (if $dry_run { "dry_run" } else { "apply" })
+            batch_id: ""
+            batch_size: 0
+            bisect_max_rounds: 0
+            items: []
+            worker_results: []
+            bisect_plan: null
+            nix_invocations: 0
+            github_pr_used: false
+            non_claims: [
+                "idle speculative batch execution reflects zero ready disjoint candidates at observation time"
+            ]
+        })
+        if $json { print ($idle | to json --indent 2) } else { print $idle }
+        return
+    }
+
+    let top = ($batches | first)
+    let items = ($top.items? | default [])
+    let batch_id = ($top.batch_id? | default "batch-001")
+    let n = ($items | length)
+    let bisect_rounds = (ceil-log2 $n)
+
+    if $dry_run {
+        let preview = (finalize-receipt {
+            schema: "kiln2.speculative-batch-exec.v1"
+            observed_at_secs: (date now | format date "%s" | into int)
+            ok: true
+            mode: "dry_run"
+            batch_id: $batch_id
+            batch_size: $n
+            disjoint_footprint_verified: ($top.disjoint_footprint_verified? | default true)
+            route_kind: ($top.route_kind? | default "")
+            dispatch_digest: ($top.dispatch_digest? | default "")
+            bisect_max_rounds: $bisect_rounds
+            items: $items
+            worker_results: []
+            bisect_plan: {
+                strategy: "binary_search_disjoint_batch"
+                max_rounds: $bisect_rounds
+                left_size: (($n + 1) // 2)
+                right_size: ($n - (($n + 1) // 2))
+            }
+            nix_invocations: 0
+            github_pr_used: false
+            non_claims: [
+                "dry-run speculative batch plan verifies disjoint footprint partitioning and Rust dispatch routing without invoking autonomous workers"
+            ]
+        })
+        if $json { print ($preview | to json --indent 2) } else { print $preview }
+        return
+    }
+
+    let worker_results = (
+        $items
+        | par-each {|it|
+            let slug = ($it.change_id? | default "" | str replace --regex '^[^-]+--' '')
+            let repo = ($it.repo? | default "")
+            mut args = [$worker_script "run" "--repo" $repo "--slug" $slug "--max-timeout-secs" ($max_timeout_secs | into string) "--json"]
+            if $allow_tcb_stage { $args = ($args | append "--allow-tcb-stage") }
+            if $prefer_remote { $args = ($args | append "--prefer-remote") }
+            let run_res = (^nu ...$args | complete)
+            let parsed = (try { $run_res.stdout | from json } catch { {} })
+            {
+                change_id: ($it.change_id? | default "")
+                repo: $repo
+                slug: $slug
+                ok: (($run_res.exit_code == 0) and ($parsed.ok? | default false))
+                commit_sha: ($parsed.commit_sha? | default "")
+                delivery_cas_hash: ($parsed.delivery_cas_hash? | default "")
+                executed_on_host: ($parsed.executed_on_host? | default "")
+                error: (if $run_res.exit_code == 0 { "" } else { ($parsed.error? | default ($run_res.stderr | str trim)) })
+            }
+        }
+    )
+
+    let failed = ($worker_results | where {|r| not $r.ok })
+    let all_ok = ($failed | is-empty)
+    let bisect_doc = if not $all_ok {
+        let change_ids = ($items | each {|it| $it.change_id? | default "" } | str join ",")
+        let b_res = (^nu $self_script bisect-plan --items $change_ids --json | complete)
+        if $b_res.exit_code == 0 { (try { $b_res.stdout | from json } catch { null }) } else { null }
+    } else { null }
+
+    let report = (finalize-receipt {
+        schema: "kiln2.speculative-batch-exec.v1"
+        observed_at_secs: (date now | format date "%s" | into int)
+        ok: $all_ok
+        mode: "apply"
+        batch_id: $batch_id
+        batch_size: $n
+        passed_count: ($worker_results | where ok == true | length)
+        failed_count: ($failed | length)
+        bisect_max_rounds: $bisect_rounds
+        items: $items
+        worker_results: $worker_results
+        bisect_plan: $bisect_doc
+        nix_invocations: 0
+        github_pr_used: false
+        non_claims: [
+            "parallel speculative batch execution runs disjoint-footprint Cairns concurrently and emits deterministic bisect-plan isolation on any worker failure"
+        ]
+    })
+    if $json { print ($report | to json --indent 2) } else { print $report }
+    if not $all_ok {
+        error make { msg: $"speculative batch ($batch_id) had ($failed | length)/($n) failing worker(s); bisect plan emitted" }
+    }
+}
+
 def main [] {
-    print "Usage: nu scripts/kiln2_merge_train.nu <status|batch-plan|bisect-plan|land-approved> [flags]"
+    print "Usage: nu scripts/kiln2_merge_train.nu <status|batch-plan|bisect-plan|land-approved|run-speculative-batch> [flags]"
 }

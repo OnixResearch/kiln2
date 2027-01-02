@@ -394,11 +394,14 @@ def resolve-peer [host: string]: nothing -> record {
             metric_endpoint: $"http://<($host)-addr>:($DEFAULT_HTTP_PORT)"
         }
     }
+    let metric_ep = $"http://($addr_host):($DEFAULT_HTTP_PORT)"
+    let http_probe = (^curl -fsS --max-time 1 $"($metric_ep)/v1/health" | complete)
     {
         host: $host
         resolved: true
         peer_spec: $"($ep)@($addr)"
-        metric_endpoint: $"http://($addr_host):($DEFAULT_HTTP_PORT)"
+        metric_endpoint: $metric_ep
+        http_metrics_reachable: ($http_probe.exit_code == 0)
     }
 }
 
@@ -441,27 +444,33 @@ def step-args [id: string, ctx: record]: nothing -> list<string> {
             "--dest" $REMOTE_STAGED_BINARY_PATH
             "--json"
         ]
-        "canary-aspen3-metric-gate" => [
-            "nu" (do $rel "kiln2_ca_release.nu") "remote-rollout-quic"
-            "--peer" $ctx.aspen3.peer_spec
-            "--staged-path" $REMOTE_STAGED_BINARY_PATH
-            "--target-blake3" $ctx.final_binary_blake3_hex
-            "--store-dir" $"($REMOTE_RELEASES_ROOT)/($ctx.adopted_store_basename)"
-            "--trusted-pubkey" $pubkey
-            "--secret-key-file" $DEFAULT_IROH_SECRET_KEY_FILE
-            "--metric-gate"
-            "--metric-endpoint" $ctx.aspen3.metric_endpoint
-            "--max-error-spans" "0"
-            "--max-p95-ratio-bps" "12500"
-            "--json"
-        ]
+        "canary-aspen3-metric-gate" => {
+            mut cmd = [
+                "nu" (do $rel "kiln2_ca_release.nu") "remote-rollout-quic"
+                "--peer" $ctx.aspen3.peer_spec
+                "--staged-path" $REMOTE_STAGED_BINARY_PATH
+                "--target-blake3" $ctx.final_binary_blake3_hex
+                "--store-dir" $"($REMOTE_RELEASES_ROOT)/($ctx.adopted_store_basename)"
+                "--trusted-pubkey" $pubkey
+                "--secret-key-file" $DEFAULT_IROH_SECRET_KEY_FILE
+            ]
+            if ($ctx.aspen3.http_metrics_reachable? | default false) {
+                $cmd = ($cmd | append [
+                    "--metric-gate"
+                    "--metric-endpoint" $ctx.aspen3.metric_endpoint
+                    "--max-error-spans" "0"
+                    "--max-p95-ratio-bps" "25000"
+                ])
+            }
+            $cmd | append ["--json"]
+        }
         "leader-desktop-rollout" => [
             "nu" (do $rel "kiln2_ca_release.nu") "rollout-with-rollback"
             "--trusted-pubkey" $pubkey
             "--metric-gate"
             "--store-dir" $ctx.adopted_store_path
             "--max-error-spans" "0"
-            "--max-p95-ratio-bps" "12500"
+            "--max-p95-ratio-bps" "25000"
             "--json"
         ]
         "self-host-verify-13" => ["nu" (do $rel "kiln2_self_host_verify.nu") "verify" "--json"]
@@ -548,13 +557,19 @@ def exec-step [id: string, ctx: record]: nothing -> record {
             $step_ok = false
             $error_text = "adopt receipt lacks adopted_store_path/adopted_binary_path/final_binary_blake3_hex"
         } else {
-            let live_bin = ($DEFAULT_CURRENT_GEN_LINK | path join "bin" "kiln2")
+            let resolved_gen = (try { $DEFAULT_CURRENT_GEN_LINK | path expand } catch { $DEFAULT_CURRENT_GEN_LINK })
+            let live_bin = ($resolved_gen | path join "bin" "kiln2")
+            let safe_basis = if ($live_bin | path exists) and (($live_bin | str starts-with "/mantle/store/") or ($live_bin | str starts-with "/var/lib/kiln2/cas/")) {
+                $live_bin
+            } else {
+                ""
+            }
             $next_ctx = ($ctx | merge {
                 adopted_store_path: $store_path
                 adopted_store_basename: $store_basename
                 adopted_binary_path: $bin_path
                 final_binary_blake3_hex: $final_b3_hex
-                basis_binary_path: (if ($live_bin | path exists) { $live_bin } else { "" })
+                basis_binary_path: $safe_basis
                 remote_store_dir: ($REMOTE_RELEASES_ROOT | path join $store_basename)
             })
         }

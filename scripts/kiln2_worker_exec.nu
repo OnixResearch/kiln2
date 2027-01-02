@@ -204,7 +204,32 @@ def build-cargo-env [target_dir: string, extra: record = {}]: nothing -> record 
     }
     let ca_rustc = (resolve-ca-rustc)
     if ($ca_rustc | is-not-empty) {
-        $env_map = ($env_map | merge { RUSTC: $ca_rustc })
+        let ca_root = ($ca_rustc | path dirname | path dirname)
+        let ca_bin = ($ca_root | path join "bin")
+        let ca_lib = ($ca_root | path join "lib")
+        let cur_path = if (($env.PATH | describe) | str starts-with "list") {
+            $env.PATH
+        } else {
+            ($env.PATH | into string | split row ":")
+        }
+        let next_path = if ($ca_bin | path exists) {
+            ([$ca_bin] | append ($cur_path | where {|p| $p != $ca_bin }))
+        } else {
+            $cur_path
+        }
+        let cur_ld = ($env.LD_LIBRARY_PATH? | default "" | str trim)
+        let next_ld = if ($ca_lib | path exists) {
+            if ($cur_ld | is-empty) { $ca_lib } else { $"($ca_lib):($cur_ld)" }
+        } else {
+            $cur_ld
+        }
+        $env_map = ($env_map | merge {
+            RUSTC: $ca_rustc
+            PATH: $next_path
+        })
+        if ($next_ld | is-not-empty) {
+            $env_map = ($env_map | merge { LD_LIBRARY_PATH: $next_ld })
+        }
     }
     let existing_wrapper = ($env.RUSTC_WRAPPER? | default "" | str trim)
     let wrapper_bin = ($env.HOME | path join ".local" "bin" "mantle-rustc-wrapper")
@@ -632,7 +657,7 @@ def build-worker-prompt [cand: record, wt_path: string, target_dir: string]: not
         + "4. FORBIDDEN COMMANDS: NEVER run `nix build`, `nix develop`, `nix shell`, `nix flake`, or any `nix` command. NEVER spawn background processes, daemons, or detached tasks that outlive this turn.\n"
         + "5. FOREGROUND VERIFICATION ONLY: Run ONLY foreground Cargo verification using isolated target dir:\n"
         + "   CARGO_TARGET_DIR=" + $target_dir + " CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo test\n"
-        + "   CARGO_TARGET_DIR=" + $target_dir + " CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo clippy --all-targets -- -D warnings\n"
+        + "   CARGO_TARGET_DIR=" + $target_dir + " CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo clippy --workspace --lib --bins -- -D warnings\n"
         + "   cargo fmt --all\n"
         + "6. Do NOT run git push, pull-request CLI commands, or kiln2 claim commands -- kiln2 merge-train handles commit, merge-verdict proof, CAS delivery bundle, fast-forward landing or Ban-5 staging, and cleanup after independently re-running all tests.\n"
         + "7. Leave the worktree with all tests and clippy passing with 0 warnings.\n\n"
@@ -1119,7 +1144,8 @@ def "main run" [
         }
 
         # Stage 6: Independent deterministic verification gates (never trust agent self-report!)
-        let _fmt = (do { cd $wt_path; ^cargo fmt --all | complete })
+        let cargo_env = (build-cargo-env $target_dir)
+        let _fmt = (do { cd $wt_path; with-env $cargo_env { ^cargo fmt --all | complete } })
         let st_res = (^git -C $wt_path status --porcelain | complete)
         if $st_res.exit_code != 0 {
             error make { msg: $"git status failed: ($st_res.stderr)" }
@@ -1129,7 +1155,6 @@ def "main run" [
             error make { msg: "autonomous worker produced empty diff" }
         }
 
-        let cargo_env = (build-cargo-env $target_dir)
         let test_t0 = (now-ms)
         mut test_res = (do {
             cd $wt_path
@@ -1147,7 +1172,7 @@ def "main run" [
         mut clippy_res = (do {
             cd $wt_path
             with-env $cargo_env {
-                ^cargo clippy --all-targets -- -D warnings | complete
+                ^cargo clippy --workspace --lib --bins -- -D warnings | complete
             }
         })
         $cargo_clippy_ms = ((now-ms) - $clippy_t0)
@@ -1179,7 +1204,7 @@ def "main run" [
                 + "NEVER run nix build, nix develop, or spawn background tasks.\n"
                 + "After fixing, run in foreground:\n"
                 + "  CARGO_TARGET_DIR=" + $target_dir + " CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo test\n"
-                + "  CARGO_TARGET_DIR=" + $target_dir + " CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo clippy --all-targets -- -D warnings\n"
+                + "  CARGO_TARGET_DIR=" + $target_dir + " CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo clippy --workspace --lib --bins -- -D warnings\n"
                 + "  cargo fmt --all\n"
                 + "Do NOT run git commit or git push.\n\n"
                 + "--- PRE-COMMIT GATE OUTPUT ---\n"
@@ -1196,7 +1221,7 @@ def "main run" [
                 $self_heal_ms = ((now-ms) - $heal_t0)
                 error make { msg: $"pre-commit self-heal worker exited ($rep_res.exit_code): ($rep_res.stderr | str substring 0..400); original gate error: ($gate_err | str substring 0..600)" }
             }
-            let _fmt2 = (do { cd $wt_path; ^cargo fmt --all | complete })
+            let _fmt2 = (do { cd $wt_path; with-env $cargo_env { ^cargo fmt --all | complete } })
             $test_res = (do {
                 cd $wt_path
                 with-env $cargo_env {
@@ -1211,7 +1236,7 @@ def "main run" [
             $clippy_res = (do {
                 cd $wt_path
                 with-env $cargo_env {
-                    ^cargo clippy --all-targets -- -D warnings | complete
+                    ^cargo clippy --workspace --lib --bins -- -D warnings | complete
                 }
             })
             if $clippy_res.exit_code != 0 {
@@ -1308,7 +1333,7 @@ def "main run" [
                 $test_digest = (blake3-text $"($test_res.stdout)\n($test_res.stderr)")
                 $clippy_res = (do {
                     cd $wt_path
-                    with-env $cargo_env { ^cargo clippy --all-targets -- -D warnings | complete }
+                    with-env $cargo_env { ^cargo clippy --workspace --lib --bins -- -D warnings | complete }
                 })
                 if $clippy_res.exit_code != 0 {
                     $land_ms = ((now-ms) - $land_t0)

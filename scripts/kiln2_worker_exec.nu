@@ -248,6 +248,31 @@ def build-cargo-env [target_dir: string, extra: record = {}]: nothing -> record 
     $env_map | merge $extra
 }
 
+def ensure-worktree-sibling-deps [repo_dir: string, wt_path: string]: nothing -> nothing {
+    let manifest = ($wt_path | path join "Cargo.toml")
+    if not ($manifest | path exists) { return }
+    let repo_parent = ($repo_dir | path dirname)
+    let wt_parent = ($wt_path | path dirname)
+    let wt_name = ($wt_path | path basename)
+    let cargo_txt = (try { open --raw $manifest } catch { "" })
+    let sibs = (
+        try {
+            $cargo_txt
+            | parse --regex 'path\s*=\s*"\.\./([^/"\s]+)'
+            | get capture0
+            | uniq
+        } catch { [] }
+    )
+    for sib in $sibs {
+        if ($sib | is-empty) or ($sib == $wt_name) { continue }
+        let src = ($repo_parent | path join $sib)
+        let dst = ($wt_parent | path join $sib)
+        if ($src | path exists) and (not ($dst | path exists)) {
+            let _ln = (^ln -s $src $dst | complete)
+        }
+    }
+}
+
 def resolve-repo-dir [repo: string]: nothing -> string {
     let parts = ($repo | split row "/")
     if ($parts | length) != 2 {
@@ -1110,6 +1135,7 @@ def "main run" [
         if ($wt_path | is-empty) or (not ($wt_path | path exists)) {
             error make { msg: $"worktree path missing after onix-worktree-gc new: ($wt_path)" }
         }
+        ensure-worktree-sibling-deps $cand.repo_dir $wt_path
 
         let already_dirty = if $resume_dirty {
             let st0 = (^git -C $wt_path status --porcelain | complete)

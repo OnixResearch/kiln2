@@ -358,12 +358,25 @@ mod tests {
         let _ = rt.block_on(srv1);
         // Simulate abrupt peer restart on the exact same UDP port (drop h2 without graceful drain, rebind same addr).
         drop(h2);
-        let (h2_new, mut rx2_new) = IrohRuntimeHandle::start(
-            &k2.display().to_string(),
-            Some(&p2_addr.to_string()),
-            &[format!("{s1}@{}", h1.bound_addr)],
-            TlsKexPolicy::StrictHybridPqOnly,
-        )?;
+        let mut h2_restart = None;
+        let peer_arg = format!("{s1}@{}", h1.bound_addr);
+        for _ in 0..40 {
+            match IrohRuntimeHandle::start(
+                &k2.display().to_string(),
+                Some(&p2_addr.to_string()),
+                std::slice::from_ref(&peer_arg),
+                TlsKexPolicy::StrictHybridPqOnly,
+            ) {
+                Ok(pair) => {
+                    h2_restart = Some(pair);
+                    break;
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(25)),
+            }
+        }
+        let Some((h2_new, mut rx2_new)) = h2_restart else {
+            return Err("rebind after drop(h2) did not succeed within 1s".into());
+        };
         let srv2 = rt.spawn(async move {
             if let Some(call) = rx2_new.recv().await {
                 let _ = call.reply.send(

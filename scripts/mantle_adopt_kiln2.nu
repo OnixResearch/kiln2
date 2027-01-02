@@ -160,12 +160,35 @@ def pick-adopted-binary [adopted: record, store_entry_path: string]: nothing -> 
     $found
 }
 
-def resolve-ca-rustc []: nothing -> string {
+def resolve-ca-rustc [rust_target: string = ""]: nothing -> string {
     let minimal_hits = (try {
         glob "/mantle/store/*-rust-minimal-*/bin/rustc"
         | where {|p| ($p | path exists) and (($p | path type) == "file") }
         | sort
     } catch { [] })
+    let rustc_hits = (try {
+        glob "/mantle/store/*-rustc-*/bin/rustc"
+        | where {|p| ($p | path exists) and (($p | path type) == "file") and (not ($p | str contains "-rustc-wrapper-")) }
+        | sort
+    } catch { [] })
+    let all_candidates = ($minimal_hits | append $rustc_hits | uniq | sort)
+    let target_trimmed = ($rust_target | str trim)
+    if ($target_trimmed | is-not-empty) {
+        let target_hits = (
+            $all_candidates
+            | where {|p| ($p | path dirname | path dirname | path join "lib" "rustlib" $target_trimmed) | path exists }
+        )
+        let preferred_target = (
+            $target_hits
+            | where {|p| $p | str contains $PREFERRED_CA_RUST_VERSION }
+        )
+        if ($preferred_target | is-not-empty) {
+            return ($preferred_target | last)
+        }
+        if ($target_hits | is-not-empty) {
+            return ($target_hits | last)
+        }
+    }
     let preferred = (
         $minimal_hits
         | where {|p| $p | str contains $"rust-minimal-($PREFERRED_CA_RUST_VERSION)" }
@@ -176,11 +199,6 @@ def resolve-ca-rustc []: nothing -> string {
     if ($minimal_hits | is-not-empty) {
         return ($minimal_hits | last)
     }
-    let rustc_hits = (try {
-        glob "/mantle/store/*-rustc-*/bin/rustc"
-        | where {|p| ($p | path exists) and (($p | path type) == "file") and (not ($p | str contains "-rustc-wrapper-")) }
-        | sort
-    } catch { [] })
     if ($rustc_hits | is-not-empty) {
         return ($rustc_hits | last)
     }
@@ -214,10 +232,11 @@ def "main adopt" [
         # Prefer CA-pinned /mantle/store rustc via RUSTC whenever its sysroot ships the requested target stdlib
         # (so native host builds share the exact cross-host action_ref cache key while musl cross-target builds
         # cleanly fall back to a rustc with lib/rustlib/<target>).
-        let ca_rustc = (resolve-ca-rustc)
+        let ca_rustc = (resolve-ca-rustc $rust_target)
+        let ca_sysroot = if ($ca_rustc | is-not-empty) { $ca_rustc | path dirname | path dirname } else { "" }
         let ca_rustc_supports_target = (
             ($ca_rustc | is-not-empty)
-            and (($ca_rustc | path dirname | path dirname | path join "lib" "rustlib" $rust_target) | path exists)
+            and (($ca_sysroot | path join "lib" "rustlib" $rust_target) | path exists)
         )
         let musl_cc = (resolve-musl-cc $rust_target)
         let base_build_env = {
@@ -227,7 +246,10 @@ def "main adopt" [
             RUSTC_WRAPPER: ""
         }
         let rustc_build_env = if $ca_rustc_supports_target {
-            $base_build_env | merge { RUSTC: $ca_rustc }
+            let ca_lib = ($ca_sysroot | path join "lib")
+            let prev_ld = ($env.LD_LIBRARY_PATH? | default "" | str trim)
+            let next_ld = if ($prev_ld | is-not-empty) { $"($ca_lib):($prev_ld)" } else { $ca_lib }
+            $base_build_env | merge { RUSTC: $ca_rustc, LD_LIBRARY_PATH: $next_ld }
         } else {
             $base_build_env
         }
@@ -235,13 +257,19 @@ def "main adopt" [
             $rustc_build_env | merge {
                 CC_x86_64_unknown_linux_musl: $musl_cc
                 CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: $musl_cc
-                RUSTFLAGS: "-C target-feature=+crt-static -C relocation-model=pie -C strip=symbols"
+                CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C target-feature=+crt-static -C relocation-model=pie -C strip=symbols"
             }
         } else {
             $rustc_build_env
         }
+        let ca_cargo = if $ca_rustc_supports_target {
+            let cand = ($ca_sysroot | path join "bin" "cargo")
+            if ($cand | path exists) { $cand } else { "cargo" }
+        } else {
+            "cargo"
+        }
         let build_out = (with-env $build_env {
-            ^cargo build --release --locked --target $rust_target --package $CARGO_PACKAGE --bin $BINARY_NAME | complete
+            ^$ca_cargo build --release --locked --target $rust_target --package $CARGO_PACKAGE --bin $BINARY_NAME | complete
         })
         if $build_out.exit_code != 0 {
             error make { msg: $"cargo build --release --target ($rust_target) failed: ($build_out.stderr | str trim)" }

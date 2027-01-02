@@ -693,6 +693,126 @@ def "main flip-gen" [
     }
 }
 
+def wait-health-ok [health_url: string, service: string, timeout_secs: int]: nothing -> record {
+    let attempts = ([($timeout_secs * 5), 1] | math max)
+    mut last_http = 0
+    mut last_active = "unknown"
+    mut last_body = ""
+    for _ in 0..<$attempts {
+        let act = (^systemctl is-active $service | complete)
+        $last_active = ($act.stdout | str trim)
+        if $act.exit_code == 0 and $last_active == "active" {
+            let hc = (^curl -sS -m 1 -w "\n%{http_code}" $health_url | complete)
+            if $hc.exit_code == 0 {
+                let lines = ($hc.stdout | lines)
+                let code_str = ($lines | last | default "0" | str trim)
+                $last_http = (try { $code_str | into int } catch { 0 })
+                $last_body = ($lines | drop 1 | str join "\n" | str trim)
+                if $last_http == 200 {
+                    return { ok: true, http_status: $last_http, service_active: $last_active, body: $last_body }
+                }
+            }
+        }
+        sleep 200ms
+    }
+    { ok: false, http_status: $last_http, service_active: $last_active, body: $last_body }
+}
+
+# Atomically flip current-gen to a candidate store-dir, restart the systemd unit, verify health,
+# and automatically roll back to prev-gen (with zero unit mutations) if the candidate fails health.
+def "main rollout-with-rollback" [
+    --store-dir: string
+    --service: string = "kiln2.service"
+    --health-url: string = "http://127.0.0.1:8096/v1/health"
+    --link: string = $DEFAULT_CURRENT_GEN_LINK
+    --prev-link: string = $DEFAULT_PREV_GEN_LINK
+    --trusted-pubkey: string = ""
+    --health-timeout-secs: int = 8
+    --json
+] {
+    let prior_target = (read-symlink-target $link)
+    let self_script = ($env.CURRENT_FILE | path expand)
+
+    mut flip_args = [$self_script "flip-gen" "--store-dir" $store_dir "--link" $link "--prev-link" $prev_link "--json"]
+    if ($trusted_pubkey | str trim | is-not-empty) {
+        $flip_args = ($flip_args | append ["--trusted-pubkey" ($trusted_pubkey | str trim)])
+    }
+    let flip_out = (^nu ...$flip_args | complete)
+    if $flip_out.exit_code != 0 {
+        error make { msg: $"candidate flip-gen failed: ($flip_out.stderr | str trim) ($flip_out.stdout | str trim)" }
+    }
+    let flip_json = ($flip_out.stdout | str trim | from json)
+
+    let restart_out = (^systemctl restart $service | complete)
+    let candidate_health = if $restart_out.exit_code == 0 {
+        wait-health-ok $health_url $service $health_timeout_secs
+    } else {
+        { ok: false, http_status: 0, service_active: "failed", body: ($restart_out.stderr | str trim) }
+    }
+
+    if $candidate_health.ok {
+        let report = {
+            schema: "kiln2.ca-release-rollout.v1"
+            ok: true
+            rolled_back: false
+            rollback_succeeded: false
+            unit_mutations: 0
+            nix_invocations: $NIX_INVOCATIONS
+            service: $service
+            health_url: $health_url
+            candidate_store_dir: $store_dir
+            prior_store_dir: (if ($prior_target | is-not-empty) { $prior_target } else { null })
+            active_store_dir: (read-symlink-target $link)
+            candidate_health: $candidate_health
+            flip_gen: $flip_json
+            non_claims: $RELEASE_NON_CLAIMS
+        }
+        if $json { print ($report | to json -i 2) } else { print $"rollout OK: ($service) active on ($store_dir) \(unit_mutations=0\)" }
+        return
+    }
+
+    let rollback_target = (read-symlink-target $prev_link)
+    if ($rollback_target | is-empty) or (not ($rollback_target | path exists)) {
+        error make { msg: $"candidate failed health and no valid prev-gen symlink target exists at ($prev_link)" }
+    }
+
+    let rb_flip = (^nu $self_script flip-gen --store-dir $rollback_target --link $link --prev-link $prev_link --json | complete)
+    if $rb_flip.exit_code != 0 {
+        error make { msg: $"automatic rollback flip-gen failed: ($rb_flip.stderr | str trim)" }
+    }
+    let rb_restart = (^systemctl restart $service | complete)
+    let rb_health = if $rb_restart.exit_code == 0 {
+        wait-health-ok $health_url $service $health_timeout_secs
+    } else {
+        { ok: false, http_status: 0, service_active: "failed", body: ($rb_restart.stderr | str trim) }
+    }
+
+    let report = {
+        schema: "kiln2.ca-release-rollout.v1"
+        ok: $rb_health.ok
+        rolled_back: true
+        rollback_succeeded: $rb_health.ok
+        unit_mutations: 0
+        nix_invocations: $NIX_INVOCATIONS
+        service: $service
+        health_url: $health_url
+        candidate_store_dir: $store_dir
+        prior_store_dir: $rollback_target
+        active_store_dir: (read-symlink-target $link)
+        candidate_health: $candidate_health
+        rollback_health: $rb_health
+        non_claims: $RELEASE_NON_CLAIMS
+    }
+    if $json {
+        print ($report | to json -i 2)
+    } else {
+        print $"rollout FAILED candidate ($store_dir) -> auto-rolled back to ($rollback_target) \(rollback_succeeded=($rb_health.ok), unit_mutations=0\)"
+    }
+    if not $rb_health.ok {
+        error make { msg: $"automatic rollback to ($rollback_target) failed health check: ($rb_health | to json -r)" }
+    }
+}
+
 def main [] {
     help main
 }

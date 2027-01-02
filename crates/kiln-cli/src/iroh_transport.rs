@@ -145,7 +145,7 @@ def_fns! {
     fn negotiated_alpn(conn: &noq::Connection) -> Option<IrohAlpn> { match conn.handshake_data()?.downcast::<HandshakeData>().ok()?.protocol.as_deref() { Some(IROH_RAFT_ALPN) => Some(IrohAlpn::Raft), Some(IROH_CTRL_ALPN) => Some(IrohAlpn::Ctrl), _ => None } }
     async fn roundtrip_on_conn(conn: &noq::Connection, payload: &[u8]) -> Result<Vec<u8>, String> { let (mut s, mut r) = conn.open_bi().await.map_err(|e| format!("quic open_bi: {e}"))?; write_frame(&mut s, payload).await?; read_frame(&mut r, MAX_IROH_FRAME_BYTES).await }
     async fn exchange_bi_frame(endpoint: &noq::Endpoint, client_cfg: noq::ClientConfig, peer: &IrohPeerSpec, payload: &[u8], timeout: Duration) -> Result<Vec<u8>, String> { let sn = encode_server_name(peer.endpoint_id); tokio::time::timeout(timeout, async { let conn = endpoint.connect_with(client_cfg, peer.addr, &sn).map_err(|e| format!("quic connect_with: {e}"))?.await.map_err(|e| format!("quic handshake failed: {e}"))?; let resp = roundtrip_on_conn(&conn, payload).await?; conn.close(0u32.into(), b"done"); Ok::<Vec<u8>, String>(resp) }).await.map_err(|_| format!("quic RPC timed out after {}ms", timeout.as_millis()))? }
-    async fn exchange_pooled_frame(pc: PooledClient, peer: &IrohPeerSpec, payload: &[u8], timeout: Duration) -> Result<Vec<u8>, String> { let (key, sn) = ((peer.endpoint_id, pc.alpn_tag), encode_server_name(peer.endpoint_id)); tokio::time::timeout(timeout, async { let mut retried = false; if let Some(conn) = pc.pool.get(key).await { if let Ok(resp) = roundtrip_on_conn(&conn, payload).await { pc.stats.pool_hits.fetch_add(1, Ordering::Relaxed); return Ok(resp); } pc.pool.evict(key, conn.stable_id()).await; retried = true; } let conn = pc.endpoint.connect_with(pc.client_cfg, peer.addr, &sn).map_err(|e| format!("quic connect_with: {e}"))?.await.map_err(|e| format!("quic handshake failed: {e}"))?; pc.stats.pool_connects.fetch_add(1, Ordering::Relaxed); if retried { pc.stats.pool_reconnects.fetch_add(1, Ordering::Relaxed); } let sid = conn.stable_id(); pc.pool.put(key, conn.clone()).await; match roundtrip_on_conn(&conn, payload).await { Ok(resp) => Ok::<Vec<u8>, String>(resp), Err(e) => { pc.pool.evict(key, sid).await; Err(e) } } }).await.map_err(|_| format!("quic RPC timed out after {}ms", timeout.as_millis()))? }
+    async fn exchange_pooled_frame(pc: PooledClient, peer: &IrohPeerSpec, payload: &[u8], timeout: Duration) -> Result<Vec<u8>, String> { let (key, sn) = ((peer.endpoint_id, pc.alpn_tag), encode_server_name(peer.endpoint_id)); let cached_timeout = (timeout / 3).max(Duration::from_millis(250)).min(Duration::from_millis(750)); tokio::time::timeout(timeout, async { let mut retried = false; if let Some(conn) = pc.pool.get(key).await { if let Ok(Ok(resp)) = tokio::time::timeout(cached_timeout, roundtrip_on_conn(&conn, payload)).await { pc.stats.pool_hits.fetch_add(1, Ordering::Relaxed); return Ok(resp); } conn.close(1u32.into(), b"stale_evict"); pc.pool.evict(key, conn.stable_id()).await; retried = true; } let conn = pc.endpoint.connect_with(pc.client_cfg, peer.addr, &sn).map_err(|e| format!("quic connect_with: {e}"))?.await.map_err(|e| format!("quic handshake failed: {e}"))?; pc.stats.pool_connects.fetch_add(1, Ordering::Relaxed); if retried { pc.stats.pool_reconnects.fetch_add(1, Ordering::Relaxed); } let sid = conn.stable_id(); pc.pool.put(key, conn.clone()).await; match roundtrip_on_conn(&conn, payload).await { Ok(resp) => Ok::<Vec<u8>, String>(resp), Err(e) => { conn.close(1u32.into(), b"rpc_err"); pc.pool.evict(key, sid).await; Err(e) } } }).await.map_err(|_| format!("quic RPC timed out after {}ms", timeout.as_millis()))? }
     async fn handle_inbound_connection(incoming: noq::Incoming, allowed: Arc<BTreeSet<EndpointId>>, tx: mpsc::UnboundedSender<InboundIrohCall>) { let Ok(Ok(conn)) = tokio::time::timeout(RAFT_RPC_TIMEOUT, incoming).await else { return; }; let Some(remote_id) = verified_remote_endpoint_id(&conn) else { conn.close(403u32.into(), b"unauthenticated"); return; }; if !allowed.contains(&remote_id) { conn.close(403u32.into(), b"peer_not_allowlisted"); return; } let Some(alpn) = negotiated_alpn(&conn) else { conn.close(400u32.into(), b"unsupported_alpn"); return; }; let remote_hex = remote_id.to_string(); while let Ok((mut send, mut recv)) = conn.accept_bi().await { let (tx_c, rem_c) = (tx.clone(), remote_hex.clone()); tokio::spawn(async move { let Ok(payload) = read_frame(&mut recv, MAX_IROH_FRAME_BYTES).await else { return; }; let reply_bytes = if alpn == IrohAlpn::Ctrl && let Some(direct) = try_handle_stateless_ctrl(&payload).await { direct } else { let (rtx, rrx) = oneshot::channel(); if tx_c.send(mk! { InboundIrohCall { alpn, remote_endpoint_id: rem_c, payload, reply: rtx } }).is_err() { json!({"ok": false, "error": "server shutting down"}).to_string().into_bytes() } else { tokio::time::timeout(Duration::from_secs(10), rrx).await.ok().and_then(Result::ok).unwrap_or_else(|| json!({"ok": false, "error": "handler timed out"}).to_string().into_bytes()) } }; let _ = write_frame(&mut send, &reply_bytes).await; }); } }
     async fn try_handle_stateless_ctrl(payload: &[u8]) -> Option<Vec<u8>> { let val: Value = serde_json::from_slice(payload).ok()?; match val.get("action").and_then(Value::as_str)? { "compute-offer" => Some(tokio::task::spawn_blocking(|| read_local_compute_offer_cached(DEFAULT_COMPUTE_OFFER_PATH, false)).await.unwrap_or_else(|e| json!({"ok": false, "error": e.to_string()})).to_string().into_bytes()), "pull-cas" => { let req = match serde_json::from_value::<PullCasRequest>(val) { Ok(r) => r, Err(e) => return Some(json!({"schema": IROH_PULL_CAS_SCHEMA, "ok": false, "transport": IROH_TRANSPORT_TAG, "ssh_invocations": 0, "error": format!("invalid pull-cas request: {e}")}).to_string().into_bytes()) }; Some(tokio::task::spawn_blocking(move || execute_local_pull_cas(&req)).await.unwrap_or_else(|e| json!({"schema": IROH_PULL_CAS_SCHEMA, "ok": false, "error": e.to_string()})).to_string().into_bytes()) } _ => None } }
     impl IrohRuntimeHandle {
@@ -292,6 +292,98 @@ mod tests {
                 return Err("offer cache reader panicked".into());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn wave52_pooled_quic_evicts_and_reconnects_after_peer_restart()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let dir = std::env::temp_dir().join(format!("kiln2-w52-quic-evict-{nanos}"));
+        fs::create_dir_all(&dir)?;
+        let k1 = dir.join("k1.key");
+        let k2 = dir.join("k2.key");
+        fs::write(&k1, [0x41u8; 32])?;
+        fs::write(&k2, [0x42u8; 32])?;
+        let s1 = SecretKey::from_bytes(&[0x41u8; 32]).public().to_string();
+        let s2 = SecretKey::from_bytes(&[0x42u8; 32]).public().to_string();
+        let (h2, mut rx2) = IrohRuntimeHandle::start(
+            &k2.display().to_string(),
+            Some("127.0.0.1:0"),
+            &[format!("{s1}@127.0.0.1:1")],
+            TlsKexPolicy::StrictHybridPqOnly,
+        )?;
+        let p2_addr = h2.bound_addr;
+        let (h1, _rx1) = IrohRuntimeHandle::start(
+            &k1.display().to_string(),
+            Some("127.0.0.1:0"),
+            &[format!("{s2}@{p2_addr}")],
+            TlsKexPolicy::StrictHybridPqOnly,
+        )?;
+        let peer2 = h1.peers()[0].clone();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let srv1 = rt.spawn(async move {
+            if let Some(call) = rx2.recv().await {
+                let _ = call.reply.send(
+                    serde_json::to_vec(&IrohRaftResponse {
+                        status: 200,
+                        body: r#"{"ok":true,"gen":1}"#.into(),
+                    })
+                    .unwrap_or_default(),
+                );
+            }
+        });
+        let r1 = rt.block_on(h1.raft_rpc_async(
+            &peer2,
+            "GET",
+            "/v1/health",
+            "",
+            Vec::new(),
+            RAFT_RPC_TIMEOUT,
+        ));
+        assert!(matches!(r1, Some((200, ref b)) if b.contains("\"gen\":1")));
+        let _ = rt.block_on(srv1);
+        // Simulate abrupt peer restart on the exact same UDP port (drop h2 without graceful drain, rebind same addr).
+        drop(h2);
+        let (h2_new, mut rx2_new) = IrohRuntimeHandle::start(
+            &k2.display().to_string(),
+            Some(&p2_addr.to_string()),
+            &[format!("{s1}@{}", h1.bound_addr)],
+            TlsKexPolicy::StrictHybridPqOnly,
+        )?;
+        let srv2 = rt.spawn(async move {
+            if let Some(call) = rx2_new.recv().await {
+                let _ = call.reply.send(
+                    serde_json::to_vec(&IrohRaftResponse {
+                        status: 200,
+                        body: r#"{"ok":true,"gen":2}"#.into(),
+                    })
+                    .unwrap_or_default(),
+                );
+            }
+        });
+        let r2 = rt.block_on(h1.raft_rpc_async(
+            &peer2,
+            "GET",
+            "/v1/health",
+            "",
+            Vec::new(),
+            RAFT_RPC_TIMEOUT,
+        ));
+        assert!(
+            matches!(r2, Some((200, ref b)) if b.contains("\"gen\":2")),
+            "expected reconnect to gen 2, got {r2:?}"
+        );
+        assert!(
+            h1.pool_stats().pool_reconnects >= 1,
+            "expected pool_reconnects >= 1"
+        );
+        let _ = rt.block_on(srv2);
+        drop(h2_new);
+        drop(h1);
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

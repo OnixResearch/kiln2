@@ -671,8 +671,8 @@ def check-f8 [ep: string]: nothing -> record {
     }
 
     let ncl_files = (glob "workflows/*.ncl" | where {|f| not (($f | path basename) | str contains "prelude") } | sort)
-    if ($ncl_files | length) != 9 {
-        $errs = ($errs | append $"expected 9 non-prelude workflows, found ($ncl_files | length)")
+    if ($ncl_files | length) != 10 {
+        $errs = ($errs | append $"expected 10 non-prelude workflows, found ($ncl_files | length)")
     }
     let lint_results = ($ncl_files | par-each --threads 4 --keep-order {|f|
         let l = (^lattice lint --strict $f | complete)

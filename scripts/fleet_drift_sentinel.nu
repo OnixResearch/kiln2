@@ -1030,6 +1030,7 @@ def run-live-scan [
         | append $local_offer.drifts
         | append $remote_offer.drifts
         | append $remote_peer_drifts
+        | append $mantle_provenance.drifts
     )
 
     let canonical_scan = ({
@@ -1085,7 +1086,7 @@ def run-live-scan [
                 ($remote_offer | reject drifts)
             ]
         }
-        mantle_provenance: $mantle_provenance
+        mantle_provenance: ($mantle_provenance | reject drifts)
         drifts: $all_drifts
         non_claims: $SENTINEL_NON_CLAIMS
     }
@@ -1096,29 +1097,122 @@ def probe-mantle-binary-provenance [local_services: list<record>]: nothing -> re
     let home_mantle = if ($env.HOME? | default "" | is-not-empty) { $"($env.HOME)/.local/bin/mantle" } else { "" }
     let path_mantle = (try { (which mantle | get -o 0.path | default "") } catch { "" })
     let mantle_bin = ([$home_mantle $path_mantle "/run/current-system/sw/bin/mantle"] | where {|p| ($p | is-not-empty) and ($p | path exists) } | first | default "")
+    let active_kiln2 = ($local_services | where {|s| ($s.service == "kiln2.service") and ($s.active_state == "active") })
     if ($mantle_bin | is-empty) or (not ($pubkeys_file | path exists)) {
-        return { checked: 0, verified: 0, all_verified: true, binaries: [] }
+        let missing_drifts = ($active_kiln2 | each {|k2|
+            {
+                code: "KILN2_PROVENANCE_VERIFIER_UNAVAILABLE"
+                severity: "critical"
+                category: "mantle_binary_provenance"
+                host: ($k2.host? | default $DEFAULT_LOCAL_HOST)
+                service: "kiln2.service"
+                observed: $"mantle_bin='($mantle_bin)'; pubkeys_exists=($pubkeys_file | path exists)"
+                expected: "mantle CLI and trusted source-gate pubkeys file available to verify active kiln2.service binary"
+            }
+        })
+        return {
+            checked: 0
+            verified: 0
+            all_verified: ($missing_drifts | is-empty)
+            binaries: []
+            drifts: $missing_drifts
+        }
     }
     let pubkey = (try { (open --raw $pubkeys_file | from json).ed25519_public_keys.0? | default "" } catch { "" })
     if ($pubkey | is-empty) {
-        return { checked: 0, verified: 0, all_verified: true, binaries: [] }
+        let missing_drifts = ($active_kiln2 | each {|k2|
+            {
+                code: "KILN2_PROVENANCE_PUBKEY_MISSING"
+                severity: "critical"
+                category: "mantle_binary_provenance"
+                host: ($k2.host? | default $DEFAULT_LOCAL_HOST)
+                service: "kiln2.service"
+                observed: $"ed25519_public_keys.0 missing or empty in ($pubkeys_file)"
+                expected: "non-empty Ed25519 trusted pubkey to verify active kiln2.service binary"
+            }
+        })
+        return {
+            checked: 0
+            verified: 0
+            all_verified: ($missing_drifts | is-empty)
+            binaries: []
+            drifts: $missing_drifts
+        }
     }
-    let bins = (
+    let candidates = (
         $local_services
         | each {|s|
-            let parsed = ($s.exec_start | parse --regex 'path=(/mantle/store/[^ ;]+)')
-            if ($parsed | is-not-empty) { $parsed.0.capture0 } else { "" }
+            let parsed = ($s.exec_start | parse --regex 'path=([^ ;]+)')
+            let raw = if ($parsed | is-not-empty) { $parsed.0.capture0 } else { "" }
+            let resolved = if ($raw | is-not-empty) {
+                try { $raw | path expand } catch { $raw }
+            } else {
+                ""
+            }
+            {
+                host: ($s.host? | default $DEFAULT_LOCAL_HOST)
+                service: $s.service
+                active_state: $s.active_state
+                exec_path: $raw
+                binary: $resolved
+            }
         }
-        | where {|p| ($p | str ends-with "/bin/kiln2") or ($p | str ends-with "/bin/molten") }
-        | uniq
     )
-    let results = ($bins | par-each {|bp|
-        let r = (^$mantle_bin elf verify-provenance $bp --trusted-pubkey $pubkey --json | complete)
+    let bins = (
+        $candidates
+        | where {|c|
+            ($c.binary | str starts-with "/mantle/store/") and (
+                ($c.binary | str ends-with "/bin/kiln2") or ($c.binary | str ends-with "/bin/molten")
+            )
+        }
+        | uniq-by binary
+    )
+    let results = ($bins | par-each {|entry|
+        let r = (^$mantle_bin elf verify-provenance $entry.binary --trusted-pubkey $pubkey --json | complete)
         let ok = if $r.exit_code == 0 { (try { ($r.stdout | from json).verified? | default false } catch { false }) } else { false }
-        { binary: $bp, verified: $ok, signer_pubkey: $pubkey }
+        { binary: $entry.binary, exec_path: $entry.exec_path, verified: $ok, signer_pubkey: $pubkey }
     } | sort-by binary)
+
+    mut drifts = []
+    for entry in $bins {
+        let matched = ($results | where binary == $entry.binary)
+        let is_ok = if ($matched | is-not-empty) { ($matched | first | get verified) } else { false }
+        if not $is_ok {
+            $drifts = ($drifts | append {
+                code: "MANTLE_PROVENANCE_VERIFICATION_FAILED"
+                severity: "critical"
+                category: "mantle_binary_provenance"
+                host: $entry.host
+                service: $entry.service
+                observed: $"exec_path=($entry.exec_path); binary=($entry.binary); verified=false"
+                expected: $"valid Ed25519 provenance signature by trusted pubkey ($pubkey)"
+            })
+        }
+    }
+    let bin_paths = ($bins | each {|b| $b.binary })
+    for k2 in ($candidates | where {|c| ($c.service == "kiln2.service") and ($c.active_state == "active") }) {
+        if (not ($k2.binary in $bin_paths)) or (not ($k2.binary | str ends-with "/bin/kiln2")) {
+            $drifts = ($drifts | append {
+                code: "KILN2_PROVENANCE_BINARY_MISSING"
+                severity: "critical"
+                category: "mantle_binary_provenance"
+                host: $k2.host
+                service: "kiln2.service"
+                observed: $"active kiln2.service exec_path='($k2.exec_path)' resolved='($k2.binary)' missing from /mantle/store/.../bin/kiln2 provenance checks"
+                expected: "active kiln2.service ExecStart resolves to a provenance-verified /mantle/store/.../bin/kiln2 binary"
+            })
+        }
+    }
+
     let verified_cnt = ($results | where verified == true | length)
-    { checked: ($results | length), verified: $verified_cnt, all_verified: ($verified_cnt == ($results | length)), binaries: $results }
+    let all_verified = (($verified_cnt == ($results | length)) and ($drifts | is-empty))
+    {
+        checked: ($results | length)
+        verified: $verified_cnt
+        all_verified: $all_verified
+        binaries: $results
+        drifts: $drifts
+    }
 }
 
 def build-remediation-proposal-item [drift: record, aspen3_ssh: string]: nothing -> record {
@@ -1159,6 +1253,12 @@ def build-remediation-proposal-item [drift: record, aspen3_ssh: string]: nothing
             $"($ssh_prefix)systemctl status aspen-compute-agent.service --no-pager"
             $"($ssh_prefix)cat ($DEFAULT_OFFER_PATH)"
             "nu scripts/silicon_scheduler.nu inventory --json"
+        ]
+    } else if $drift.category == "mantle_binary_provenance" {
+        [
+            $"($ssh_prefix)systemctl show ($drift.service) -p ActiveState -p ExecStart"
+            $"# Verify Ed25519 provenance of ($drift.service) binary under /mantle/store/ against /etc/molten/trusted-source-gate-pubkeys.json via mantle elf verify-provenance"
+            "nu scripts/fleet_drift_sentinel.nu scan --json"
         ]
     } else {
         [

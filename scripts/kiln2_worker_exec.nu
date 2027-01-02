@@ -69,19 +69,35 @@ const TEST_RECEIPT_SCHEMA = "kiln2.test-receipt.v1"
 const TEST_RECEIPT_INDEX_MAX = 256
 const PROOF_CARD_SCHEMA = "kiln2.proof-card.v1"
 const FAILURE_TAIL_MAX_CHARS = 1600
-const SELF_HEAL_TIMEOUT_SECS = 300
-# Adaptive agy timeout ladder: a `timeout_extendable` failure doubles the next attempt's
-# budget for that Cairn key (recorded in the quarantine table), capped here.
-const ADAPTIVE_TIMEOUT_CAP_SECS = 1800
+const SELF_HEAL_TIMEOUT_SECS = 180
+const AGY_BUDGET_MIN_SECS = 120
+const AGY_BUDGET_SMALL_SECS = 240
+const AGY_BUDGET_STANDARD_SECS = 330
+const AGY_BUDGET_COMPLEX_SECS = 400
+const AGY_BUDGET_RETRY_STEP_SECS = 40
+# Bounded adaptive agy timeout ladder: a `timeout_extendable` failure steps the next attempt's
+# budget by +40s, strictly capped at 440s so agy_ms + teardown stays below the 450,971.5 ms p95 SLO.
+const ADAPTIVE_TIMEOUT_CAP_SECS = 440
+const DEFAULT_MAX_TIMEOUT_SECS = 440
+const AGY_EFFORT_LEVELS = ["low", "medium", "high"]
 # Typed failure classes (exhaustive; every classifier branch returns one of these).
 const FAILURE_CLASSES = ["infra_retryable", "timeout_extendable", "code_failure"]
 # Transient backoff per class; never counts toward poison-pill quarantine.
 const TRANSIENT_BACKOFF_SECS = { infra_retryable: 300, timeout_extendable: 0 }
 const TIMEOUT_EXTENDABLE_PATTERNS = [
+    "print timeout"
     "print_timeout"
     "print-timeout"
+    "timed out"
     "deadline_exceeded"
     "deadline exceeded"
+]
+const SALVAGE_TIMEOUT_MARKERS = [
+    "print timeout"
+    "print_timeout"
+    "print-timeout"
+    "root agent idle"
+    "deadline_exceeded"
 ]
 # Bare "lock" is deliberately excluded: cargo prints "Blocking waiting for file lock" on every
 # contended build, which would misclassify genuine compile failures as infra.
@@ -411,11 +427,119 @@ def run-cargo-gate [wt_path: string, cargo_env: record, gate: string]: nothing -
     }
 }
 
-def run-agy-turn [agy_bin: string, wt_path: string, agy_env: record, prompt: string, timeout_secs: int]: nothing -> record {
+# Plan a complexity-bounded agy wall-clock budget and reasoning effort.
+# Prefers compiled Rust `kiln2 autonomous-fsm plan-agy-budget` as single source of truth,
+# falling back identically on older kiln2 binaries. Fails closed on invalid inputs.
+def plan-agy-budget [
+    unchecked_tasks: int
+    src_files: int
+    prior_timeouts: int
+    caller_max_secs: int
+]: nothing -> record {
+    let kiln2_bin = (resolve-kiln2-bin)
+    if ($kiln2_bin | is-not-empty) {
+        let res = (try {
+            ^$kiln2_bin autonomous-fsm plan-agy-budget --unchecked-tasks ($unchecked_tasks | into string) --src-files ($src_files | into string) --prior-timeouts ($prior_timeouts | into string) --caller-max-secs ($caller_max_secs | into string) | complete
+        } catch {
+            { exit_code: 127, stdout: "", stderr: "" }
+        })
+        let parsed = (try { $res.stdout | str trim | from json } catch { null })
+        if $parsed != null and (($parsed.ok? | describe) == "bool") {
+            if not $parsed.ok {
+                error make { msg: $"plan-agy-budget rejected input: ($parsed.error? | default 'invalid budget input')" }
+            }
+            return {
+                timeout_secs: ($parsed.timeout_secs | into int)
+                effort: ($parsed.effort | into string)
+                self_heal_timeout_secs: ($parsed.self_heal_timeout_secs | into int)
+                self_heal_effort: ($parsed.self_heal_effort | into string)
+                skip_redundant_workspace_gate: ($parsed.skip_redundant_workspace_gate? | default true)
+                source: "rust:kiln2-autonomous-fsm"
+            }
+        }
+    }
+    if $caller_max_secs <= 0 {
+        error make { msg: "plan-agy-budget rejected input: caller_max_secs must be positive" }
+    }
+    if $caller_max_secs < $AGY_BUDGET_MIN_SECS {
+        error make { msg: $"plan-agy-budget rejected input: caller_max_secs below minimum agy budget ($AGY_BUDGET_MIN_SECS)s" }
+    }
+    if $unchecked_tasks <= 0 {
+        error make { msg: "plan-agy-budget rejected input: unchecked_tasks must be positive" }
+    }
+    let tier = if ($unchecked_tasks <= 2) and ($src_files <= 15) {
+        { base: $AGY_BUDGET_SMALL_SECS, effort: "medium" }
+    } else if ($unchecked_tasks <= 5) and ($src_files <= 40) {
+        { base: $AGY_BUDGET_STANDARD_SECS, effort: "medium" }
+    } else {
+        { base: $AGY_BUDGET_COMPLEX_SECS, effort: "high" }
+    }
+    let prior = if $prior_timeouts < 0 { 0 } else { $prior_timeouts }
+    let extended = ($tier.base + ($prior * $AGY_BUDGET_RETRY_STEP_SECS))
+    let cap = if $caller_max_secs < $ADAPTIVE_TIMEOUT_CAP_SECS { $caller_max_secs } else { $ADAPTIVE_TIMEOUT_CAP_SECS }
+    let clamped = if $extended > $cap { $cap } else { $extended }
+    let timeout_secs = if $clamped < $AGY_BUDGET_MIN_SECS { $AGY_BUDGET_MIN_SECS } else { $clamped }
+    let heal_secs = if $SELF_HEAL_TIMEOUT_SECS < $timeout_secs { $SELF_HEAL_TIMEOUT_SECS } else { $timeout_secs }
+    {
+        timeout_secs: $timeout_secs
+        effort: $tier.effort
+        self_heal_timeout_secs: $heal_secs
+        self_heal_effort: "low"
+        skip_redundant_workspace_gate: true
+        source: "nu-fallback"
+    }
+}
+
+# Decide whether a timed-out agy turn can proceed to independent Stage 6 verification
+# (ONLY when all tasks in tasks.md are checked off AND worktree has dirty edits).
+def evaluate-agy-timeout-salvage [
+    exit_code: int
+    stderr_tail: string
+    dirty_files: int
+    unchecked_tasks_remaining: int
+]: nothing -> bool {
+    let kiln2_bin = (resolve-kiln2-bin)
+    if ($kiln2_bin | is-not-empty) {
+        let chars = ($stderr_tail | split chars)
+        let bounded = if ($chars | length) > 2048 { $chars | first 2048 | str join } else { $stderr_tail }
+        let res = (try {
+            ^$kiln2_bin autonomous-fsm agy-timeout-salvage --exit-code ($exit_code | into string) $"--stderr-tail=($bounded)" --dirty-files ($dirty_files | into string) --unchecked-tasks-remaining ($unchecked_tasks_remaining | into string) | complete
+        } catch {
+            { exit_code: 127, stdout: "", stderr: "" }
+        })
+        if $res.exit_code == 0 {
+            let parsed = (try { $res.stdout | str trim | from json } catch { null })
+            if $parsed != null and (($parsed.salvage? | describe) == "bool") {
+                return $parsed.salvage
+            }
+        }
+    }
+    let lower = ($stderr_tail | str lowercase)
+    (($exit_code in [3, 124]) and ($SALVAGE_TIMEOUT_MARKERS | any {|m| $lower | str contains $m }) and ($dirty_files > 0) and ($unchecked_tasks_remaining == 0))
+}
+
+def count-unchecked-tasks [tasks_path: string]: nothing -> int {
+    if not ($tasks_path | path exists) { return 1 }
+    let txt = (try { open --raw $tasks_path } catch { "" })
+    if ($txt | str trim | is-empty) { return 1 }
+    ($txt | lines | where {|l| ($l | str trim | str starts-with "- [ ]") } | length)
+}
+
+def run-agy-turn [
+    agy_bin: string
+    wt_path: string
+    agy_env: record
+    prompt: string
+    timeout_secs: int
+    effort: string = "medium"
+]: nothing -> record {
+    if not ($effort in $AGY_EFFORT_LEVELS) {
+        error make { msg: $"invalid agy effort level: ($effort)" }
+    }
     do {
         cd $wt_path
         with-env $agy_env {
-            ^$agy_bin --dangerously-skip-permissions --disable-slash-commands --new-project --print-timeout $"($timeout_secs)s" --output-format text $"-p=($prompt)" | complete
+            ^$agy_bin --dangerously-skip-permissions --disable-slash-commands --new-project --effort $effort --print-timeout $"($timeout_secs)s" --output-format text $"-p=($prompt)" | complete
         }
     }
 }
@@ -428,6 +552,8 @@ def stage6-self-heal [
     holder: string
     gate: string
     failure_tail: string
+    timeout_secs: int = $SELF_HEAL_TIMEOUT_SECS
+    effort: string = "low"
 ]: nothing -> record {
     let t0 = (now-ms)
     let prompt = (
@@ -435,16 +561,13 @@ def stage6-self-heal [
         + "Fix the ROOT CAUSE of every failure below with minimal, idiomatic Rust edits inside " + $wt_path + " only.\n"
         + "Never add `#[allow(...)]` lint suppressions, never delete or #[ignore] failing tests, never weaken assertions.\n"
         + "NEVER run nix commands, git commit, git push, or spawn background tasks.\n"
-        + "Iterate with fast targeted crate tests first (`cargo test -p <changed_crate>`), then run in foreground:\n"
-        + "  CARGO_TARGET_DIR=" + $target_dir + " CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo test\n"
-        + "  CARGO_TARGET_DIR=" + $target_dir + " CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo clippy --workspace --lib --bins -- -D warnings\n"
-        + "  cargo fmt --all\n"
-        + "kiln2 re-runs the full workspace gates independently after this turn.\n\n"
+        + "Run ONLY fast targeted checks (`CARGO_TARGET_DIR=" + $target_dir + " CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo test -p <changed_crate>` and `cargo fmt --all`);\n"
+        + "kiln2 Stage 6 immediately re-runs the full workspace test and clippy gates after this turn.\n\n"
         + "--- EXTRACTED FAILURE TAIL (cargo " + $gate + ") ---\n"
         + $failure_tail + "\n"
     )
     let heal_env = (build-cargo-env $target_dir { KILN2_HOLDER: $holder })
-    let res = (run-agy-turn $agy_bin $wt_path $heal_env $prompt $SELF_HEAL_TIMEOUT_SECS)
+    let res = (run-agy-turn $agy_bin $wt_path $heal_env $prompt $timeout_secs $effort)
     {
         attempted: true
         gate: $gate
@@ -488,6 +611,8 @@ def run-stage6-gates [
     agy_bin: string
     holder: string
     allow_self_heal: bool
+    self_heal_timeout_secs: int = $SELF_HEAL_TIMEOUT_SECS
+    self_heal_effort: string = "low"
 ]: nothing -> record {
     let empty_gate = { exit_code: -1, stdout: "", stderr: "", elapsed_ms: 0 }
     mut heal = { attempted: false, gate: "", failure_tail_b3: "", agy_exit_code: 0, agy_failure_tail: "", elapsed_ms: 0, reverify_ok: false }
@@ -499,7 +624,7 @@ def run-stage6-gates [
         if ($cls != "code_failure") or (not $allow_self_heal) {
             return (stage6-result false "test" $cls $tail $test_res $empty_gate $test_ms 0 $heal)
         }
-        $heal = ((stage6-self-heal $agy_bin $wt_path $target_dir $holder "test" $tail) | upsert reverify_ok false)
+        $heal = ((stage6-self-heal $agy_bin $wt_path $target_dir $holder "test" $tail $self_heal_timeout_secs $self_heal_effort) | upsert reverify_ok false)
         let _fmt = (do { cd $wt_path; with-env $cargo_env { ^cargo fmt --all | complete } })
         $test_res = (run-cargo-gate $wt_path $cargo_env "test")
         $test_ms = ($test_ms + $test_res.elapsed_ms)
@@ -516,7 +641,7 @@ def run-stage6-gates [
         if ($cls != "code_failure") or (not $allow_self_heal) or $heal.attempted {
             return (stage6-result false "clippy" $cls $tail $test_res $clippy_res $test_ms $clippy_ms $heal)
         }
-        $heal = ((stage6-self-heal $agy_bin $wt_path $target_dir $holder "clippy" $tail) | upsert reverify_ok false)
+        $heal = ((stage6-self-heal $agy_bin $wt_path $target_dir $holder "clippy" $tail $self_heal_timeout_secs $self_heal_effort) | upsert reverify_ok false)
         let _fmt = (do { cd $wt_path; with-env $cargo_env { ^cargo fmt --all | complete } })
         # A repair may regress tests: re-verify BOTH gates independently.
         $test_res = (run-cargo-gate $wt_path $cargo_env "test")
@@ -769,7 +894,11 @@ def run-remote-agy-patch [
     holder: string
     prompt_template: string
     timeout_secs: int
+    effort: string = "medium"
 ]: nothing -> record {
+    if not ($effort in $AGY_EFFORT_LEVELS) {
+        error make { msg: $"invalid remote agy effort level: ($effort)" }
+    }
     let payload = {
         repo: $repo
         slug: $slug
@@ -778,6 +907,7 @@ def run-remote-agy-patch [
         holder: $holder
         prompt_template: $prompt_template
         timeout_secs: $timeout_secs
+        effort: $effort
     }
     let out = (run-remote-nu $ssh_target (build-remote-agy-script $payload) 6)
     if not $out.ok {
@@ -814,7 +944,8 @@ def build-remote-agy-script [payload: record]: nothing -> string {
         + "if $co.exit_code != 0 { emit { ok: false, stage: 'remote_worktree_failed', error: ('checkout failed: ' + $co.stderr) }; exit 0 }\n"
         + "let _cl = (^git -C $wt_path clean -fd | complete)\n"
         + "let prompt = ($p.prompt_template | str replace --all '{{KILN2_WT_PATH}}' $wt_path | str replace --all '{{KILN2_TARGET_DIR}}' $target_dir)\n"
-        + "let agy_r = (do { cd $wt_path; with-env { KILN2_HOLDER: $p.holder, CARGO_TARGET_DIR: $target_dir, CARGO_INCREMENTAL: '0', TMPDIR: '/tmp' } { ^$agy_bin --dangerously-skip-permissions --disable-slash-commands --new-project --print-timeout (($p.timeout_secs | into string) + 's') --output-format text ('-p=' + $prompt) | complete } })\n"
+        + "let effort = ($p.effort? | default 'medium')\n"
+        + "let agy_r = (do { cd $wt_path; with-env { KILN2_HOLDER: $p.holder, CARGO_TARGET_DIR: $target_dir, CARGO_INCREMENTAL: '0', TMPDIR: '/tmp' } { ^$agy_bin --dangerously-skip-permissions --disable-slash-commands --new-project --effort $effort --print-timeout (($p.timeout_secs | into string) + 's') --output-format text ('-p=' + $prompt) | complete } })\n"
         + "let _add = (^git -C $wt_path add -A | complete)\n"
         + "let patch = (^git -C $wt_path diff --cached --binary $p.base_sha | complete)\n"
         + "let _rm = (^git -C $repo_dir worktree remove --force $wt_path | complete)\n"
@@ -1136,7 +1267,7 @@ def record-quarantine-failure [
 
 # Transient (infra_retryable / timeout_extendable) failures NEVER poison-pill quarantine:
 # they keep the code-failure count untouched, preserve any prior quarantine verdict, record a
-# short class-specific backoff, and (for timeouts) double the next agy budget up to the cap.
+# short class-specific backoff, and (for timeouts) step the next agy budget up by +40s, capped at 440s.
 def record-transient-backoff [
     path: string
     repo: string
@@ -1155,14 +1286,20 @@ def record-transient-backoff [
     let prev = ($entries | get -o $key)
     let prev_count = if ($prev == null) { 0 } else { ($prev.failure_count? | default 0 | into int) }
     let prev_transient = if ($prev == null) { 0 } else { ($prev.transient_failure_count? | default 0 | into int) }
+    let prev_timeout_count = if ($prev == null) { 0 } else { ($prev.timeout_failure_count? | default 0 | into int) }
     let prev_quarantined = if ($prev == null) { false } else { ($prev.quarantined? | default false) }
     let prev_adaptive = if ($prev == null) { 0 } else { ($prev.adaptive_timeout_secs? | default 0 | into int) }
     let backoff_secs = ($TRANSIENT_BACKOFF_SECS | get $failure_class)
-    let doubled = ($attempted_timeout_secs * 2)
+    let stepped = ($attempted_timeout_secs + $AGY_BUDGET_RETRY_STEP_SECS)
     let next_adaptive = if $failure_class == "timeout_extendable" {
-        if $doubled > $ADAPTIVE_TIMEOUT_CAP_SECS { $ADAPTIVE_TIMEOUT_CAP_SECS } else { $doubled }
+        if $stepped > $ADAPTIVE_TIMEOUT_CAP_SECS { $ADAPTIVE_TIMEOUT_CAP_SECS } else { $stepped }
     } else {
         $prev_adaptive
+    }
+    let next_timeout_count = if $failure_class == "timeout_extendable" {
+        $prev_timeout_count + 1
+    } else {
+        $prev_timeout_count
     }
     let entry = {
         key: $key
@@ -1174,6 +1311,7 @@ def record-transient-backoff [
         matched_patterns: []
         failure_count: $prev_count
         transient_failure_count: ($prev_transient + 1)
+        timeout_failure_count: $next_timeout_count
         adaptive_timeout_secs: $next_adaptive
         backoff_secs: $backoff_secs
         retry_after_secs: ($now_secs + $backoff_secs)
@@ -1185,12 +1323,29 @@ def record-transient-backoff [
     $entry
 }
 
+def prior-timeout-count-for-key [path: string, key: string]: nothing -> int {
+    let qdoc = (load-quarantine $path)
+    let entry = (($qdoc.entries? | default {}) | get -o $key)
+    if ($entry == null) {
+        return 0
+    }
+    let direct = ($entry.timeout_failure_count? | default 0 | into int)
+    if $direct > 0 {
+        $direct
+    } else if ($entry.failure_class? | default "") == "timeout_extendable" {
+        ($entry.transient_failure_count? | default 1 | into int)
+    } else {
+        0
+    }
+}
+
 def adaptive-timeout-for-key [path: string, key: string, base_timeout_secs: int]: nothing -> int {
     let qdoc = (load-quarantine $path)
     let entry = (($qdoc.entries? | default {}) | get -o $key)
     let recorded = if ($entry == null) { 0 } else { ($entry.adaptive_timeout_secs? | default 0 | into int) }
-    let capped = if $recorded > $ADAPTIVE_TIMEOUT_CAP_SECS { $ADAPTIVE_TIMEOUT_CAP_SECS } else { $recorded }
-    if $capped > $base_timeout_secs { $capped } else { $base_timeout_secs }
+    let capped_recorded = if $recorded > $ADAPTIVE_TIMEOUT_CAP_SECS { $ADAPTIVE_TIMEOUT_CAP_SECS } else { $recorded }
+    let capped_base = if $base_timeout_secs > $ADAPTIVE_TIMEOUT_CAP_SECS { $ADAPTIVE_TIMEOUT_CAP_SECS } else { $base_timeout_secs }
+    if $capped_recorded > $capped_base { $capped_recorded } else { $capped_base }
 }
 
 def clear-quarantine-key [path: string, key: string]: nothing -> nothing {
@@ -1344,7 +1499,14 @@ def narrow-scopes-for-repo [repo: string, repo_dir: string]: nothing -> list<str
     $units
 }
 
-def build-worker-prompt [cand: record, wt_path: string, target_dir: string, agents_dir: string = ""]: nothing -> string {
+def build-worker-prompt [
+    cand: record
+    wt_path: string
+    target_dir: string
+    agents_dir: string = ""
+    timeout_secs: int = $DEFAULT_MAX_TIMEOUT_SECS
+    effort: string = "medium"
+]: nothing -> string {
     let prop_path = ($cand.change_dir | path join "proposal.md")
     let tasks_path = ($cand.change_dir | path join "tasks.md")
     let spec_files = (try { glob ($cand.change_dir | path join "**" "spec.md") } catch { [] })
@@ -1363,28 +1525,27 @@ def build-worker-prompt [cand: record, wt_path: string, target_dir: string, agen
         "You are an autonomous kiln2 Cairn worker operating inside an isolated git worktree.\n"
         + "Worktree root: " + $wt_path + "\n"
         + "Repository: " + $cand.repo + "\n"
-        + "Cairn slug: " + $cand.slug + "\n\n"
+        + "Cairn slug: " + $cand.slug + "\n"
+        + "Turn budget: " + ($timeout_secs | into string) + "s (effort=" + $effort + ")\n\n"
         + "HARD RULES:\n"
         + "1. Edit files ONLY inside " + $wt_path + ". Never modify any file outside " + $wt_path + ".\n"
         + "2. Implement ALL unchecked tasks in .cairn/changes/" + $cand.slug + "/tasks.md cleanly in idiomatic Rust with zero unsafe, zero .py/.sh files, and thorough positive + negative-deny unit/integration tests.\n"
         + "3. Update .cairn/changes/" + $cand.slug + "/tasks.md to check off completed tasks using `- [x]`.\n"
-        + "4. FORBIDDEN COMMANDS: NEVER run `nix build`, `nix develop`, `nix shell`, `nix flake`, or any `nix` command. NEVER spawn background processes, daemons, or detached tasks that outlive this turn.\n"
-        + "5. FOREGROUND VERIFICATION ONLY: Run ONLY foreground Cargo verification using isolated target dir.\n"
-        + "   FAST ITERATION FIRST: while iterating, run only the targeted tests of the crates you changed\n"
-        + "   (e.g. CARGO_TARGET_DIR=" + $target_dir + " CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo test -p <changed_crate>)\n"
-        + "   so each edit-compile-test loop stays fast. kiln2_worker_exec.nu independently re-runs the FULL\n"
-        + "   workspace gates after you exit, so finish with exactly ONE final full pass:\n"
-        + "   CARGO_TARGET_DIR=" + $target_dir + " CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo test\n"
-        + "   CARGO_TARGET_DIR=" + $target_dir + " CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo clippy --workspace --lib --bins -- -D warnings\n"
+        + "4. FORBIDDEN COMMANDS: NEVER run `nix build`, `nix develop`, `nix shell`, `nix flake`, or any `nix` command. NEVER spawn background processes, daemons, or detached tasks, and NEVER end your turn with any background task still running.\n"
+        + "5. FAST TARGETED VERIFICATION ONLY (NO REDUNDANT FULL-WORKSPACE RUNS):\n"
+        + "   While iterating and before exiting, run ONLY fast foreground targeted checks on the crates you changed:\n"
+        + "   CARGO_TARGET_DIR=" + $target_dir + " CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo test -p <changed_crate>\n"
+        + "   CARGO_TARGET_DIR=" + $target_dir + " CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo clippy -p <changed_crate> --lib --bins -- -D warnings\n"
         + "   cargo fmt --all\n"
+        + "   Do NOT run redundant full-workspace `cargo test` or `cargo clippy --workspace` inside this turn --\n"
+        + "   kiln2_worker_exec.nu Stage 6 independently runs the full workspace gates (with bounded self-heal) right after you exit.\n"
         + "6. Do NOT run git push, pull-request CLI commands, or kiln2 claim commands -- kiln2 merge-train handles commit, merge-verdict proof, CAS delivery bundle, fast-forward landing or Ban-5 staging, and cleanup after independently re-running all tests.\n"
-        + "7. Leave the worktree with all tests and clippy passing with 0 warnings.\n\n"
+        + "7. Leave the worktree with all targeted crate tests and clippy passing with 0 warnings and zero running background commands.\n\n"
         + "HIGH-LEVERAGE ENGINEERING MULTIPLIERS:\n"
-        + "- Compile-time invariants & state machines: Audit touched code for implicit state machines and stringly-typed branches; encode legal states and transitions in typed Rust enums with exhaustive `match` (no silent catch-all wildcards), eliminate bug classes at compile time, keep zero `unsafe`, and add zero bug-class `#[allow(...)]` suppressions.\n"
-        + "- TigerStyle discipline: Enforce bounded collections, bounded capacities, and explicit timeouts on every queue/buffer/retry/I/O path; assert core invariants and preconditions explicitly; ship both positive-path and negative-deny tests proving illegal states and invalid inputs fail closed.\n"
-        + "- Differential verification: Whenever implementing algorithms, parsers, codecs, or state-machine transitions, differentially test your implementation against a simple reference model or exhaustive edge-case matrix and close every discrepancy before finishing.\n"
-        + "- Concurrency & lock-free patterns: Prefer message-passing/actor ownership and structured concurrent fan-out (`tokio::join!` / `tokio::task::JoinSet`) over coarse shared locks (`Arc<Mutex<_>>` across `.await`) or sequential awaits on independent I/O.\n"
-        + "- Long-horizon autonomous persistence: Operate as an unattended multi-hour engineer -- never stop on the first partial compile; re-read every spec requirement, verify edge cases thoroughly, and eliminate every compiler warning, clippy diagnostic, and spec gap before exiting.\n\n"
+        + "- Compile-time invariants & state machines: Encode legal states and transitions in typed Rust enums with exhaustive `match` (no silent catch-all wildcards), zero `unsafe`, and zero bug-class `#[allow(...)]` suppressions.\n"
+        + "- TigerStyle discipline: Enforce bounded collections, bounded capacities, and explicit timeouts on every queue/buffer/retry/I/O path; ship both positive-path and negative-deny tests proving illegal states fail closed.\n"
+        + "- Differential verification: Differentially test algorithms, parsers, codecs, or state-machine transitions against a simple reference model or edge-case matrix.\n"
+        + "- Concurrency & lock-free patterns: Prefer message-passing/actor ownership and structured concurrent fan-out over coarse shared locks across `.await`.\n\n"
         + "--- REPO AGENTS.md excerpt ---\n"
         + $agents_txt + "\n\n"
         + "--- CAIRN proposal.md ---\n"
@@ -1629,7 +1790,7 @@ def "main run" [
     --slug: string = ""                          # Optional explicit Cairn slug filter
     --socket: string = $DEFAULT_SOCKET           # kiln2 UDS socket (SO_PEERCRED)
     --endpoint: string = $DEFAULT_ENDPOINT       # kiln2 HTTP endpoint for read/placement
-    --max-timeout-secs: int = 900                # Base max wall time for headless agy worker (>= 600; adaptively doubled per-Cairn after timeout_extendable failures, capped at 1800)
+    --max-timeout-secs: int = $DEFAULT_MAX_TIMEOUT_SECS # Hard wall-clock cap for headless agy worker (complexity-tiered, stepped +40s on timeout_extendable, capped at 440s)
     --prefer-remote                              # Honor a healthy remote placement_host: run the agy turn there, verify locally
     --remote-ssh-user: string = $DEFAULT_REMOTE_SSH_USER # SSH user for remote placement hosts
     --no-test-cache                              # Disable CAS test-receipt cache lookup (still stores receipts)
@@ -1655,7 +1816,7 @@ def "main run" [
     let receipt_path = ($state_dir | path join "worker-exec-latest.json")
     let telemetry_path = ($state_dir | path join "worker-telemetry.jsonl")
     let test_receipt_index_path = ($state_dir | path join "test-receipt-index.json")
-    if $max_timeout_secs <= 0 { error make { msg: $"--max-timeout-secs must be positive, got ($max_timeout_secs)" } }
+    if $max_timeout_secs < $AGY_BUDGET_MIN_SECS { error make { msg: $"--max-timeout-secs must be >= ($AGY_BUDGET_MIN_SECS), got ($max_timeout_secs)" } }
     let completed_keys = (load-completed-keys $completed_path)
     let claimed_repos = (fetch-claimed-repos $endpoint)
 
@@ -1739,7 +1900,10 @@ def "main run" [
     # placed host; Stage 6+ verification always runs locally and independently. Every non-remote
     # outcome records an explicit remote_fallback_reason (zero silent fallback).
     let local_host = (resolve-local-host)
-    let effective_timeout_secs = (adaptive-timeout-for-key $quarantine_path $cand.key $max_timeout_secs)
+    let prior_timeouts = (prior-timeout-count-for-key $quarantine_path $cand.key)
+    let agy_budget = (plan-agy-budget ($cand.unchecked_tasks? | default 1 | into int) ($cand.src_files? | default 0 | into int) $prior_timeouts $max_timeout_secs)
+    let effective_timeout_secs = (adaptive-timeout-for-key $quarantine_path $cand.key $agy_budget.timeout_secs)
+    let agy_effort = $agy_budget.effort
     let placement_is_remote = (($placement_host | is-not-empty) and ($placement_host != $local_host))
     let remote_ssh_target = $"($remote_ssh_user)@($placement_host)"
     let remote_plan = if not $placement_is_remote {
@@ -1784,6 +1948,8 @@ def "main run" [
             remote_fallback_reason: $remote_plan.fallback_reason
             remote_probe: $remote_plan.probe
             effective_timeout_secs: $effective_timeout_secs
+            agy_effort: $agy_effort
+            agy_budget_source: $agy_budget.source
             rustc_store_path: $rustc_store_path
             newly_quarantined: ($cand.newly_quarantined? | default [])
             skipped_quarantined: ($cand.skipped_quarantined? | default [])
@@ -1856,6 +2022,7 @@ def "main run" [
     mut test_receipt_cache_key = ""
     mut test_receipt_cache_hit = false
     mut test_receipt_cas_b3 = ""
+    mut agy_timeout_salvaged = false
     mut critic_verdict: any = null
 
     let exec_result = (try {
@@ -1897,23 +2064,31 @@ def "main run" [
             # Stage 5: Invoke headless agy worker (remote placement host when honored, else local)
             let agy_t0 = (now-ms)
             mut agy_done = false
+            let wt_tasks_path = ($wt_path | path join ".cairn" "changes" $cand.slug "tasks.md")
             if $remote_dispatch_mode == "remote_agy_patch_local_verify" {
-                let prompt_template = (build-worker-prompt $cand "{{KILN2_WT_PATH}}" "{{KILN2_TARGET_DIR}}" $cand.repo_dir)
-                let rr = (run-remote-agy-patch $remote_ssh_target $cand.repo $cand.slug $base_branch $head_sha $holder $prompt_template $effective_timeout_secs)
+                let prompt_template = (build-worker-prompt $cand "{{KILN2_WT_PATH}}" "{{KILN2_TARGET_DIR}}" $cand.repo_dir $effective_timeout_secs $agy_effort)
+                let rr = (run-remote-agy-patch $remote_ssh_target $cand.repo $cand.slug $base_branch $head_sha $holder $prompt_template $effective_timeout_secs $agy_effort)
                 if $rr.stage == "agy_complete" {
                     $executed_on_host = $placement_host
-                    if $rr.agy_exit_code != 0 {
-                        $agy_ms = ((now-ms) - $agy_t0)
-                        $failure_tail = (extract-failure-tail $rr.agy_stdout_tail $rr.agy_stderr_tail $FAILURE_TAIL_MAX_CHARS)
-                        $failure_class = (classify-failure-text $failure_tail $rr.agy_exit_code)
-                        error make { msg: $"remote agy worker on ($placement_host) exited ($rr.agy_exit_code) [($failure_class)]: ($failure_tail)" }
-                    }
                     if ($rr.patch | str trim | is-not-empty) {
                         let ap = ($rr.patch | ^git -C $wt_path apply --binary --whitespace=nowarn - | complete)
                         if $ap.exit_code != 0 {
                             $agy_ms = ((now-ms) - $agy_t0)
                             $failure_class = "infra_retryable"
                             error make { msg: $"local git apply of remote ($placement_host) patch failed: ($ap.stderr | str substring 0..600)" }
+                        }
+                    }
+                    if $rr.agy_exit_code != 0 {
+                        let tail = (extract-failure-tail $rr.agy_stdout_tail $rr.agy_stderr_tail $FAILURE_TAIL_MAX_CHARS)
+                        let dirty_n = ((^git -C $wt_path status --porcelain | complete).stdout | lines | where {|l| $l | str trim | is-not-empty } | length)
+                        let rem_tasks = (count-unchecked-tasks $wt_tasks_path)
+                        if (evaluate-agy-timeout-salvage $rr.agy_exit_code $tail $dirty_n $rem_tasks) {
+                            $agy_timeout_salvaged = true
+                        } else {
+                            $agy_ms = ((now-ms) - $agy_t0)
+                            $failure_tail = $tail
+                            $failure_class = (classify-failure-text $failure_tail $rr.agy_exit_code)
+                            error make { msg: $"remote agy worker on ($placement_host) exited ($rr.agy_exit_code) [($failure_class)]: ($failure_tail)" }
                         }
                     }
                     $agy_done = true
@@ -1925,14 +2100,21 @@ def "main run" [
             }
             if not $agy_done {
                 $executed_on_host = $local_host
-                let prompt = (build-worker-prompt $cand $wt_path $target_dir)
+                let prompt = (build-worker-prompt $cand $wt_path $target_dir "" $effective_timeout_secs $agy_effort)
                 let agy_env = (build-cargo-env $target_dir { KILN2_HOLDER: $holder })
-                let agy_res = (run-agy-turn $agy_bin $wt_path $agy_env $prompt $effective_timeout_secs)
+                let agy_res = (run-agy-turn $agy_bin $wt_path $agy_env $prompt $effective_timeout_secs $agy_effort)
                 if $agy_res.exit_code != 0 {
-                    $agy_ms = ((now-ms) - $agy_t0)
-                    $failure_tail = (extract-failure-tail $agy_res.stdout $agy_res.stderr $FAILURE_TAIL_MAX_CHARS)
-                    $failure_class = (classify-failure-text $failure_tail $agy_res.exit_code)
-                    error make { msg: $"headless agy worker exited ($agy_res.exit_code) [($failure_class)]: ($failure_tail)" }
+                    let tail = (extract-failure-tail $agy_res.stdout $agy_res.stderr $FAILURE_TAIL_MAX_CHARS)
+                    let dirty_n = ((^git -C $wt_path status --porcelain | complete).stdout | lines | where {|l| $l | str trim | is-not-empty } | length)
+                    let rem_tasks = (count-unchecked-tasks $wt_tasks_path)
+                    if (evaluate-agy-timeout-salvage $agy_res.exit_code $tail $dirty_n $rem_tasks) {
+                        $agy_timeout_salvaged = true
+                    } else {
+                        $agy_ms = ((now-ms) - $agy_t0)
+                        $failure_tail = $tail
+                        $failure_class = (classify-failure-text $failure_tail $agy_res.exit_code)
+                        error make { msg: $"headless agy worker exited ($agy_res.exit_code) [($failure_class)]: ($failure_tail)" }
+                    }
                 }
             }
             $agy_ms = ((now-ms) - $agy_t0)
@@ -1983,7 +2165,7 @@ def "main run" [
             $cached_tests_passed_total = ($cached.tests_passed_total? | default 0 | into int)
             $test_res = ($test_res | upsert stdout (($cached.test_summary? | default []) | str join "\n"))
         } else {
-            let s6 = (run-stage6-gates $wt_path $target_dir $cargo_env $agy_bin $holder (not $no_self_heal))
+            let s6 = (run-stage6-gates $wt_path $target_dir $cargo_env $agy_bin $holder (not $no_self_heal) $agy_budget.self_heal_timeout_secs $agy_budget.self_heal_effort)
             $cargo_test_ms = $s6.cargo_test_ms
             $cargo_clippy_ms = $s6.cargo_clippy_ms
             $stage6_self_heal = $s6.self_heal
@@ -2043,21 +2225,13 @@ def "main run" [
                 "The pre-commit gate rejected the staged changes in " + $wt_path + ".\n"
                 + "Fix ALL reported Vein/Octet/pre-commit violations cleanly at the root cause without adding lint suppressions or bypassing hooks.\n"
                 + "NEVER run nix build, nix develop, or spawn background tasks.\n"
-                + "After fixing, run in foreground:\n"
-                + "  CARGO_TARGET_DIR=" + $target_dir + " CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo test\n"
-                + "  CARGO_TARGET_DIR=" + $target_dir + " CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo clippy --workspace --lib --bins -- -D warnings\n"
-                + "  cargo fmt --all\n"
-                + "Do NOT run git commit or git push.\n\n"
+                + "Run ONLY fast targeted checks (`CARGO_TARGET_DIR=" + $target_dir + " CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo test -p <changed_crate>` and `cargo fmt --all`);\n"
+                + "kiln2 immediately re-runs full workspace test and clippy gates after this turn. Do NOT run git commit or git push.\n\n"
                 + "--- PRE-COMMIT GATE OUTPUT ---\n"
                 + $gate_err + "\n"
             )
             let rep_env = (build-cargo-env $target_dir { KILN2_HOLDER: $holder })
-            let rep_res = (do {
-                cd $wt_path
-                with-env $rep_env {
-                    ^$agy_bin --dangerously-skip-permissions --disable-slash-commands --new-project --print-timeout "240s" --output-format text $"-p=($repair_prompt)" | complete
-                }
-            })
+            let rep_res = (run-agy-turn $agy_bin $wt_path $rep_env $repair_prompt $agy_budget.self_heal_timeout_secs $agy_budget.self_heal_effort)
             if $rep_res.exit_code != 0 {
                 $self_heal_ms = ($self_heal_ms + ((now-ms) - $heal_t0))
                 $failure_tail = (extract-failure-tail $rep_res.stdout $rep_res.stderr $FAILURE_TAIL_MAX_CHARS)
@@ -2477,6 +2651,9 @@ def "main run" [
         placement_host: $placement_host
         executed_on_host: $executed_on_host
         remote_dispatch_mode: $remote_dispatch_mode
+        agy_effort: $agy_effort
+        agy_budget_secs: $effective_timeout_secs
+        agy_timeout_salvaged: $agy_timeout_salvaged
         failure_class: $final_failure_class
         rustc_store_path: $rustc_store_path
         workspace_tree_b3: $exec_result.workspace_tree_b3
@@ -2515,6 +2692,9 @@ def "main run" [
         remote_fallback_reason: $remote_fallback_reason
         remote_probe: $remote_plan.probe
         effective_timeout_secs: $effective_timeout_secs
+        agy_effort: $agy_effort
+        agy_budget_source: $agy_budget.source
+        agy_timeout_salvaged: $agy_timeout_salvaged
         rustc_store_path: $rustc_store_path
         worktree_path: $exec_result.worktree_path
         worktree_pruned: $exec_result.worktree_pruned
@@ -2572,6 +2752,25 @@ def "main run" [
     if not $exec_result.ok {
         error make { msg: $exec_result.error }
     }
+}
+
+# Deterministically compute the bounded agy turn budget and effort for a Cairn workload (read-only).
+def "main plan-budget" [
+    --unchecked-tasks: int = 1                   # Number of unchecked `- [ ]` tasks in tasks.md
+    --src-files: int = 0                         # Source file count in target repository
+    --prior-timeouts: int = 0                    # Number of prior timeout_extendable attempts
+    --caller-max-secs: int = $DEFAULT_MAX_TIMEOUT_SECS # Caller timeout ceiling in seconds
+    --json                                       # Emit structured JSON
+] {
+    let budget = (plan-agy-budget $unchecked_tasks $src_files $prior_timeouts $caller_max_secs)
+    let out = ($budget | merge {
+        schema: "kiln2.worker-agy-budget.v1"
+        hard_ceiling_secs: $ADAPTIVE_TIMEOUT_CAP_SECS
+        min_budget_secs: $AGY_BUDGET_MIN_SECS
+        nix_invocations: 0
+        github_pr_used: false
+    })
+    if $json { print ($out | to json --indent 2) } else { print $out }
 }
 
 def main [] {

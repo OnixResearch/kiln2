@@ -1,0 +1,715 @@
+{
+  "schema": "kiln2.perf-hillclimb-audit.v1",
+  "ok": true,
+  "endpoint": "http://127.0.0.1:8096",
+  "sources": {
+    "metrics": {
+      "ok": true,
+      "url": "http://127.0.0.1:8096/v1/metrics",
+      "http_status": 200,
+      "error": "",
+      "cluster": "onix-prod",
+      "telemetry_schema": "kiln2.telemetry.v1",
+      "http_requests_total": 328,
+      "replicated_writes_ok": 21,
+      "replicated_writes_err": 1,
+      "read_cache_hit_bps": 8203,
+      "write_latency_us": {
+        "max": 3014480,
+        "p50": 135905,
+        "p95": 1095520,
+        "p99": 1095520,
+        "samples": 21
+      },
+      "repl_latency_us": {
+        "max": 3006312,
+        "p50": 128497,
+        "p95": 601349,
+        "p99": 601349,
+        "samples": 21
+      },
+      "stages": [
+        {
+          "stage": "actor_queue",
+          "count": 10,
+          "avg_us": 47723,
+          "p50_us": 8,
+          "p95_us": 477012,
+          "p99_us": 477012,
+          "max_us": 477012
+        },
+        {
+          "stage": "auth_check",
+          "count": 328,
+          "avg_us": 0,
+          "p50_us": 0,
+          "p95_us": 2,
+          "p99_us": 16,
+          "max_us": 97
+        },
+        {
+          "stage": "cas_local_io",
+          "count": 9,
+          "avg_us": 1207,
+          "p50_us": 2048,
+          "p95_us": 5014,
+          "p99_us": 5014,
+          "max_us": 5014
+        },
+        {
+          "stage": "follower_redb_commit",
+          "count": 20,
+          "avg_us": 15758,
+          "p50_us": 16384,
+          "p95_us": 27963,
+          "p99_us": 27963,
+          "max_us": 27963
+        },
+        {
+          "stage": "http_parse",
+          "count": 329,
+          "avg_us": 14,
+          "p50_us": 8,
+          "p95_us": 32,
+          "p99_us": 128,
+          "max_us": 949
+        },
+        {
+          "stage": "iroh_replicate",
+          "count": 21,
+          "avg_us": 320934,
+          "p50_us": 131072,
+          "p95_us": 1048576,
+          "p99_us": 3006312,
+          "max_us": 3006312
+        },
+        {
+          "stage": "mantle_cas_http",
+          "count": 5,
+          "avg_us": 5822,
+          "p50_us": 4096,
+          "p95_us": 15541,
+          "p99_us": 15541,
+          "max_us": 15541
+        },
+        {
+          "stage": "prolly_sync",
+          "count": 21,
+          "avg_us": 185,
+          "p50_us": 256,
+          "p95_us": 459,
+          "p99_us": 459,
+          "max_us": 459
+        },
+        {
+          "stage": "quic_rtt",
+          "count": 20,
+          "avg_us": 170906,
+          "p50_us": 131072,
+          "p95_us": 524288,
+          "p99_us": 573386,
+          "max_us": 573386
+        },
+        {
+          "stage": "redb_commit",
+          "count": 21,
+          "avg_us": 4160,
+          "p50_us": 4096,
+          "p95_us": 13674,
+          "p99_us": 13674,
+          "max_us": 13674
+        },
+        {
+          "stage": "state_apply",
+          "count": 93,
+          "avg_us": 1569,
+          "p50_us": 16,
+          "p95_us": 8192,
+          "p99_us": 16159,
+          "max_us": 16159
+        },
+        {
+          "stage": "total_request",
+          "count": 326,
+          "avg_us": 69999,
+          "p50_us": 16,
+          "p95_us": 262144,
+          "p99_us": 3014909,
+          "max_us": 3014909
+        }
+      ]
+    },
+    "otel_spans": {
+      "ok": true,
+      "url": "http://127.0.0.1:8096/v1/otel/spans",
+      "http_status": 200,
+      "error": "",
+      "schema": "kiln2.otel.spans.v1",
+      "total_spans": 256,
+      "error_spans": 11,
+      "slowest_routes": [
+        {
+          "route": "/v1/claims/acquire",
+          "count": 5,
+          "error_count": 2,
+          "p50_us": 137260,
+          "p95_us": 3014909,
+          "p99_us": 3014909,
+          "max_us": 3014909
+        },
+        {
+          "route": "/v1/iroh/offers",
+          "count": 4,
+          "error_count": 0,
+          "p50_us": 58473,
+          "p95_us": 3001287,
+          "p99_us": 3001287,
+          "max_us": 3001287
+        },
+        {
+          "route": "/v1/cas/put",
+          "count": 4,
+          "error_count": 1,
+          "p50_us": 4158,
+          "p95_us": 2996471,
+          "p99_us": 2996471,
+          "max_us": 2996471
+        },
+        {
+          "route": "/v1/changes",
+          "count": 4,
+          "error_count": 2,
+          "p50_us": 5,
+          "p95_us": 2947840,
+          "p99_us": 2947840,
+          "max_us": 2947840
+        },
+        {
+          "route": "/v1/claims/widen",
+          "count": 1,
+          "error_count": 0,
+          "p50_us": 1096324,
+          "p95_us": 1096324,
+          "p99_us": 1096324,
+          "max_us": 1096324
+        },
+        {
+          "route": "/v1/claims/touch",
+          "count": 5,
+          "error_count": 4,
+          "p50_us": 12,
+          "p95_us": 1096032,
+          "p99_us": 1096032,
+          "max_us": 1096032
+        },
+        {
+          "route": "/v1/claims/renew",
+          "count": 1,
+          "error_count": 0,
+          "p50_us": 493659,
+          "p95_us": 493659,
+          "p99_us": 493659,
+          "max_us": 493659
+        },
+        {
+          "route": "/v1/compute/reserve",
+          "count": 13,
+          "error_count": 0,
+          "p50_us": 120117,
+          "p95_us": 292560,
+          "p99_us": 292560,
+          "max_us": 292560
+        },
+        {
+          "route": "/v1/claims/narrow",
+          "count": 1,
+          "error_count": 0,
+          "p50_us": 272868,
+          "p95_us": 272868,
+          "p99_us": 272868,
+          "max_us": 272868
+        },
+        {
+          "route": "/v1/claims/release",
+          "count": 3,
+          "error_count": 1,
+          "p50_us": 163258,
+          "p95_us": 249105,
+          "p99_us": 249105,
+          "max_us": 249105
+        }
+      ]
+    },
+    "worker_telemetry": {
+      "ok": true,
+      "path_present": true,
+      "error": "",
+      "total_runs": 78,
+      "ok_runs": 14,
+      "failed_runs": 64,
+      "phases": [
+        {
+          "phase": "total_ms",
+          "samples": 78,
+          "p50_ms": 630140.0,
+          "p95_ms": 921502.0,
+          "p99_ms": 925789.0,
+          "max_ms": 925789.0
+        },
+        {
+          "phase": "agy_ms",
+          "samples": 75,
+          "p50_ms": 667708.0,
+          "p95_ms": 901943.0,
+          "p99_ms": 902688.0,
+          "max_ms": 902688.0
+        },
+        {
+          "phase": "cargo_test_ms",
+          "samples": 44,
+          "p50_ms": 308.0,
+          "p95_ms": 79592.0,
+          "p99_ms": 96957.0,
+          "max_ms": 96957.0
+        },
+        {
+          "phase": "preflight_ms",
+          "samples": 78,
+          "p50_ms": 1081.0,
+          "p95_ms": 17129.0,
+          "p99_ms": 20092.0,
+          "max_ms": 20092.0
+        },
+        {
+          "phase": "cargo_clippy_ms",
+          "samples": 16,
+          "p50_ms": 58.0,
+          "p95_ms": 6096.0,
+          "p99_ms": 6096.0,
+          "max_ms": 6096.0
+        },
+        {
+          "phase": "merge_verdict_ms",
+          "samples": 16,
+          "p50_ms": 1145.0,
+          "p95_ms": 5997.0,
+          "p99_ms": 5997.0,
+          "max_ms": 5997.0
+        },
+        {
+          "phase": "worktree_ms",
+          "samples": 78,
+          "p50_ms": 49.0,
+          "p95_ms": 183.0,
+          "p99_ms": 884.0,
+          "max_ms": 884.0
+        }
+      ]
+    },
+    "rust_cache_receipts": {
+      "ok": true,
+      "receipt_dir": "/var/lib/kiln-mantle/rust-cache-receipts",
+      "error": "",
+      "total_files": 18297,
+      "sampled": 250,
+      "hits": 0,
+      "local_hits": 0,
+      "shared_hits": 0,
+      "misses": 40,
+      "degraded": 0,
+      "bypass": 210,
+      "other": 0,
+      "hit_rate_pct": 0.0,
+      "non_bypass_hit_rate_pct": 0.0,
+      "top_reasons": [
+        {
+          "reason": "bypass-outputcontractunsupported",
+          "count": 210
+        },
+        {
+          "reason": "compiler-finished",
+          "count": 18
+        },
+        {
+          "reason": "compiled",
+          "count": 18
+        },
+        {
+          "reason": "compiler-failed",
+          "count": 4
+        }
+      ]
+    }
+  },
+  "bottleneck_count": 23,
+  "top_bottleneck": {
+    "id": "worker_phase.agy_ms",
+    "source": "worker_telemetry",
+    "category": "worker_latency",
+    "metric_name": "worker_phase.agy_ms.p95_ms",
+    "unit": "ms",
+    "current_p50": 667708.0,
+    "current_p95": 901943.0,
+    "current_p99": 902688.0,
+    "samples": 75,
+    "severity_score": 901943.0,
+    "goal_p95": 450971.5,
+    "summary": "Worker phase agy_ms p95 is 901943.0ms across 75 runs [failed_runs=64/78]",
+    "rank": 1
+  },
+  "bottlenecks": [
+    {
+      "id": "worker_phase.agy_ms",
+      "source": "worker_telemetry",
+      "category": "worker_latency",
+      "metric_name": "worker_phase.agy_ms.p95_ms",
+      "unit": "ms",
+      "current_p50": 667708.0,
+      "current_p95": 901943.0,
+      "current_p99": 902688.0,
+      "samples": 75,
+      "severity_score": 901943.0,
+      "goal_p95": 450971.5,
+      "summary": "Worker phase agy_ms p95 is 901943.0ms across 75 runs [failed_runs=64/78]",
+      "rank": 1
+    },
+    {
+      "id": "worker_phase.cargo_test_ms",
+      "source": "worker_telemetry",
+      "category": "worker_latency",
+      "metric_name": "worker_phase.cargo_test_ms.p95_ms",
+      "unit": "ms",
+      "current_p50": 308.0,
+      "current_p95": 79592.0,
+      "current_p99": 96957.0,
+      "samples": 44,
+      "severity_score": 79592.0,
+      "goal_p95": 39796.0,
+      "summary": "Worker phase cargo_test_ms p95 is 79592.0ms across 44 runs [failed_runs=64/78]",
+      "rank": 2
+    },
+    {
+      "id": "worker_phase.preflight_ms",
+      "source": "worker_telemetry",
+      "category": "worker_latency",
+      "metric_name": "worker_phase.preflight_ms.p95_ms",
+      "unit": "ms",
+      "current_p50": 1081.0,
+      "current_p95": 17129.0,
+      "current_p99": 20092.0,
+      "samples": 78,
+      "severity_score": 17129.0,
+      "goal_p95": 8564.5,
+      "summary": "Worker phase preflight_ms p95 is 17129.0ms across 78 runs [failed_runs=64/78]",
+      "rank": 3
+    },
+    {
+      "id": "worker_phase.cargo_clippy_ms",
+      "source": "worker_telemetry",
+      "category": "worker_latency",
+      "metric_name": "worker_phase.cargo_clippy_ms.p95_ms",
+      "unit": "ms",
+      "current_p50": 58.0,
+      "current_p95": 6096.0,
+      "current_p99": 6096.0,
+      "samples": 16,
+      "severity_score": 6096.0,
+      "goal_p95": 3048.0,
+      "summary": "Worker phase cargo_clippy_ms p95 is 6096.0ms across 16 runs [failed_runs=64/78]",
+      "rank": 4
+    },
+    {
+      "id": "worker_phase.merge_verdict_ms",
+      "source": "worker_telemetry",
+      "category": "worker_latency",
+      "metric_name": "worker_phase.merge_verdict_ms.p95_ms",
+      "unit": "ms",
+      "current_p50": 1145.0,
+      "current_p95": 5997.0,
+      "current_p99": 5997.0,
+      "samples": 16,
+      "severity_score": 5997.0,
+      "goal_p95": 2998.5,
+      "summary": "Worker phase merge_verdict_ms p95 is 5997.0ms across 16 runs [failed_runs=64/78]",
+      "rank": 5
+    },
+    {
+      "id": "otel_route.v1-claims-acquire",
+      "source": "otel_spans",
+      "category": "route_latency",
+      "metric_name": "otel.route.v1-claims-acquire.p95_us",
+      "unit": "us",
+      "current_p50": 137260.0,
+      "current_p95": 3014909.0,
+      "current_p99": 3014909.0,
+      "samples": 5,
+      "severity_score": 3014.91,
+      "goal_p95": 1507455.0,
+      "summary": "OTel route /v1/claims/acquire p95 is 3014909us [3014.91ms] across 5 spans [errors=2]",
+      "rank": 6
+    },
+    {
+      "id": "otel_route.v1-iroh-offers",
+      "source": "otel_spans",
+      "category": "route_latency",
+      "metric_name": "otel.route.v1-iroh-offers.p95_us",
+      "unit": "us",
+      "current_p50": 58473.0,
+      "current_p95": 3001287.0,
+      "current_p99": 3001287.0,
+      "samples": 4,
+      "severity_score": 3001.29,
+      "goal_p95": 1500644.0,
+      "summary": "OTel route /v1/iroh/offers p95 is 3001287us [3001.29ms] across 4 spans [errors=0]",
+      "rank": 7
+    },
+    {
+      "id": "otel_route.v1-cas-put",
+      "source": "otel_spans",
+      "category": "route_latency",
+      "metric_name": "otel.route.v1-cas-put.p95_us",
+      "unit": "us",
+      "current_p50": 4158.0,
+      "current_p95": 2996471.0,
+      "current_p99": 2996471.0,
+      "samples": 4,
+      "severity_score": 2996.47,
+      "goal_p95": 1498236.0,
+      "summary": "OTel route /v1/cas/put p95 is 2996471us [2996.47ms] across 4 spans [errors=1]",
+      "rank": 8
+    },
+    {
+      "id": "otel_route.v1-changes",
+      "source": "otel_spans",
+      "category": "route_latency",
+      "metric_name": "otel.route.v1-changes.p95_us",
+      "unit": "us",
+      "current_p50": 5.0,
+      "current_p95": 2947840.0,
+      "current_p99": 2947840.0,
+      "samples": 4,
+      "severity_score": 2947.84,
+      "goal_p95": 1473920.0,
+      "summary": "OTel route /v1/changes p95 is 2947840us [2947.84ms] across 4 spans [errors=2]",
+      "rank": 9
+    },
+    {
+      "id": "otel_route.v1-claims-widen",
+      "source": "otel_spans",
+      "category": "route_latency",
+      "metric_name": "otel.route.v1-claims-widen.p95_us",
+      "unit": "us",
+      "current_p50": 1096324.0,
+      "current_p95": 1096324.0,
+      "current_p99": 1096324.0,
+      "samples": 1,
+      "severity_score": 1096.32,
+      "goal_p95": 548162.0,
+      "summary": "OTel route /v1/claims/widen p95 is 1096324us [1096.32ms] across 1 spans [errors=0]",
+      "rank": 10
+    },
+    {
+      "id": "kiln2_stage.iroh_replicate",
+      "source": "kiln2_metrics",
+      "category": "control_plane_latency",
+      "metric_name": "kiln2.telemetry.stages.iroh_replicate.p95_us",
+      "unit": "us",
+      "current_p50": 131072.0,
+      "current_p95": 1048576.0,
+      "current_p99": 3006312.0,
+      "samples": 21,
+      "severity_score": 1048.58,
+      "goal_p95": 524288.0,
+      "summary": "kiln2 stage iroh_replicate p95 is 1048576us [1048.58ms] across 21 samples [p50=131.07ms, p99=3006.31ms]",
+      "rank": 11
+    },
+    {
+      "id": "kiln2_stage.quic_rtt",
+      "source": "kiln2_metrics",
+      "category": "control_plane_latency",
+      "metric_name": "kiln2.telemetry.stages.quic_rtt.p95_us",
+      "unit": "us",
+      "current_p50": 131072.0,
+      "current_p95": 524288.0,
+      "current_p99": 573386.0,
+      "samples": 20,
+      "severity_score": 524.29,
+      "goal_p95": 262144.0,
+      "summary": "kiln2 stage quic_rtt p95 is 524288us [524.29ms] across 20 samples [p50=131.07ms, p99=573.39ms]",
+      "rank": 12
+    },
+    {
+      "id": "rust_cache.hit_rate",
+      "source": "rust_cache_receipts",
+      "category": "cache_efficiency",
+      "metric_name": "rust_cache.miss_or_bypass_pct",
+      "unit": "pct",
+      "current_p50": 1e+2,
+      "current_p95": 1e+2,
+      "current_p99": 1e+2,
+      "samples": 250,
+      "severity_score": 5e+2,
+      "goal_p95": 20.0,
+      "summary": "Rust cache hit rate is 0.0% [hits=0, misses=40, degraded=0, bypass=210 across 250 receipts]",
+      "rank": 13
+    },
+    {
+      "id": "kiln2_stage.actor_queue",
+      "source": "kiln2_metrics",
+      "category": "control_plane_latency",
+      "metric_name": "kiln2.telemetry.stages.actor_queue.p95_us",
+      "unit": "us",
+      "current_p50": 8.0,
+      "current_p95": 477012.0,
+      "current_p99": 477012.0,
+      "samples": 10,
+      "severity_score": 477.01,
+      "goal_p95": 238506.0,
+      "summary": "kiln2 stage actor_queue p95 is 477012us [477.01ms] across 10 samples [p50=0.01ms, p99=477.01ms]",
+      "rank": 14
+    },
+    {
+      "id": "worker_phase.worktree_ms",
+      "source": "worker_telemetry",
+      "category": "worker_latency",
+      "metric_name": "worker_phase.worktree_ms.p95_ms",
+      "unit": "ms",
+      "current_p50": 49.0,
+      "current_p95": 183.0,
+      "current_p99": 884.0,
+      "samples": 78,
+      "severity_score": 183.0,
+      "goal_p95": 91.5,
+      "summary": "Worker phase worktree_ms p95 is 183.0ms across 78 runs [failed_runs=64/78]",
+      "rank": 15
+    },
+    {
+      "id": "kiln2_stage.follower_redb_commit",
+      "source": "kiln2_metrics",
+      "category": "control_plane_latency",
+      "metric_name": "kiln2.telemetry.stages.follower_redb_commit.p95_us",
+      "unit": "us",
+      "current_p50": 16384.0,
+      "current_p95": 27963.0,
+      "current_p99": 27963.0,
+      "samples": 20,
+      "severity_score": 27.96,
+      "goal_p95": 13982.0,
+      "summary": "kiln2 stage follower_redb_commit p95 is 27963us [27.96ms] across 20 samples [p50=16.38ms, p99=27.96ms]",
+      "rank": 16
+    },
+    {
+      "id": "kiln2_stage.mantle_cas_http",
+      "source": "kiln2_metrics",
+      "category": "control_plane_latency",
+      "metric_name": "kiln2.telemetry.stages.mantle_cas_http.p95_us",
+      "unit": "us",
+      "current_p50": 4096.0,
+      "current_p95": 15541.0,
+      "current_p99": 15541.0,
+      "samples": 5,
+      "severity_score": 15.54,
+      "goal_p95": 7771.0,
+      "summary": "kiln2 stage mantle_cas_http p95 is 15541us [15.54ms] across 5 samples [p50=4.1ms, p99=15.54ms]",
+      "rank": 17
+    },
+    {
+      "id": "kiln2_stage.redb_commit",
+      "source": "kiln2_metrics",
+      "category": "control_plane_latency",
+      "metric_name": "kiln2.telemetry.stages.redb_commit.p95_us",
+      "unit": "us",
+      "current_p50": 4096.0,
+      "current_p95": 13674.0,
+      "current_p99": 13674.0,
+      "samples": 21,
+      "severity_score": 13.67,
+      "goal_p95": 6837.0,
+      "summary": "kiln2 stage redb_commit p95 is 13674us [13.67ms] across 21 samples [p50=4.1ms, p99=13.67ms]",
+      "rank": 18
+    },
+    {
+      "id": "kiln2_stage.state_apply",
+      "source": "kiln2_metrics",
+      "category": "control_plane_latency",
+      "metric_name": "kiln2.telemetry.stages.state_apply.p95_us",
+      "unit": "us",
+      "current_p50": 16.0,
+      "current_p95": 8192.0,
+      "current_p99": 16159.0,
+      "samples": 93,
+      "severity_score": 8.19,
+      "goal_p95": 4096.0,
+      "summary": "kiln2 stage state_apply p95 is 8192us [8.19ms] across 93 samples [p50=0.02ms, p99=16.16ms]",
+      "rank": 19
+    },
+    {
+      "id": "kiln2_stage.cas_local_io",
+      "source": "kiln2_metrics",
+      "category": "control_plane_latency",
+      "metric_name": "kiln2.telemetry.stages.cas_local_io.p95_us",
+      "unit": "us",
+      "current_p50": 2048.0,
+      "current_p95": 5014.0,
+      "current_p99": 5014.0,
+      "samples": 9,
+      "severity_score": 5.01,
+      "goal_p95": 2507.0,
+      "summary": "kiln2 stage cas_local_io p95 is 5014us [5.01ms] across 9 samples [p50=2.05ms, p99=5.01ms]",
+      "rank": 20
+    },
+    {
+      "id": "kiln2_stage.prolly_sync",
+      "source": "kiln2_metrics",
+      "category": "control_plane_latency",
+      "metric_name": "kiln2.telemetry.stages.prolly_sync.p95_us",
+      "unit": "us",
+      "current_p50": 256.0,
+      "current_p95": 459.0,
+      "current_p99": 459.0,
+      "samples": 21,
+      "severity_score": 0.46,
+      "goal_p95": 230.0,
+      "summary": "kiln2 stage prolly_sync p95 is 459us [0.46ms] across 21 samples [p50=0.26ms, p99=0.46ms]",
+      "rank": 21
+    },
+    {
+      "id": "kiln2_stage.http_parse",
+      "source": "kiln2_metrics",
+      "category": "control_plane_latency",
+      "metric_name": "kiln2.telemetry.stages.http_parse.p95_us",
+      "unit": "us",
+      "current_p50": 8.0,
+      "current_p95": 32.0,
+      "current_p99": 128.0,
+      "samples": 329,
+      "severity_score": 0.03,
+      "goal_p95": 16.0,
+      "summary": "kiln2 stage http_parse p95 is 32us [0.03ms] across 329 samples [p50=0.01ms, p99=0.13ms]",
+      "rank": 22
+    },
+    {
+      "id": "kiln2_stage.auth_check",
+      "source": "kiln2_metrics",
+      "category": "control_plane_latency",
+      "metric_name": "kiln2.telemetry.stages.auth_check.p95_us",
+      "unit": "us",
+      "current_p50": 0.0,
+      "current_p95": 2.0,
+      "current_p99": 16.0,
+      "samples": 328,
+      "severity_score": 0.0,
+      "goal_p95": 1.0,
+      "summary": "kiln2 stage auth_check p95 is 2us [0.0ms] across 328 samples [p50=0.0ms, p99=0.02ms]",
+      "rank": 23
+    }
+  ],
+  "nix_invocations": 0,
+  "github_pr_used": false,
+  "audit_digest": "b3:72ceff1f048b12873536a974f6f1570b56cc11b09c6df0003a110b15abcffd24",
+  "non_claims": [
+    "perf-hillclimb audit reports point-in-time telemetry from live kiln2 endpoints, local worker JSONL logs, and sampled rust-cache receipts; it does not prove sustained production soak",
+    "propose-cairn is strictly dry-run and synthesizes proposal_md and tasks_md in memory without mutating any repository or acquiring Kiln claims",
+    "goal_p95 targets are heuristic hillclimbing budgets derived from current measured p95 baselines and require empirical benchmark validation after implementation"
+  ]
+}

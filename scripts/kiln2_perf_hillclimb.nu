@@ -211,8 +211,12 @@ def collect-otel-spans [base: string]: nothing -> record {
     }
 }
 
-def collect-worker-telemetry []: nothing -> record {
-    let path = (worker-telemetry-path)
+def collect-worker-telemetry [telemetry_path_override: string = "", window: int = 0]: nothing -> record {
+    let path = if ($telemetry_path_override | str trim | is-not-empty) {
+        $telemetry_path_override | str trim
+    } else {
+        worker-telemetry-path
+    }
     if not ($path | path exists) {
         return {
             ok: false
@@ -225,9 +229,10 @@ def collect-worker-telemetry []: nothing -> record {
         }
     }
     let raw_lines = (try { open --raw $path | lines | where {|l| ($l | str trim | is-not-empty) } } catch { [] })
-    let entries = ($raw_lines | each {|line|
+    let parsed_entries = ($raw_lines | each {|line|
         try { $line | from json } catch { null }
     } | where {|e| $e != null })
+    let entries = if $window > 0 { ($parsed_entries | last $window) } else { $parsed_entries }
 
     let total_runs = ($entries | length)
     let ok_runs = ($entries | where {|e| ($e.ok? | default false) == true } | length)
@@ -478,7 +483,12 @@ def build-bottlenecks [
     }
 }
 
-def run-audit [endpoint: string, receipt_limit: int]: nothing -> record {
+def run-audit [
+    endpoint: string
+    receipt_limit: int
+    telemetry_path: string = ""
+    window: int = 0
+]: nothing -> record {
     let base = (trim-slash $endpoint)
     let collected = ([
         "metrics"
@@ -491,7 +501,7 @@ def run-audit [endpoint: string, receipt_limit: int]: nothing -> record {
         } else if $key == "otel" {
             collect-otel-spans $base
         } else if $key == "worker" {
-            collect-worker-telemetry
+            collect-worker-telemetry $telemetry_path $window
         } else {
             collect-rust-cache-receipts $DEFAULT_RECEIPT_DIR $receipt_limit
         }

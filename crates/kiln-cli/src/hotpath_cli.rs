@@ -105,8 +105,8 @@ def_fns! {
             Some(EventBusAction::VerifyBus) | None => Ok((json!({}), false)),
         }
     }
-    #[derive(Clone, Debug, Eq, PartialEq, Subcommand)] pub enum AutonomousFsmAction { ClassifyFailure { #[arg(long, allow_hyphen_values = true)] exit_code: i32, #[arg(long, allow_hyphen_values = true)] stderr_tail: String, #[arg(long, default_value_t = 1)] failure_count: u32 }, ExtractTail { #[arg(long, allow_hyphen_values = true)] stdout: String, #[arg(long, allow_hyphen_values = true)] stderr: String, #[arg(long, default_value_t = 1_600)] max_bytes: usize }, CanaryGate { #[arg(long)] before_samples: u64, #[arg(long)] before_p95: u64, #[arg(long)] after_samples: u64, #[arg(long)] after_p95: u64, #[arg(long)] after_errors: u64, #[arg(long, default_value_t = 1)] min_samples: u64, #[arg(long, default_value_t = 0)] max_errors: u64, #[arg(long, default_value_t = 12_500)] max_ratio_bps: u64 }, Ban5Card { #[arg(long, allow_hyphen_values = true)] prod_loc_delta: i64, #[arg(long, allow_hyphen_values = true)] test_count_delta: i64, #[arg(long)] clippy_warnings: u32, #[arg(long)] critic_passed: bool, #[arg(long)] tpm2_attested: bool } }
-    #[derive(Clone, Debug, Eq, PartialEq, Args)] pub struct AutonomousFsmArgs { #[command(subcommand)] pub action: AutonomousFsmAction } #[must_use] pub fn run_autonomous_fsm(args: &AutonomousFsmArgs) -> (Value, bool) { use kiln_lattice_compiler::autonomous_fsm as fsm; match &args.action { AutonomousFsmAction::ClassifyFailure { exit_code, stderr_tail, failure_count } => { let cls = fsm::classify_worker_failure(*exit_code, stderr_tail); (json!({ "class": cls.as_str(), "should_quarantine": fsm::should_quarantine(cls, *failure_count), "action": fsm::next_worker_action(cls, *failure_count).as_str() }), true) } AutonomousFsmAction::ExtractTail { stdout, stderr, max_bytes } => (json!({ "tail": fsm::extract_cargo_failure_tail(stdout, stderr, *max_bytes) }), true), AutonomousFsmAction::CanaryGate { before_samples, before_p95, after_samples, after_p95, after_errors, min_samples, max_errors, max_ratio_bps } => { let (before, after, pol) = (mk! { fsm::CanarySample { sample_count: *before_samples, p95_us: *before_p95, error_span_count: 0 } }, mk! { fsm::CanarySample { sample_count: *after_samples, p95_us: *after_p95, error_span_count: *after_errors } }, mk! { fsm::CanaryMetricPolicy { min_samples: *min_samples, max_error_spans: *max_errors, max_p95_ratio_bps: *max_ratio_bps } }); let (verdict, passed, reason) = match fsm::evaluate_canary_gate(&before, &after, &pol) { fsm::CanaryVerdict::PromoteLeader => ("promote_leader", true, "all metric thresholds satisfied".to_owned()), fsm::CanaryVerdict::RollbackMetricRegression(msg) => ("rollback_metric_regression", false, msg), fsm::CanaryVerdict::InsufficientSamples => ("insufficient_samples", false, "insufficient samples".to_owned()) }; (json!({ "verdict": verdict, "passed": passed, "reason": reason }), passed) } AutonomousFsmAction::Ban5Card { prod_loc_delta, test_count_delta, clippy_warnings, critic_passed, tpm2_attested } => { let card = mk! { fsm::ProofCarryingCard { prod_loc_delta: *prod_loc_delta, test_count_delta: *test_count_delta, clippy_warnings: *clippy_warnings, critic_passed: *critic_passed, tpm2_attested: *tpm2_attested } }; match fsm::can_enter_ban5_queue(&card) { Ok(()) => (json!({ "ok": true, "error": Value::Null }), true), Err(err) => (json!({ "ok": false, "error": err }), false) } } } }
+    #[derive(Clone, Debug, Eq, PartialEq, Subcommand)] pub enum AutonomousFsmAction { ClassifyFailure { #[arg(long, allow_hyphen_values = true)] exit_code: i32, #[arg(long, allow_hyphen_values = true)] stderr_tail: String, #[arg(long, default_value_t = 1)] failure_count: u32 }, ExtractTail { #[arg(long, allow_hyphen_values = true)] stdout: String, #[arg(long, allow_hyphen_values = true)] stderr: String, #[arg(long, default_value_t = 1_600)] max_bytes: usize }, CanaryGate { #[arg(long)] before_samples: u64, #[arg(long)] before_p95: u64, #[arg(long)] after_samples: u64, #[arg(long)] after_p95: u64, #[arg(long)] after_errors: u64, #[arg(long, default_value_t = 1)] min_samples: u64, #[arg(long, default_value_t = 0)] max_errors: u64, #[arg(long, default_value_t = 12_500)] max_ratio_bps: u64 }, Ban5Card { #[arg(long, allow_hyphen_values = true)] prod_loc_delta: i64, #[arg(long, allow_hyphen_values = true)] test_count_delta: i64, #[arg(long)] clippy_warnings: u32, #[arg(long)] critic_passed: bool, #[arg(long)] tpm2_attested: bool }, PlanAgyBudget { #[arg(long)] unchecked_tasks: u32, #[arg(long, default_value_t = 0)] src_files: u32, #[arg(long, default_value_t = 0)] prior_timeouts: u32, #[arg(long, default_value_t = 440)] caller_max_secs: u64 }, AgyTimeoutSalvage { #[arg(long, allow_hyphen_values = true)] exit_code: i32, #[arg(long, allow_hyphen_values = true)] stderr_tail: String, #[arg(long)] dirty_files: usize, #[arg(long)] unchecked_tasks_remaining: usize }, HillclimbGate { #[arg(long)] after_agy_samples: u64, #[arg(long)] after_agy_p95_us: u64, #[arg(long)] goal_agy_p95_us: u64, #[arg(long)] before_samples: u64, #[arg(long)] before_p95: u64, #[arg(long)] after_samples: u64, #[arg(long)] after_p95: u64, #[arg(long)] after_errors: u64, #[arg(long, default_value_t = 1)] min_samples: u64, #[arg(long, default_value_t = 0)] max_errors: u64, #[arg(long, default_value_t = 12_500)] max_ratio_bps: u64 } }
+    #[derive(Clone, Debug, Eq, PartialEq, Args)] pub struct AutonomousFsmArgs { #[command(subcommand)] pub action: AutonomousFsmAction } #[must_use] pub fn run_autonomous_fsm(args: &AutonomousFsmArgs) -> (Value, bool) { use kiln_lattice_compiler::autonomous_fsm as fsm; match &args.action { AutonomousFsmAction::ClassifyFailure { exit_code, stderr_tail, failure_count } => { let cls = fsm::classify_worker_failure(*exit_code, stderr_tail); (json!({ "class": cls.as_str(), "should_quarantine": fsm::should_quarantine(cls, *failure_count), "action": fsm::next_worker_action(cls, *failure_count).as_str() }), true) } AutonomousFsmAction::ExtractTail { stdout, stderr, max_bytes } => (json!({ "tail": fsm::extract_cargo_failure_tail(stdout, stderr, *max_bytes) }), true), AutonomousFsmAction::CanaryGate { before_samples, before_p95, after_samples, after_p95, after_errors, min_samples, max_errors, max_ratio_bps } => { let (before, after, pol) = (mk! { fsm::CanarySample { sample_count: *before_samples, p95_us: *before_p95, error_span_count: 0 } }, mk! { fsm::CanarySample { sample_count: *after_samples, p95_us: *after_p95, error_span_count: *after_errors } }, mk! { fsm::CanaryMetricPolicy { min_samples: *min_samples, max_error_spans: *max_errors, max_p95_ratio_bps: *max_ratio_bps } }); let (verdict, passed, reason) = match fsm::evaluate_canary_gate(&before, &after, &pol) { fsm::CanaryVerdict::PromoteLeader => ("promote_leader", true, "all metric thresholds satisfied".to_owned()), fsm::CanaryVerdict::RollbackMetricRegression(msg) => ("rollback_metric_regression", false, msg), fsm::CanaryVerdict::InsufficientSamples => ("insufficient_samples", false, "insufficient samples".to_owned()) }; (json!({ "verdict": verdict, "passed": passed, "reason": reason }), passed) } AutonomousFsmAction::Ban5Card { prod_loc_delta, test_count_delta, clippy_warnings, critic_passed, tpm2_attested } => { let card = mk! { fsm::ProofCarryingCard { prod_loc_delta: *prod_loc_delta, test_count_delta: *test_count_delta, clippy_warnings: *clippy_warnings, critic_passed: *critic_passed, tpm2_attested: *tpm2_attested } }; match fsm::can_enter_ban5_queue(&card) { Ok(()) => (json!({ "ok": true, "error": Value::Null }), true), Err(err) => (json!({ "ok": false, "error": err }), false) } } AutonomousFsmAction::PlanAgyBudget { unchecked_tasks, src_files, prior_timeouts, caller_max_secs } => { let inp = mk! { fsm::AgyTurnBudgetInput { unchecked_tasks: *unchecked_tasks, src_files: *src_files, prior_timeouts: *prior_timeouts, caller_max_secs: *caller_max_secs } }; match fsm::plan_agy_turn_budget(&inp) { Ok(b) => (json!({ "ok": true, "timeout_secs": b.timeout_secs, "effort": b.effort.as_str(), "self_heal_timeout_secs": b.self_heal_timeout_secs, "self_heal_effort": b.self_heal_effort.as_str(), "skip_redundant_workspace_gate": b.skip_redundant_workspace_gate, "hard_ceiling_secs": fsm::AGY_BUDGET_MAX_SECS, "error": Value::Null }), true), Err(err) => (json!({ "ok": false, "error": err }), false) } } AutonomousFsmAction::AgyTimeoutSalvage { exit_code, stderr_tail, dirty_files, unchecked_tasks_remaining } => { let dec = fsm::evaluate_agy_timeout_salvage(*exit_code, stderr_tail, *dirty_files, *unchecked_tasks_remaining); (json!({ "decision": dec.as_str(), "salvage": dec == fsm::AgyTimeoutDecision::SalvageVerifyDirtyWorktree }), true) } AutonomousFsmAction::HillclimbGate { after_agy_samples, after_agy_p95_us, goal_agy_p95_us, before_samples, before_p95, after_samples, after_p95, after_errors, min_samples, max_errors, max_ratio_bps } => { let obs = mk! { fsm::HillclimbAfterObservation { after_agy_samples: *after_agy_samples, after_agy_p95_us: *after_agy_p95_us, before_canary: mk! { fsm::CanarySample { sample_count: *before_samples, p95_us: *before_p95, error_span_count: 0 } }, after_canary: mk! { fsm::CanarySample { sample_count: *after_samples, p95_us: *after_p95, error_span_count: *after_errors } } } }; let pol = mk! { fsm::HillclimbAcceptancePolicy { goal_agy_p95_us: *goal_agy_p95_us, canary: mk! { fsm::CanaryMetricPolicy { min_samples: *min_samples, max_error_spans: *max_errors, max_p95_ratio_bps: *max_ratio_bps } } } }; let (verdict, passed, reason) = match fsm::evaluate_hillclimb_acceptance(&obs, &pol) { fsm::HillclimbGateVerdict::Accepted => ("accepted", true, "hillclimb goal and canary thresholds satisfied".to_owned()), fsm::HillclimbGateVerdict::RejectedMetricGoal(msg) => ("rejected_metric_goal", false, msg), fsm::HillclimbGateVerdict::RejectedCanary(msg) => ("rejected_canary", false, msg), fsm::HillclimbGateVerdict::InsufficientSamples => ("insufficient_samples", false, "insufficient samples".to_owned()) }; (json!({ "verdict": verdict, "passed": passed, "reason": reason }), passed) } } }
 }
 
 #[cfg(test)]
@@ -606,5 +606,118 @@ mod tests {
             assert_eq!(v["ok"], false);
             assert_eq!(v["error"], expected_err);
         }
+
+        // 5. plan-agy-budget: positive tiers + ceiling + negative-deny zero/submin inputs.
+        let (v, ok) = run_autonomous_fsm(&AutonomousFsmArgs {
+            action: AutonomousFsmAction::PlanAgyBudget {
+                unchecked_tasks: 2,
+                src_files: 12,
+                prior_timeouts: 0,
+                caller_max_secs: 900,
+            },
+        });
+        assert!(ok);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["timeout_secs"], 240);
+        assert_eq!(v["effort"], "medium");
+        assert_eq!(v["self_heal_timeout_secs"], 180);
+        assert_eq!(v["self_heal_effort"], "low");
+        assert_eq!(v["skip_redundant_workspace_gate"], true);
+        assert_eq!(v["hard_ceiling_secs"], 440);
+
+        let (v, ok) = run_autonomous_fsm(&AutonomousFsmArgs {
+            action: AutonomousFsmAction::PlanAgyBudget {
+                unchecked_tasks: 0,
+                src_files: 12,
+                prior_timeouts: 0,
+                caller_max_secs: 440,
+            },
+        });
+        assert!(!ok);
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"], "unchecked_tasks must be positive");
+
+        // 6. agy-timeout-salvage: positive completed idle timeout + negative-deny incomplete tasks.
+        let (v, ok) = run_autonomous_fsm(&AutonomousFsmArgs {
+            action: AutonomousFsmAction::AgyTimeoutSalvage {
+                exit_code: 3,
+                stderr_tail: "root agent idle; error: print timeout after 7m0s".to_owned(),
+                dirty_files: 3,
+                unchecked_tasks_remaining: 0,
+            },
+        });
+        assert!(ok);
+        assert_eq!(v["decision"], "salvage-verify-dirty-worktree");
+        assert_eq!(v["salvage"], true);
+
+        let (v, ok) = run_autonomous_fsm(&AutonomousFsmArgs {
+            action: AutonomousFsmAction::AgyTimeoutSalvage {
+                exit_code: 3,
+                stderr_tail: "root agent idle; error: print timeout after 7m0s".to_owned(),
+                dirty_files: 3,
+                unchecked_tasks_remaining: 1,
+            },
+        });
+        assert!(ok);
+        assert_eq!(v["decision"], "fail-closed");
+        assert_eq!(v["salvage"], false);
+
+        // 7. hillclimb-gate: accepted vs rejected metric goal / canary regression.
+        let (v, ok) = run_autonomous_fsm(&AutonomousFsmArgs {
+            action: AutonomousFsmAction::HillclimbGate {
+                after_agy_samples: 10,
+                after_agy_p95_us: 440_000_000,
+                goal_agy_p95_us: 450_971_500,
+                before_samples: 21,
+                before_p95: 3_006_312,
+                after_samples: 21,
+                after_p95: 3_500_000,
+                after_errors: 0,
+                min_samples: 5,
+                max_errors: 0,
+                max_ratio_bps: 12_500,
+            },
+        });
+        assert!(ok);
+        assert_eq!(v["verdict"], "accepted");
+        assert_eq!(v["passed"], true);
+
+        let (v, ok) = run_autonomous_fsm(&AutonomousFsmArgs {
+            action: AutonomousFsmAction::HillclimbGate {
+                after_agy_samples: 10,
+                after_agy_p95_us: 901_943_000,
+                goal_agy_p95_us: 450_971_500,
+                before_samples: 21,
+                before_p95: 3_006_312,
+                after_samples: 21,
+                after_p95: 3_006_312,
+                after_errors: 0,
+                min_samples: 5,
+                max_errors: 0,
+                max_ratio_bps: 12_500,
+            },
+        });
+        assert!(!ok);
+        assert_eq!(v["verdict"], "rejected_metric_goal");
+        assert_eq!(v["passed"], false);
+
+        let (v, ok) = run_autonomous_fsm(&AutonomousFsmArgs {
+            action: AutonomousFsmAction::HillclimbGate {
+                after_agy_samples: 10,
+                after_agy_p95_us: 350_000_000,
+                goal_agy_p95_us: 450_971_500,
+                before_samples: 21,
+                before_p95: 3_006_312,
+                after_samples: 21,
+                after_p95: 3_900_000,
+                after_errors: 0,
+                min_samples: 5,
+                max_errors: 0,
+                max_ratio_bps: 12_500,
+            },
+        });
+        assert!(!ok);
+        assert_eq!(v["verdict"], "rejected_canary");
+        assert_eq!(v["passed"], false);
     }
 }

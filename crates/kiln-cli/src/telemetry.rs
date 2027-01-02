@@ -34,8 +34,9 @@ def_fns! {
         pub fn record_stage(&self, stage: ComponentStage, duration_us: u64) { if let Some(h) = self.stages.get(stage.index()) { h.record_us(duration_us); } }
         pub fn record_span(&self, span: OtelSpan) { if let Some(tx) = self.span_actor_tx.get() { if let Err(mpsc::error::TrySendError::Full(s) | mpsc::error::TrySendError::Closed(s)) = tx.try_send(span) { push_span_to_watch(&self.spans_tx, s); } } else { push_span_to_watch(&self.spans_tx, span); } }
         pub fn parse_or_new_traceparent(&self, hdr: Option<&str>) -> (String, String, Option<String>, String) { let id = || self.seq.fetch_add(1, Relaxed).wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15).max(1); let ok = |s: &str, l: usize, nz: bool| s.len() == l && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) && (!nz || s.bytes().any(|b| b != b'0')); let (sid, p): (String, Vec<_>) = (format!("{:016x}", id()), hdr.unwrap_or("").trim().split('-').collect()); let (tid, pid, fl) = match p.as_slice() { ["00", t, s, f] if ok(t, 32, true) && ok(s, 16, true) && ok(f, 2, false) => ((*t).to_owned(), Some((*s).to_owned()), *f), _ => (format!("{:016x}{:016x}", id(), id()), None, "01") }; let tp = format!("00-{tid}-{sid}-{fl}"); (tid, sid, pid, tp) }
-        pub fn snapshot_json(&self) -> Value { let (mut m, mut ranked_raw): (Map<String, Value>, Vec<(&str, StageLatencySummary)>) = (Map::new(), Vec::new()); for (stage, h) in ComponentStage::ALL.iter().zip(&self.stages) { let (k, s) = (stage.as_str(), h.snapshot()); m.insert(k.to_owned(), json!(s)); if *stage != ComponentStage::TotalRequest && s.count > 0 { ranked_raw.push((k, s)); } } ranked_raw.sort_by(|(ka, a), (kb, b)| b.p95_us.cmp(&a.p95_us).then_with(|| b.avg_us.cmp(&a.avg_us)).then_with(|| ka.cmp(kb))); let (top_stage, top_p95_us, top_avg_us) = ranked_raw.first().map_or((None, 0, 0), |(k, s)| (Some((*k).to_owned()), s.p95_us, s.avg_us)); let ranked: Vec<Value> = ranked_raw.into_iter().map(|(k, s)| json!({"stage": k, "p95_us": s.p95_us, "avg_us": s.avg_us, "count": s.count})).collect(); let n = self.spans_tx.borrow().len(); json!({"schema": "kiln2.telemetry.v1", "max_retained_spans": MAX_RETAINED_SPANS, "retained_spans": n, "stages": m, "bottleneck_summary": {"top_stage": top_stage, "top_p95_us": top_p95_us, "top_avg_us": top_avg_us, "ranked": ranked}}) }
-        pub fn otel_spans_json(&self) -> Value { let snap = Arc::clone(&self.spans_tx.borrow()); json!({"schema": "kiln2.otel.spans.v1", "max_retained_spans": MAX_RETAINED_SPANS, "count": snap.len(), "spans": snap.as_ref()}) }
+        fn bottleneck_summary_with_stages(&self, mut stages_out: Option<&mut Map<String, Value>>) -> Value { let mut ranked_raw: Vec<(&str, StageLatencySummary)> = Vec::with_capacity(ComponentStage::ALL.len()); for (stage, h) in ComponentStage::ALL.iter().zip(&self.stages) { if stages_out.is_none() && *stage == ComponentStage::TotalRequest { continue; } let (k, s) = (stage.as_str(), h.snapshot()); if let Some(m) = stages_out.as_deref_mut() { m.insert(k.to_owned(), json!(s)); } let include = *stage != ComponentStage::TotalRequest && s.count > 0; if include { ranked_raw.push((k, s)); } } ranked_raw.sort_by(|(ka, a), (kb, b)| b.p95_us.cmp(&a.p95_us).then_with(|| b.avg_us.cmp(&a.avg_us)).then_with(|| ka.cmp(kb))); let (top_stage, top_p95_us, top_avg_us) = ranked_raw.first().map_or((None, 0, 0), |(k, s)| (Some((*k).to_owned()), s.p95_us, s.avg_us)); let ranked: Vec<Value> = ranked_raw.into_iter().map(|(k, s)| json!({"stage": k, "p95_us": s.p95_us, "avg_us": s.avg_us, "count": s.count})).collect(); json!({"top_stage": top_stage, "top_p95_us": top_p95_us, "top_avg_us": top_avg_us, "ranked": ranked}) }
+        pub fn snapshot_json(&self) -> Value { let mut m = Map::new(); let bs = self.bottleneck_summary_with_stages(Some(&mut m)); let n = self.spans_tx.borrow().len(); json!({"schema": "kiln2.telemetry.v1", "max_retained_spans": MAX_RETAINED_SPANS, "retained_spans": n, "stages": m, "bottleneck_summary": bs}) }
+        pub fn otel_spans_json(&self) -> Value { let snap = Arc::clone(&self.spans_tx.borrow()); let error_span_count = snap.iter().filter(|s| s.status_code != "OK").count(); let bs = self.bottleneck_summary_with_stages(None); json!({"schema": "kiln2.otel.spans.v1", "max_retained_spans": MAX_RETAINED_SPANS, "count": snap.len(), "error_span_count": error_span_count, "bottleneck_summary": bs, "spans": snap.as_ref()}) }
     }
 }
 
@@ -470,6 +471,268 @@ mod tests {
                         .and_then(|r| r.get("avg_us"))
                         .and_then(Value::as_u64),
                     Some(380)
+                );
+            }
+        }
+    }
+
+    fn make_test_span(seq: usize, stage: ComponentStage, status_code: &str) -> OtelSpan {
+        OtelSpan {
+            trace_id: format!("{seq:032x}"),
+            span_id: format!("{seq:016x}"),
+            parent_span_id: None,
+            name: format!("span-{seq}"),
+            stage,
+            start_unix_ns: seq as u64,
+            duration_us: 10,
+            status_code: status_code.to_owned(),
+            attributes: json!({"seq": seq}),
+        }
+    }
+
+    #[test]
+    fn otel_spans_json_reports_error_span_count_and_bottleneck_parity() {
+        let reg = TelemetryRegistry::default();
+
+        // TotalRequest must never appear in bottleneck_summary rankings.
+        reg.record_stage(ComponentStage::TotalRequest, 99_999);
+        // Highest p95 (bucket 1024 clamped to max 600).
+        reg.record_stage(ComponentStage::MantleCasHttp, 600);
+        // Tie on p95 (256), broken by avg_us descending (RedbCommit 240 > ProllySync 190).
+        reg.record_stage(ComponentStage::ProllySync, 256);
+        reg.record_stage(ComponentStage::ProllySync, 124);
+        reg.record_stage(ComponentStage::RedbCommit, 256);
+        reg.record_stage(ComponentStage::RedbCommit, 224);
+        // Exact tie on both p95 (100) and avg (100), broken by stage name ascending
+        // ("auth_check" < "cas_local_io").
+        reg.record_stage(ComponentStage::CasLocalIo, 100);
+        reg.record_stage(ComponentStage::AuthCheck, 100);
+
+        let statuses = ["OK", "ERROR", "OK", "UNSET", "ERROR", "", "OK"];
+        for (idx, status) in statuses.iter().enumerate() {
+            reg.record_span(make_test_span(idx, ComponentStage::RedbCommit, status));
+        }
+
+        let snap = reg.snapshot_json();
+        let spans_doc = reg.otel_spans_json();
+
+        assert_eq!(
+            spans_doc.get("schema").and_then(Value::as_str),
+            Some("kiln2.otel.spans.v1")
+        );
+        assert_eq!(
+            spans_doc.get("max_retained_spans").and_then(Value::as_u64),
+            Some(MAX_RETAINED_SPANS as u64)
+        );
+        assert_eq!(
+            spans_doc.get("count").and_then(Value::as_u64),
+            Some(statuses.len() as u64)
+        );
+        assert_eq!(
+            spans_doc.get("error_span_count").and_then(Value::as_u64),
+            Some(4)
+        );
+        assert_eq!(
+            spans_doc
+                .get("spans")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(statuses.len())
+        );
+
+        let expected_bs = snap.get("bottleneck_summary");
+        let actual_bs = spans_doc.get("bottleneck_summary");
+        assert!(expected_bs.is_some());
+        assert_eq!(actual_bs, expected_bs);
+
+        if let Some(bs) = actual_bs {
+            assert_eq!(
+                bs.get("top_stage").and_then(Value::as_str),
+                Some("mantle_cas_http")
+            );
+            assert_eq!(bs.get("top_p95_us").and_then(Value::as_u64), Some(600));
+            assert_eq!(bs.get("top_avg_us").and_then(Value::as_u64), Some(600));
+            let order: Vec<&str> = bs
+                .get("ranked")
+                .and_then(Value::as_array)
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|row| row.get("stage").and_then(Value::as_str))
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert_eq!(
+                order,
+                vec![
+                    "mantle_cas_http",
+                    "redb_commit",
+                    "prolly_sync",
+                    "auth_check",
+                    "cas_local_io",
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn otel_spans_json_empty_total_only_and_error_eviction_boundaries() {
+        let reg = TelemetryRegistry::default();
+
+        // 1. Empty registry yields zero spans, zero errors, and empty bottleneck summary.
+        let empty_doc = reg.otel_spans_json();
+        assert_eq!(
+            empty_doc.get("schema").and_then(Value::as_str),
+            Some("kiln2.otel.spans.v1")
+        );
+        assert_eq!(
+            empty_doc.get("max_retained_spans").and_then(Value::as_u64),
+            Some(MAX_RETAINED_SPANS as u64)
+        );
+        assert_eq!(empty_doc.get("count").and_then(Value::as_u64), Some(0));
+        assert_eq!(
+            empty_doc.get("error_span_count").and_then(Value::as_u64),
+            Some(0)
+        );
+        assert_eq!(
+            empty_doc
+                .get("spans")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(0)
+        );
+        assert_eq!(
+            empty_doc.get("bottleneck_summary"),
+            Some(&json!({
+                "top_stage": null,
+                "top_p95_us": 0,
+                "top_avg_us": 0,
+                "ranked": []
+            }))
+        );
+        assert_eq!(
+            empty_doc.get("bottleneck_summary"),
+            reg.snapshot_json().get("bottleneck_summary")
+        );
+
+        // 2. TotalRequest-only samples still yield top_stage: null and empty ranked array.
+        reg.record_stage(ComponentStage::TotalRequest, 25_000);
+        reg.record_stage(ComponentStage::TotalRequest, 75_000);
+        let total_only_doc = reg.otel_spans_json();
+        assert_eq!(
+            total_only_doc
+                .get("bottleneck_summary")
+                .and_then(|b| b.get("top_stage")),
+            Some(&Value::Null)
+        );
+        assert_eq!(
+            total_only_doc
+                .get("bottleneck_summary")
+                .and_then(|b| b.get("ranked"))
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(0)
+        );
+        assert_eq!(
+            total_only_doc.get("bottleneck_summary"),
+            reg.snapshot_json().get("bottleneck_summary")
+        );
+
+        // 3. Push initial non-"OK" spans (including lowercase "ok", "ERROR", "UNSET").
+        let initial_errors = ["ERROR", "UNSET", "ok", "DEADLINE_EXCEEDED", "ERROR"];
+        for (i, status) in initial_errors.iter().enumerate() {
+            reg.record_span(make_test_span(i, ComponentStage::HttpParse, status));
+        }
+        let with_errors = reg.otel_spans_json();
+        assert_eq!(with_errors.get("count").and_then(Value::as_u64), Some(5));
+        assert_eq!(
+            with_errors.get("error_span_count").and_then(Value::as_u64),
+            Some(5)
+        );
+
+        // 4. Push MAX_RETAINED_SPANS - 2 "OK" spans: 3 oldest errors evicted, 2 remain.
+        let partial_ok = MAX_RETAINED_SPANS - 2;
+        for i in 0..partial_ok {
+            reg.record_span(make_test_span(1000 + i, ComponentStage::HttpParse, "OK"));
+        }
+        let partially_evicted = reg.otel_spans_json();
+        assert_eq!(
+            partially_evicted.get("count").and_then(Value::as_u64),
+            Some(MAX_RETAINED_SPANS as u64)
+        );
+        assert_eq!(
+            partially_evicted
+                .get("error_span_count")
+                .and_then(Value::as_u64),
+            Some(2)
+        );
+
+        // 5. Push 2 more "OK" spans: all earlier error spans are evicted -> error_span_count == 0.
+        for i in 0..2usize {
+            reg.record_span(make_test_span(2000 + i, ComponentStage::HttpParse, "OK"));
+        }
+        let fully_evicted = reg.otel_spans_json();
+        assert_eq!(
+            fully_evicted.get("count").and_then(Value::as_u64),
+            Some(MAX_RETAINED_SPANS as u64)
+        );
+        assert_eq!(
+            fully_evicted
+                .get("error_span_count")
+                .and_then(Value::as_u64),
+            Some(0)
+        );
+
+        // 6. Recording a new error span after eviction increments error_span_count back to 1.
+        reg.record_span(make_test_span(3000, ComponentStage::HttpParse, "ERROR"));
+        let post_eviction_err = reg.otel_spans_json();
+        assert_eq!(
+            post_eviction_err.get("count").and_then(Value::as_u64),
+            Some(MAX_RETAINED_SPANS as u64)
+        );
+        assert_eq!(
+            post_eviction_err
+                .get("error_span_count")
+                .and_then(Value::as_u64),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn otel_spans_json_differential_matches_reference_ring_model() {
+        let reg = TelemetryRegistry::default();
+        let mut model: VecDeque<String> = VecDeque::with_capacity(MAX_RETAINED_SPANS);
+        let statuses = ["OK", "OK", "ERROR", "OK", "UNSET", "OK", "CANCELLED"];
+
+        for step in 0..(MAX_RETAINED_SPANS + 37) {
+            let status = statuses.get(step % statuses.len()).copied().unwrap_or("OK");
+            let stage = ComponentStage::ALL
+                .get(step % ComponentStage::ALL.len())
+                .copied()
+                .unwrap_or(ComponentStage::TotalRequest);
+            reg.record_stage(stage, ((step % 17) as u64 + 1) * 35);
+            reg.record_span(make_test_span(step, stage, status));
+
+            while model.len() >= MAX_RETAINED_SPANS {
+                let _ = model.pop_front();
+            }
+            model.push_back(status.to_owned());
+
+            if step % 13 == 0 || step + 1 == MAX_RETAINED_SPANS + 37 {
+                let expected_count = model.len() as u64;
+                let expected_errors = model.iter().filter(|s| s.as_str() != "OK").count() as u64;
+                let spans_doc = reg.otel_spans_json();
+                let snap_doc = reg.snapshot_json();
+                assert_eq!(
+                    spans_doc.get("count").and_then(Value::as_u64),
+                    Some(expected_count)
+                );
+                assert_eq!(
+                    spans_doc.get("error_span_count").and_then(Value::as_u64),
+                    Some(expected_errors)
+                );
+                assert_eq!(
+                    spans_doc.get("bottleneck_summary"),
+                    snap_doc.get("bottleneck_summary")
                 );
             }
         }

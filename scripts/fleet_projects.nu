@@ -14,7 +14,8 @@
 
 const DEFAULT_MANIFEST = "deploy/projects.ncl"
 const DEFAULT_ENDPOINT = "http://127.0.0.1:8096"
-const DEFAULT_PEER_ENDPOINT = "http://100.108.13.4:8096"
+const DEFAULT_UDS_SOCKET = "/run/kiln2/kiln2.sock"
+const DEFAULT_PEER_ENDPOINT = ""
 const DEFAULT_WEBHOOK_SECRET_PATH = "/etc/kiln2/github-webhook.secret"
 const DEFAULT_ENROLL_BATCH_SIZE = 16
 const MAX_FLEET_HTTP_BYTES = 262144
@@ -647,10 +648,27 @@ def "main audit-repos" [
 }
 
 # Evaluate deploy/projects.ncl, chunk-enroll projects on live kiln2, cache fast hook index,
+def uds-post-raw [socket_path: string, path: string, raw_body: string]: nothing -> record {
+    let res = (try {
+        $raw_body | ^curl -sS --max-time 15 --unix-socket $socket_path -w "\n%{http_code}" -X POST $"http://localhost($path)" -H "Content-Type: application/json" --data-binary "@-" | complete
+    } catch {|e|
+        return { transport_ok: false, http_status: 0, parsed: {}, error: ($e.msg? | default "uds post transport failure") }
+    })
+    if $res.exit_code != 0 {
+        return { transport_ok: false, http_status: 0, parsed: {}, error: ($res.stderr | str trim) }
+    }
+    let lines = ($res.stdout | lines)
+    let status = (try { $lines | last | str trim | into int } catch { 0 })
+    let body = ($lines | drop 1 | str join "\n" | str trim)
+    let parsed = (try { $body | from json } catch { { raw: $body } })
+    { transport_ok: true, http_status: $status, parsed: $parsed, error: "" }
+}
+
 # and verify primary + peer convergence.
 def "main enroll-live" [
     --manifest: string = $DEFAULT_MANIFEST          # Path to projects Nickel manifest
     --endpoint: string = $DEFAULT_ENDPOINT          # Primary kiln2 HTTP endpoint
+    --socket: string = $DEFAULT_UDS_SOCKET          # Primary kiln2 SO_PEERCRED UDS socket for writes
     --peer-endpoint: string = $DEFAULT_PEER_ENDPOINT # Optional peer kiln2 HTTP endpoint (empty to skip)
     --peer-ssh: string = ""                         # Optional SSH target to probe peer loopback :8096
     --batch-size: int = $DEFAULT_ENROLL_BATCH_SIZE  # Chunk size per POST /v1/projects/enroll (15-20 recommended)
@@ -661,6 +679,7 @@ def "main enroll-live" [
     }
     let evaled = (eval-projects-manifest $manifest)
     let primary = (trim-slash $endpoint)
+    let sock = ($socket | str trim)
     let peer = (trim-slash $peer_endpoint)
     let peer_ssh_clean = ($peer_ssh | str trim)
     let expected_count = ($evaled.projects | length)
@@ -692,7 +711,11 @@ def "main enroll-live" [
             })
             continue
         }
-        let resp = (http-post-raw $"($primary)/v1/projects/enroll" $payload {})
+        let resp = if ($sock | is-not-empty) and ($sock | path exists) {
+            uds-post-raw $sock "/v1/projects/enroll" $payload
+        } else {
+            http-post-raw $"($primary)/v1/projects/enroll" $payload {}
+        }
         if (not $resp.transport_ok) or ($resp.http_status != 200) {
             let err_detail = if ($resp.error | is-not-empty) {
                 $resp.error

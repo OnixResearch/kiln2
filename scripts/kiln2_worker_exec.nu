@@ -381,10 +381,13 @@ def run-agy-turn [
 ]: nothing -> record {
     if not ($effort in $AGY_EFFORT_LEVELS) { error make { msg: $"invalid agy effort level: ($effort)" } }
     let smode = (validate-sandbox-mode $sandbox_mode)
-    let agy_args = [
-        "--dangerously-skip-permissions" "--disable-slash-commands" "--new-project"
-        "--effort" $effort "--print-timeout" $"($timeout_secs)s" "--output-format" "text" $"-p=($prompt)"
-    ]
+    let model_override = (($agy_env.KILN2_AGY_MODEL? | default ($env.KILN2_AGY_MODEL? | default "")) | str trim)
+    let model_args = if ($model_override | is-not-empty) { ["--model" $model_override] } else { [] }
+    let agy_args = (
+        ["--dangerously-skip-permissions" "--disable-slash-commands" "--new-project"]
+        | append $model_args
+        | append ["--effort" $effort "--print-timeout" $"($timeout_secs)s" "--output-format" "text" $"-p=($prompt)"]
+    )
     if $smode == "bwrap" {
         let bwrap = if ($sandbox_program | is-not-empty) { $sandbox_program } else { resolve-bwrap-bin }
         if ($bwrap | is-empty) { error make { msg: "sandbox-mode=bwrap requested but bwrap binary not found" } }
@@ -863,12 +866,20 @@ def select-candidate [
             let key = $"($repo):($slug)"
             if ($slug | is-empty) or (($want_slug | is-not-empty) and ($slug != $want_slug)) { continue }
             if ($want_slug | is-empty) and ($key in $completed_keys) { continue }
-            let change_dir = ($repo_dir | path join ".cairn" "changes" $slug)
+            let cairn_rel = ($c.cairn_dir_rel? | default $".cairn/changes/($slug)")
+            let change_dir = if (($repo_dir | path join $cairn_rel) | path exists) {
+                $repo_dir | path join $cairn_rel
+            } else if (($repo_dir | path join ".cairn" "changes" $slug) | path exists) {
+                $repo_dir | path join ".cairn" "changes" $slug
+            } else {
+                $repo_dir | path join "cairn" "changes" $slug
+            }
+            let effective_cairn_rel = if ($change_dir | str contains "/cairn/changes/") { $"cairn/changes/($slug)" } else { $".cairn/changes/($slug)" }
             if not (has-unchecked-tasks ($change_dir | path join "tasks.md")) { continue }
             let src_files = (try { (glob ($repo_dir | path join "src" "**" "*.rs") | length) + (glob ($repo_dir | path join "crates" "**" "*.rs") | length) } catch { 999 })
             $raw_candidates = ($raw_candidates | append {
                 repo: $repo, tier: $tier, tier_rank: (if $is_non_tcb { 0 } else { 1 }), slug: $slug, key: $key
-                repo_dir: $repo_dir, change_dir: $change_dir, tasks_total: ($c.tasks_total? | default 99 | into int)
+                repo_dir: $repo_dir, change_dir: $change_dir, cairn_dir_rel: $effective_cairn_rel, tasks_total: ($c.tasks_total? | default 99 | into int)
                 src_files: $src_files, intake_digest: $intake_digest
             })
         }
@@ -902,7 +913,7 @@ def select-candidate [
 }
 
 def narrow-scopes-for-repo [repo: string, repo_dir: string]: nothing -> list<string> {
-    let units = (["src", "tests", "crates", ".cairn", "Cargo.toml"] | where {|c| ($repo_dir | path join $c) | path exists } | each {|c| $"($repo) ($c)" })
+    let units = (["src", "tests", "crates", ".cairn", "cairn", "Cargo.toml"] | where {|c| ($repo_dir | path join $c) | path exists } | each {|c| $"($repo) ($c)" })
     if ($units | is-empty) { error make { msg: $"cannot determine narrow claim units for ($repo)" } }
     $units
 }
@@ -914,11 +925,12 @@ def build-worker-prompt [
     let spec_txt = (try { glob ($cand.change_dir | path join "**" "spec.md") } catch { [] } | each {|sf| $"### ($sf | path basename)\n" + (try { open --raw $sf } catch { "" }) } | str join "\n\n")
     let agents_path = ((if ($agents_dir | is-empty) { $wt_path } else { $agents_dir }) | path join "AGENTS.md")
     let agents_txt = (try { open --raw $agents_path | str substring 0..3000 } catch { "" })
+    let cairn_rel = ($cand.cairn_dir_rel? | default $".cairn/changes/($cand.slug)")
     (
         $"You are an autonomous kiln2 Cairn worker operating inside an isolated git worktree.\nWorktree root: ($wt_path)\nRepository: ($cand.repo)\nCairn slug: ($cand.slug)\nTurn budget: ($timeout_secs)s \(effort=($effort)\)\n\n"
         + $"HARD RULES:\n1. Edit files ONLY inside ($wt_path). Never modify any file outside ($wt_path).\n"
-        + $"2. Implement ALL unchecked tasks in .cairn/changes/($cand.slug)/tasks.md cleanly in idiomatic Rust with zero unsafe, zero .py/.sh files, and thorough positive + negative-deny unit/integration tests.\n"
-        + $"3. Update .cairn/changes/($cand.slug)/tasks.md to check off completed tasks using `- [x]`.\n"
+        + $"2. Implement ALL unchecked tasks in ($cairn_rel)/tasks.md cleanly in idiomatic Rust with zero unsafe, zero .py/.sh files, and thorough positive + negative-deny unit/integration tests.\n"
+        + $"3. Update ($cairn_rel)/tasks.md to check off completed tasks using `- [x]`.\n"
         + "4. FORBIDDEN COMMANDS: NEVER run `nix build`, `nix develop`, `nix shell`, `nix flake`, or any `nix` command. NEVER spawn background processes, daemons, or detached tasks, and NEVER end your turn with any background task still running.\n"
         + $"5. FAST TARGETED VERIFICATION ONLY (NO REDUNDANT FULL-WORKSPACE RUNS):\n   CARGO_TARGET_DIR=($target_dir) CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo test -p <changed_crate>\n   CARGO_TARGET_DIR=($target_dir) CARGO_INCREMENTAL=0 TMPDIR=/tmp cargo clippy -p <changed_crate> --lib --bins -- -D warnings\n   cargo fmt --all\n   Do NOT run redundant full-workspace `cargo test` or `cargo clippy --workspace` inside this turn --\n   kiln2_worker_exec.nu Stage 6 independently runs the full workspace gates (with bounded self-heal) right after you exit.\n"
         + "6. Do NOT run git push, pull-request CLI commands, or kiln2 claim commands -- kiln2 merge-train handles commit, merge-verdict proof, CAS delivery bundle, fast-forward landing or Ban-5 staging, and cleanup after independently re-running all tests.\n"

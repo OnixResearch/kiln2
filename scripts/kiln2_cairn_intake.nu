@@ -162,19 +162,33 @@ def inspect-cairn-change [change_dir: string]: nothing -> record {
 def scan-single-repo [project: record]: nothing -> record {
     let repo_dir = (resolve-repo-dir $project.repo)
     let checkout_exists = ($repo_dir | path exists)
-    let has_cairn_dir = (($repo_dir | path join ".cairn") | path exists)
-    let changes_dir = ($repo_dir | path join ".cairn" "changes")
-    let has_changes_dir = ($changes_dir | path exists)
-    let changes = if $checkout_exists and $has_changes_dir {
-        let slugs = (try {
-            ls --short-names $changes_dir
-            | where type == "dir"
-            | get name
-            | where {|n| ($n != "archive") and (not ($n | str starts-with ".")) }
-            | sort
-        } catch { [] })
-        $slugs | each {|slug| inspect-cairn-change ($changes_dir | path join $slug) }
-    } else { [] }
+    let dot_cairn_dir = ($repo_dir | path join ".cairn")
+    let plain_cairn_dir = ($repo_dir | path join "cairn")
+    let has_cairn_dir = (($dot_cairn_dir | path exists) or ($plain_cairn_dir | path exists))
+    let candidate_roots = ([
+        { rel: ".cairn/changes", dir: ($dot_cairn_dir | path join "changes") }
+        { rel: "cairn/changes", dir: ($plain_cairn_dir | path join "changes") }
+    ] | where {|r| $r.dir | path exists })
+    let has_changes_dir = ($candidate_roots | is-not-empty)
+    mut seen_slugs: list<string> = []
+    mut changes: list<record> = []
+    if $checkout_exists and $has_changes_dir {
+        for root in $candidate_roots {
+            let slugs = (try {
+                ls --short-names $root.dir
+                | where type == "dir"
+                | get name
+                | where {|n| ($n != "archive") and (not ($n | str starts-with ".")) }
+                | sort
+            } catch { [] })
+            for slug in $slugs {
+                if $slug in $seen_slugs { continue }
+                $seen_slugs = ($seen_slugs | append $slug)
+                $changes = ($changes | append ((inspect-cairn-change ($root.dir | path join $slug)) | upsert cairn_dir_rel $"($root.rel)/($slug)"))
+            }
+        }
+    }
+    let changes = ($changes | sort-by slug)
     {
         repo: $project.repo
         tier: $project.tier

@@ -180,8 +180,12 @@ def release-claim-best-effort [ep: string, socket: string, claim_id: string, hol
 }
 
 def check-f2 [ep: string, socket: string]: nothing -> record {
-    let ts = (date now | format date "%s")
+    let ts = (date now | format date "%s%9f")
     let session_id = $"self-host-verify-($ts)"
+    let probe_host = $"self-host-probe-host-($ts)"
+    let probe_unit = $"docs/self-host-probe-($ts)"
+    let probe_extra_unit = $"docs/self-host-probe-extra-($ts)"
+    let probe_secret_unit = $"docs/self-host-secret-probe-($ts)"
     let rival_session = $"($session_id)-rival"
     let secret_session = $"($session_id)-secret"
     mut errs = []
@@ -195,10 +199,10 @@ def check-f2 [ep: string, socket: string]: nothing -> record {
     let lifecycle_exc = (try {
         # 1. Acquire probe claim
         let acq_req = ({
-            holder: { session_id: $session_id, host: "self-host-probe-host" }
+            holder: { session_id: $session_id, host: $probe_host }
             scopes: [
-                { target: "OnixResearch/kiln2", unit: "docs/self-host-probe" }
-                { target: "self-host-probe-host", unit: "kiln2.service" }
+                { target: "OnixResearch/kiln2", unit: $probe_unit }
+                { target: $probe_host, unit: "kiln2.service" }
             ]
             lease_secs: 180
             purpose: "self-host verification live probe claim"
@@ -219,7 +223,7 @@ def check-f2 [ep: string, socket: string]: nothing -> record {
             # 2a. Touch
             let touch_req = ({
                 claim_id: $claim_id
-                paths: ["docs/self-host-probe/probe.md"]
+                paths: [$"($probe_unit)/probe.md"]
             } | to json -r)
             let touch = (http-call "POST" "http://localhost/v1/claims/touch" --socket $socket --body $touch_req)
             if $touch.status != 200 {
@@ -245,7 +249,7 @@ def check-f2 [ep: string, socket: string]: nothing -> record {
             # 2c. Widen
             let widen_req = ({
                 claim_id: $claim_id
-                scopes: [{ target: "OnixResearch/kiln2", unit: "docs/self-host-probe-extra" }]
+                scopes: [{ target: "OnixResearch/kiln2", unit: $probe_extra_unit }]
             } | to json -r)
             let widen = (http-call "POST" "http://localhost/v1/claims/widen" --socket $socket --body $widen_req)
             if $widen.status != 200 {
@@ -259,8 +263,8 @@ def check-f2 [ep: string, socket: string]: nothing -> record {
             let narrow_req = ({
                 claim_id: $claim_id
                 scopes: [
-                    { target: "OnixResearch/kiln2", unit: "docs/self-host-probe" }
-                    { target: "self-host-probe-host", unit: "kiln2.service" }
+                    { target: "OnixResearch/kiln2", unit: $probe_unit }
+                    { target: $probe_host, unit: "kiln2.service" }
                 ]
             } | to json -r)
             let narrow = (http-call "POST" "http://localhost/v1/claims/narrow" --socket $socket --body $narrow_req)
@@ -271,47 +275,38 @@ def check-f2 [ep: string, socket: string]: nothing -> record {
                 $fence = ($nj.lease?.fence? | default $fence)
             }
 
-            # 3. Negative-deny: stale fence release -> 409
+            # 3-5. Independent negative-deny probes in parallel:
+            #      stale fence release -> 409, rival system overlap -> 409, secret-screen purpose -> 400
+            let cid_snap = $claim_id
             let stale_fence = if $fence > 0 { $fence - 1 } else { 0 }
-            let stale_req = ({
-                claim_id: $claim_id
-                fence: $stale_fence
-                holder: $session_id
-            } | to json -r)
-            let stale = (http-call "POST" "http://localhost/v1/claims/release" --socket $socket --body $stale_req)
-            if $stale.status != 409 {
-                $errs = ($errs | append $"stale_fence expected 409 got ($stale.status)")
-            }
-
-            # 4. Negative-deny: rival acquiring self-host-probe-host system -> 409
-            let rival_req = ({
-                holder: { session_id: $rival_session, host: "self-host-probe-host" }
-                scopes: [{ target: "self-host-probe-host", unit: "system" }]
-                lease_secs: 120
-                purpose: "negative deny rival system overlap probe"
-            } | to json -r)
-            let rival = (http-call "POST" "http://localhost/v1/claims/acquire" --socket $socket --body $rival_req)
-            if $rival.status != 409 {
-                $errs = ($errs | append $"rival_system expected 409 got ($rival.status)")
-                let rj = (try-parse-json $rival.body)
-                $rival_claim_id = ($rj.lease?.id? | default "")
-                $rival_fence = ($rj.lease?.fence? | default 0)
-            }
-
-            # 5. Negative-deny: secret-screen purpose -> 400
             let probe_secret = $"("ghp")_("123456789012345678901234567890123456")"
-            let secret_req = ({
-                holder: { session_id: $secret_session, host: "self-host-probe-host" }
-                scopes: [{ target: "OnixResearch/kiln2", unit: "docs/self-host-secret-probe" }]
-                lease_secs: 120
-                purpose: $"secret screen negative probe ($probe_secret)"
-            } | to json -r)
-            let sec = (http-call "POST" "http://localhost/v1/claims/acquire" --socket $socket --body $secret_req)
-            if $sec.status != 400 {
-                $errs = ($errs | append $"secret_screen expected 400 got ($sec.status)")
-                let sj = (try-parse-json $sec.body)
-                $secret_claim_id = ($sj.lease?.id? | default "")
-                $secret_fence = ($sj.lease?.fence? | default 0)
+            let neg_results = ([
+                { kind: "stale", url: "http://localhost/v1/claims/release", body: ({ claim_id: $cid_snap, fence: $stale_fence, holder: $session_id } | to json -r) }
+                { kind: "rival", url: "http://localhost/v1/claims/acquire", body: ({ holder: { session_id: $rival_session, host: $probe_host }, scopes: [{ target: $probe_host, unit: "system" }], lease_secs: 120, purpose: "negative deny rival system overlap probe" } | to json -r) }
+                { kind: "secret", url: "http://localhost/v1/claims/acquire", body: ({ holder: { session_id: $secret_session, host: $probe_host }, scopes: [{ target: "OnixResearch/kiln2", unit: $probe_secret_unit }], lease_secs: 120, purpose: $"secret screen negative probe ($probe_secret)" } | to json -r) }
+            ] | par-each --threads 3 --keep-order {|p|
+                { kind: $p.kind, resp: (http-call "POST" $p.url --socket $socket --body $p.body) }
+            })
+            for nr in $neg_results {
+                if $nr.kind == "stale" {
+                    if $nr.resp.status != 409 {
+                        $errs = ($errs | append $"stale_fence expected 409 got ($nr.resp.status)")
+                    }
+                } else if $nr.kind == "rival" {
+                    if $nr.resp.status != 409 {
+                        $errs = ($errs | append $"rival_system expected 409 got ($nr.resp.status)")
+                        let rj = (try-parse-json $nr.resp.body)
+                        $rival_claim_id = ($rj.lease?.id? | default "")
+                        $rival_fence = ($rj.lease?.fence? | default 0)
+                    }
+                } else if $nr.kind == "secret" {
+                    if $nr.resp.status != 400 {
+                        $errs = ($errs | append $"secret_screen expected 400 got ($nr.resp.status)")
+                        let sj = (try-parse-json $nr.resp.body)
+                        $secret_claim_id = ($sj.lease?.id? | default "")
+                        $secret_fence = ($sj.lease?.fence? | default 0)
+                    }
+                }
             }
         }
         ""
@@ -518,9 +513,10 @@ def check-f5 [ep: string, socket: string]: nothing -> record {
     let valid_head = (blake3-text "self-host-verify-head-digest")
     let placeholder_head = $"b3:('1' | fill -a left -c '1' -w 64)"
 
+    let ts = (date now | format date "%s%9f")
     # Negative-deny: placeholder head_digest -> 400
     let bad_placeholder = ({
-        change_id: "self-host-placeholder-probe"
+        change_id: $"self-host-placeholder-probe-($ts)"
         repo: "OnixResearch/kiln2"
         tier: "core-infra"
         base_branch: "main"
@@ -670,14 +666,13 @@ def check-f8 [ep: string]: nothing -> record {
     if ($ncl_files | length) != 9 {
         $errs = ($errs | append $"expected 9 non-prelude workflows, found ($ncl_files | length)")
     }
-    mut lint_ok = 0
-    for f in $ncl_files {
+    let lint_results = ($ncl_files | par-each --threads 4 --keep-order {|f|
         let l = (^lattice lint --strict $f | complete)
-        if $l.exit_code == 0 {
-            $lint_ok = $lint_ok + 1
-        } else {
-            $errs = ($errs | append $"lattice lint failed: ($f | path basename)")
-        }
+        { file: ($f | path basename), ok: ($l.exit_code == 0) }
+    })
+    let lint_ok = ($lint_results | where ok | length)
+    for lr in ($lint_results | where {|r| not $r.ok }) {
+        $errs = ($errs | append $"lattice lint failed: ($lr.file)")
     }
 
     if ($errs | is-empty) {
@@ -736,119 +731,152 @@ def check-f9 [ep: string, socket: string]: nothing -> record {
 }
 
 def check-f10 [ep: string]: nothing -> record {
-    mut errs = []
+    let tasks = [
+        "otel_http"
+        "host_preflight_self_test"
+        "host_preflight_check"
+        "rust_cache_audit"
+        "perf_hillclimb"
+        "fleet_drift_sentinel"
+    ]
+    let results = ($tasks | par-each --threads 6 --keep-order {|task|
+        mut task_errs = []
+        mut bottleneck_suffix = ""
+        if $task == "otel_http" {
+            let th = (http-call "GET" $"($ep)/v1/health" --headers [$"traceparent: ($TRACEPARENT_PROBE)"])
+            let echoed = ($th.headers | get -o "traceparent" | default "")
+            if $th.status != 200 or (not ($echoed | str contains $TRACE_ID_PROBE)) {
+                $task_errs = ($task_errs | append $"traceparent echo mismatch got='($echoed)'")
+            }
 
-    let th = (http-call "GET" $"($ep)/v1/health" --headers [$"traceparent: ($TRACEPARENT_PROBE)"])
-    let echoed = ($th.headers | get -o "traceparent" | default "")
-    if $th.status != 200 or (not ($echoed | str contains $TRACE_ID_PROBE)) {
-        $errs = ($errs | append $"traceparent echo mismatch got='($echoed)'")
-    }
+            let sp = (http-call "GET" $"($ep)/v1/otel/spans")
+            let spj = (try-parse-json $sp.body)
+            if $sp.status != 200 or $spj == null {
+                $task_errs = ($task_errs | append $"otel/spans http=($sp.status)")
+            } else {
+                let matched = (($spj.spans? | default []) | where {|s| ($s.trace_id? | default "") == $TRACE_ID_PROBE })
+                if ($matched | is-empty) {
+                    $task_errs = ($task_errs | append $"trace_id ($TRACE_ID_PROBE) not found in /v1/otel/spans")
+                }
+            }
 
-    let sp = (http-call "GET" $"($ep)/v1/otel/spans")
-    let spj = (try-parse-json $sp.body)
-    if $sp.status != 200 or $spj == null {
-        $errs = ($errs | append $"otel/spans http=($sp.status)")
-    } else {
-        let matched = (($spj.spans? | default []) | where {|s| ($s.trace_id? | default "") == $TRACE_ID_PROBE })
-        if ($matched | is-empty) {
-            $errs = ($errs | append $"trace_id ($TRACE_ID_PROBE) not found in /v1/otel/spans")
+            let post_sp = (http-call "POST" $"($ep)/v1/otel/spans")
+            if $post_sp.status != 405 {
+                $task_errs = ($task_errs | append $"POST /v1/otel/spans expected 405 got ($post_sp.status)")
+            }
+
+            let met = (http-call "GET" $"($ep)/v1/metrics")
+            let metj = (try-parse-json $met.body)
+            if $met.status != 200 or ($metj.telemetry?.schema? | default "") != "kiln2.telemetry.v1" {
+                $task_errs = ($task_errs | append $"metrics telemetry.schema=($metj.telemetry?.schema? | default '')")
+            } else {
+                let bs = ($metj.telemetry?.bottleneck_summary? | default null)
+                let top_stage = if $bs != null { $bs.top_stage? | default "" | into string } else { "" }
+                if ($top_stage | is-not-empty) {
+                    let top_p95 = ($bs.top_p95_us? | default 0 | into int)
+                    $bottleneck_suffix = $" top_bottleneck=($top_stage)\(($top_p95)us\)"
+                }
+            }
+        } else if $task == "host_preflight_self_test" {
+            let pf_self = (^nu scripts/kiln2_host_preflight.nu self-test --json | complete)
+            let pf_self_j = (try-parse-json $pf_self.stdout)
+            if $pf_self.exit_code != 0 or ($pf_self_j.ok? | default false) != true {
+                $task_errs = ($task_errs | append $"host_preflight self-test exit=($pf_self.exit_code)")
+            }
+        } else if $task == "host_preflight_check" {
+            let pf_chk = (^nu scripts/kiln2_host_preflight.nu check --json | complete)
+            let pf_chk_j = (try-parse-json $pf_chk.stdout)
+            if $pf_chk.exit_code != 0 or ($pf_chk_j.ok? | default false) != true or (($pf_chk_j.blocker_count? | default 1) != 0) {
+                $task_errs = ($task_errs | append $"host_preflight check exit=($pf_chk.exit_code) blockers=($pf_chk_j.blocker_count? | default (-1))")
+            }
+        } else if $task == "rust_cache_audit" {
+            let rc = (^nu scripts/kiln2_rust_cache_audit.nu status --json | complete)
+            let rcj = (try-parse-json $rc.stdout)
+            let rc_non_remote_blockers = if $rcj != null {
+                ($rcj.blockers? | default []) | where {|b| ($b.code? | default "") != "host_unreachable" } | length
+            } else {
+                1
+            }
+            let rc_local_ok = if $rcj != null {
+                let local_hosts = (($rcj.hosts? | default []) | where {|h| ($h.transport? | default "") == "local" })
+                ($local_hosts | is-not-empty) and (($local_hosts | first | get -o blockers | default [] | length) == 0)
+            } else {
+                false
+            }
+            if $rc.exit_code != 0 or (not $rc_local_ok) or $rc_non_remote_blockers != 0 {
+                $task_errs = ($task_errs | append $"rust_cache_audit exit=($rc.exit_code) local_ok=($rc_local_ok) blockers=($rc_non_remote_blockers)")
+            }
+        } else if $task == "perf_hillclimb" {
+            let hc = (^nu scripts/kiln2_perf_hillclimb.nu audit --json | complete)
+            if $hc.exit_code != 0 {
+                $task_errs = ($task_errs | append $"perf_hillclimb exit=($hc.exit_code)")
+            }
+        } else if $task == "fleet_drift_sentinel" {
+            let dr = (^nu scripts/fleet_drift_sentinel.nu scan --json | complete)
+            let drj = (try-parse-json $dr.stdout)
+            if $dr.exit_code != 0 or $drj == null or ($drj.mantle_provenance?.all_verified? | default false) != true {
+                $task_errs = ($task_errs | append $"fleet_drift_sentinel exit=($dr.exit_code) all_verified=($drj.mantle_provenance?.all_verified? | default false)")
+            }
         }
-    }
+        { errs: $task_errs, bottleneck_suffix: $bottleneck_suffix }
+    })
 
-    let post_sp = (http-call "POST" $"($ep)/v1/otel/spans")
-    if $post_sp.status != 405 {
-        $errs = ($errs | append $"POST /v1/otel/spans expected 405 got ($post_sp.status)")
-    }
-
-    let met = (http-call "GET" $"($ep)/v1/metrics")
-    let metj = (try-parse-json $met.body)
-    if $met.status != 200 or ($metj.telemetry?.schema? | default "") != "kiln2.telemetry.v1" {
-        $errs = ($errs | append $"metrics telemetry.schema=($metj.telemetry?.schema? | default '')")
-    }
-
-    let pf_self = (^nu scripts/kiln2_host_preflight.nu self-test --json | complete)
-    let pf_self_j = (try-parse-json $pf_self.stdout)
-    if $pf_self.exit_code != 0 or ($pf_self_j.ok? | default false) != true {
-        $errs = ($errs | append $"host_preflight self-test exit=($pf_self.exit_code)")
-    }
-
-    let pf_chk = (^nu scripts/kiln2_host_preflight.nu check --json | complete)
-    let pf_chk_j = (try-parse-json $pf_chk.stdout)
-    if $pf_chk.exit_code != 0 or ($pf_chk_j.ok? | default false) != true or (($pf_chk_j.blocker_count? | default 1) != 0) {
-        $errs = ($errs | append $"host_preflight check exit=($pf_chk.exit_code) blockers=($pf_chk_j.blocker_count? | default (-1))")
-    }
-
-    let rc = (^nu scripts/kiln2_rust_cache_audit.nu status --json | complete)
-    let rcj = (try-parse-json $rc.stdout)
-    let rc_non_remote_blockers = if $rcj != null {
-        ($rcj.blockers? | default []) | where {|b| ($b.code? | default "") != "host_unreachable" } | length
-    } else {
-        1
-    }
-    let rc_local_ok = if $rcj != null {
-        let local_hosts = (($rcj.hosts? | default []) | where {|h| ($h.transport? | default "") == "local" })
-        ($local_hosts | is-not-empty) and (($local_hosts | first | get -o blockers | default [] | length) == 0)
-    } else {
-        false
-    }
-    if $rc.exit_code != 0 or (not $rc_local_ok) or $rc_non_remote_blockers != 0 {
-        $errs = ($errs | append $"rust_cache_audit exit=($rc.exit_code) local_ok=($rc_local_ok) blockers=($rc_non_remote_blockers)")
-    }
-
-    let hc = (^nu scripts/kiln2_perf_hillclimb.nu audit --json | complete)
-    if $hc.exit_code != 0 {
-        $errs = ($errs | append $"perf_hillclimb exit=($hc.exit_code)")
-    }
-
-    let dr = (^nu scripts/fleet_drift_sentinel.nu scan --json | complete)
-    let drj = (try-parse-json $dr.stdout)
-    if $dr.exit_code != 0 or $drj == null or ($drj.mantle_provenance?.all_verified? | default false) != true {
-        $errs = ($errs | append $"fleet_drift_sentinel exit=($dr.exit_code) all_verified=($drj.mantle_provenance?.all_verified? | default false)")
-    }
+    let errs = ($results | each {|r| $r.errs } | flatten)
+    let bottleneck_suffix = ($results | each {|r| $r.bottleneck_suffix } | where {|s| $s | is-not-empty } | get -o 0 | default "")
 
     if ($errs | is-empty) {
-        { passed: true, detail: "otel traceparent+405+metrics ok; preflight/cache/hillclimb/drift ok" }
+        { passed: true, detail: $"otel traceparent+405+metrics ok; preflight/cache/hillclimb/drift ok($bottleneck_suffix)" }
     } else {
         { passed: false, detail: ($errs | str join "; ") }
     }
 }
 
 def check-f11 [ep: string]: nothing -> record {
-    mut errs = []
-
-    let pr = (http-call "GET" $"($ep)/v1/projects")
-    let prj = (try-parse-json $pr.body)
-    if $pr.status != 200 or $prj == null {
-        $errs = ($errs | append $"projects http=($pr.status)")
-    } else {
-        let k2 = (($prj.projects? | default []) | where {|p| ($p.repo? | default "") == "OnixResearch/kiln2" })
-        if ($k2 | is-empty) {
-            $errs = ($errs | append "OnixResearch/kiln2 not in /v1/projects")
-        } else {
-            let p = ($k2 | first)
-            if ($p.cairn_enabled? | default false) != true { $errs = ($errs | append "cairn_enabled!=true") }
-            if ($p.mantle_native? | default false) != true { $errs = ($errs | append "mantle_native!=true") }
-            if ($p.vein_octet_enabled? | default false) != true { $errs = ($errs | append "vein_octet_enabled!=true") }
+    let tasks = [
+        "projects"
+        "cairn_splitter"
+        "worker_pool"
+        "auto_plan"
+    ]
+    let errs = ($tasks | par-each --threads 4 --keep-order {|task|
+        mut task_errs = []
+        if $task == "projects" {
+            let pr = (http-call "GET" $"($ep)/v1/projects")
+            let prj = (try-parse-json $pr.body)
+            if $pr.status != 200 or $prj == null {
+                $task_errs = ($task_errs | append $"projects http=($pr.status)")
+            } else {
+                let k2 = (($prj.projects? | default []) | where {|p| ($p.repo? | default "") == "OnixResearch/kiln2" })
+                if ($k2 | is-empty) {
+                    $task_errs = ($task_errs | append "OnixResearch/kiln2 not in /v1/projects")
+                } else {
+                    let p = ($k2 | first)
+                    if ($p.cairn_enabled? | default false) != true { $task_errs = ($task_errs | append "cairn_enabled!=true") }
+                    if ($p.mantle_native? | default false) != true { $task_errs = ($task_errs | append "mantle_native!=true") }
+                    if ($p.vein_octet_enabled? | default false) != true { $task_errs = ($task_errs | append "vein_octet_enabled!=true") }
+                }
+            }
+        } else if $task == "cairn_splitter" {
+            let sp = (^nu scripts/kiln2_cairn_splitter.nu scan --limit 1 --json | complete)
+            let spj = (try-parse-json $sp.stdout)
+            if $sp.exit_code != 0 or ($spj.classifier? | default "") != "kiln2_cli" or (($spj.scanned_cairns? | default 0) <= 0) {
+                $task_errs = ($task_errs | append $"cairn_splitter exit=($sp.exit_code) classifier=($spj.classifier? | default '') scanned=($spj.scanned_cairns? | default 0)")
+            }
+        } else if $task == "worker_pool" {
+            let wp = (^nu scripts/kiln2_worker_pool.nu plan --max-slots 2 --include-tcb --json | complete)
+            let wpj = (try-parse-json $wp.stdout)
+            if $wp.exit_code != 0 or ($wpj.ok? | default false) != true {
+                $task_errs = ($task_errs | append $"worker_pool plan exit=($wp.exit_code) ok=($wpj.ok? | default false)")
+            }
+        } else if $task == "auto_plan" {
+            let ap = (^nu scripts/kiln2_auto_plan.nu plan . --json | complete)
+            let apj = (try-parse-json $ap.stdout)
+            if $ap.exit_code != 0 or (($apj.nix_invocations? | default (-1)) != 0) {
+                $task_errs = ($task_errs | append $"auto_plan exit=($ap.exit_code) nix_invocations=($apj.nix_invocations? | default (-1))")
+            }
         }
-    }
-
-    let sp = (^nu scripts/kiln2_cairn_splitter.nu scan --limit 1 --json | complete)
-    let spj = (try-parse-json $sp.stdout)
-    if $sp.exit_code != 0 or ($spj.classifier? | default "") != "kiln2_cli" or (($spj.scanned_cairns? | default 0) <= 0) {
-        $errs = ($errs | append $"cairn_splitter exit=($sp.exit_code) classifier=($spj.classifier? | default '') scanned=($spj.scanned_cairns? | default 0)")
-    }
-
-    let wp = (^nu scripts/kiln2_worker_pool.nu plan --max-slots 2 --include-tcb --json | complete)
-    let wpj = (try-parse-json $wp.stdout)
-    if $wp.exit_code != 0 or ($wpj.ok? | default false) != true {
-        $errs = ($errs | append $"worker_pool plan exit=($wp.exit_code) ok=($wpj.ok? | default false)")
-    }
-
-    let ap = (^nu scripts/kiln2_auto_plan.nu plan . --json | complete)
-    let apj = (try-parse-json $ap.stdout)
-    if $ap.exit_code != 0 or (($apj.nix_invocations? | default (-1)) != 0) {
-        $errs = ($errs | append $"auto_plan exit=($ap.exit_code) nix_invocations=($apj.nix_invocations? | default (-1))")
-    }
+        $task_errs
+    } | flatten)
 
     if ($errs | is-empty) {
         { passed: true, detail: "kiln2 enrolled (cairn+mantle+vein_octet); splitter/pool/auto_plan ok" }
@@ -861,39 +889,54 @@ def check-f12 [skip_slow: bool]: nothing -> record {
     if $skip_slow {
         return { passed: true, detail: "skipped (--skip-slow-workflows)" }
     }
-    mut errs = []
+    let tasks = [
+        "select_worker"
+        "live_gate_cairn_build"
+        "live_gate_ouroboros"
+        "cas_envelope"
+        "cairn_validate"
+    ]
+    let results = ($tasks | par-each --threads 6 --keep-order {|task|
+        mut task_errs = []
+        mut select_status = ""
+        if $task == "select_worker" {
+            let s1 = (^nu scripts/cairn_self_build.nu select-worker | complete)
+            let s1j = (try-parse-json $s1.stdout)
+            let s1_reasons = ($s1j.requested_placement?.denial_reasons? | default [])
+            let s1_mem_backpressure = (
+                ($s1.exit_code != 0)
+                and ($s1j != null)
+                and (($s1j.schema? | default "") == "kiln2.aspen-compute-live-offers.v1")
+                and ($s1j.all_hosts_fresh? | default false)
+                and (($s1j.host_count? | default 0) >= 1)
+                and ($s1_reasons | any {|r| ($r | into string | str contains "INSUFFICIENT_MEMORY_DENIED") })
+            )
+            $select_status = if $s1.exit_code == 0 {
+                "admitted"
+            } else if $s1_mem_backpressure {
+                "backpressure_ram_guard"
+            } else {
+                $task_errs = ($task_errs | append $"select-worker exit=($s1.exit_code)")
+                "failed"
+            }
+        } else if $task == "live_gate_cairn_build" {
+            let s2 = (^nu scripts/cairn_self_build.nu live-gate cairn-build-gate | complete)
+            if $s2.exit_code != 0 { $task_errs = ($task_errs | append $"live-gate cairn-build-gate exit=($s2.exit_code)") }
+        } else if $task == "live_gate_ouroboros" {
+            let s3 = (^nu scripts/cairn_self_build.nu live-gate ouroboros-daemon | complete)
+            if $s3.exit_code != 0 { $task_errs = ($task_errs | append $"live-gate ouroboros-daemon exit=($s3.exit_code)") }
+        } else if $task == "cas_envelope" {
+            let s4 = (^nu scripts/mantle_cas_bao.nu verify-cas-envelope | complete)
+            if $s4.exit_code != 0 { $task_errs = ($task_errs | append $"verify-cas-envelope exit=($s4.exit_code)") }
+        } else if $task == "cairn_validate" {
+            let s5 = (^cairn validate --root . --strict | complete)
+            if $s5.exit_code != 0 { $task_errs = ($task_errs | append $"cairn validate exit=($s5.exit_code)") }
+        }
+        { errs: $task_errs, select_status: $select_status }
+    })
 
-    let s1 = (^nu scripts/cairn_self_build.nu select-worker | complete)
-    let s1j = (try-parse-json $s1.stdout)
-    let s1_reasons = ($s1j.requested_placement?.denial_reasons? | default [])
-    let s1_mem_backpressure = (
-        ($s1.exit_code != 0)
-        and ($s1j != null)
-        and (($s1j.schema? | default "") == "kiln2.aspen-compute-live-offers.v1")
-        and ($s1j.all_hosts_fresh? | default false)
-        and (($s1j.host_count? | default 0) >= 1)
-        and ($s1_reasons | any {|r| ($r | into string | str contains "INSUFFICIENT_MEMORY_DENIED") })
-    )
-    let select_status = if $s1.exit_code == 0 {
-        "admitted"
-    } else if $s1_mem_backpressure {
-        "backpressure_ram_guard"
-    } else {
-        $errs = ($errs | append $"select-worker exit=($s1.exit_code)")
-        "failed"
-    }
-
-    let s2 = (^nu scripts/cairn_self_build.nu live-gate cairn-build-gate | complete)
-    if $s2.exit_code != 0 { $errs = ($errs | append $"live-gate cairn-build-gate exit=($s2.exit_code)") }
-
-    let s3 = (^nu scripts/cairn_self_build.nu live-gate ouroboros-daemon | complete)
-    if $s3.exit_code != 0 { $errs = ($errs | append $"live-gate ouroboros-daemon exit=($s3.exit_code)") }
-
-    let s4 = (^nu scripts/mantle_cas_bao.nu verify-cas-envelope | complete)
-    if $s4.exit_code != 0 { $errs = ($errs | append $"verify-cas-envelope exit=($s4.exit_code)") }
-
-    let s5 = (^cairn validate --root . --strict | complete)
-    if $s5.exit_code != 0 { $errs = ($errs | append $"cairn validate exit=($s5.exit_code)") }
+    let errs = ($results | each {|r| $r.errs } | flatten)
+    let select_status = ($results | each {|r| $r.select_status } | where {|s| $s | is-not-empty } | get -o 0 | default "failed")
 
     if ($errs | is-empty) {
         { passed: true, detail: $"select-worker=($select_status) + live-gate[cairn-build-gate,ouroboros-daemon] + cas-envelope + cairn validate ok" }
@@ -949,178 +992,210 @@ def discover-kiln2-store-dir []: nothing -> string {
 }
 
 def check-f13 [ep: string, socket: string]: nothing -> record {
-    mut errs = []
+    let tasks = [
+        "cas_roundtrip"
+        "ca_toolchain_discover"
+        "ca_toolchain_parity"
+        "ca_release_seal"
+        "ca_release_flip"
+    ]
+    let results = ($tasks | par-each --threads 6 --keep-order {|task|
+        mut task_errs = []
+        mut sharded_state = ""
+        mut mantle_cas_state = ""
+        mut sub_ok = false
 
-    # 1. Sharded CAS put/get roundtrip over UDS + Mantle CAS (:7780) write-through & read-through
-    let cas_payload = "kiln2-self-host-verify-f13-ca-store-native-v1"
-    let expected_hex = (blake3-hex $cas_payload)
-    let expected_hash = $"b3:($expected_hex)"
-    let expected_prefix = ($expected_hex | str substring 0..<2)
-    let expected_sharded = $"objects/($expected_prefix)/($expected_hex)"
-    let mantle_cas_url = "http://127.0.0.1:7780"
-    mut sharded_state = "pending_w47"
-    mut mantle_cas_state = "unavailable"
-
-    let put = (http-call "POST" "http://localhost/v1/cas/put" --socket $socket --body $cas_payload --content-type "application/octet-stream")
-    let putj = (try-parse-json $put.body)
-    if $put.status != 200 or $putj == null {
-        $errs = ($errs | append $"f13 cas/put http=($put.status)")
-    } else {
-        let got_hash = ($putj.hash? | default "")
-        let got_hex = ($putj.hex? | default "")
-        if $got_hash != $expected_hash {
-            $errs = ($errs | append $"f13 cas/put hash mismatch got=($got_hash) want=($expected_hash)")
-        }
-        if $got_hex != $expected_hex {
-            $errs = ($errs | append $"f13 cas/put hex mismatch got=($got_hex) want=($expected_hex)")
-        }
-        let got_sharded = ($putj | get -o sharded_rel_path)
-        if $got_sharded != null {
-            if $got_sharded != $expected_sharded {
-                $errs = ($errs | append $"f13 cas/put sharded_rel_path mismatch got=($got_sharded) want=($expected_sharded)")
-                $sharded_state = "mismatch"
-            } else {
-                $sharded_state = "verified"
-            }
-        }
-        let blk = (http-call "GET" $"($ep)/v1/cas/block/($expected_hex)" --binary)
-        if $blk.status != 200 {
-            $errs = ($errs | append $"f13 cas/block http=($blk.status)")
-        } else if ($blk.body | into binary) != ($cas_payload | encode utf-8) {
-            $errs = ($errs | append "f13 cas/block payload byte mismatch")
-        }
-
-        # 1b. Mantle CAS HTTP (:7780) write-through & read-through verification when listening
-        let got_mirrored = ($putj | get -o mantle_cas_mirrored)
-        let wt = (http-call "GET" $"($mantle_cas_url)/v1/cas/objects/($expected_hex)" --binary)
-        if $wt.exit_code == 0 and $wt.status > 0 {
-            mut mcas_ok = true
-            if $got_mirrored != null and $got_mirrored != true {
-                $errs = ($errs | append $"f13 cas/put mantle_cas_mirrored=($got_mirrored) while ($mantle_cas_url) reachable")
-                $mcas_ok = false
-            }
-            if $wt.status != 200 {
-                $errs = ($errs | append $"f13 mantle_cas write-through GET http=($wt.status)")
-                $mcas_ok = false
-            } else {
-                let wt_bytes = ($wt.body | into binary)
-                let wt_hex = (blake3-bin-hex $wt_bytes)
-                if $wt_bytes != ($cas_payload | encode utf-8) or $wt_hex != $expected_hex {
-                    $errs = ($errs | append $"f13 mantle_cas write-through byte/blake3 mismatch got=($wt_hex) want=($expected_hex)")
-                    $mcas_ok = false
-                }
-            }
-
-            let rt_ts = (date now | format date "%s%3f")
-            let rt_payload = $"kiln2-self-host-f13-readthrough-($rt_ts)"
-            let rt_hex = (blake3-hex $rt_payload)
-            let rt_put = (http-call "PUT" $"($mantle_cas_url)/v1/cas/objects/($rt_hex)" --body $rt_payload --content-type "application/octet-stream")
-            if $rt_put.status < 200 or $rt_put.status >= 300 {
-                $errs = ($errs | append $"f13 mantle_cas read-through PUT http=($rt_put.status)")
-                $mcas_ok = false
-            } else {
-                let rt_get = (http-call "GET" $"($ep)/v1/cas/block/($rt_hex)" --binary)
-                if $rt_get.status != 200 {
-                    $errs = ($errs | append $"f13 mantle_cas read-through GET /v1/cas/block http=($rt_get.status)")
-                    $mcas_ok = false
-                } else if ($rt_get.body | into binary) != ($rt_payload | encode utf-8) {
-                    $errs = ($errs | append "f13 mantle_cas read-through byte mismatch")
-                    $mcas_ok = false
-                }
-            }
-
-            $mantle_cas_state = if $mcas_ok { "verified" } else { "failed" }
-        } else {
+        if $task == "cas_roundtrip" {
+            # 1. Sharded CAS put/get roundtrip over UDS + Mantle CAS (:7780) write-through & read-through
+            let cas_payload = "kiln2-self-host-verify-f13-ca-store-native-v1"
+            let expected_hex = (blake3-hex $cas_payload)
+            let expected_hash = $"b3:($expected_hex)"
+            let expected_prefix = ($expected_hex | str substring 0..<2)
+            let expected_sharded = $"objects/($expected_prefix)/($expected_hex)"
+            let mantle_cas_url = "http://127.0.0.1:7780"
+            $sharded_state = "pending_w47"
             $mantle_cas_state = "unavailable"
-        }
-    }
 
-    # 2. CA-pinned toolchain discovery & parity gate (fail-closed if missing)
-    mut toolchain_state = "missing"
-    if not ("scripts/kiln2_ca_toolchain.nu" | path exists) {
-        $errs = ($errs | append "missing scripts/kiln2_ca_toolchain.nu")
-    } else {
-        let disc = (^nu scripts/kiln2_ca_toolchain.nu discover --json | complete)
-        let discj = (try-parse-json $disc.stdout)
-        if $disc.exit_code != 0 or $discj == null {
-            $errs = ($errs | append $"ca_toolchain discover exit=($disc.exit_code)")
-        } else {
-            if ($discj.schema? | default "") != "kiln2.ca-toolchain.v1" {
-                $errs = ($errs | append $"ca_toolchain discover schema=($discj.schema? | default '')")
-            }
-            if ($discj.nix_invocations? | default (-1)) != 0 {
-                $errs = ($errs | append $"ca_toolchain discover nix_invocations=($discj.nix_invocations? | default (-1))")
-            }
-        }
-
-        let par = (^nu scripts/kiln2_ca_toolchain.nu verify-parity --json | complete)
-        let parj = (try-parse-json $par.stdout)
-        if $par.exit_code != 0 or $parj == null {
-            $errs = ($errs | append $"ca_toolchain verify-parity exit=($par.exit_code)")
-        } else if ($parj.nix_invocations? | default (-1)) != 0 {
-            $errs = ($errs | append $"ca_toolchain verify-parity nix_invocations=($parj.nix_invocations? | default (-1))")
-        }
-
-        if $disc.exit_code == 0 and $discj != null and $par.exit_code == 0 and $parj != null {
-            $toolchain_state = "ok"
-        } else {
-            $toolchain_state = "failed"
-        }
-    }
-
-    # 3. CA release seal, CAS manifest fetch & flip-gen dry-run (fail-closed if missing)
-    mut release_state = "missing"
-    if not ("scripts/kiln2_ca_release.nu" | path exists) {
-        $errs = ($errs | append "missing scripts/kiln2_ca_release.nu")
-    } else {
-        let seal = (^nu scripts/kiln2_ca_release.nu seal --json | complete)
-        let sealj = (try-parse-json $seal.stdout)
-        if $seal.exit_code != 0 or $sealj == null {
-            $errs = ($errs | append $"ca_release seal exit=($seal.exit_code)")
-        } else {
-            if ($sealj.fsverity_verified? | default false) != true {
-                $errs = ($errs | append $"ca_release seal fsverity_verified=($sealj.fsverity_verified? | default false)")
-            }
-            let manifest_b3 = ($sealj.release_manifest_cas_b3? | default "")
-            if not ($manifest_b3 | str starts-with "b3:") {
-                $errs = ($errs | append $"ca_release seal release_manifest_cas_b3=($manifest_b3)")
+            let put = (http-call "POST" "http://localhost/v1/cas/put" --socket $socket --body $cas_payload --content-type "application/octet-stream")
+            let putj = (try-parse-json $put.body)
+            if $put.status != 200 or $putj == null {
+                $task_errs = ($task_errs | append $"f13 cas/put http=($put.status)")
             } else {
-                let manifest_hex = ($manifest_b3 | str replace -r '^b3:' '')
-                if ($manifest_hex | str length) != 64 {
-                    $errs = ($errs | append $"ca_release seal manifest_hex len=($manifest_hex | str length)")
-                } else {
-                    let mblk = (http-call "GET" $"($ep)/v1/cas/block/($manifest_hex)" --binary)
-                    if $mblk.status != 200 {
-                        $errs = ($errs | append $"ca_release manifest cas/block http=($mblk.status)")
+                let got_hash = ($putj.hash? | default "")
+                let got_hex = ($putj.hex? | default "")
+                if $got_hash != $expected_hash {
+                    $task_errs = ($task_errs | append $"f13 cas/put hash mismatch got=($got_hash) want=($expected_hash)")
+                }
+                if $got_hex != $expected_hex {
+                    $task_errs = ($task_errs | append $"f13 cas/put hex mismatch got=($got_hex) want=($expected_hex)")
+                }
+                let got_sharded = ($putj | get -o sharded_rel_path)
+                if $got_sharded != null {
+                    if $got_sharded != $expected_sharded {
+                        $task_errs = ($task_errs | append $"f13 cas/put sharded_rel_path mismatch got=($got_sharded) want=($expected_sharded)")
+                        $sharded_state = "mismatch"
                     } else {
-                        let got_mhex = (blake3-bin-hex ($mblk.body | into binary))
-                        if $got_mhex != $manifest_hex {
-                            $errs = ($errs | append $"ca_release manifest cas/block blake3 mismatch got=($got_mhex) want=($manifest_hex)")
+                        $sharded_state = "verified"
+                    }
+                }
+                let blk = (http-call "GET" $"($ep)/v1/cas/block/($expected_hex)" --binary)
+                if $blk.status != 200 {
+                    $task_errs = ($task_errs | append $"f13 cas/block http=($blk.status)")
+                } else if ($blk.body | into binary) != ($cas_payload | encode utf-8) {
+                    $task_errs = ($task_errs | append "f13 cas/block payload byte mismatch")
+                }
+
+                # 1b. Mantle CAS HTTP (:7780) write-through & read-through verification when listening
+                let got_mirrored = ($putj | get -o mantle_cas_mirrored)
+                let wt = (http-call "GET" $"($mantle_cas_url)/v1/cas/objects/($expected_hex)" --binary)
+                if $wt.exit_code == 0 and $wt.status > 0 {
+                    mut mcas_ok = true
+                    if $got_mirrored != null and $got_mirrored != true {
+                        $task_errs = ($task_errs | append $"f13 cas/put mantle_cas_mirrored=($got_mirrored) while ($mantle_cas_url) reachable")
+                        $mcas_ok = false
+                    }
+                    if $wt.status != 200 {
+                        $task_errs = ($task_errs | append $"f13 mantle_cas write-through GET http=($wt.status)")
+                        $mcas_ok = false
+                    } else {
+                        let wt_bytes = ($wt.body | into binary)
+                        let wt_hex = (blake3-bin-hex $wt_bytes)
+                        if $wt_bytes != ($cas_payload | encode utf-8) or $wt_hex != $expected_hex {
+                            $task_errs = ($task_errs | append $"f13 mantle_cas write-through byte/blake3 mismatch got=($wt_hex) want=($expected_hex)")
+                            $mcas_ok = false
                         }
+                    }
+
+                    let rt_ts = (date now | format date "%s%9f")
+                    let rt_payload = $"kiln2-self-host-f13-readthrough-($rt_ts)"
+                    let rt_hex = (blake3-hex $rt_payload)
+                    let rt_put = (http-call "PUT" $"($mantle_cas_url)/v1/cas/objects/($rt_hex)" --body $rt_payload --content-type "application/octet-stream")
+                    if $rt_put.status < 200 or $rt_put.status >= 300 {
+                        $task_errs = ($task_errs | append $"f13 mantle_cas read-through PUT http=($rt_put.status)")
+                        $mcas_ok = false
+                    } else {
+                        let rt_get = (http-call "GET" $"($ep)/v1/cas/block/($rt_hex)" --binary)
+                        if $rt_get.status != 200 {
+                            $task_errs = ($task_errs | append $"f13 mantle_cas read-through GET /v1/cas/block http=($rt_get.status)")
+                            $mcas_ok = false
+                        } else if ($rt_get.body | into binary) != ($rt_payload | encode utf-8) {
+                            $task_errs = ($task_errs | append "f13 mantle_cas read-through byte mismatch")
+                            $mcas_ok = false
+                        }
+                    }
+
+                    $mantle_cas_state = if $mcas_ok { "verified" } else { "failed" }
+                } else {
+                    $mantle_cas_state = "unavailable"
+                }
+            }
+            $sub_ok = ($task_errs | is-empty)
+        } else if $task == "ca_toolchain_discover" {
+            if not ("scripts/kiln2_ca_toolchain.nu" | path exists) {
+                $task_errs = ($task_errs | append "missing scripts/kiln2_ca_toolchain.nu")
+            } else {
+                let disc = (^nu scripts/kiln2_ca_toolchain.nu discover --json | complete)
+                let discj = (try-parse-json $disc.stdout)
+                if $disc.exit_code != 0 or $discj == null {
+                    $task_errs = ($task_errs | append $"ca_toolchain discover exit=($disc.exit_code)")
+                } else {
+                    if ($discj.schema? | default "") != "kiln2.ca-toolchain.v1" {
+                        $task_errs = ($task_errs | append $"ca_toolchain discover schema=($discj.schema? | default '')")
+                    }
+                    if ($discj.nix_invocations? | default (-1)) != 0 {
+                        $task_errs = ($task_errs | append $"ca_toolchain discover nix_invocations=($discj.nix_invocations? | default (-1))")
+                    }
+                }
+                $sub_ok = ($disc.exit_code == 0 and $discj != null)
+            }
+        } else if $task == "ca_toolchain_parity" {
+            if ("scripts/kiln2_ca_toolchain.nu" | path exists) {
+                let par = (^nu scripts/kiln2_ca_toolchain.nu verify-parity --json | complete)
+                let parj = (try-parse-json $par.stdout)
+                if $par.exit_code != 0 or $parj == null {
+                    $task_errs = ($task_errs | append $"ca_toolchain verify-parity exit=($par.exit_code)")
+                } else if ($parj.nix_invocations? | default (-1)) != 0 {
+                    $task_errs = ($task_errs | append $"ca_toolchain verify-parity nix_invocations=($parj.nix_invocations? | default (-1))")
+                }
+                $sub_ok = ($par.exit_code == 0 and $parj != null)
+            }
+        } else if $task == "ca_release_seal" {
+            if not ("scripts/kiln2_ca_release.nu" | path exists) {
+                $task_errs = ($task_errs | append "missing scripts/kiln2_ca_release.nu")
+            } else {
+                let seal = (^nu scripts/kiln2_ca_release.nu seal --json | complete)
+                let sealj = (try-parse-json $seal.stdout)
+                if $seal.exit_code != 0 or $sealj == null {
+                    $task_errs = ($task_errs | append $"ca_release seal exit=($seal.exit_code)")
+                } else {
+                    if ($sealj.fsverity_verified? | default false) != true {
+                        $task_errs = ($task_errs | append $"ca_release seal fsverity_verified=($sealj.fsverity_verified? | default false)")
+                    }
+                    let manifest_b3 = ($sealj.release_manifest_cas_b3? | default "")
+                    if not ($manifest_b3 | str starts-with "b3:") {
+                        $task_errs = ($task_errs | append $"ca_release seal release_manifest_cas_b3=($manifest_b3)")
+                    } else {
+                        let manifest_hex = ($manifest_b3 | str replace -r '^b3:' '')
+                        if ($manifest_hex | str length) != 64 {
+                            $task_errs = ($task_errs | append $"ca_release seal manifest_hex len=($manifest_hex | str length)")
+                        } else {
+                            let mblk = (http-call "GET" $"($ep)/v1/cas/block/($manifest_hex)" --binary)
+                            if $mblk.status != 200 {
+                                $task_errs = ($task_errs | append $"ca_release manifest cas/block http=($mblk.status)")
+                            } else {
+                                let got_mhex = (blake3-bin-hex ($mblk.body | into binary))
+                                if $got_mhex != $manifest_hex {
+                                    $task_errs = ($task_errs | append $"ca_release manifest cas/block blake3 mismatch got=($got_mhex) want=($manifest_hex)")
+                                }
+                            }
+                        }
+                    }
+                }
+                $sub_ok = ($seal.exit_code == 0 and $sealj != null)
+            }
+        } else if $task == "ca_release_flip" {
+            if ("scripts/kiln2_ca_release.nu" | path exists) {
+                let store_dir = (discover-kiln2-store-dir)
+                if ($store_dir | is-empty) {
+                    $task_errs = ($task_errs | append "ca_release flip-gen: failed to discover live /mantle/store kiln2 dir")
+                } else {
+                    let flip = (^nu scripts/kiln2_ca_release.nu flip-gen --store-dir $store_dir --dry-run --json | complete)
+                    let flipj = (try-parse-json $flip.stdout)
+                    if $flip.exit_code != 0 or $flipj == null {
+                        $task_errs = ($task_errs | append $"ca_release flip-gen dry-run exit=($flip.exit_code)")
+                    } else {
+                        $sub_ok = true
                     }
                 }
             }
         }
 
-        let store_dir = (discover-kiln2-store-dir)
-        mut flip_ok = false
-        if ($store_dir | is-empty) {
-            $errs = ($errs | append "ca_release flip-gen: failed to discover live /mantle/store kiln2 dir")
-        } else {
-            let flip = (^nu scripts/kiln2_ca_release.nu flip-gen --store-dir $store_dir --dry-run --json | complete)
-            let flipj = (try-parse-json $flip.stdout)
-            if $flip.exit_code != 0 or $flipj == null {
-                $errs = ($errs | append $"ca_release flip-gen dry-run exit=($flip.exit_code)")
-            } else {
-                $flip_ok = true
-            }
+        {
+            task: $task
+            errs: $task_errs
+            sharded_state: $sharded_state
+            mantle_cas_state: $mantle_cas_state
+            sub_ok: $sub_ok
         }
+    })
 
-        if $seal.exit_code == 0 and $sealj != null and $flip_ok {
-            $release_state = "ok"
-        } else {
-            $release_state = "failed"
-        }
+    let by_task = ($results | reduce -f {} {|it, acc| $acc | upsert $it.task $it })
+    let errs = ($results | each {|r| $r.errs } | flatten)
+    let sharded_state = $by_task.cas_roundtrip.sharded_state
+    let mantle_cas_state = $by_task.cas_roundtrip.mantle_cas_state
+    let toolchain_state = if not ("scripts/kiln2_ca_toolchain.nu" | path exists) {
+        "missing"
+    } else if $by_task.ca_toolchain_discover.sub_ok and $by_task.ca_toolchain_parity.sub_ok {
+        "ok"
+    } else {
+        "failed"
+    }
+    let release_state = if not ("scripts/kiln2_ca_release.nu" | path exists) {
+        "missing"
+    } else if $by_task.ca_release_seal.sub_ok and $by_task.ca_release_flip.sub_ok {
+        "ok"
+    } else {
+        "failed"
     }
 
     if ($errs | is-empty) {
@@ -1163,21 +1238,57 @@ def "main verify" [
     }
     cd $repo_root
 
-    let checks = [
-        (run-check "F1_health_and_pqc_iroh" "F1: Health, PQC Iroh, Multi-Raft" { check-f1 $ep })
-        (run-check "F2_claims_lifecycle_and_negative_deny" "F2: Claims UDS Lifecycle & Negative-Deny" { check-f2 $ep $socket })
-        (run-check "F3_prolly_preserves_and_cas" "F3: Prolly, Preserves & CAS" { check-f3 $ep $socket })
-        (run-check "F4_flight_replay_and_oracle_gate" "F4: Flight Replay & Ouroboros Oracle Gate" { check-f4 $ep $resolved_since_turn })
-        (run-check "F5_sovereign_changes_and_merge_train" "F5: Sovereign Changes & Merge Train" { check-f5 $ep $socket })
-        (run-check "F6_cockpit_web_sse_and_steering" "F6: Cockpit Web, SSE & Steering" { check-f6 $ep })
-        (run-check "F7_aspen_wasm_vault_fabric_compute" "F7: Aspen WASM, Vault, Fabric & Compute" { check-f7 $ep })
-        (run-check "F8_lattice_workflows_and_budget_cli" "F8: Lattice Workflows & Budget CLI" { check-f8 $ep })
-        (run-check "F9_mcp_live_uds_jsonrpc" "F9: MCP Live UDS JSON-RPC" { check-f9 $ep $socket })
-        (run-check "F10_otel_preflight_cache_hillclimb_drift" "F10: OTel, Preflight, Cache, Hillclimb & Drift" { check-f10 $ep })
-        (run-check "F11_self_host_enrollment_and_budget_pool" "F11: Self-Host Enrollment & Budget Pool" { check-f11 $ep })
-        (run-check "F12_ouroboros_cairn_self_build_dag" "F12: Ouroboros & Cairn Self-Build DAG" { check-f12 $skip_slow_workflows })
-        (run-check "F13_ca_store_native" "F13: CA-Store Native Closure, Toolchain & Sharded CAS" { check-f13 $ep $socket })
+    let suite_specs = [
+        { order: 1, id: "F1_health_and_pqc_iroh", feature: "F1: Health, PQC Iroh, Multi-Raft" }
+        { order: 2, id: "F2_claims_lifecycle_and_negative_deny", feature: "F2: Claims UDS Lifecycle & Negative-Deny" }
+        { order: 3, id: "F3_prolly_preserves_and_cas", feature: "F3: Prolly, Preserves & CAS" }
+        { order: 4, id: "F4_flight_replay_and_oracle_gate", feature: "F4: Flight Replay & Ouroboros Oracle Gate" }
+        { order: 5, id: "F5_sovereign_changes_and_merge_train", feature: "F5: Sovereign Changes & Merge Train" }
+        { order: 6, id: "F6_cockpit_web_sse_and_steering", feature: "F6: Cockpit Web, SSE & Steering" }
+        { order: 7, id: "F7_aspen_wasm_vault_fabric_compute", feature: "F7: Aspen WASM, Vault, Fabric & Compute" }
+        { order: 8, id: "F8_lattice_workflows_and_budget_cli", feature: "F8: Lattice Workflows & Budget CLI" }
+        { order: 9, id: "F9_mcp_live_uds_jsonrpc", feature: "F9: MCP Live UDS JSON-RPC" }
+        { order: 10, id: "F10_otel_preflight_cache_hillclimb_drift", feature: "F10: OTel, Preflight, Cache, Hillclimb & Drift" }
+        { order: 11, id: "F11_self_host_enrollment_and_budget_pool", feature: "F11: Self-Host Enrollment & Budget Pool" }
+        { order: 12, id: "F12_ouroboros_cairn_self_build_dag", feature: "F12: Ouroboros & Cairn Self-Build DAG" }
+        { order: 13, id: "F13_ca_store_native", feature: "F13: CA-Store Native Closure, Toolchain & Sharded CAS" }
     ]
+
+    let checks = (
+        $suite_specs
+        | par-each --threads 13 {|spec|
+            let res = if $spec.order == 1 {
+                run-check $spec.id $spec.feature { check-f1 $ep }
+            } else if $spec.order == 2 {
+                run-check $spec.id $spec.feature { check-f2 $ep $socket }
+            } else if $spec.order == 3 {
+                run-check $spec.id $spec.feature { check-f3 $ep $socket }
+            } else if $spec.order == 4 {
+                run-check $spec.id $spec.feature { check-f4 $ep $resolved_since_turn }
+            } else if $spec.order == 5 {
+                run-check $spec.id $spec.feature { check-f5 $ep $socket }
+            } else if $spec.order == 6 {
+                run-check $spec.id $spec.feature { check-f6 $ep }
+            } else if $spec.order == 7 {
+                run-check $spec.id $spec.feature { check-f7 $ep }
+            } else if $spec.order == 8 {
+                run-check $spec.id $spec.feature { check-f8 $ep }
+            } else if $spec.order == 9 {
+                run-check $spec.id $spec.feature { check-f9 $ep $socket }
+            } else if $spec.order == 10 {
+                run-check $spec.id $spec.feature { check-f10 $ep }
+            } else if $spec.order == 11 {
+                run-check $spec.id $spec.feature { check-f11 $ep }
+            } else if $spec.order == 12 {
+                run-check $spec.id $spec.feature { check-f12 $skip_slow_workflows }
+            } else {
+                run-check $spec.id $spec.feature { check-f13 $ep $socket }
+            }
+            { order: $spec.order, res: $res }
+        }
+        | sort-by order
+        | get res
+    )
 
     let total_count = ($checks | length)
     let passed_count = ($checks | where passed | length)

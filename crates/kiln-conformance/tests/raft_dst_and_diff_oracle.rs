@@ -2527,3 +2527,1485 @@ fn differential_oracle_machine_system_scope_overlap_parity() -> TestResult {
     assert_oracle_actor_parity(&oracle, &actor, 0, 6)?;
     Ok(())
 }
+
+// ============================================================================
+// 6. Wave 49 Live-Server Differential Oracle (Claims + CAS + Trace + OTel)
+// ============================================================================
+
+mod live_diff_oracle {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::error::Error;
+    use std::fs;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
+
+    use kiln_aspen_actors::{SdlcCommand, SdlcDataspaceActor, SdlcTransitionOutcome};
+    use kiln_conformance::discover_workspace_root;
+    use kiln_domain::{
+        Blake3Hex64, ClaimError, ClaimId, ClaimLease, ClaimRequest, ClaimScope, HolderId,
+    };
+    use serde_json::{Value, json};
+
+    use super::{DetRng, TestResult, assert_no_overlapping_claims, err_msg, make_scope};
+
+    const DIFF_CLUSTER: &str = "diff-oracle-w49";
+    const DIFF_ACTOR_ID: &str = "kiln2-fleet-serve";
+    const DIFF_REPO: &str = "OnixResearch/kiln2";
+    const WRITE_TOKEN: &str = "wave49-diff-oracle-local-token";
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Result<Self, Box<dyn Error>> {
+            let unique = format!(
+                "{prefix}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            );
+            let dir = std::env::temp_dir().join(unique);
+            fs::create_dir_all(&dir)?;
+            Ok(Self(dir))
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct MockMantleCasServer {
+        addr: SocketAddr,
+        store: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+        shutdown: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl MockMantleCasServer {
+        fn start() -> Result<Self, Box<dyn Error>> {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let addr = listener.local_addr()?;
+            let store = Arc::new(Mutex::new(BTreeMap::new()));
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let store_bg = Arc::clone(&store);
+            let shutdown_bg = Arc::clone(&shutdown);
+
+            let handle = thread::spawn(move || {
+                for incoming in listener.incoming() {
+                    if shutdown_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(mut stream) = incoming else {
+                        break;
+                    };
+                    let _ = handle_mock_cas_conn(&mut stream, &store_bg);
+                }
+            });
+
+            Ok(Self {
+                addr,
+                store,
+                shutdown,
+                handle: Some(handle),
+            })
+        }
+
+        fn base_url(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+
+        fn get_bytes(&self, hex: &str) -> Option<Vec<u8>> {
+            self.store.lock().ok().and_then(|map| map.get(hex).cloned())
+        }
+
+        fn insert_bytes(&self, hex: String, bytes: Vec<u8>) -> TestResult {
+            let mut guard = self
+                .store
+                .lock()
+                .map_err(|_| err_msg("mock mantle-cas mutex poisoned"))?;
+            guard.insert(hex, bytes);
+            Ok(())
+        }
+    }
+
+    impl Drop for MockMantleCasServer {
+        fn drop(&mut self) {
+            self.shutdown.store(true, Ordering::Release);
+            let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn read_http_framed(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+        let mut buf = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 4096];
+        let hdr_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            if buf.len() > 2 * 1024 * 1024 {
+                return None;
+            }
+            let n = stream.read(&mut chunk).ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(chunk.get(..n)?);
+        };
+        let head = std::str::from_utf8(buf.get(..hdr_end)?).ok()?.to_owned();
+        let content_len = head
+            .lines()
+            .skip(1)
+            .filter_map(|l| l.split_once(':'))
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        while buf.len().saturating_sub(hdr_end) < content_len {
+            let n = stream.read(&mut chunk).ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(chunk.get(..n)?);
+        }
+        let body = buf
+            .get(hdr_end..hdr_end.saturating_add(content_len))?
+            .to_vec();
+        Some((head, body))
+    }
+
+    fn handle_mock_cas_conn(
+        stream: &mut TcpStream,
+        store: &Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    ) -> Option<()> {
+        let (head, body) = read_http_framed(stream)?;
+        let mut req_line = head.lines().next()?.split_whitespace();
+        let method = req_line.next()?;
+        let path = req_line.next()?;
+        let hex = path.strip_prefix("/v1/cas/objects/")?;
+        match method {
+            "PUT" => {
+                let actual = Blake3Hex64::hash_bytes(&body).to_hex();
+                if actual != hex {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 8\r\nConnection: close\r\n\r\nmismatch",
+                    );
+                    return Some(());
+                }
+                if let Ok(mut map) = store.lock() {
+                    map.insert(hex.to_owned(), body);
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+            "GET" => {
+                let found = store.lock().ok().and_then(|m| m.get(hex).cloned());
+                if let Some(bytes) = found {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&bytes);
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+            _ => {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        }
+        Some(())
+    }
+
+    fn locate_kiln2_binary() -> Result<PathBuf, Box<dyn Error>> {
+        if let Some(explicit) = std::env::var_os("KILN2_BIN") {
+            let p = PathBuf::from(explicit);
+            if p.is_file() {
+                return Ok(p);
+            }
+        }
+        let current = std::env::current_exe()?;
+        let profile_dir = current
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| err_msg("cannot resolve cargo profile dir from current_exe"))?;
+        let candidate = profile_dir.join("kiln2");
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        let root = discover_workspace_root(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+        let status = Command::new("cargo")
+            .arg("build")
+            .arg("--manifest-path")
+            .arg(root.join("Cargo.toml"))
+            .arg("-p")
+            .arg("kiln-cli")
+            .arg("--bin")
+            .arg("kiln2")
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .status()?;
+        if !status.success() {
+            return Err(err_msg(format!(
+                "failed to build kiln2 binary for differential oracle: {status}"
+            )));
+        }
+        if candidate.is_file() {
+            Ok(candidate)
+        } else {
+            Err(err_msg(format!(
+                "kiln2 binary not found at {}",
+                candidate.display()
+            )))
+        }
+    }
+
+    struct LiveKilnServer {
+        addr: SocketAddr,
+        child: Child,
+        token: String,
+    }
+
+    impl LiveKilnServer {
+        fn spawn(
+            temp_dir: &Path,
+            cas_dir: &Path,
+            mantle_cas_url: &str,
+        ) -> Result<Self, Box<dyn Error>> {
+            let kiln2_bin = locate_kiln2_binary()?;
+            let seed_actor = SdlcDataspaceActor::new(DIFF_CLUSTER, DIFF_ACTOR_ID, 1)?;
+            let seed_snap = seed_actor.snapshot();
+            let snap_blake3 = Blake3Hex64::hash_bytes(&serde_json::to_vec(&seed_snap)?).to_wire();
+            let log_digest = Blake3Hex64::hash_bytes(b"wave49-diff-oracle-genesis-log").to_wire();
+            let seed_env = json!({
+                "schema": "molten-raft-runtime.edge.v1",
+                "cluster_id": DIFF_CLUSTER,
+                "generation": 1,
+                "leader_node_id": "diff-leader",
+                "hard_state": {
+                    "term": 1,
+                    "voted_for": "diff-leader",
+                    "commit_index": 1,
+                    "applied_index": 1,
+                    "prevote_enabled": true,
+                    "transfer_leadership_supported": true,
+                    "storage_backend": "redb",
+                    "quorum": "healthy",
+                    "current_term": 1,
+                    "leader_id": "diff-leader",
+                    "leader_lease_until_ms": 0
+                },
+                "log_digest": log_digest,
+                "snapshot_blake3": snap_blake3,
+                "snapshot": seed_snap,
+                "non_claims": ["wave 49 differential seed does not prove WAN partition tolerance"]
+            });
+
+            let seed_path = temp_dir.join("seed.json");
+            let redb_path = temp_dir.join("state.redb");
+            let token_path = temp_dir.join("write.token");
+            fs::write(&seed_path, serde_json::to_vec(&seed_env)?)?;
+            fs::write(&token_path, WRITE_TOKEN)?;
+            fs::create_dir_all(cas_dir)?;
+
+            let probe = TcpListener::bind("127.0.0.1:0")?;
+            let addr = probe.local_addr()?;
+            drop(probe);
+
+            let peer_id = Blake3Hex64::hash_bytes(b"wave49-diff-peer-id").to_hex();
+            let local_id = Blake3Hex64::hash_bytes(b"wave49-diff-local-id").to_hex();
+            let fabric_peer = format!("iroh://{peer_id}@10.42.0.12:7781");
+
+            let child = Command::new(&kiln2_bin)
+                .arg("--cluster")
+                .arg(DIFF_CLUSTER)
+                .arg("--fabric-peer")
+                .arg(&fabric_peer)
+                .arg("fleet-serve")
+                .arg("--bind")
+                .arg(addr.to_string())
+                .arg("--role")
+                .arg("leader")
+                .arg("--generation")
+                .arg("1")
+                .arg("--max-requests")
+                .arg("0")
+                .arg("--redb-db-path")
+                .arg(&redb_path)
+                .arg("--redb-snapshot-path")
+                .arg(&seed_path)
+                .arg("--cas-dir")
+                .arg(cas_dir)
+                .arg("--mantle-cas-url")
+                .arg(mantle_cas_url)
+                .arg("--peer-trust-root")
+                .arg(&peer_id)
+                .arg("--local-node-id")
+                .arg(&local_id)
+                .arg("--local-write-token-file")
+                .arg(&token_path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+
+            let mut srv = Self {
+                addr,
+                child,
+                token: WRITE_TOKEN.to_owned(),
+            };
+            srv.wait_ready()?;
+            Ok(srv)
+        }
+
+        fn wait_ready(&mut self) -> TestResult {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline {
+                if let Some(status) = self.child.try_wait()? {
+                    return Err(err_msg(format!(
+                        "kiln2 fleet-serve exited prematurely during startup: {status}"
+                    )));
+                }
+                if let Ok((200, _)) = self.request("GET", "/v1/health", None, "application/json") {
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(err_msg(
+                "timed out waiting for live kiln2 fleet-serve /v1/health",
+            ))
+        }
+
+        fn request(
+            &self,
+            method: &str,
+            path: &str,
+            body: Option<&[u8]>,
+            content_type: &str,
+        ) -> Result<(u16, Vec<u8>), Box<dyn Error>> {
+            let mut stream = TcpStream::connect_timeout(&self.addr, Duration::from_secs(3))?;
+            stream.set_nodelay(true)?;
+            stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+
+            let auth = if method == "POST" {
+                format!("Authorization: Bearer {}\r\n", self.token)
+            } else {
+                String::new()
+            };
+            let body_hdrs = body.map_or_else(String::new, |b| {
+                format!(
+                    "Content-Type: {content_type}\r\nContent-Length: {}\r\n",
+                    b.len()
+                )
+            });
+            let req = format!(
+                "{method} {path} HTTP/1.1\r\nHost: {}\r\n{auth}{body_hdrs}Connection: close\r\n\r\n",
+                self.addr
+            );
+            stream.write_all(req.as_bytes())?;
+            if let Some(b) = body {
+                stream.write_all(b)?;
+            }
+
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw)?;
+            let hdr_end = raw
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map(|p| p + 4)
+                .ok_or_else(|| err_msg("malformed HTTP response from kiln2 fleet-serve"))?;
+            let head = std::str::from_utf8(raw.get(..hdr_end).unwrap_or(&[]))?;
+            let status = head
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|c| c.parse::<u16>().ok())
+                .ok_or_else(|| err_msg(format!("malformed HTTP status line: {head}")))?;
+            let resp_body = raw.get(hdr_end..).unwrap_or(&[]).to_vec();
+            Ok((status, resp_body))
+        }
+
+        fn json_req(
+            &self,
+            method: &str,
+            path: &str,
+            payload: Option<&Value>,
+        ) -> Result<(u16, Value), Box<dyn Error>> {
+            let encoded = payload.map(serde_json::to_vec).transpose()?;
+            let (status, bytes) =
+                self.request(method, path, encoded.as_deref(), "application/json")?;
+            let val: Value = serde_json::from_slice(&bytes).map_err(|e| {
+                err_msg(format!(
+                    "{method} {path} HTTP {status} invalid JSON: {e} body={}",
+                    String::from_utf8_lossy(&bytes)
+                ))
+            })?;
+            Ok((status, val))
+        }
+
+        fn shutdown(mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    impl Drop for LiveKilnServer {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    struct ReferenceLiveModel {
+        actor: SdlcDataspaceActor,
+    }
+
+    impl ReferenceLiveModel {
+        fn new() -> Result<Self, Box<dyn Error>> {
+            Ok(Self {
+                actor: SdlcDataspaceActor::new(DIFF_CLUSTER, DIFF_ACTOR_ID, 1)?,
+            })
+        }
+
+        fn scope_covers(outer: &ClaimScope, inner: &ClaimScope) -> bool {
+            outer.target == inner.target
+                && (outer.is_whole_target()
+                    || outer.unit == inner.unit
+                    || inner
+                        .unit
+                        .strip_prefix(outer.unit.as_str())
+                        .is_some_and(|r| r.starts_with('/')))
+        }
+
+        fn map_claim_err(err: &kiln_aspen_actors::ActorError) -> u16 {
+            match err {
+                kiln_aspen_actors::ActorError::Claim(ClaimError::NotFound(_)) => 404,
+                kiln_aspen_actors::ActorError::Claim(
+                    ClaimError::StaleFence { .. } | ClaimError::ScopeConflict { .. },
+                ) => 409,
+                _ => 400,
+            }
+        }
+
+        fn acquire(
+            &mut self,
+            session_id: &str,
+            host: &str,
+            scopes: BTreeSet<ClaimScope>,
+            lease_secs: u64,
+            now_secs: u64,
+            purpose: &str,
+        ) -> Result<ClaimLease, u16> {
+            let req = ClaimRequest {
+                holder: HolderId {
+                    session_id: session_id.to_owned(),
+                    host: host.to_owned(),
+                },
+                scopes,
+                purpose: purpose.to_owned(),
+                lease_ms: lease_secs.saturating_mul(1_000),
+                now_ms: now_secs.saturating_mul(1_000),
+                force_whole: false,
+                whole_reason: None,
+            };
+            match self.actor.apply(SdlcCommand::AcquireClaim(req)) {
+                Ok(rcpt) => match rcpt.outcome {
+                    SdlcTransitionOutcome::ClaimAcquired(lease) => Ok(lease),
+                    _ => Err(400),
+                },
+                Err(e) => Err(Self::map_claim_err(&e)),
+            }
+        }
+
+        fn touch(
+            &mut self,
+            claim_id: &str,
+            fence: u64,
+            target: &str,
+            paths: &[&str],
+        ) -> Result<ClaimLease, u16> {
+            let units: BTreeSet<ClaimScope> = paths.iter().map(|p| make_scope(target, p)).collect();
+            let cmd = SdlcCommand::RecordTouched {
+                claim_id: ClaimId(claim_id.to_owned()),
+                expected_fence: fence,
+                units,
+            };
+            match self.actor.apply(cmd) {
+                Ok(rcpt) => match rcpt.outcome {
+                    SdlcTransitionOutcome::ClaimTouched(lease) => Ok(lease),
+                    _ => Err(400),
+                },
+                Err(e) => Err(Self::map_claim_err(&e)),
+            }
+        }
+
+        fn renew(
+            &mut self,
+            claim_id: &str,
+            fence: u64,
+            extra_secs: u64,
+            now_secs: u64,
+        ) -> Result<ClaimLease, u16> {
+            let cmd = SdlcCommand::RenewClaim {
+                claim_id: ClaimId(claim_id.to_owned()),
+                expected_fence: fence,
+                extend_ms: extra_secs.saturating_mul(1_000),
+                now_ms: now_secs.saturating_mul(1_000),
+            };
+            match self.actor.apply(cmd) {
+                Ok(rcpt) => match rcpt.outcome {
+                    SdlcTransitionOutcome::ClaimRenewed(lease) => Ok(lease),
+                    _ => Err(400),
+                },
+                Err(e) => Err(Self::map_claim_err(&e)),
+            }
+        }
+
+        fn resize(
+            &mut self,
+            claim_id: &str,
+            fence: u64,
+            scopes: &BTreeSet<ClaimScope>,
+            is_widen: bool,
+        ) -> Result<ClaimLease, u16> {
+            let cid = ClaimId(claim_id.to_owned());
+            let Some(cur) = self
+                .actor
+                .claims()
+                .active_claims()
+                .find(|l| l.id == cid)
+                .cloned()
+            else {
+                return Err(404);
+            };
+            if cur.fence != fence {
+                return Err(409);
+            }
+            let new_scopes: BTreeSet<ClaimScope> = if is_widen {
+                for other in self
+                    .actor
+                    .claims()
+                    .active_claims()
+                    .filter(|c| c.id != cid && c.holder.session_id != cur.holder.session_id)
+                {
+                    if other
+                        .scopes
+                        .iter()
+                        .any(|h| scopes.iter().any(|w| h.overlaps(w)))
+                    {
+                        return Err(409);
+                    }
+                }
+                cur.scopes.union(scopes).cloned().collect()
+            } else {
+                if !scopes
+                    .iter()
+                    .all(|s| cur.scopes.iter().any(|e| Self::scope_covers(e, s)))
+                {
+                    return Err(400);
+                }
+                scopes.clone()
+            };
+            if new_scopes == cur.scopes {
+                return Ok(cur);
+            }
+            let prev_seq = self.actor.claims().next_seq();
+            let mut next_snap = self.actor.snapshot();
+            next_snap.current_fence = next_snap.current_fence.saturating_add(1);
+            next_snap.sequence = next_snap.sequence.saturating_add(1);
+            if let Some(slot) = next_snap.active_claims.iter_mut().find(|l| l.id == cid) {
+                slot.scopes = new_scopes;
+                slot.fence = next_snap.current_fence;
+            }
+            self.actor =
+                SdlcDataspaceActor::from_snapshot(&next_snap, prev_seq).map_err(|_| 400u16)?;
+            self.actor
+                .claims()
+                .active_claims()
+                .find(|l| l.id == cid)
+                .cloned()
+                .ok_or(404)
+        }
+
+        fn release(&mut self, claim_id: &str, fence: u64) -> Result<ClaimLease, u16> {
+            let cmd = SdlcCommand::ReleaseClaim {
+                claim_id: ClaimId(claim_id.to_owned()),
+                expected_fence: fence,
+            };
+            match self.actor.apply(cmd) {
+                Ok(rcpt) => match rcpt.outcome {
+                    SdlcTransitionOutcome::ClaimReleased(lease) => Ok(lease),
+                    _ => Err(400),
+                },
+                Err(e) => Err(Self::map_claim_err(&e)),
+            }
+        }
+
+        fn active_claims(&self) -> Vec<ClaimLease> {
+            self.actor.claims().active_claims().cloned().collect()
+        }
+
+        fn verify_parity_with_mutation(&self, resp: &Value, step: &str) -> TestResult {
+            let snap = self.actor.snapshot();
+            let expected_digest = snap.state_digest.to_wire();
+            let got_digest = resp
+                .get("state_digest")
+                .and_then(Value::as_str)
+                .ok_or_else(|| err_msg(format!("{step}: missing state_digest in {resp}")))?;
+            let got_seq = resp
+                .get("sequence")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| err_msg(format!("{step}: missing sequence in {resp}")))?;
+            let got_fence = resp
+                .get("current_fence")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| err_msg(format!("{step}: missing current_fence in {resp}")))?;
+
+            if got_digest != expected_digest {
+                return Err(err_msg(format!(
+                    "{step}: state_digest mismatch ref={expected_digest} live={got_digest}"
+                )));
+            }
+            if got_seq != snap.sequence {
+                return Err(err_msg(format!(
+                    "{step}: sequence mismatch ref={} live={got_seq}",
+                    snap.sequence
+                )));
+            }
+            if got_fence != snap.current_fence {
+                return Err(err_msg(format!(
+                    "{step}: current_fence mismatch ref={} live={got_fence}",
+                    snap.current_fence
+                )));
+            }
+            assert_no_overlapping_claims(&snap.active_claims, step)?;
+            Ok(())
+        }
+
+        fn verify_parity_via_health(&self, server: &LiveKilnServer, step: &str) -> TestResult {
+            let (code, health) = server.json_req("GET", "/v1/health", None)?;
+            if code != 200 {
+                return Err(err_msg(format!("{step}: /v1/health returned HTTP {code}")));
+            }
+            self.verify_parity_with_mutation(&health, step)
+        }
+    }
+
+    fn count_stale_tmp_files(dir: &Path) -> Result<usize, Box<dyn Error>> {
+        let mut count = 0usize;
+        if !dir.exists() {
+            return Ok(0);
+        }
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() {
+                count = count.saturating_add(count_stale_tmp_files(&path)?);
+            } else if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.contains(".tmp."))
+            {
+                count = count.saturating_add(1);
+            }
+        }
+        Ok(count)
+    }
+
+    fn verify_cas_put_and_get(
+        server: &LiveKilnServer,
+        mock_cas: &MockMantleCasServer,
+        cas_dir: &Path,
+        payload: &[u8],
+        expect_already_present: bool,
+        step: &str,
+    ) -> TestResult {
+        let expected_hex = Blake3Hex64::hash_bytes(payload).to_hex();
+        let shard = expected_hex.get(..2).unwrap_or("00");
+        let expected_rel = format!("objects/{shard}/{expected_hex}");
+
+        let (code, bytes) = server.request(
+            "POST",
+            "/v1/cas/put",
+            Some(payload),
+            "application/octet-stream",
+        )?;
+        if code != 200 {
+            return Err(err_msg(format!(
+                "{step}: POST /v1/cas/put returned HTTP {code}: {}",
+                String::from_utf8_lossy(&bytes)
+            )));
+        }
+        let resp: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(
+            resp.get("ok").and_then(Value::as_bool),
+            Some(true),
+            "{step}: {resp}"
+        );
+        assert_eq!(
+            resp.get("hex").and_then(Value::as_str),
+            Some(expected_hex.as_str()),
+            "{step}: {resp}"
+        );
+        assert_eq!(
+            resp.get("already_present").and_then(Value::as_bool),
+            Some(expect_already_present),
+            "{step}: {resp}"
+        );
+        assert_eq!(
+            resp.get("sharded_rel_path").and_then(Value::as_str),
+            Some(expected_rel.as_str()),
+            "{step}: {resp}"
+        );
+        assert_eq!(
+            resp.get("mantle_cas_mirrored").and_then(Value::as_bool),
+            Some(true),
+            "{step}: expected mantle_cas_mirrored=true in {resp}"
+        );
+
+        let disk_path = cas_dir.join(&expected_rel);
+        let disk_bytes = fs::read(&disk_path).map_err(|e| {
+            err_msg(format!(
+                "{step}: missing sharded CAS file {}: {e}",
+                disk_path.display()
+            ))
+        })?;
+        assert_eq!(
+            disk_bytes.as_slice(),
+            payload,
+            "{step}: disk bytes mismatch"
+        );
+
+        let mirrored = mock_cas.get_bytes(&expected_hex).ok_or_else(|| {
+            err_msg(format!(
+                "{step}: mock mantle-cas-http missing mirrored object {expected_hex}"
+            ))
+        })?;
+        assert_eq!(
+            mirrored.as_slice(),
+            payload,
+            "{step}: mirrored bytes mismatch"
+        );
+
+        let stale_tmp = count_stale_tmp_files(cas_dir)?;
+        assert_eq!(
+            stale_tmp,
+            0,
+            "{step}: found {stale_tmp} stale .tmp. files in {}",
+            cas_dir.display()
+        );
+
+        let (get_code, got_bytes) = server.request(
+            "GET",
+            &format!("/v1/cas/block/{expected_hex}"),
+            None,
+            "application/octet-stream",
+        )?;
+        assert_eq!(
+            get_code, 200,
+            "{step}: GET /v1/cas/block/{expected_hex} failed"
+        );
+        assert_eq!(
+            got_bytes.as_slice(),
+            payload,
+            "{step}: GET CAS block bytes mismatch"
+        );
+        Ok(())
+    }
+
+    fn verify_trace_export_and_replay(
+        server: &LiveKilnServer,
+        expected_final_digest: &str,
+    ) -> TestResult {
+        let (exp_code, exp_bytes) =
+            server.request("GET", "/v1/trace/export", None, "application/json")?;
+        assert_eq!(exp_code, 200, "GET /v1/trace/export failed");
+        let (rep_code, rep_bytes) = server.request(
+            "POST",
+            "/v1/trace/replay",
+            Some(&exp_bytes),
+            "application/json",
+        )?;
+        assert_eq!(
+            rep_code,
+            200,
+            "POST /v1/trace/replay failed: {}",
+            String::from_utf8_lossy(&rep_bytes)
+        );
+        let replay: Value = serde_json::from_slice(&rep_bytes)?;
+        assert_eq!(
+            replay.get("ok").and_then(Value::as_bool),
+            Some(true),
+            "trace replay ok != true: {replay}"
+        );
+        assert_eq!(
+            replay.get("merkle_chain_valid").and_then(Value::as_bool),
+            Some(true),
+            "trace replay merkle_chain_valid != true: {replay}"
+        );
+        assert_eq!(
+            replay
+                .get("preserves_evidence_valid")
+                .and_then(Value::as_bool),
+            Some(true),
+            "trace replay preserves_evidence_valid != true: {replay}"
+        );
+        assert_eq!(
+            replay.get("first_divergence_turn"),
+            Some(&Value::Null),
+            "trace replay reported divergence: {replay}"
+        );
+        assert_eq!(
+            replay.get("final_state_digest").and_then(Value::as_str),
+            Some(expected_final_digest),
+            "trace replay final_state_digest mismatch: {replay}"
+        );
+        let turns = replay
+            .get("replayed_turns")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        assert!(
+            turns >= 20,
+            "expected >= 20 replayed trace turns, got {turns}: {replay}"
+        );
+        Ok(())
+    }
+
+    fn verify_metrics_telemetry(server: &LiveKilnServer) -> TestResult {
+        let (code, metrics) = server.json_req("GET", "/v1/metrics", None)?;
+        assert_eq!(code, 200, "GET /v1/metrics failed");
+        let stages = metrics
+            .pointer("/telemetry/stages")
+            .ok_or_else(|| err_msg(format!("missing telemetry.stages in {metrics}")))?;
+        for stage in [
+            "http_parse",
+            "auth_check",
+            "state_apply",
+            "prolly_sync",
+            "redb_commit",
+            "cas_local_io",
+            "mantle_cas_http",
+            "total_request",
+        ] {
+            let count = stages
+                .get(stage)
+                .and_then(|s| s.get("count"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            assert!(
+                count > 0,
+                "expected telemetry.stages.{stage}.count > 0, got {count} in {stages}"
+            );
+        }
+
+        let top_stage = metrics
+            .pointer("/telemetry/bottleneck_summary/top_stage")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                err_msg(format!(
+                    "missing or null telemetry.bottleneck_summary.top_stage in {metrics}"
+                ))
+            })?;
+        assert!(
+            !top_stage.is_empty() && top_stage != "total_request",
+            "invalid bottleneck_summary.top_stage={top_stage} in {metrics}"
+        );
+        let ranked_len = metrics
+            .pointer("/telemetry/bottleneck_summary/ranked")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        assert!(
+            ranked_len > 0,
+            "expected non-empty telemetry.bottleneck_summary.ranked in {metrics}"
+        );
+        Ok(())
+    }
+
+    struct AcquireSpec<'a> {
+        session: &'a str,
+        host: &'a str,
+        units: &'a [&'a str],
+        lease_secs: u64,
+        now_secs: u64,
+        purpose: &'a str,
+    }
+
+    fn exec_acquire(
+        model: &mut ReferenceLiveModel,
+        server: &LiveKilnServer,
+        spec: &AcquireSpec<'_>,
+        step: &str,
+    ) -> Result<Option<ClaimLease>, Box<dyn Error>> {
+        let scopes: BTreeSet<ClaimScope> = spec
+            .units
+            .iter()
+            .map(|u| make_scope(DIFF_REPO, u))
+            .collect();
+        let req_scopes: Vec<Value> = scopes
+            .iter()
+            .map(|s| json!({"target": s.target, "unit": s.unit}))
+            .collect();
+        let body = json!({
+            "holder": {"session_id": spec.session, "host": spec.host},
+            "scopes": req_scopes,
+            "lease_secs": spec.lease_secs,
+            "now_secs": spec.now_secs,
+            "purpose": spec.purpose,
+        });
+        let ref_res = model.acquire(
+            spec.session,
+            spec.host,
+            scopes,
+            spec.lease_secs,
+            spec.now_secs,
+            spec.purpose,
+        );
+        let (code, resp) = server.json_req("POST", "/v1/claims/acquire", Some(&body))?;
+        match ref_res {
+            Ok(lease) => {
+                assert_eq!(
+                    code, 200,
+                    "{step}: expected 200 acquire, got {code}: {resp}"
+                );
+                assert_eq!(
+                    resp.pointer("/lease/id").and_then(Value::as_str),
+                    Some(lease.id.0.as_str()),
+                    "{step}: claim id mismatch"
+                );
+                assert_eq!(
+                    resp.pointer("/lease/fence").and_then(Value::as_u64),
+                    Some(lease.fence),
+                    "{step}: lease fence mismatch"
+                );
+                model.verify_parity_with_mutation(&resp, step)?;
+                Ok(Some(lease))
+            }
+            Err(expected_code) => {
+                assert_eq!(
+                    code, expected_code,
+                    "{step}: expected HTTP {expected_code}, got {code}: {resp}"
+                );
+                model.verify_parity_via_health(server, step)?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn exec_touch(
+        model: &mut ReferenceLiveModel,
+        server: &LiveKilnServer,
+        claim_id: &str,
+        fence: u64,
+        paths: &[&str],
+        step: &str,
+    ) -> TestResult {
+        let body = json!({
+            "claim_id": claim_id,
+            "fence": fence,
+            "target": DIFF_REPO,
+            "paths": paths,
+        });
+        let ref_res = model.touch(claim_id, fence, DIFF_REPO, paths);
+        let (code, resp) = server.json_req("POST", "/v1/claims/touch", Some(&body))?;
+        match ref_res {
+            Ok(_) => {
+                assert_eq!(code, 200, "{step}: expected 200 touch, got {code}: {resp}");
+                model.verify_parity_with_mutation(&resp, step)?;
+            }
+            Err(expected_code) => {
+                assert_eq!(
+                    code, expected_code,
+                    "{step}: expected HTTP {expected_code}, got {code}: {resp}"
+                );
+                model.verify_parity_via_health(server, step)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn exec_renew(
+        model: &mut ReferenceLiveModel,
+        server: &LiveKilnServer,
+        claim_id: &str,
+        fence: u64,
+        extra_secs: u64,
+        now_secs: u64,
+        step: &str,
+    ) -> Result<Option<ClaimLease>, Box<dyn Error>> {
+        let body = json!({
+            "claim_id": claim_id,
+            "fence": fence,
+            "extra_secs": extra_secs,
+            "now_secs": now_secs,
+        });
+        let ref_res = model.renew(claim_id, fence, extra_secs, now_secs);
+        let (code, resp) = server.json_req("POST", "/v1/claims/renew", Some(&body))?;
+        match ref_res {
+            Ok(lease) => {
+                assert_eq!(code, 200, "{step}: expected 200 renew, got {code}: {resp}");
+                model.verify_parity_with_mutation(&resp, step)?;
+                Ok(Some(lease))
+            }
+            Err(expected_code) => {
+                assert_eq!(
+                    code, expected_code,
+                    "{step}: expected HTTP {expected_code}, got {code}: {resp}"
+                );
+                model.verify_parity_via_health(server, step)?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn exec_resize(
+        model: &mut ReferenceLiveModel,
+        server: &LiveKilnServer,
+        claim_id: &str,
+        fence: u64,
+        units: &[&str],
+        is_widen: bool,
+        step: &str,
+    ) -> Result<Option<ClaimLease>, Box<dyn Error>> {
+        let scopes: BTreeSet<ClaimScope> = units.iter().map(|u| make_scope(DIFF_REPO, u)).collect();
+        let req_scopes: Vec<Value> = scopes
+            .iter()
+            .map(|s| json!({"target": s.target, "unit": s.unit}))
+            .collect();
+        let path = if is_widen {
+            "/v1/claims/widen"
+        } else {
+            "/v1/claims/narrow"
+        };
+        let body = json!({
+            "claim_id": claim_id,
+            "fence": fence,
+            "scopes": req_scopes,
+        });
+        let ref_res = model.resize(claim_id, fence, &scopes, is_widen);
+        let (code, resp) = server.json_req("POST", path, Some(&body))?;
+        match ref_res {
+            Ok(lease) => {
+                assert_eq!(code, 200, "{step}: expected 200 {path}, got {code}: {resp}");
+                model.verify_parity_with_mutation(&resp, step)?;
+                Ok(Some(lease))
+            }
+            Err(expected_code) => {
+                assert_eq!(
+                    code, expected_code,
+                    "{step}: expected HTTP {expected_code} on {path}, got {code}: {resp}"
+                );
+                model.verify_parity_via_health(server, step)?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn exec_release(
+        model: &mut ReferenceLiveModel,
+        server: &LiveKilnServer,
+        claim_id: &str,
+        fence: u64,
+        step: &str,
+    ) -> Result<bool, Box<dyn Error>> {
+        let body = json!({
+            "claim_id": claim_id,
+            "fence": fence,
+        });
+        let ref_res = model.release(claim_id, fence);
+        let (code, resp) = server.json_req("POST", "/v1/claims/release", Some(&body))?;
+        match ref_res {
+            Ok(_) => {
+                assert_eq!(
+                    code, 200,
+                    "{step}: expected 200 release, got {code}: {resp}"
+                );
+                model.verify_parity_with_mutation(&resp, step)?;
+                Ok(true)
+            }
+            Err(expected_code) => {
+                assert_eq!(
+                    code, expected_code,
+                    "{step}: expected HTTP {expected_code} on release, got {code}: {resp}"
+                );
+                model.verify_parity_via_health(server, step)?;
+                Ok(false)
+            }
+        }
+    }
+
+    fn run_directed_claims_phase(
+        model: &mut ReferenceLiveModel,
+        server: &LiveKilnServer,
+        sim_secs: &mut u64,
+    ) -> Result<ClaimLease, Box<dyn Error>> {
+        let c1 = exec_acquire(
+            model,
+            server,
+            &AcquireSpec {
+                session: "sess-alpha",
+                host: "host-a",
+                units: &["crates/domain"],
+                lease_secs: 600,
+                now_secs: *sim_secs,
+                purpose: "diff oracle alpha domain",
+            },
+            "step-01-acquire-alpha",
+        )?
+        .ok_or_else(|| err_msg("step-01 acquire unexpectedly failed"))?;
+        *sim_secs += 10;
+
+        let c2 = exec_acquire(
+            model,
+            server,
+            &AcquireSpec {
+                session: "sess-beta",
+                host: "host-b",
+                units: &["crates/cli"],
+                lease_secs: 600,
+                now_secs: *sim_secs,
+                purpose: "diff oracle beta cli",
+            },
+            "step-02-acquire-beta",
+        )?
+        .ok_or_else(|| err_msg("step-02 acquire unexpectedly failed"))?;
+        *sim_secs += 10;
+
+        let conflict = exec_acquire(
+            model,
+            server,
+            &AcquireSpec {
+                session: "sess-gamma",
+                host: "host-c",
+                units: &["crates/domain/claims"],
+                lease_secs: 600,
+                now_secs: *sim_secs,
+                purpose: "diff oracle conflict overlap",
+            },
+            "step-03-conflict-409",
+        )?;
+        assert!(
+            conflict.is_none(),
+            "expected 409 conflict on overlapping scope"
+        );
+
+        exec_touch(
+            model,
+            server,
+            &c1.id.0,
+            c1.fence,
+            &["crates/domain/claims.rs"],
+            "step-04-touch-c1",
+        )?;
+        exec_touch(
+            model,
+            server,
+            &c1.id.0,
+            c1.fence.saturating_add(77),
+            &["crates/domain/lib.rs"],
+            "step-05-touch-stale-409",
+        )?;
+
+        let old_c1_fence = c1.fence;
+        let c1_renewed = exec_renew(
+            model,
+            server,
+            &c1.id.0,
+            old_c1_fence,
+            900,
+            *sim_secs,
+            "step-06-renew-c1",
+        )?
+        .ok_or_else(|| err_msg("step-06 renew failed"))?;
+        *sim_secs += 10;
+        assert!(c1_renewed.fence > old_c1_fence);
+        let stale_rel = exec_release(
+            model,
+            server,
+            &c1.id.0,
+            old_c1_fence,
+            "step-07-release-stale-409",
+        )?;
+        assert!(!stale_rel, "expected stale-fence 409 on pre-renew fence");
+        run_directed_resize_phase(model, server, &c1_renewed)?;
+        Ok(c2)
+    }
+
+    fn run_directed_resize_phase(
+        model: &mut ReferenceLiveModel,
+        server: &LiveKilnServer,
+        c1_renewed: &ClaimLease,
+    ) -> TestResult {
+        let c1_widened = exec_resize(
+            model,
+            server,
+            &c1_renewed.id.0,
+            c1_renewed.fence,
+            &["crates/actors"],
+            true,
+            "step-08-widen-c1",
+        )?
+        .ok_or_else(|| err_msg("step-08 widen failed"))?;
+        let bad_widen = exec_resize(
+            model,
+            server,
+            &c1_widened.id.0,
+            c1_widened.fence,
+            &["crates/cli"],
+            true,
+            "step-09-widen-conflict-409",
+        )?;
+        assert!(bad_widen.is_none(), "expected 409 on overlapping widen");
+
+        let c1_narrowed = exec_resize(
+            model,
+            server,
+            &c1_widened.id.0,
+            c1_widened.fence,
+            &["crates/domain/claims"],
+            false,
+            "step-10-narrow-c1",
+        )?
+        .ok_or_else(|| err_msg("step-10 narrow failed"))?;
+        assert!(c1_narrowed.fence > c1_widened.fence);
+        Ok(())
+    }
+
+    fn run_directed_cas_phase(
+        server: &LiveKilnServer,
+        mock_cas: &MockMantleCasServer,
+        cas_dir: &Path,
+    ) -> TestResult {
+        let blob_a = b"wave49-cas-oracle-blob-alpha-deterministic-payload-01";
+        verify_cas_put_and_get(
+            server,
+            mock_cas,
+            cas_dir,
+            blob_a,
+            false,
+            "step-11-cas-put-a",
+        )?;
+        verify_cas_put_and_get(
+            server,
+            mock_cas,
+            cas_dir,
+            blob_a,
+            true,
+            "step-12-cas-put-a-dup",
+        )?;
+        let remote_blob = b"wave49-remote-only-mantle-cas-read-through-payload";
+        let remote_hex = Blake3Hex64::hash_bytes(remote_blob).to_hex();
+        mock_cas.insert_bytes(remote_hex.clone(), remote_blob.to_vec())?;
+        let (rt_code, rt_bytes) = server.request(
+            "GET",
+            &format!("/v1/cas/block/{remote_hex}"),
+            None,
+            "application/octet-stream",
+        )?;
+        assert_eq!(rt_code, 200, "step-13: mantle-cas read-through GET failed");
+        assert_eq!(rt_bytes.as_slice(), remote_blob);
+        assert_eq!(count_stale_tmp_files(cas_dir)?, 0);
+        Ok(())
+    }
+
+    fn run_randomized_phase(
+        model: &mut ReferenceLiveModel,
+        server: &LiveKilnServer,
+        mock_cas: &MockMantleCasServer,
+        cas_dir: &Path,
+        sim_secs: &mut u64,
+    ) -> TestResult {
+        let mut rng = DetRng::new(0x49_D1FF_0CAC_1E49);
+        let sessions = ["sess-alpha", "sess-beta", "sess-gamma", "sess-delta"];
+        let units = [
+            "crates/domain",
+            "crates/domain/claims",
+            "crates/cli",
+            "crates/actors",
+            "crates/projections",
+            "crates/conformance",
+            "crates/forge",
+        ];
+
+        for idx in 0..18usize {
+            let step = format!("step-rand-{idx:02}");
+            let op = rng.range_u64(0, 99);
+            let active = model.active_claims();
+            if op < 28 || active.is_empty() {
+                let sess = rng.pick(&sessions).copied().unwrap_or("sess-alpha");
+                let unit = rng.pick(&units).copied().unwrap_or("crates/domain");
+                let purpose = format!("seeded diff op {idx}");
+                let _ = exec_acquire(
+                    model,
+                    server,
+                    &AcquireSpec {
+                        session: sess,
+                        host: "host-rand",
+                        units: &[unit],
+                        lease_secs: 600,
+                        now_secs: *sim_secs,
+                        purpose: &purpose,
+                    },
+                    &step,
+                )?;
+                *sim_secs += 10;
+            } else if op < 44 {
+                let target = rng.pick(&active).ok_or_else(|| err_msg("empty active"))?;
+                let fence = if rng.chance(25) {
+                    target.fence.saturating_sub(1)
+                } else {
+                    target.fence
+                };
+                let touched = format!("crates/touched/file_{idx}.rs");
+                exec_touch(model, server, &target.id.0, fence, &[&touched], &step)?;
+            } else if op < 58 {
+                let target = rng.pick(&active).ok_or_else(|| err_msg("empty active"))?;
+                let fence = if rng.chance(25) {
+                    target.fence.saturating_add(5)
+                } else {
+                    target.fence
+                };
+                let _ = exec_renew(model, server, &target.id.0, fence, 720, *sim_secs, &step)?;
+                *sim_secs += 10;
+            } else if op < 72 {
+                let target = rng.pick(&active).ok_or_else(|| err_msg("empty active"))?;
+                let extra_unit = rng.pick(&units).copied().unwrap_or("crates/forge");
+                let _ = exec_resize(
+                    model,
+                    server,
+                    &target.id.0,
+                    target.fence,
+                    &[extra_unit],
+                    true,
+                    &step,
+                )?;
+            } else if op < 82 {
+                let target = rng.pick(&active).ok_or_else(|| err_msg("empty active"))?;
+                if let Some(first_scope) = target.scopes.iter().next() {
+                    let narrowed = format!("{}/sub{idx}", first_scope.unit);
+                    let _ = exec_resize(
+                        model,
+                        server,
+                        &target.id.0,
+                        target.fence,
+                        &[&narrowed],
+                        false,
+                        &step,
+                    )?;
+                }
+            } else if op < 92 {
+                let payload = format!("wave49-seeded-cas-blob-{idx}-{}", rng.next_u64());
+                verify_cas_put_and_get(
+                    server,
+                    mock_cas,
+                    cas_dir,
+                    payload.as_bytes(),
+                    false,
+                    &step,
+                )?;
+            } else {
+                let target = rng.pick(&active).ok_or_else(|| err_msg("empty active"))?;
+                let _ = exec_release(model, server, &target.id.0, target.fence, &step)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn run_drain_phase(model: &mut ReferenceLiveModel, server: &LiveKilnServer) -> TestResult {
+        for (i, lease) in model.active_claims().into_iter().enumerate() {
+            assert!(exec_release(
+                model,
+                server,
+                &lease.id.0,
+                lease.fence,
+                &format!("step-cleanup-release-{i}")
+            )?);
+        }
+        assert!(model.active_claims().is_empty());
+
+        let (claims_code, claims_val) = server.json_req("GET", "/v1/claims", None)?;
+        assert_eq!(claims_code, 200);
+        assert_eq!(
+            claims_val.get("total_active").and_then(Value::as_u64),
+            Some(0),
+            "expected zero leaked active claims on live server: {claims_val}"
+        );
+        model.verify_parity_via_health(server, "step-final-drained")
+    }
+
+    fn run_seeded_mixed_schedule(
+        model: &mut ReferenceLiveModel,
+        server: &LiveKilnServer,
+        mock_cas: &MockMantleCasServer,
+        cas_dir: &Path,
+    ) -> TestResult {
+        let mut sim_secs = 1_800_000_000u64;
+        let c2 = run_directed_claims_phase(model, server, &mut sim_secs)?;
+        run_directed_cas_phase(server, mock_cas, cas_dir)?;
+        assert!(exec_release(
+            model,
+            server,
+            &c2.id.0,
+            c2.fence,
+            "step-14-release-c2"
+        )?);
+        run_randomized_phase(model, server, mock_cas, cas_dir, &mut sim_secs)?;
+        run_drain_phase(model, server)
+    }
+
+    pub fn run() -> TestResult {
+        let temp = TempDirGuard::new("kiln2-w49-diff-oracle")?;
+        let cas_dir = temp.path().join("cas");
+        let mock_cas = MockMantleCasServer::start()?;
+        let server = LiveKilnServer::spawn(temp.path(), &cas_dir, &mock_cas.base_url())?;
+        let mut model = ReferenceLiveModel::new()?;
+
+        model.verify_parity_via_health(&server, "step-00-genesis")?;
+        run_seeded_mixed_schedule(&mut model, &server, &mock_cas, &cas_dir)?;
+
+        let final_digest = model.actor.snapshot().state_digest.to_wire();
+        verify_trace_export_and_replay(&server, &final_digest)?;
+        verify_metrics_telemetry(&server)?;
+
+        assert_eq!(
+            count_stale_tmp_files(&cas_dir)?,
+            0,
+            "expected 0 stale .tmp. files in cas_dir before shutdown"
+        );
+        server.shutdown();
+        drop(mock_cas);
+        let temp_path = temp.path().to_path_buf();
+        drop(temp);
+        assert!(
+            !temp_path.exists(),
+            "temp dir was not deleted on exit: {}",
+            temp_path.display()
+        );
+        Ok(())
+    }
+}
+
+#[test]
+fn wave49_differential_domain_vs_live_server_claims_and_cas_oracle() -> TestResult {
+    live_diff_oracle::run()
+}

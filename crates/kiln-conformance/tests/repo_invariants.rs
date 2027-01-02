@@ -14,12 +14,12 @@ use kiln_conformance::{
     check_mantle_ncl_invariants, check_pqc_signature_manifest_invariants,
     check_pqc_transport_manifest_invariants, collect_production_rust_files,
     count_workspace_production_loc, discover_workspace_root, expected_incident_mneme_guard_id,
-    find_forbidden_crates_in_lockfile, find_forbidden_crates_in_manifest, find_forbidden_nix_files,
-    find_forbidden_script_files, find_forbidden_shell_glue_in_workflow, find_lean_proof_holes,
-    find_placeholder_digests_in_workflow, find_ssh_urls_in_lockfile, parse_workspace_members,
-    scan_production_rust_hygiene, verify_aspen_native_manifest, verify_bao_cas_and_cairn_native,
-    verify_cairn_only_self_build, verify_cockpit_gui_dto_contract, verify_cohort_pins_parity,
-    verify_deny_toml_crypto_bans, verify_dylint_and_clippy_configs,
+    extract_production_lines, find_forbidden_crates_in_lockfile, find_forbidden_crates_in_manifest,
+    find_forbidden_nix_files, find_forbidden_script_files, find_forbidden_shell_glue_in_workflow,
+    find_lean_proof_holes, find_placeholder_digests_in_workflow, find_ssh_urls_in_lockfile,
+    parse_workspace_members, scan_production_rust_hygiene, verify_aspen_native_manifest,
+    verify_bao_cas_and_cairn_native, verify_cairn_only_self_build, verify_cockpit_gui_dto_contract,
+    verify_cohort_pins_parity, verify_deny_toml_crypto_bans, verify_dylint_and_clippy_configs,
     verify_incident_guard_ingestion, verify_kamacite_mneme_and_rsi_native,
     verify_lattice_native_workflows, verify_mantle_native_manifest, verify_ouroboros_workflows,
     verify_pqc_crypto_agility_invariants, verify_repo_scaffolding,
@@ -1066,8 +1066,9 @@ fn trace_replay_handles_compute_reserve_and_large_capsules() -> Result<(), Confo
             )
         })?;
     assert!(
-        replay_fn.contains("\"compute_reserve\""),
-        "replay_one_turn must explicitly handle \"compute_reserve\" turns"
+        replay_fn.contains("\"compute_reserve\"")
+            || replay_fn.contains("TraceTurnKind::ComputeReserve"),
+        "replay_one_turn must explicitly handle compute_reserve turns"
     );
 
     assert!(
@@ -1212,6 +1213,228 @@ fn sovereign_worker_forbids_github_pr_creation() -> Result<(), ConformanceError>
     assert_eq!(
         evaluate_cairn_executability(clean_rust_tasks, "Pure Rust Cairn without Nix or GH CI."),
         ExecutabilityVerdict::Executable { unchecked_tasks: 2 }
+    );
+    Ok(())
+}
+
+fn contains_macro_call(tokens: &str, macro_name: &str) -> bool {
+    let needle = format!("{macro_name}!(");
+    let mut offset = 0usize;
+    while let Some(slice) = tokens.get(offset..) {
+        let Some(pos) = slice.find(&needle) else {
+            return false;
+        };
+        let abs = offset.saturating_add(pos);
+        let prev_is_ident = abs
+            .checked_sub(1)
+            .and_then(|i| tokens.as_bytes().get(i))
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+        if !prev_is_ident {
+            return true;
+        }
+        offset = abs.saturating_add(needle.len());
+    }
+    false
+}
+
+fn scan_tigerstyle_prod_panics(path: &Path, source: &str) -> Vec<String> {
+    let unwrap_call = concat!(".un", "wrap(");
+    let expect_call = concat!(".ex", "pect(");
+    let panic_macro = concat!("pan", "ic");
+    let todo_macro = concat!("to", "do");
+    let unimpl_macro = concat!("unimplem", "ented");
+
+    let mut hits = Vec::new();
+    for line in extract_production_lines(source) {
+        let tokens = line.code_tokens_only.as_str();
+        for (rule, matched) in [
+            (unwrap_call, tokens.contains(unwrap_call)),
+            (expect_call, tokens.contains(expect_call)),
+            ("panic!(", contains_macro_call(tokens, panic_macro)),
+            ("todo!(", contains_macro_call(tokens, todo_macro)),
+            ("unimplemented!(", contains_macro_call(tokens, unimpl_macro)),
+        ] {
+            if matched {
+                hits.push(format!(
+                    "{}:{}: forbidden `{rule}` in production code",
+                    path.display(),
+                    line.line_number
+                ));
+            }
+        }
+    }
+    hits
+}
+
+#[test]
+fn wave49_tigerstyle_zero_prod_unwrap_expect_panic() -> Result<(), ConformanceError> {
+    // Negative-DENY self-test: verify banned constructs in production lines are caught,
+    // while identical constructs inside #[cfg(test)] are ignored.
+    let synthetic = format!(
+        "\
+pub fn prod_bad(x: Option<u64>) -> u64 {{
+    let a = x{u});
+    let b = x{e}\"boom\");
+    {p}\"nope\");
+    {t});
+    {ui});
+    a + b
+}}
+#[cfg(test)]
+mod tests {{
+    fn allowed_in_tests(x: Option<u64>) -> u64 {{
+        let a = x{u});
+        let b = x{e}\"ok\");
+        if a == 0 {{ {p}\"ok\"); }}
+        if b == 0 {{ {t}); }}
+        if a == b {{ {ui}); }}
+        a
+    }}
+}}
+",
+        u = concat!(".un", "wrap("),
+        e = concat!(".ex", "pect("),
+        p = concat!("pan", "ic!("),
+        t = concat!("to", "do!("),
+        ui = concat!("unimplem", "ented!("),
+    );
+    let synth_hits = scan_tigerstyle_prod_panics(Path::new("synthetic_tigerstyle.rs"), &synthetic);
+    assert_eq!(
+        synth_hits.len(),
+        5,
+        "expected synthetic TigerStyle scanner to catch all 5 prod panic forms: {synth_hits:?}"
+    );
+
+    let root = workspace_root()?;
+    let files = collect_production_rust_files(&root)?;
+    assert!(
+        !files.is_empty(),
+        "expected workspace production Rust files"
+    );
+
+    let mut violations = Vec::new();
+    for file in files {
+        if file.file_name().and_then(|n| n.to_str()) == Some("tests.rs") {
+            continue;
+        }
+        let src = fs::read_to_string(&file).map_err(|err| ConformanceError::Io {
+            path: file.clone(),
+            message: err.to_string(),
+        })?;
+        violations.extend(scan_tigerstyle_prod_panics(&file, &src));
+    }
+    assert!(
+        violations.is_empty(),
+        "TigerStyle violation: non-test production Rust must contain ZERO .unwrap(/expect(/panic!(/todo!(/unimplemented!(: {violations:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn wave49_lockfree_telemetry_and_ten_otel_stages() -> Result<(), ConformanceError> {
+    let telemetry_rs = read_repo_file("crates/kiln-cli/src/telemetry.rs")?;
+    let prod_lines = extract_production_lines(&telemetry_rs);
+    let prod_tokens: String = prod_lines
+        .iter()
+        .map(|l| l.code_tokens_only.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let prod_code: String = prod_lines
+        .iter()
+        .map(|l| l.code_no_comments.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    assert!(
+        !telemetry_rs.contains("std::sync::Mutex")
+            && !telemetry_rs.contains("tokio::sync::Mutex")
+            && !prod_tokens.contains("Mutex"),
+        "crates/kiln-cli/src/telemetry.rs must be 100% lock-free with ZERO Mutex"
+    );
+
+    let stage_enum_body = prod_tokens
+        .split("enum ComponentStage")
+        .nth(1)
+        .and_then(|rest| rest.split_once('{').map(|(_, b)| b))
+        .and_then(|rest| rest.split_once('}').map(|(b, _)| b))
+        .ok_or_else(|| {
+            ConformanceError::InvariantViolation(
+                "crates/kiln-cli/src/telemetry.rs missing `enum ComponentStage { ... }`".into(),
+            )
+        })?;
+
+    let expected_stages = [
+        "HttpParse",
+        "AuthCheck",
+        "ActorQueue",
+        "StateApply",
+        "ProllySync",
+        "RedbCommit",
+        "IrohReplicate",
+        "CasLocalIo",
+        "MantleCasHttp",
+        "TotalRequest",
+    ];
+    let mut last_pos = 0usize;
+    for variant in expected_stages {
+        let Some(rel_pos) = stage_enum_body
+            .get(last_pos..)
+            .and_then(|s| s.find(variant))
+        else {
+            return Err(ConformanceError::InvariantViolation(format!(
+                "ComponentStage missing or out-of-order variant `{variant}` in: {stage_enum_body}"
+            )));
+        };
+        last_pos = last_pos
+            .saturating_add(rel_pos)
+            .saturating_add(variant.len());
+    }
+
+    assert!(
+        prod_code.contains("\"bottleneck_summary\""),
+        "crates/kiln-cli/src/telemetry.rs must emit `bottleneck_summary` in snapshot_json"
+    );
+    Ok(())
+}
+
+#[test]
+fn wave49_typed_trace_turn_kind_and_write_authority_mode() -> Result<(), ConformanceError> {
+    let server_rs = read_repo_file("crates/kiln-cli/src/server.rs")?;
+    let prod_lines = extract_production_lines(&server_rs);
+    let prod_tokens: String = prod_lines
+        .iter()
+        .map(|l| l.code_tokens_only.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    assert!(
+        prod_tokens.contains("enum TraceTurnKind"),
+        "crates/kiln-cli/src/server.rs must define `enum TraceTurnKind`"
+    );
+
+    let trace_rec_body = prod_tokens
+        .split("pub TraceTurnRecord")
+        .nth(1)
+        .or_else(|| prod_tokens.split("struct TraceTurnRecord").nth(1))
+        .and_then(|rest| rest.split_once('{').map(|(_, b)| b))
+        .and_then(|rest| rest.split_once('}').map(|(b, _)| b))
+        .ok_or_else(|| {
+            ConformanceError::InvariantViolation(
+                "crates/kiln-cli/src/server.rs missing `TraceTurnRecord { ... }` definition".into(),
+            )
+        })?;
+    assert!(
+        trace_rec_body.contains("pub kind: TraceTurnKind"),
+        "TraceTurnRecord must use `pub kind: TraceTurnKind`, found: {trace_rec_body}"
+    );
+    assert!(
+        !trace_rec_body.contains("pub kind: String"),
+        "TraceTurnRecord must NOT use untyped `pub kind: String`"
+    );
+
+    assert!(
+        prod_tokens.contains("enum WriteAuthorityMode"),
+        "crates/kiln-cli/src/server.rs must define `enum WriteAuthorityMode`"
     );
     Ok(())
 }

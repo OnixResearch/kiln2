@@ -1,17 +1,24 @@
+use std::collections::VecDeque;
 use std::sync::{
-    Mutex,
+    Arc, OnceLock,
     atomic::{AtomicU64, Ordering::Relaxed},
 };
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use tokio::sync::{mpsc, watch};
 
 use crate::commands::def_fns;
 
 def_fns! {
     pub const MAX_RETAINED_SPANS: usize = 256;
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)] #[serde(rename_all = "snake_case")] #[repr(usize)] pub enum ComponentStage { HttpParse, AuthCheck, ActorQueue, StateApply, RedbCommit, IrohReplicate, TotalRequest }
-    impl ComponentStage { pub const fn index(self) -> usize { self as usize } }
+    pub const SPAN_ACTOR_CAPACITY: usize = 512;
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)] #[serde(rename_all = "snake_case")] #[repr(usize)] pub enum ComponentStage { HttpParse, AuthCheck, ActorQueue, StateApply, ProllySync, RedbCommit, IrohReplicate, CasLocalIo, MantleCasHttp, TotalRequest }
+    impl ComponentStage {
+        pub const ALL: [Self; 10] = [Self::HttpParse, Self::AuthCheck, Self::ActorQueue, Self::StateApply, Self::ProllySync, Self::RedbCommit, Self::IrohReplicate, Self::CasLocalIo, Self::MantleCasHttp, Self::TotalRequest];
+        pub const fn index(self) -> usize { self as usize }
+        pub const fn as_str(self) -> &'static str { match self { Self::HttpParse => "http_parse", Self::AuthCheck => "auth_check", Self::ActorQueue => "actor_queue", Self::StateApply => "state_apply", Self::ProllySync => "prolly_sync", Self::RedbCommit => "redb_commit", Self::IrohReplicate => "iroh_replicate", Self::CasLocalIo => "cas_local_io", Self::MantleCasHttp => "mantle_cas_http", Self::TotalRequest => "total_request" } }
+    }
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)] pub struct StageLatencySummary { pub count: u64, pub avg_us: u64, pub p50_us: u64, pub p95_us: u64, pub p99_us: u64, pub max_us: u64 }
     #[derive(Default)] pub struct StageHistogram { buckets: [AtomicU64; 24], count: AtomicU64, sum: AtomicU64, max: AtomicU64 }
     impl StageHistogram {
@@ -19,14 +26,16 @@ def_fns! {
         pub fn snapshot(&self) -> StageLatencySummary { let (c, m) = (self.count.load(Relaxed), self.max.load(Relaxed)); if c == 0 { return StageLatencySummary::default(); } let p = |q: u128| { let (t, mut a) = ((u128::from(c) * q).div_ceil(100), 0u128); for (i, b) in self.buckets.iter().enumerate() { a += u128::from(b.load(Relaxed)); if a >= t { let lim = if i < 23 { (1u64 << i).min(m) } else { m }; return u64::from(i > 0) * lim; } } m }; StageLatencySummary { count: c, avg_us: self.sum.load(Relaxed) / c, p50_us: p(50), p95_us: p(95), p99_us: p(99), max_us: m } }
     }
     #[derive(Debug, Clone, PartialEq, Eq, Serialize)] pub struct OtelSpan { pub trace_id: String, pub span_id: String, pub parent_span_id: Option<String>, pub name: String, pub stage: ComponentStage, pub start_unix_ns: u64, pub duration_us: u64, pub status_code: String, pub attributes: Value }
-    pub struct TelemetryRegistry { stages: [StageHistogram; 7], spans: [Mutex<Option<OtelSpan>>; MAX_RETAINED_SPANS], span_cursor: AtomicU64, seq: AtomicU64 }
-    impl Default for TelemetryRegistry { fn default() -> Self { Self { stages: std::array::from_fn(|_| StageHistogram::default()), spans: std::array::from_fn(|_| Mutex::new(None)), span_cursor: AtomicU64::new(0), seq: AtomicU64::new(0) } } }
+    fn push_span_to_watch(tx: &watch::Sender<Arc<VecDeque<OtelSpan>>>, span: OtelSpan) { tx.send_modify(|arc| { let ring = Arc::make_mut(arc); while ring.len() >= MAX_RETAINED_SPANS { let _ = ring.pop_front(); } ring.push_back(span); }); }
+    pub struct TelemetryRegistry { stages: [StageHistogram; 10], spans_tx: Arc<watch::Sender<Arc<VecDeque<OtelSpan>>>>, span_actor_tx: OnceLock<mpsc::Sender<OtelSpan>>, seq: AtomicU64 }
+    impl Default for TelemetryRegistry { fn default() -> Self { let (spans_tx, _) = watch::channel(Arc::new(VecDeque::with_capacity(MAX_RETAINED_SPANS))); let reg = Self { stages: std::array::from_fn(|_| StageHistogram::default()), spans_tx: Arc::new(spans_tx), span_actor_tx: OnceLock::new(), seq: AtomicU64::new(0) }; let _ = reg.spawn_span_actor(); reg } }
     impl TelemetryRegistry {
+        pub fn spawn_span_actor(&self) -> bool { let Ok(handle) = tokio::runtime::Handle::try_current() else { return false; }; let mut started = false; let _ = self.span_actor_tx.get_or_init(|| { let (tx, mut rx) = mpsc::channel::<OtelSpan>(SPAN_ACTOR_CAPACITY); let wtx = Arc::clone(&self.spans_tx); handle.spawn(async move { while let Some(span) = rx.recv().await { push_span_to_watch(&wtx, span); } }); started = true; tx }); started }
         pub fn record_stage(&self, stage: ComponentStage, duration_us: u64) { if let Some(h) = self.stages.get(stage.index()) { h.record_us(duration_us); } }
-        pub fn record_span(&self, span: OtelSpan) { let idx = usize::try_from(self.span_cursor.fetch_add(1, Relaxed) % (MAX_RETAINED_SPANS as u64)).unwrap_or(0); if let Some(slot) = self.spans.get(idx) && let Ok(mut g) = slot.try_lock() { *g = Some(span); } }
+        pub fn record_span(&self, span: OtelSpan) { if let Some(tx) = self.span_actor_tx.get() { if let Err(mpsc::error::TrySendError::Full(s) | mpsc::error::TrySendError::Closed(s)) = tx.try_send(span) { push_span_to_watch(&self.spans_tx, s); } } else { push_span_to_watch(&self.spans_tx, span); } }
         pub fn parse_or_new_traceparent(&self, hdr: Option<&str>) -> (String, String, Option<String>, String) { let id = || self.seq.fetch_add(1, Relaxed).wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15).max(1); let ok = |s: &str, l: usize, nz: bool| s.len() == l && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) && (!nz || s.bytes().any(|b| b != b'0')); let (sid, p): (String, Vec<_>) = (format!("{:016x}", id()), hdr.unwrap_or("").trim().split('-').collect()); let (tid, pid, fl) = match p.as_slice() { ["00", t, s, f] if ok(t, 32, true) && ok(s, 16, true) && ok(f, 2, false) => ((*t).to_owned(), Some((*s).to_owned()), *f), _ => (format!("{:016x}{:016x}", id(), id()), None, "01") }; let tp = format!("00-{tid}-{sid}-{fl}"); (tid, sid, pid, tp) }
-        pub fn snapshot_json(&self) -> Value { let m: Map<String, Value> = "http_parse,auth_check,actor_queue,state_apply,redb_commit,iroh_replicate,total_request".split(',').zip(&self.stages).map(|(k, h)| (k.into(), json!(h.snapshot()))).collect(); let n = usize::try_from(self.span_cursor.load(Relaxed)).unwrap_or(MAX_RETAINED_SPANS).min(MAX_RETAINED_SPANS); json!({"schema": "kiln2.telemetry.v1", "max_retained_spans": MAX_RETAINED_SPANS, "retained_spans": n, "stages": m}) }
-        pub fn otel_spans_json(&self) -> Value { let cur = self.span_cursor.load(Relaxed); let (len, start) = (usize::try_from(cur).unwrap_or(MAX_RETAINED_SPANS).min(MAX_RETAINED_SPANS), if cur >= MAX_RETAINED_SPANS as u64 { usize::try_from(cur % (MAX_RETAINED_SPANS as u64)).unwrap_or(0) } else { 0 }); let mut s = Vec::with_capacity(len); for o in 0..len { let i = (start + o) % MAX_RETAINED_SPANS; if let Some(slot) = self.spans.get(i) && let Ok(g) = slot.try_lock() && let Some(sp) = g.as_ref() { s.push(sp.clone()); } } json!({"schema": "kiln2.otel.spans.v1", "max_retained_spans": MAX_RETAINED_SPANS, "count": s.len(), "spans": s}) }
+        pub fn snapshot_json(&self) -> Value { let (mut m, mut ranked_raw): (Map<String, Value>, Vec<(&str, StageLatencySummary)>) = (Map::new(), Vec::new()); for (stage, h) in ComponentStage::ALL.iter().zip(&self.stages) { let (k, s) = (stage.as_str(), h.snapshot()); m.insert(k.to_owned(), json!(s)); if *stage != ComponentStage::TotalRequest && s.count > 0 { ranked_raw.push((k, s)); } } ranked_raw.sort_by(|(ka, a), (kb, b)| b.p95_us.cmp(&a.p95_us).then_with(|| b.avg_us.cmp(&a.avg_us)).then_with(|| ka.cmp(kb))); let (top_stage, top_p95_us, top_avg_us) = ranked_raw.first().map_or((None, 0, 0), |(k, s)| (Some((*k).to_owned()), s.p95_us, s.avg_us)); let ranked: Vec<Value> = ranked_raw.into_iter().map(|(k, s)| json!({"stage": k, "p95_us": s.p95_us, "avg_us": s.avg_us, "count": s.count})).collect(); let n = self.spans_tx.borrow().len(); json!({"schema": "kiln2.telemetry.v1", "max_retained_spans": MAX_RETAINED_SPANS, "retained_spans": n, "stages": m, "bottleneck_summary": {"top_stage": top_stage, "top_p95_us": top_p95_us, "top_avg_us": top_avg_us, "ranked": ranked}}) }
+        pub fn otel_spans_json(&self) -> Value { let snap = Arc::clone(&self.spans_tx.borrow()); json!({"schema": "kiln2.otel.spans.v1", "max_retained_spans": MAX_RETAINED_SPANS, "count": snap.len(), "spans": snap.as_ref()}) }
     }
 }
 
@@ -129,16 +138,23 @@ mod tests {
     fn registry_stages_and_bounded_ring_eviction() {
         let reg = TelemetryRegistry::default();
         let all = [
-            ComponentStage::HttpParse,
-            ComponentStage::AuthCheck,
-            ComponentStage::ActorQueue,
-            ComponentStage::StateApply,
-            ComponentStage::RedbCommit,
-            ComponentStage::IrohReplicate,
-            ComponentStage::TotalRequest,
+            (ComponentStage::HttpParse, "http_parse"),
+            (ComponentStage::AuthCheck, "auth_check"),
+            (ComponentStage::ActorQueue, "actor_queue"),
+            (ComponentStage::StateApply, "state_apply"),
+            (ComponentStage::ProllySync, "prolly_sync"),
+            (ComponentStage::RedbCommit, "redb_commit"),
+            (ComponentStage::IrohReplicate, "iroh_replicate"),
+            (ComponentStage::CasLocalIo, "cas_local_io"),
+            (ComponentStage::MantleCasHttp, "mantle_cas_http"),
+            (ComponentStage::TotalRequest, "total_request"),
         ];
-        for (idx, stage) in all.iter().enumerate() {
+        assert_eq!(all.len(), ComponentStage::ALL.len());
+        for (idx, (stage, expected_name)) in all.iter().enumerate() {
             assert_eq!(stage.index(), idx);
+            assert_eq!(ComponentStage::ALL.get(idx).copied(), Some(*stage));
+            assert_eq!(stage.as_str(), *expected_name);
+            assert_eq!(json!(stage).as_str(), Some(*expected_name));
             reg.record_stage(*stage, (idx as u64 + 1) * 10);
         }
 
@@ -162,20 +178,24 @@ mod tests {
             snap.get("retained_spans").and_then(Value::as_u64),
             Some(MAX_RETAINED_SPANS as u64)
         );
-        assert_eq!(
-            snap.get("stages")
-                .and_then(|s| s.get("http_parse"))
-                .and_then(|h| h.get("count"))
-                .and_then(Value::as_u64),
-            Some(1)
-        );
-        assert_eq!(
-            snap.get("stages")
-                .and_then(|s| s.get("total_request"))
-                .and_then(|h| h.get("max_us"))
-                .and_then(Value::as_u64),
-            Some(70)
-        );
+        for (idx, (_, name)) in all.iter().enumerate() {
+            assert_eq!(
+                snap.get("stages")
+                    .and_then(|s| s.get(*name))
+                    .and_then(|h| h.get("count"))
+                    .and_then(Value::as_u64),
+                Some(1),
+                "missing or wrong count for stage {name}"
+            );
+            assert_eq!(
+                snap.get("stages")
+                    .and_then(|s| s.get(*name))
+                    .and_then(|h| h.get("max_us"))
+                    .and_then(Value::as_u64),
+                Some((idx as u64 + 1) * 10),
+                "wrong max_us for stage {name}"
+            );
+        }
 
         let spans_doc = reg.otel_spans_json();
         assert_eq!(
@@ -199,5 +219,200 @@ mod tests {
                 Some(format!("span-{}", total_pushed - 1).as_str())
             );
         }
+    }
+
+    #[test]
+    fn bottleneck_summary_ranks_non_total_stages_by_p95_then_avg() {
+        let reg = TelemetryRegistry::default();
+
+        // Empty and total_request-only snapshots must yield empty bottleneck ranking.
+        let empty_bs = reg.snapshot_json();
+        assert_eq!(
+            empty_bs
+                .get("bottleneck_summary")
+                .and_then(|b| b.get("top_stage")),
+            Some(&Value::Null)
+        );
+        assert_eq!(
+            empty_bs
+                .get("bottleneck_summary")
+                .and_then(|b| b.get("ranked"))
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(0)
+        );
+
+        reg.record_stage(ComponentStage::TotalRequest, 50_000);
+        let total_only = reg.snapshot_json();
+        assert_eq!(
+            total_only
+                .get("bottleneck_summary")
+                .and_then(|b| b.get("top_stage")),
+            Some(&Value::Null)
+        );
+        assert_eq!(
+            total_only
+                .get("bottleneck_summary")
+                .and_then(|b| b.get("ranked"))
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(0)
+        );
+
+        // MantleCasHttp has highest p95 (512us bucket, max 600).
+        reg.record_stage(ComponentStage::MantleCasHttp, 600);
+        // ProllySync and RedbCommit tie on p95 (both bucket 256 -> p95_us = 256),
+        // but RedbCommit has higher avg_us (240 vs 190).
+        reg.record_stage(ComponentStage::ProllySync, 256);
+        reg.record_stage(ComponentStage::ProllySync, 124);
+        reg.record_stage(ComponentStage::RedbCommit, 256);
+        reg.record_stage(ComponentStage::RedbCommit, 224);
+        // CasLocalIo is lowest non-zero stage.
+        reg.record_stage(ComponentStage::CasLocalIo, 40);
+
+        let snap = reg.snapshot_json();
+        let bs = snap.get("bottleneck_summary");
+        assert!(bs.is_some());
+        if let Some(bs) = bs {
+            assert_eq!(
+                bs.get("top_stage").and_then(Value::as_str),
+                Some("mantle_cas_http")
+            );
+            assert_eq!(bs.get("top_p95_us").and_then(Value::as_u64), Some(600));
+            assert_eq!(bs.get("top_avg_us").and_then(Value::as_u64), Some(600));
+            let ranked = bs.get("ranked").and_then(Value::as_array);
+            assert!(ranked.is_some());
+            if let Some(ranked) = ranked {
+                let order: Vec<&str> = ranked
+                    .iter()
+                    .filter_map(|row| row.get("stage").and_then(Value::as_str))
+                    .collect();
+                assert_eq!(
+                    order,
+                    vec![
+                        "mantle_cas_http",
+                        "redb_commit",
+                        "prolly_sync",
+                        "cas_local_io"
+                    ]
+                );
+                assert_eq!(
+                    ranked
+                        .get(1)
+                        .and_then(|r| r.get("avg_us"))
+                        .and_then(Value::as_u64),
+                    Some(240)
+                );
+                assert_eq!(
+                    ranked
+                        .get(2)
+                        .and_then(|r| r.get("avg_us"))
+                        .and_then(Value::as_u64),
+                    Some(190)
+                );
+                assert_eq!(
+                    ranked
+                        .get(2)
+                        .and_then(|r| r.get("count"))
+                        .and_then(Value::as_u64),
+                    Some(2)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lockfree_concurrent_span_recording_and_actor_reads() -> Result<(), Box<dyn std::error::Error>>
+    {
+        // 1. Multi-threaded sync-mode concurrent writes + reads without Tokio runtime.
+        let sync_reg = Arc::new(TelemetryRegistry::default());
+        assert!(!sync_reg.spawn_span_actor());
+        let mut threads = Vec::new();
+        for t in 0..4usize {
+            let r = Arc::clone(&sync_reg);
+            threads.push(std::thread::spawn(move || {
+                for i in 0..80usize {
+                    let seq = t * 100 + i;
+                    r.record_stage(ComponentStage::ProllySync, (seq as u64) + 1);
+                    r.record_span(OtelSpan {
+                        trace_id: format!("{seq:032x}"),
+                        span_id: format!("{seq:016x}"),
+                        parent_span_id: None,
+                        name: format!("sync-{seq}"),
+                        stage: ComponentStage::ProllySync,
+                        start_unix_ns: seq as u64,
+                        duration_us: 12,
+                        status_code: "OK".to_owned(),
+                        attributes: json!({"thread": t, "i": i}),
+                    });
+                    if i % 10 == 0 {
+                        let doc = r.otel_spans_json();
+                        let count = doc.get("count").and_then(Value::as_u64).unwrap_or(0);
+                        assert!(count <= MAX_RETAINED_SPANS as u64);
+                    }
+                }
+            }));
+        }
+        for th in threads {
+            if th.join().is_err() {
+                return Err("sync telemetry worker panicked".into());
+            }
+        }
+        let sync_doc = sync_reg.otel_spans_json();
+        assert_eq!(
+            sync_doc.get("count").and_then(Value::as_u64),
+            Some(MAX_RETAINED_SPANS as u64)
+        );
+
+        // 2. Tokio async span-actor mode: bounded mpsc -> watch snapshot reads.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let actor_reg = rt.block_on(async {
+            let reg = Arc::new(TelemetryRegistry::default());
+            assert!(!reg.spawn_span_actor());
+            let mut set = tokio::task::JoinSet::new();
+            for task_id in 0..4usize {
+                let r = Arc::clone(&reg);
+                set.spawn(async move {
+                    for i in 0..40usize {
+                        let seq = task_id * 100 + i;
+                        r.record_span(OtelSpan {
+                            trace_id: format!("{seq:032x}"),
+                            span_id: format!("{seq:016x}"),
+                            parent_span_id: None,
+                            name: format!("actor-{seq}"),
+                            stage: ComponentStage::CasLocalIo,
+                            start_unix_ns: seq as u64,
+                            duration_us: 25,
+                            status_code: "OK".to_owned(),
+                            attributes: json!({"task": task_id}),
+                        });
+                    }
+                });
+            }
+            while let Some(res) = set.join_next().await {
+                res?;
+            }
+            for _ in 0..50 {
+                let doc = reg.otel_spans_json();
+                if doc.get("count").and_then(Value::as_u64) == Some(160) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let final_doc = reg.otel_spans_json();
+            assert_eq!(final_doc.get("count").and_then(Value::as_u64), Some(160));
+            let snap = reg.snapshot_json();
+            assert_eq!(
+                snap.get("retained_spans").and_then(Value::as_u64),
+                Some(160)
+            );
+            Ok::<Arc<TelemetryRegistry>, Box<dyn std::error::Error>>(reg)
+        })?;
+        drop(actor_reg);
+        rt.shutdown_background();
+        Ok(())
     }
 }

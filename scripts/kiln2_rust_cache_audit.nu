@@ -130,61 +130,72 @@ def path-blocked-by-inaccessible [inaccessible: list<string>, target_path: strin
     }
 }
 
+def read-text-local [path: string]: nothing -> record {
+    try {
+        {
+            ok: true
+            exit_code: 0
+            stdout: (open --raw $path | str trim)
+            stderr: ""
+        }
+    } catch {|e|
+        {
+            ok: false
+            exit_code: 1
+            stdout: ""
+            stderr: ($e.msg? | default "read failed")
+        }
+    }
+}
+
+def empty-receipt-counts []: nothing -> record {
+    {
+        "local-hit": 0
+        "shared-hit": 0
+        "compiled": 0
+        "compiled-shared-publish-degraded": 0
+        "bypass": 0
+        "other": 0
+    }
+}
+
 def tally-receipts-local [receipt_dir: string, last_n: int]: nothing -> record {
     if not ($receipt_dir | path exists) {
         return {
             ok: false
             receipt_dir: $receipt_dir
             sampled: 0
-            counts: {
-                "local-hit": 0
-                "shared-hit": 0
-                "compiled": 0
-                "compiled-shared-publish-degraded": 0
-                "bypass": 0
-                "other": 0
-            }
+            counts: (empty-receipt-counts)
             top_reasons: []
             error: "receipt directory missing"
         }
     }
     let files = (try {
-        ls -l $receipt_dir
+        ls -f $receipt_dir
         | where {|it| $it.type == "file" and ($it.name | str ends-with ".json") }
         | sort-by modified --reverse
         | first $last_n
     } catch { [] })
 
-    mut c_local = 0
-    mut c_shared = 0
-    mut c_compiled = 0
-    mut c_degraded = 0
-    mut c_bypass = 0
-    mut c_other = 0
-    mut reason_list = []
+    let docs = (
+        $files
+        | each {|f| try { open $f.name } catch { null } }
+        | where {|d| $d != null }
+    )
+    let disps = ($docs | each {|d| $d | get -o disposition | default "other" | into string })
+    let reason_list = (
+        $docs
+        | each {|d| $d | get -o reason_codes | default [] }
+        | flatten
+        | each {|r| $r | into string }
+    )
 
-    for f in $files {
-        let doc = (try { open $f.name } catch { null })
-        if $doc == null { continue }
-        let disp = ($doc | get -o disposition | default "other" | into string)
-        if $disp == "local-hit" {
-            $c_local = $c_local + 1
-        } else if $disp == "shared-hit" {
-            $c_shared = $c_shared + 1
-        } else if $disp == "compiled" {
-            $c_compiled = $c_compiled + 1
-        } else if $disp == "compiled-shared-publish-degraded" {
-            $c_degraded = $c_degraded + 1
-        } else if $disp == "bypass" {
-            $c_bypass = $c_bypass + 1
-        } else {
-            $c_other = $c_other + 1
-        }
-        let reasons = ($doc | get -o reason_codes | default [])
-        for r in $reasons {
-            $reason_list = ($reason_list | append ($r | into string))
-        }
-    }
+    let c_local = ($disps | where {|x| $x == "local-hit" } | length)
+    let c_shared = ($disps | where {|x| $x == "shared-hit" } | length)
+    let c_compiled = ($disps | where {|x| $x == "compiled" } | length)
+    let c_degraded = ($disps | where {|x| $x == "compiled-shared-publish-degraded" } | length)
+    let c_bypass = ($disps | where {|x| $x == "bypass" } | length)
+    let c_other = (($disps | length) - $c_local - $c_shared - $c_compiled - $c_degraded - $c_bypass)
 
     let top_reasons = (if ($reason_list | is-empty) {
         []
@@ -213,7 +224,24 @@ def tally-receipts-local [receipt_dir: string, last_n: int]: nothing -> record {
 }
 
 def tally-receipts-ssh [ssh_target: string, receipt_dir: string, last_n: int]: nothing -> record {
-    let nu_expr = $"let d = '($receipt_dir)'\nif not \($d | path exists\) {\n  {ok: false, receipt_dir: $d, sampled: 0, counts: {'local-hit': 0, 'shared-hit': 0, 'compiled': 0, 'compiled-shared-publish-degraded': 0, 'bypass': 0, 'other': 0}, top_reasons: [], error: 'receipt directory missing'} | to json -r | print\n} else {\n  let files = \(ls -l $d | where {|it| $it.type == 'file' and \($it.name | str ends-with '.json'\) } | sort-by modified --reverse | first ($last_n)\)\n  let docs = \($files | each {|f| try { open $f.name } catch { null } } | where {|x| $x != null }\)\n  let disps = \($docs | each {|x| $x | get -o disposition | default 'other' | into string }\)\n  let reasons = \($docs | each {|x| $x | get -o reason_codes | default [] } | flatten | each {|r| $r | into string }\)\n  let top_r = \(if \($reasons | is-empty\) { [] } else { $reasons | uniq --count | sort-by count --reverse | first 8 | each {|it| {reason: $it.value, count: $it.count} } }\)\n  {ok: true, receipt_dir: $d, sampled: \($docs | length\), counts: {'local-hit': \($disps | where {|x| $x == 'local-hit'} | length\), 'shared-hit': \($disps | where {|x| $x == 'shared-hit'} | length\), 'compiled': \($disps | where {|x| $x == 'compiled'} | length\), 'compiled-shared-publish-degraded': \($disps | where {|x| $x == 'compiled-shared-publish-degraded'} | length\), 'bypass': \($disps | where {|x| $x == 'bypass'} | length\), 'other': \($disps | where {|x| not \($x in ['local-hit' 'shared-hit' 'compiled' 'compiled-shared-publish-degraded' 'bypass']\)} | length\)}, top_reasons: $top_r} | to json -r | print\n}\n"
+    let nu_expr = $"let d = '($receipt_dir)'
+if not \($d | path exists\) {
+  {ok: false, receipt_dir: $d, sampled: 0, counts: {'local-hit': 0, 'shared-hit': 0, 'compiled': 0, 'compiled-shared-publish-degraded': 0, 'bypass': 0, 'other': 0}, top_reasons: [], error: 'receipt directory missing'} | to json -r | print
+} else {
+  let files = \(ls -f $d | where {|it| $it.type == 'file' and \($it.name | str ends-with '.json'\) } | sort-by modified --reverse | first ($last_n)\)
+  let docs = \($files | each {|f| try { open $f.name } catch { null } } | where {|x| $x != null }\)
+  let disps = \($docs | each {|x| $x | get -o disposition | default 'other' | into string }\)
+  let reasons = \($docs | each {|x| $x | get -o reason_codes | default [] } | flatten | each {|r| $r | into string }\)
+  let c_local = \($disps | where {|x| $x == 'local-hit'} | length\)
+  let c_shared = \($disps | where {|x| $x == 'shared-hit'} | length\)
+  let c_compiled = \($disps | where {|x| $x == 'compiled'} | length\)
+  let c_degraded = \($disps | where {|x| $x == 'compiled-shared-publish-degraded'} | length\)
+  let c_bypass = \($disps | where {|x| $x == 'bypass'} | length\)
+  let c_other = \(\($disps | length\) - $c_local - $c_shared - $c_compiled - $c_degraded - $c_bypass\)
+  let top_r = \(if \($reasons | is-empty\) { [] } else { $reasons | uniq --count | sort-by count --reverse | first 8 | each {|it| {reason: $it.value, count: $it.count} } }\)
+  {ok: true, receipt_dir: $d, sampled: \($docs | length\), counts: {'local-hit': $c_local, 'shared-hit': $c_shared, 'compiled': $c_compiled, 'compiled-shared-publish-degraded': $c_degraded, 'bypass': $c_bypass, 'other': $c_other}, top_reasons: $top_r} | to json -r | print
+}
+"
     let raw = (try {
         $nu_expr | ^ssh -o BatchMode=yes -o ConnectTimeout=5 $ssh_target "nu --no-config-file /dev/stdin" | complete
     } catch {|e|
@@ -229,14 +257,7 @@ def tally-receipts-ssh [ssh_target: string, receipt_dir: string, last_n: int]: n
             ok: false
             receipt_dir: $receipt_dir
             sampled: 0
-            counts: {
-                "local-hit": 0
-                "shared-hit": 0
-                "compiled": 0
-                "compiled-shared-publish-degraded": 0
-                "bypass": 0
-                "other": 0
-            }
+            counts: (empty-receipt-counts)
             top_reasons: []
             error: (if ($res.stderr | is-empty) { "ssh receipt probe failed" } else { $res.stderr })
         }
@@ -248,39 +269,198 @@ def tally-receipts-ssh [ssh_target: string, receipt_dir: string, last_n: int]: n
             ok: false
             receipt_dir: $receipt_dir
             sampled: 0
-            counts: {
-                "local-hit": 0
-                "shared-hit": 0
-                "compiled": 0
-                "compiled-shared-publish-degraded": 0
-                "bypass": 0
-                "other": 0
-            }
+            counts: (empty-receipt-counts)
             top_reasons: []
             error: $"invalid remote receipt json: ($e.msg)"
         }
     }
 }
 
-def audit-host [host_label: string, ssh_target: string, last_n: int]: nothing -> record {
-    let rc_active = (run-cmd $ssh_target ["systemctl" "is-active" "mantle-rust-cache.service"])
-    let cas_active = (run-cmd $ssh_target ["systemctl" "is-active" "mantle-cas-http.service"])
-    let rc_cat = (run-cmd $ssh_target ["systemctl" "cat" "mantle-rust-cache.service"])
-    let cas_cat = (run-cmd $ssh_target ["systemctl" "cat" "mantle-cas-http.service"])
-    let ss_res = (run-cmd $ssh_target ["ss" "-tln"])
-    let etc_pol_res = (run-cmd $ssh_target ["cat" $DEFAULT_POLICY_PATH])
+def collect-host-raw-local [last_n: int]: nothing -> record {
+    let probes = ([
+        "rc_active"
+        "cas_active"
+        "rc_cat"
+        "cas_cat"
+        "ss_res"
+        "etc_pol_res"
+        "receipts"
+    ] | par-each --threads 7 {|key|
+        let val = if $key == "rc_active" {
+            run-cmd "" ["systemctl" "is-active" "mantle-rust-cache.service"]
+        } else if $key == "cas_active" {
+            run-cmd "" ["systemctl" "is-active" "mantle-cas-http.service"]
+        } else if $key == "rc_cat" {
+            run-cmd "" ["systemctl" "cat" "mantle-rust-cache.service"]
+        } else if $key == "cas_cat" {
+            run-cmd "" ["systemctl" "cat" "mantle-cas-http.service"]
+        } else if $key == "ss_res" {
+            run-cmd "" ["ss" "-tln"]
+        } else if $key == "etc_pol_res" {
+            read-text-local $DEFAULT_POLICY_PATH
+        } else {
+            tally-receipts-local $DEFAULT_RECEIPT_DIR $last_n
+        }
+        { key: $key, val: $val }
+    })
+    let by_key = ($probes | reduce -f {} {|it, acc| $acc | upsert $it.key $it.val })
+    let rc_unit = (parse-unit-fields $by_key.rc_cat.stdout)
+    let active_policy_path = (if ($rc_unit.policy_path | is-empty) { $DEFAULT_POLICY_PATH } else { $rc_unit.policy_path })
+    let active_pol_res = (if $active_policy_path == $DEFAULT_POLICY_PATH {
+        $by_key.etc_pol_res
+    } else {
+        read-text-local $active_policy_path
+    })
+    {
+        reachable: ($by_key.rc_active.exit_code != 255 and $by_key.rc_active.exit_code != 127)
+        rc_active: $by_key.rc_active
+        cas_active: $by_key.cas_active
+        rc_cat: $by_key.rc_cat
+        cas_cat: $by_key.cas_cat
+        ss_res: $by_key.ss_res
+        etc_pol_res: $by_key.etc_pol_res
+        active_pol_res: $active_pol_res
+        receipts: $by_key.receipts
+    }
+}
 
-    let reachable = ($rc_active.exit_code != 255 and $rc_active.exit_code != 127)
+def collect-host-raw-ssh [ssh_target: string, last_n: int]: nothing -> record {
+    let remote_script = $"def run_one [argv: list<string>] {
+  let res = \(try {
+    let bin = \($argv | first\)
+    let args = \($argv | skip 1\)
+    ^$bin ...$args | complete
+  } catch {|e|
+    { exit_code: 127, stdout: '', stderr: \($e.msg | default 'command failed'\) }
+  }\)
+  { ok: \($res.exit_code == 0\), exit_code: $res.exit_code, stdout: \($res.stdout | default '' | str trim\), stderr: \($res.stderr | default '' | str trim\) }
+}
+def read_text [p: string] {
+  try {
+    { ok: true, exit_code: 0, stdout: \(open --raw $p | str trim\), stderr: '' }
+  } catch {|e|
+    { ok: false, exit_code: 1, stdout: '', stderr: \($e.msg? | default 'read failed'\) }
+  }
+}
+let default_pol = '($DEFAULT_POLICY_PATH)'
+let receipt_dir = '($DEFAULT_RECEIPT_DIR)'
+let probes = \(['rc_active' 'cas_active' 'rc_cat' 'cas_cat' 'ss_res' 'etc_pol_res' 'receipts'] | par-each --threads 7 {|key|
+  let val = if $key == 'rc_active' {
+    run_one ['systemctl' 'is-active' 'mantle-rust-cache.service']
+  } else if $key == 'cas_active' {
+    run_one ['systemctl' 'is-active' 'mantle-cas-http.service']
+  } else if $key == 'rc_cat' {
+    run_one ['systemctl' 'cat' 'mantle-rust-cache.service']
+  } else if $key == 'cas_cat' {
+    run_one ['systemctl' 'cat' 'mantle-cas-http.service']
+  } else if $key == 'ss_res' {
+    run_one ['ss' '-tln']
+  } else if $key == 'etc_pol_res' {
+    read_text $default_pol
+  } else {
+    if not \($receipt_dir | path exists\) {
+      { ok: false, receipt_dir: $receipt_dir, sampled: 0, counts: {'local-hit': 0, 'shared-hit': 0, 'compiled': 0, 'compiled-shared-publish-degraded': 0, 'bypass': 0, 'other': 0}, top_reasons: [], error: 'receipt directory missing' }
+    } else {
+      let files = \(try { ls -f $receipt_dir | where {|it| $it.type == 'file' and \($it.name | str ends-with '.json'\) } | sort-by modified --reverse | first ($last_n) } catch { [] }\)
+      let docs = \($files | each {|f| try { open $f.name } catch { null } } | where {|x| $x != null }\)
+      let disps = \($docs | each {|x| $x | get -o disposition | default 'other' | into string }\)
+      let reasons = \($docs | each {|x| $x | get -o reason_codes | default [] } | flatten | each {|r| $r | into string }\)
+      let c_local = \($disps | where {|x| $x == 'local-hit'} | length\)
+      let c_shared = \($disps | where {|x| $x == 'shared-hit'} | length\)
+      let c_compiled = \($disps | where {|x| $x == 'compiled'} | length\)
+      let c_degraded = \($disps | where {|x| $x == 'compiled-shared-publish-degraded'} | length\)
+      let c_bypass = \($disps | where {|x| $x == 'bypass'} | length\)
+      let c_other = \(\($disps | length\) - $c_local - $c_shared - $c_compiled - $c_degraded - $c_bypass\)
+      let top_r = \(if \($reasons | is-empty\) { [] } else { $reasons | uniq --count | sort-by count --reverse | first 8 | each {|it| {reason: $it.value, count: $it.count} } }\)
+      { ok: true, receipt_dir: $receipt_dir, sampled: \($docs | length\), counts: {'local-hit': $c_local, 'shared-hit': $c_shared, 'compiled': $c_compiled, 'compiled-shared-publish-degraded': $c_degraded, 'bypass': $c_bypass, 'other': $c_other}, top_reasons: $top_r }
+    }
+  }
+  { key: $key, val: $val }
+}\)
+let by_key = \($probes | reduce -f {} {|it, acc| $acc | upsert $it.key $it.val }\)
+let exec_starts = \($by_key.rc_cat.stdout | lines | where {|l| $l | str starts-with 'ExecStart=' } | each {|l| $l | str replace 'ExecStart=' '' | str trim } | where {|p| not \($p | is-empty\) }\)
+let eff_exec = \(if \($exec_starts | is-empty\) { '' } else { $exec_starts | last }\)
+let toks = \($eff_exec | split row ' ' | where {|t| not \($t | is-empty\) }\)
+let pidx = \($toks | enumerate | where {|it| $it.item == '--policy' } | get -o 0.index\)
+let active_path = \(if $pidx != null and \(\($pidx + 1\) < \($toks | length\)\) { $toks | get \($pidx + 1\) } else { $default_pol }\)
+let active_pol_res = \(if $active_path == $default_pol { $by_key.etc_pol_res } else { read_text $active_path }\)
+{
+  rc_active: $by_key.rc_active
+  cas_active: $by_key.cas_active
+  rc_cat: $by_key.rc_cat
+  cas_cat: $by_key.cas_cat
+  ss_res: $by_key.ss_res
+  etc_pol_res: $by_key.etc_pol_res
+  active_pol_res: $active_pol_res
+  receipts: $by_key.receipts
+} | to json -r | print
+"
+    let raw = (try {
+        $remote_script | ^ssh -o BatchMode=yes -o ConnectTimeout=5 $ssh_target "nu --no-config-file /dev/stdin" | complete
+    } catch {|e|
+        { exit_code: 127, stdout: "", stderr: ($e.msg? | default "ssh batch probe failed") }
+    })
+    let empty_cmd = { ok: false, exit_code: $raw.exit_code, stdout: "", stderr: ($raw.stderr? | default "" | str trim) }
+    let parsed = if $raw.exit_code == 0 and (($raw.stdout? | default "" | str trim) | is-not-empty) {
+        try { $raw.stdout | str trim | from json } catch { null }
+    } else {
+        null
+    }
+    if $parsed == null {
+        return {
+            reachable: false
+            rc_active: $empty_cmd
+            cas_active: $empty_cmd
+            rc_cat: $empty_cmd
+            cas_cat: $empty_cmd
+            ss_res: $empty_cmd
+            etc_pol_res: $empty_cmd
+            active_pol_res: $empty_cmd
+            receipts: {
+                ok: false
+                receipt_dir: $DEFAULT_RECEIPT_DIR
+                sampled: 0
+                counts: (empty-receipt-counts)
+                top_reasons: []
+                error: (if ($empty_cmd.stderr | is-empty) { "ssh batch probe failed" } else { $empty_cmd.stderr })
+            }
+        }
+    }
+    let rc_active = $parsed.rc_active
+    {
+        reachable: ($rc_active.exit_code != 255 and $rc_active.exit_code != 127)
+        rc_active: $rc_active
+        cas_active: $parsed.cas_active
+        rc_cat: $parsed.rc_cat
+        cas_cat: $parsed.cas_cat
+        ss_res: $parsed.ss_res
+        etc_pol_res: $parsed.etc_pol_res
+        active_pol_res: $parsed.active_pol_res
+        receipts: $parsed.receipts
+    }
+}
+
+def audit-host [host_label: string, ssh_target: string, last_n: int]: nothing -> record {
+    let raw = (if ($ssh_target | is-empty) {
+        collect-host-raw-local $last_n
+    } else {
+        collect-host-raw-ssh $ssh_target $last_n
+    })
+    let reachable = $raw.reachable
+    let rc_active = $raw.rc_active
+    let cas_active = $raw.cas_active
+    let rc_cat = $raw.rc_cat
+    let cas_cat = $raw.cas_cat
+    let ss_res = $raw.ss_res
+    let etc_pol_res = $raw.etc_pol_res
+    let active_pol_res = $raw.active_pol_res
+    let receipts = $raw.receipts
+
     let rc_unit = (parse-unit-fields $rc_cat.stdout)
     let cas_unit = (parse-unit-fields $cas_cat.stdout)
     let listening_binds = (parse-listening-778x $ss_res.stdout)
 
     let active_policy_path = (if ($rc_unit.policy_path | is-empty) { $DEFAULT_POLICY_PATH } else { $rc_unit.policy_path })
-    let active_pol_res = (if $active_policy_path == $DEFAULT_POLICY_PATH {
-        $etc_pol_res
-    } else {
-        run-cmd $ssh_target ["cat" $active_policy_path]
-    })
 
     let policy = (try {
         if not ($active_pol_res.stdout | is-empty) {
@@ -321,12 +501,6 @@ def audit-host [host_label: string, ssh_target: string, last_n: int]: nothing ->
         }
     })
     let blocked_inaccessible = (path-blocked-by-inaccessible $rc_unit.inaccessible_paths $signing_key_path)
-
-    let receipts = (if ($ssh_target | is-empty) {
-        tally-receipts-local $DEFAULT_RECEIPT_DIR $last_n
-    } else {
-        tally-receipts-ssh $ssh_target $DEFAULT_RECEIPT_DIR $last_n
-    })
 
     mut blockers = []
     if not $reachable {
@@ -436,9 +610,12 @@ def audit-host [host_label: string, ssh_target: string, last_n: int]: nothing ->
 }
 
 def build-audit-report [last_n: int, aspen3_ssh: string]: nothing -> record {
-    let desktop = (audit-host "britton-desktop" "" $last_n)
-    let aspen3 = (audit-host "aspen3" $aspen3_ssh $last_n)
-    let hosts = [$desktop $aspen3]
+    let hosts = ([
+        { host_label: "britton-desktop", ssh_target: "" }
+        { host_label: "aspen3", ssh_target: $aspen3_ssh }
+    ] | par-each --threads 2 --keep-order {|h|
+        audit-host $h.host_label $h.ssh_target $last_n
+    })
     let all_blockers = ($hosts | each {|h| $h.blockers } | flatten)
     let total_shared_hits = ($hosts | each {|h| $h.receipts.counts."shared-hit" } | math sum)
     {
@@ -488,8 +665,17 @@ def "main receipts" [
     --json                     # Emit kiln2.rust-cache-audit.v1 JSON
     --aspen3-ssh: string = $DEFAULT_ASPEN3_SSH  # Read-only SSH target for aspen3
 ] {
-    let desktop_r = (tally-receipts-local $DEFAULT_RECEIPT_DIR $last)
-    let aspen3_r = (tally-receipts-ssh $aspen3_ssh $DEFAULT_RECEIPT_DIR $last)
+    let hosts = ([
+        { host: "britton-desktop", ssh: "" }
+        { host: "aspen3", ssh: $aspen3_ssh }
+    ] | par-each --threads 2 --keep-order {|h|
+        let r = if ($h.ssh | is-empty) {
+            tally-receipts-local $DEFAULT_RECEIPT_DIR $last
+        } else {
+            tally-receipts-ssh $h.ssh $DEFAULT_RECEIPT_DIR $last
+        }
+        { host: $h.host, receipts: $r }
+    })
     let out = {
         schema: $AUDIT_SCHEMA
         mode: "receipts"
@@ -497,10 +683,7 @@ def "main receipts" [
         read_only: true
         nix_invocations: 0
         receipt_window: $last
-        hosts: [
-            { host: "britton-desktop", receipts: $desktop_r }
-            { host: "aspen3", receipts: $aspen3_r }
-        ]
+        hosts: $hosts
         non_claims: $NON_CLAIMS
     }
     if $json {

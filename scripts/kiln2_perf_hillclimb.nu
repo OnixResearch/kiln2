@@ -171,16 +171,19 @@ def collect-otel-spans [base: string]: nothing -> record {
     let total_spans = ($spans | length)
     let error_spans = ($spans | where {|s| ($s.status_code? | default "OK" | into string) != "OK" } | length)
 
-    let route_names = (
-        $spans
-        | each {|s| span-route $s }
-        | uniq
-        | sort
-    )
+    let tagged = ($spans | each {|s|
+        {
+            route: (span-route $s)
+            duration_us: ($s.duration_us? | default 0 | into float)
+            is_err: (($s.status_code? | default "OK" | into string) != "OK")
+        }
+    })
+    let grouped = ($tagged | group-by route)
+    let route_names = (try { $grouped | columns | sort } catch { [] })
     let route_stats = ($route_names | each {|rname|
-        let matching = ($spans | where {|s| (span-route $s) == $rname })
-        let durs = ($matching | each {|s| ($s.duration_us? | default 0 | into float) })
-        let errs = ($matching | where {|s| ($s.status_code? | default "OK" | into string) != "OK" } | length)
+        let matching = ($grouped | get $rname)
+        let durs = ($matching | get duration_us)
+        let errs = ($matching | where is_err | length)
         let p50 = (nearest-rank-percentile $durs 50.0)
         let p95 = (nearest-rank-percentile $durs 95.0)
         let p99 = (nearest-rank-percentile $durs 99.0)
@@ -295,43 +298,32 @@ def collect-rust-cache-receipts [receipt_dir: string, limit: int]: nothing -> re
     }
 
     let all_json = (try {
-        ls -l $receipt_dir
+        ls -f $receipt_dir
         | where {|it| $it.type == "file" and ($it.name | str ends-with ".json") }
         | sort-by modified --reverse
     } catch { [] })
     let total_files = ($all_json | length)
     let sampled_files = ($all_json | first $limit)
 
-    mut local_hits = 0
-    mut shared_hits = 0
-    mut misses = 0
-    mut degraded = 0
-    mut bypass = 0
-    mut other = 0
-    mut reasons: list<string> = []
+    let docs = (
+        $sampled_files
+        | each {|f| try { open $f.name } catch { null } }
+        | where {|d| $d != null }
+    )
+    let disps = ($docs | each {|d| $d.disposition? | default "other" | into string })
+    let reasons = (
+        $docs
+        | each {|d| $d.reason_codes? | default [] }
+        | flatten
+        | each {|rc| $rc | into string }
+    )
 
-    for f in $sampled_files {
-        let doc = (try { open $f.name } catch { null })
-        if $doc == null { continue }
-        let disp = ($doc.disposition? | default "other" | into string)
-        if $disp == "local-hit" {
-            $local_hits = $local_hits + 1
-        } else if $disp == "shared-hit" {
-            $shared_hits = $shared_hits + 1
-        } else if $disp == "compiled" {
-            $misses = $misses + 1
-        } else if $disp == "compiled-shared-publish-degraded" {
-            $degraded = $degraded + 1
-        } else if $disp == "bypass" {
-            $bypass = $bypass + 1
-        } else {
-            $other = $other + 1
-        }
-        let rcodes = ($doc.reason_codes? | default [])
-        for rc in $rcodes {
-            $reasons = ($reasons | append ($rc | into string))
-        }
-    }
+    let local_hits = ($disps | where {|x| $x == "local-hit" } | length)
+    let shared_hits = ($disps | where {|x| $x == "shared-hit" } | length)
+    let misses = ($disps | where {|x| $x == "compiled" } | length)
+    let degraded = ($disps | where {|x| $x == "compiled-shared-publish-degraded" } | length)
+    let bypass = ($disps | where {|x| $x == "bypass" } | length)
+    let other = (($disps | length) - $local_hits - $shared_hits - $misses - $degraded - $bypass)
 
     let sampled = ($sampled_files | length)
     let hits = $local_hits + $shared_hits
@@ -488,10 +480,27 @@ def build-bottlenecks [
 
 def run-audit [endpoint: string, receipt_limit: int]: nothing -> record {
     let base = (trim-slash $endpoint)
-    let metrics = (collect-metrics $base)
-    let otel = (collect-otel-spans $base)
-    let worker = (collect-worker-telemetry)
-    let cache = (collect-rust-cache-receipts $DEFAULT_RECEIPT_DIR $receipt_limit)
+    let collected = ([
+        "metrics"
+        "otel"
+        "worker"
+        "cache"
+    ] | par-each --threads 4 {|key|
+        let val = if $key == "metrics" {
+            collect-metrics $base
+        } else if $key == "otel" {
+            collect-otel-spans $base
+        } else if $key == "worker" {
+            collect-worker-telemetry
+        } else {
+            collect-rust-cache-receipts $DEFAULT_RECEIPT_DIR $receipt_limit
+        }
+        { key: $key, val: $val }
+    } | reduce -f {} {|it, acc| $acc | upsert $it.key $it.val })
+    let metrics = $collected.metrics
+    let otel = $collected.otel
+    let worker = $collected.worker
+    let cache = $collected.cache
     let bottlenecks = (build-bottlenecks $metrics $otel $worker $cache)
     let top = if ($bottlenecks | is-empty) { null } else { $bottlenecks | first }
 

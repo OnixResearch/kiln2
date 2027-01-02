@@ -204,7 +204,7 @@ def_fns! {
         let posture = crypto_agility_posture_for_policy(TlsKexPolicy::HybridX25519MlKem768Preferred);
         json!({ "schema": IROH_STATUS_SCHEMA, "enabled": false, "endpoint_id": Value::Null, "bound_addrs": [], "alpns": [], "peers": [], "transport": IROH_TRANSPORT_TAG, "tls_provider": posture.tls_provider, "tls_kex_policy": posture.tls_kex_policy.as_str(), "offered_kx_groups": posture.tls_kex_policy.offered_named_groups(), "pq_kex_enabled": posture.tls_kex_policy.offers_post_quantum_kex(), "strict_pq_kex": posture.tls_kex_policy.is_strict_pq(), "identity_signature_algorithm": posture.signature_algorithm.wire_id(), "non_claims": posture.non_claims })
     }
-    pub fn read_local_compute_offer_cached(path: &str, force_fresh: bool) -> Value { static LOCAL_OFFER_CACHE: OnceLock<std::sync::Mutex<Option<(Instant, String, Value)>>> = OnceLock::new(); let lock = LOCAL_OFFER_CACHE.get_or_init(|| std::sync::Mutex::new(None)); if !force_fresh && let Ok(g) = lock.lock() && let Some((ts, ref p, ref v)) = *g && p == path && ts.elapsed() < OFFER_CACHE_TTL { return v.clone(); } let val = read_local_compute_offer(path); if let Ok(mut g) = lock.lock() { *g = Some((Instant::now(), path.to_owned(), val.clone())); } val }
+    pub fn read_local_compute_offer_cached(path: &str, force_fresh: bool) -> Value { static LOCAL_OFFER_CACHE: OnceLock<watch::Sender<Option<(Instant, String, Value)>>> = OnceLock::new(); let cache = LOCAL_OFFER_CACHE.get_or_init(|| watch::channel(None).0); if !force_fresh { let snap = cache.borrow().clone(); if let Some((ts, p, v)) = snap && p == path && ts.elapsed() < OFFER_CACHE_TTL { return v; } } let val = read_local_compute_offer(path); let _ = cache.send_replace(Some((Instant::now(), path.to_owned(), val.clone()))); val }
     pub fn read_local_compute_offer(path: &str) -> Value { let bytes = match fs::read(path) { Ok(b) => b, Err(e) => return json!({ "schema": IROH_COMPUTE_OFFER_SCHEMA, "ok": false, "path": path, "blake3": Value::Null, "age_secs": Value::Null, "offer": Value::Null, "error": format!("read failed: {e}") }) }; let digest = Blake3Hex64::hash_bytes(&bytes).to_wire(); let offer: Value = match serde_json::from_slice(&bytes) { Ok(v) => v, Err(e) => return json!({ "schema": IROH_COMPUTE_OFFER_SCHEMA, "ok": false, "path": path, "blake3": digest, "age_secs": Value::Null, "offer": Value::Null, "error": format!("invalid offer JSON: {e}") }) }; let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()); let mtime_age = fs::metadata(path).ok().and_then(|m| m.modified().ok()).and_then(|mt| SystemTime::now().duration_since(mt).ok()).map(|d| d.as_secs()); let age_secs = offer.get("observed_at_secs").and_then(Value::as_u64).map(|obs| now_secs.saturating_sub(obs)).or_else(|| offer.get("observed_at_ms").and_then(Value::as_u64).map(|ms| now_secs.saturating_sub(ms / 1_000))).or(mtime_age); let cgroup_v2_delegated = fs::read_to_string("/sys/fs/cgroup/cgroup.controllers").is_ok_and(|s| !s.trim().is_empty()); json!({ "schema": IROH_COMPUTE_OFFER_SCHEMA, "ok": true, "path": path, "blake3": digest, "age_secs": age_secs, "offer": offer, "probe_offer": query_local_molten_compute_offer(), "free_storage_mib": query_local_free_storage_mib(), "cgroup_v2_delegated": cgroup_v2_delegated, "error": Value::Null }) }
     fn query_local_molten_compute_offer() -> Value { let env_bin = std::env::var("MOLTEN_BIN").ok().filter(|s| !s.trim().is_empty()); for exe in env_bin.as_deref().into_iter().chain(["molten", "/run/current-system/sw/bin/molten"]) { if let Ok(out) = run_checked_command(exe, &["compute", "offers", "--json"]) && out.status.success() && let Ok(val) = serde_json::from_slice::<Value>(&out.stdout) { return val; } } Value::Null }
     fn query_local_free_storage_mib() -> u64 { let args = ["-f", "-c", "%a:%S", "/"]; let Ok(out) = run_checked_command("/run/current-system/sw/bin/stat", &args).or_else(|_| run_checked_command("stat", &args)) else { return 0; }; if !out.status.success() { return 0; } let text = String::from_utf8_lossy(&out.stdout); let Some((b_raw, s_raw)) = text.trim().split_once(':') else { return 0; }; let (Ok(blocks), Ok(bsize)) = (b_raw.parse::<u128>(), s_raw.parse::<u128>()) else { return 0; }; u64::try_from(blocks.saturating_mul(bsize) / 1_048_576).unwrap_or(u64::MAX) }
@@ -260,15 +260,38 @@ mod tests {
         let start = Instant::now();
         let res = run_checked_command_timeout("sleep", &["10"], Duration::from_millis(120));
         let elapsed = start.elapsed();
-        let err = match res {
-            Ok(_) => return Err("expected hung subprocess to time out".into()),
-            Err(e) => e,
+        let Err(err) = res else {
+            return Err("expected hung subprocess to time out".into());
         };
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         assert!(
             elapsed < Duration::from_secs(2),
             "timeout took too long: {elapsed:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn wave49_local_compute_offer_watch_cache_concurrent_reads()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let missing = "/tmp/kiln2-w49-nonexistent-offer-cache-test.json";
+        let first = read_local_compute_offer_cached(missing, true);
+        assert_eq!(first.get("ok").and_then(Value::as_bool), Some(false));
+        let mut threads = Vec::new();
+        for _ in 0..8usize {
+            threads.push(std::thread::spawn(move || {
+                for _ in 0..16 {
+                    let v = read_local_compute_offer_cached(missing, false);
+                    assert_eq!(v.get("path").and_then(Value::as_str), Some(missing));
+                    assert_eq!(v.get("ok").and_then(Value::as_bool), Some(false));
+                }
+            }));
+        }
+        for th in threads {
+            if th.join().is_err() {
+                return Err("offer cache reader panicked".into());
+            }
+        }
         Ok(())
     }
 }

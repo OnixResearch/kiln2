@@ -690,7 +690,7 @@ def "main worker-tick" [
   let reclaimed = ($reclaim_res.stdout | from json)
 
   mut retired_archived: list<record> = []
-  mut leased_item = null
+  mut leased_item: any = null
   mut drain_steps = 0
   while $drain_steps < 32 {
     $drain_steps = ($drain_steps + 1)

@@ -1856,7 +1856,7 @@ def "main run" [
     mut test_receipt_cache_key = ""
     mut test_receipt_cache_hit = false
     mut test_receipt_cas_b3 = ""
-    mut critic_verdict = null
+    mut critic_verdict: any = null
 
     let exec_result = (try {
         # Stage 4: Create (or cleanly reset) isolated ephemeral worktree via onix-worktree-gc

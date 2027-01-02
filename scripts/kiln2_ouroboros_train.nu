@@ -721,7 +721,7 @@ def "main on-ban5-approved" [
     # Apply: run sequentially, halting at the first failed step.
     mut ctx = $ctx0
     mut steps_run = []
-    mut halted_at = null
+    mut halted_at: any = null
     for s in $catalog {
         if $halted_at != null { break }
         if $s.skipped {

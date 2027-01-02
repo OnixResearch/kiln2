@@ -450,6 +450,7 @@ def run-octet-triad [
     changed_files: list<string>
     explicit_files: list<string>
     diff_base: string
+    parsed_diff: record
 ]: nothing -> record {
     let t0 = (now-ms)
     let bin = (resolve-bin "cargo-octet")
@@ -560,23 +561,48 @@ def run-octet-triad [
     }
 
     let finding_count = ($all_findings | length)
-    let error_count = ($all_findings | where {|f| $f.severity == "error" } | length)
+    let raw_error_count = ($all_findings | where {|f| $f.severity == "error" } | length)
     let warning_count = ($all_findings | where {|f| $f.severity != "error" } | length)
     let rules = ($all_findings | each {|f| $f.rule_id } | uniq)
 
+    let added_rows = ($parsed_diff.rows? | default [] | where kind == "add")
+    let new_files = ($parsed_diff.new_files? | default [])
+    let strict_whole_file = ($explicit_files | is-not-empty)
+
     mut critic_findings = []
+    mut introduced_error_count = 0
+    mut legacy_error_count = 0
     if $hard_fail {
         $critic_findings = ($critic_findings | append (make-finding "octet_guard_failed" "reject" "" 0 $err_msg ""))
     }
     for f in $all_findings {
         let short_rule = ($f.rule_id | str replace 'octet.guard.' '' | str replace --all '.' '_')
-        let sev = if ($f.severity == "error") { "reject" } else { "warn" }
-        $critic_findings = ($critic_findings | append (
-            make-finding $"octet_($short_rule)" $sev $f.path $f.line $"cargo-octet [($f.severity)] ($f.rule_id): ($f.message)" $"($f.rule_id) ($f.symbol)"
-        ))
+        if $f.severity == "error" {
+            let f_norm = ($f.path | str replace --regex '^\./' '')
+            let is_introduced = if $strict_whole_file or ($f.line <= 0) or ($f_norm in $new_files) {
+                true
+            } else {
+                ($added_rows | where path == $f_norm | any {|r| (($r.ln - $f.line) | math abs) <= 3 })
+            }
+            if $is_introduced {
+                $introduced_error_count = ($introduced_error_count + 1)
+                $critic_findings = ($critic_findings | append (
+                    make-finding $"octet_($short_rule)" "reject" $f.path $f.line $"cargo-octet [($f.severity)] ($f.rule_id): ($f.message)" $"($f.rule_id) ($f.symbol)"
+                ))
+            } else {
+                $legacy_error_count = ($legacy_error_count + 1)
+                $critic_findings = ($critic_findings | append (
+                    make-finding $"octet_legacy_($short_rule)" "warn" $f.path $f.line $"pre-existing cargo-octet [($f.severity)] on untouched line ($f.rule_id): ($f.message)" $"($f.rule_id) ($f.symbol)"
+                ))
+            }
+        } else {
+            $critic_findings = ($critic_findings | append (
+                make-finding $"octet_($short_rule)" "warn" $f.path $f.line $"cargo-octet [($f.severity)] ($f.rule_id): ($f.message)" $"($f.rule_id) ($f.symbol)"
+            ))
+        }
     }
 
-    let ok = ($parsed_ok and (not $hard_fail) and ($error_count == 0))
+    let ok = ($parsed_ok and (not $hard_fail) and ($introduced_error_count == 0))
     {
         summary: {
             available: true
@@ -585,7 +611,9 @@ def run-octet-triad [
             mode: $mode
             files_scanned: $files_scanned
             finding_count: $finding_count
-            error_count: $error_count
+            error_count: $introduced_error_count
+            legacy_error_count: $legacy_error_count
+            raw_error_count: $raw_error_count
             warning_count: $warning_count
             elapsed_ms: ((now-ms) - $t0)
             rules: $rules
@@ -934,9 +962,10 @@ def run-semantic-triad [
     changed_files: list<string>
     explicit_files: list<string>
     diff_base: string
+    parsed_diff: record
 ]: nothing -> record {
     let t0 = (now-ms)
-    let octet = (run-octet-triad $repo $rev_sha $head_sha $changed_files $explicit_files $diff_base)
+    let octet = (run-octet-triad $repo $rev_sha $head_sha $changed_files $explicit_files $diff_base $parsed_diff)
     let vein = (run-vein-triad $repo $changed_files)
     let valence = (run-valence-triad $repo $changed_files)
     let mneme = (run-mneme-triad $repo $changed_files)
@@ -993,7 +1022,7 @@ def "main review" [
     let triad_run = if $skip_semantic_triad {
         skipped-semantic-triad
     } else {
-        run-semantic-triad $repo $rev_sha $head_sha $triad_files $explicit_files $diff_base
+        run-semantic-triad $repo $rev_sha $head_sha $triad_files $explicit_files $diff_base $parsed
     }
     let agy = if $run_agy_critic { run-agy-critic $repo $diff_text } else { { ran: false, findings: [] } }
 

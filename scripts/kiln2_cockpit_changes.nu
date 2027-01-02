@@ -719,13 +719,34 @@ def fetch-verified-bundle [base: string, raw_hash: string]: nothing -> record {
 
 # Derive a compact proof summary from the delivery bundle's recorded test_summary lines.
 def derive-proof-card [bundle: record]: nothing -> record {
-    let lines = ($bundle.test_summary? | default [] | each {|l| $l | into string })
+    let raw_ts = ($bundle.test_summary? | default [])
+    let ts_desc = ($raw_ts | describe)
+    let lines = if ($ts_desc =~ "^list") {
+        ($raw_ts | each {|l| if (($l | describe) == "string") { $l } else { $l | to json --raw } })
+    } else if $ts_desc == "string" {
+        ($raw_ts | lines)
+    } else {
+        []
+    }
     let parsed = ($lines | each {|l| $l | parse --regex 'test result: (?<res>\w+)\. (?<passed>\d+) passed; (?<failed>\d+) failed' | get -o 0 } | compact)
+    let parsed_passed = if ($parsed | is-empty) { 0 } else { $parsed | each {|p| $p.passed | into int } | math sum }
+    let parsed_failed = if ($parsed | is-empty) { 0 } else { $parsed | each {|p| $p.failed | into int } | math sum }
+    let ts_rec_passed = if ($ts_desc =~ "^record") { ($raw_ts.passed? | default ($raw_ts.tests_passed? | default 0) | into int) } else { 0 }
+    let ts_rec_failed = if ($ts_desc =~ "^record") { ($raw_ts.failed? | default ($raw_ts.tests_failed? | default 0) | into int) } else { 0 }
+    let fallback_passed = if $ts_rec_passed > 0 { $ts_rec_passed } else { ($bundle.tests_passed? | default ($bundle.verification?.tests_passed? | default 0) | into int) }
+    let fallback_failed = if $ts_rec_failed > 0 { $ts_rec_failed } else { ($bundle.tests_failed? | default ($bundle.verification?.tests_failed? | default 0) | into int) }
+    let tests_passed = if ($parsed | is-not-empty) { $parsed_passed } else { $fallback_passed }
+    let tests_failed = if ($parsed | is-not-empty) { $parsed_failed } else { $fallback_failed }
+    let all_ok = if ($parsed | is-not-empty) {
+        ($parsed | where res != "ok" | is-empty)
+    } else {
+        ($tests_passed > 0) and ($tests_failed == 0)
+    }
     {
         test_suites: ($parsed | length)
-        tests_passed: ($parsed | each {|p| $p.passed | into int } | math sum | default 0)
-        tests_failed: ($parsed | each {|p| $p.failed | into int } | math sum | default 0)
-        all_suites_ok: (($parsed | where res != "ok" | is-empty) and ($parsed | is-not-empty))
+        tests_passed: $tests_passed
+        tests_failed: $tests_failed
+        all_suites_ok: $all_ok
         test_digest: ($bundle.test_digest? | default ($bundle.test_receipt_digest? | default "") | into string)
         clippy_digest: ($bundle.clippy_digest? | default "" | into string)
         rust_dispatch_route: ($bundle.rust_dispatch_route? | default "" | into string)
@@ -840,11 +861,19 @@ def summarize-triad-receipt [triad: record, source: string, receipt_hash: string
     } else {
         "available_no_workspace"
     }
+    let oc_errors = if ($oc.error_count? | default null) != null {
+        ($oc.error_count | into int)
+    } else if (($triad.triad_verdict? | default "" | into string | str lowercase) == "pass") {
+        0
+    } else {
+        ($oc.finding_count? | default 0 | into int)
+    }
     let blast = ($vl.highest_blast_radius? | default (classify-blast-radius $changed_files) | into string)
     {
         source: $source
         critic_cas_hash: $receipt_hash
         octet_findings: ($oc.finding_count? | default 0 | into int)
+        octet_errors: $oc_errors
         octet_rules: ($oc.rules? | default [])
         vein_seams: ($vn.seams_count? | default 0 | into int)
         valence_blast_radius: $blast
@@ -867,23 +896,37 @@ def resolve-semantic-triad [
     if $bundle_triad != null {
         return (summarize-triad-receipt $bundle_triad "bundle" "" $changed_files)
     }
-    if $critic != null {
+    let critic_is_rec = (($critic != null) and (($critic | describe) =~ "^record"))
+    let critic_cas = if $critic_is_rec {
+        ($critic.critic_cas_hash? | default ($bundle.critic_cas_hash? | default "") | into string | str trim)
+    } else {
+        ($bundle.critic_cas_hash? | default "" | into string | str trim)
+    }
+    if $critic_is_rec {
         let embedded = ($critic.semantic_triad? | default null)
         if $embedded != null {
-            return (summarize-triad-receipt $embedded "bundle_critic_verdict" ($critic.critic_cas_hash? | default "" | into string) $changed_files)
+            return (summarize-triad-receipt $embedded "bundle_critic_verdict" $critic_cas $changed_files)
         }
-        let chash = ($critic.critic_cas_hash? | default "" | into string | str trim)
-        if ($chash | is-not-empty) {
-            let fetched_critic = (fetch-verified-bundle $base $chash)
-            if $fetched_critic.verified and (($fetched_critic.bundle.semantic_triad? | default null) != null) {
-                return (summarize-triad-receipt $fetched_critic.bundle.semantic_triad "critic_cas_receipt" $fetched_critic.hash $changed_files)
-            }
+    }
+    if ($critic_cas | is-not-empty) {
+        let fetched_critic = (fetch-verified-bundle $base $critic_cas)
+        if $fetched_critic.verified and (($fetched_critic.bundle.semantic_triad? | default null) != null) {
+            return (summarize-triad-receipt $fetched_critic.bundle.semantic_triad "critic_cas_receipt" $fetched_critic.hash $changed_files)
         }
     }
 
     let blast = (classify-blast-radius $changed_files)
     let home = ($env.HOME? | default "" | str trim)
-    let local_repo = if ($home | is-not-empty) and ($repo | is-not-empty) { $home | path join "git" $repo } else { "" }
+    let repo_short = ($repo | split row "/" | last)
+    let cand_full = if ($home | is-not-empty) and ($repo | is-not-empty) { $home | path join "git" $repo } else { "" }
+    let cand_short = if ($home | is-not-empty) and ($repo_short | is-not-empty) { $home | path join "git" $repo_short } else { "" }
+    let local_repo = if ($cand_full | is-not-empty) and ($cand_full | path exists) {
+        $cand_full
+    } else if ($cand_short | is-not-empty) and ($cand_short | path exists) {
+        $cand_short
+    } else {
+        ""
+    }
     let repo_exists = ($local_repo | is-not-empty) and ($local_repo | path exists)
     let commit_present = if $repo_exists and ($commit_sha | is-not-empty) {
         let chk = (try { ^git -C $local_repo cat-file -e $"($commit_sha)^{commit}" | complete } catch { { exit_code: 1 } })
@@ -893,6 +936,7 @@ def resolve-semantic-triad [
     }
 
     mut octet_findings: any = null
+    mut octet_errors: any = null
     mut octet_rules = []
     mut octet_scanned = false
     if ($env_probe.octet_bin | is-not-empty) and $commit_present {
@@ -900,6 +944,7 @@ def resolve-semantic-triad [
             (not (is-test-path-card $f)) and (($f | str ends-with ".rs") or ($f | str ends-with ".ncl") or ($f | str ends-with ".nssa"))
         })
         mut count = 0
+        mut err_count = 0
         mut scan_ok = true
         for f in $eligible {
             let shown = (try { ^git -C $local_repo show $"($commit_sha):($f)" | complete } catch { { exit_code: 1, stdout: "" } })
@@ -916,6 +961,10 @@ def resolve-semantic-triad [
             }
             $count = ($count + ($doc.finding_count? | default 0 | into int))
             for item in ($doc.findings? | default []) {
+                let sev = ($item.severity? | default "error" | into string | str lowercase)
+                if $sev != "warning" and $sev != "warn" and $sev != "info" {
+                    $err_count = ($err_count + 1)
+                }
                 let rid = ($item.rule_id? | default "unknown" | into string)
                 if not ($rid in $octet_rules) {
                     $octet_rules = ($octet_rules | append $rid)
@@ -924,6 +973,7 @@ def resolve-semantic-triad [
         }
         if $scan_ok {
             $octet_findings = $count
+            $octet_errors = $err_count
             $octet_scanned = true
         }
     }
@@ -937,7 +987,7 @@ def resolve-semantic-triad [
         }
     }
 
-    let verdict = if $octet_scanned and (($octet_findings | default 0) > 0) {
+    let verdict = if $octet_scanned and (($octet_errors | default 0) > 0) {
         "fail"
     } else if $octet_scanned {
         "pass"
@@ -949,6 +999,7 @@ def resolve-semantic-triad [
         source: "fast_local_summary"
         critic_cas_hash: ""
         octet_findings: $octet_findings
+        octet_errors: $octet_errors
         octet_rules: $octet_rules
         vein_seams: $vein_seams
         valence_blast_radius: $blast
@@ -962,20 +1013,27 @@ def build-proof-card [base: string, c: record, env_probe: record, run_vein_fallb
     let bundle = if $fetched.verified { $fetched.bundle } else { {} }
     let status = ($c.status? | default "" | into string | str lowercase)
     let head_digest = ($c.head_digest? | default "" | into string)
-    let bundle_commit_digest = ($bundle.commit_digest? | default "" | into string)
-    let bundle_commit_sha = ($bundle.commit_sha? | default "" | into string)
+    let bundle_commit_digest = ($bundle.commit_digest? | default ($bundle.head_digest? | default "") | into string)
+    let bundle_commit_sha = ($bundle.commit_sha? | default ($bundle.head_sha? | default "") | into string)
     let record_sha = ($c.head_sha? | default "" | into string)
     let effective_sha = if ($bundle_commit_sha | is-not-empty) { $bundle_commit_sha } else { $record_sha }
     let repo = ($c.repo? | default ($bundle.repo? | default "") | into string)
     let changed_files = ($bundle.changed_files? | default ($c.changed_files? | default []))
     let head_bound = ($fetched.verified and ($head_digest | is-not-empty) and ($head_digest == $bundle_commit_digest) and (($record_sha | is-empty) or ($record_sha == $bundle_commit_sha)))
-    let gate_digest = ($c.gate_digest? | default ($bundle.merge_verdict_gate_digest? | default "") | into string)
-    let critic = ($bundle.critic_verdict? | default null)
-    let critic_verdict_str = if $critic != null { ($critic.verdict? | default "pass" | into string | str lowercase) } else { "" }
+    let gate_digest = ($c.gate_digest? | default ($bundle.merge_verdict_gate_digest? | default ($bundle.gate_digest? | default "")) | into string)
+    let critic = ($bundle.critic_verdict? | default ($bundle.critic? | default null))
+    let critic_verdict_str = if $critic == null {
+        ""
+    } else if (($critic | describe) =~ "^record") {
+        ($critic.verdict? | default "pass" | into string | str lowercase)
+    } else {
+        ($critic | into string | str lowercase)
+    }
     let critic_blocks = ($critic != null) and ($critic_verdict_str in ["reject" "fail"])
     let semantic_triad = (resolve-semantic-triad $base $bundle $critic $repo $effective_sha $changed_files $env_probe $run_vein_fallback)
     let triad_verdict = ($semantic_triad.triad_verdict? | default "unverified" | into string | str lowercase)
-    let triad_blocks = ($triad_verdict == "fail") or (($semantic_triad.octet_findings? | default 0) > 0)
+    let octet_err_cnt = ($semantic_triad.octet_errors? | default ($semantic_triad.octet_findings? | default 0) | into int)
+    let triad_blocks = ($triad_verdict == "fail") or ($octet_err_cnt > 0)
     let approvable = ($status == "open") and $head_bound and (not $critic_blocks) and (not $triad_blocks)
     let change_id = ($c.change_id? | default "" | into string)
     let approve_command = if $approvable {

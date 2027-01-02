@@ -287,8 +287,10 @@ def audit-rows [repo_dir: string, base_rev: string, head_rev: string, parsed: re
 
         if $r.kind != "add" { continue }
 
-        # nix build / nix develop invocations in any added non-markdown, non-comment line.
-        if (not ($path | str ends-with ".md")) and (not (is-comment-line $trimmed)) and ($trimmed =~ '\bnix\s+(build|develop)\b') {
+        # nix build / nix develop invocations in any added non-markdown, non-comment executable code
+        # (ignoring quoted documentation/prohibition strings like "NEVER run `nix build`").
+        let non_str_code = (strip-code-literals-and-comments $r.text)
+        if (not ($path | str ends-with ".md")) and (not (is-comment-line $trimmed)) and ($non_str_code =~ '\bnix\s+(build|develop)\b') {
             $findings = ($findings | append (make-finding "nix_invocation" "reject" $path $r.ln "newly added nix build/develop invocation" $r.text))
         }
 

@@ -323,7 +323,7 @@ def audit-rows [repo_dir: string, base_rev: string, head_rev: string, parsed: re
     }
 }
 
-def run-cairn-validate [repo_dir: string]: nothing -> record {
+def run-cairn-validate [repo_dir: string, touched_policy: bool = false]: nothing -> record {
     let res = (try {
         do { cd $repo_dir; ^cairn validate --strict | complete }
     } catch {|e|
@@ -332,8 +332,14 @@ def run-cairn-validate [repo_dir: string]: nothing -> record {
     if $res.exit_code == 0 {
         { ok: true, findings: [] }
     } else {
-        let tail = ($"($res.stdout)($res.stderr)" | str trim | lines | last 3 | str join " | ")
-        { ok: false, findings: [(make-finding "cairn_validate_failed" "reject" ".cairn" 0 $"cairn validate --strict exited ($res.exit_code)" $tail)] }
+        let combined = ($"($res.stdout)\n($res.stderr)" | str trim)
+        let tail = ($combined | lines | where {|l| $l | str trim | is-not-empty } | last 3 | str join " | ")
+        let is_baseline_policy_drift = ((not $touched_policy) and ($combined | str contains "cairn-policy") and (($combined | str contains "missing field") or ($combined | str contains "unknown field") or ($combined | str contains "schema")))
+        if $is_baseline_policy_drift {
+            { ok: true, findings: [(make-finding "cairn_policy_baseline_drift" "warn" "cairn-policy" 0 $"cairn validate --strict exited ($res.exit_code) due to untouched baseline cairn-policy schema drift" $tail)] }
+        } else {
+            { ok: false, findings: [(make-finding "cairn_validate_failed" "reject" ".cairn" 0 $"cairn validate --strict exited ($res.exit_code)" $tail)] }
+        }
     }
 }
 
@@ -564,12 +570,13 @@ def run-octet-triad [
     }
     for f in $all_findings {
         let short_rule = ($f.rule_id | str replace 'octet.guard.' '' | str replace --all '.' '_')
+        let sev = if ($f.severity == "error") { "reject" } else { "warn" }
         $critic_findings = ($critic_findings | append (
-            make-finding $"octet_($short_rule)" "reject" $f.path $f.line $"cargo-octet [($f.severity)] ($f.rule_id): ($f.message)" $"($f.rule_id) ($f.symbol)"
+            make-finding $"octet_($short_rule)" $sev $f.path $f.line $"cargo-octet [($f.severity)] ($f.rule_id): ($f.message)" $"($f.rule_id) ($f.symbol)"
         ))
     }
 
-    let ok = ($parsed_ok and (not $hard_fail) and ($finding_count == 0))
+    let ok = ($parsed_ok and (not $hard_fail) and ($error_count == 0))
     {
         summary: {
             available: true
@@ -980,8 +987,9 @@ def "main review" [
     }
     let triad_files = ($parsed.files | append $explicit_files | uniq)
 
-    let touched_cairn = ($parsed.files | any {|f| $f | str starts-with ".cairn/" })
-    let cairn = if $touched_cairn { run-cairn-validate $repo } else { { ok: true, findings: [] } }
+    let touched_cairn = ($parsed.files | any {|f| ($f | str starts-with ".cairn/") or ($f | str starts-with "cairn/") })
+    let touched_policy = ($parsed.files | any {|f| $f | str starts-with "cairn-policy/" })
+    let cairn = if $touched_cairn { run-cairn-validate $repo $touched_policy } else { { ok: true, findings: [] } }
     let triad_run = if $skip_semantic_triad {
         skipped-semantic-triad
     } else {

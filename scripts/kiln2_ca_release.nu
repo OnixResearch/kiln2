@@ -885,7 +885,6 @@ def evaluate-metric-gate [
 ]: nothing -> record {
     mut reasons = []
     mut evaluator = "nu:fallback"
-    mut rust_passed = null
     if not $after.available {
         $reasons = ($reasons | append $"AFTER /v1/otel/spans unavailable: ($after.error)")
     } else if not $after.has_error_span_count {
@@ -894,7 +893,6 @@ def evaluate-metric-gate [
         let rust = (eval-canary-gate-rust $before.top_p95_us $after.top_p95_us $after.error_span_count $max_error_spans $max_p95_ratio_bps)
         if $rust.used_rust {
             $evaluator = "rust:kiln2-autonomous-fsm"
-            $rust_passed = $rust.passed
             if not $rust.passed {
                 let msg = if ($rust.reason | is-not-empty) { $rust.reason } else { $"canary-gate verdict: ($rust.verdict)" }
                 $reasons = ($reasons | append $msg)
@@ -913,7 +911,7 @@ def evaluate-metric-gate [
     } else {
         null
     }
-    let passed = if $rust_passed != null { $rust_passed } else { ($reasons | is-empty) }
+    let passed = ($reasons | is-empty)
     {
         schema: $METRIC_GATE_SCHEMA
         enabled: true

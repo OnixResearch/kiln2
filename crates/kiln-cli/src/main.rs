@@ -36,7 +36,7 @@ subcmd! {
         RisingTideCheck(cmd::RisingTideCheckArgs), OuroborosCheck(cmd::OuroborosCheckArgs), OracleReceipt(cmd::OracleReceiptArgs), CasPlan(cmd::CasPlanArgs),
         RsiGate(cmd::RsiGateArgs), CairnBuildGate(cmd::CairnBuildGateArgs), CairnBudget(cmd::CairnBudgetArgs), OuroborosDaemon(ouroboros_daemon::OuroborosDaemonArgs),
         ReviewInversionGate(ouroboros_daemon::ReviewInversionGateArgs),
-        CutoverGate(cmd::CutoverGateArgs), EpistemicCockpit(cmd::EpistemicCockpitArgs), CockpitSteer(cmd::CockpitSteerArgs), TriadStatus, McpDescribe, McpServe { #[arg(long)] dev_domain: bool, #[arg(long)] shadow_readonly: bool }, FleetServe(Box<server::FleetServerConfig>), VaultVerify(vault::VaultVerifyArgs), PqcVerify(vault::PqcVerifyArgs), CapMint(vault::CapMintArgs), UdsReq(vault::UdsReqArgs), IrohRpc(iroh_transport::IrohRpcArgs), EventBus(hotpath_cli::EventBusArgs), ProllyGc(hotpath_cli::ProllyGcArgs), SiliconRoute(hotpath_cli::SiliconRouteArgs), AutonomousFsm(hotpath_cli::AutonomousFsmArgs), TrainDispatch { #[arg(long)] input: String }, ComputePlace { #[arg(long)] input: String }, ChangeList { #[arg(long, default_value = "/run/kiln2/kiln2.sock")] socket: String }, ChangeDecide { #[arg(long)] change_id: String, #[arg(long)] decision: String, #[arg(long)] operator_id: String, #[arg(long)] expected_head_digest: String, #[arg(long)] note: Option<String>, #[arg(long, default_value = "/run/kiln2/kiln2.sock")] socket: String },
+        CutoverGate(cmd::CutoverGateArgs), EpistemicCockpit(cmd::EpistemicCockpitArgs), CockpitSteer(cmd::CockpitSteerArgs), TriadStatus, McpDescribe, McpServe { #[arg(long)] dev_domain: bool, #[arg(long)] shadow_readonly: bool }, FleetServe(Box<server::FleetServerConfig>), VaultVerify(vault::VaultVerifyArgs), PqcVerify(vault::PqcVerifyArgs), CapMint(vault::CapMintArgs), DeployCapMint(cmd::DeployCapMintArgs), UdsReq(vault::UdsReqArgs), IrohRpc(iroh_transport::IrohRpcArgs), EventBus(hotpath_cli::EventBusArgs), ProllyGc(hotpath_cli::ProllyGcArgs), SiliconRoute(hotpath_cli::SiliconRouteArgs), AutonomousFsm(hotpath_cli::AutonomousFsmArgs), TrainDispatch { #[arg(long)] input: String }, ComputePlace { #[arg(long)] input: String }, ChangeList { #[arg(long, default_value = "/run/kiln2/kiln2.sock")] socket: String }, ChangeDecide { #[arg(long)] change_id: String, #[arg(long)] decision: String, #[arg(long)] operator_id: String, #[arg(long)] expected_head_digest: String, #[arg(long)] note: Option<String>, #[arg(long, default_value = "/run/kiln2/kiln2.sock")] socket: String },
     }
 }
 cmd::plain_struct! { DispatchOutput { stdout: String, exit_code: ExitCode } }
@@ -64,7 +64,7 @@ cmd::def_fns! {
             Command::CockpitSteer(a) => { let dec = cmd::run_cockpit_steer(&c, &a)?; out(&dec, dec.admitted) },
             Command::McpDescribe => out(&cmd::describe_mcp_surface(), true),
             Command::McpServe { dev_domain, shadow_readonly } => { if l.is_live() { server::FleetTransportClient::new(l, 1)?.fetch_snapshot(&c)?; } let dom = if dev_domain { DevEphemeral } else { Production }; let mut st = if shadow_readonly { mcp::McpServerState::new_with_mode(&c, dom, 1, mcp::McpWriteMode::ShadowReadOnly)? } else { mcp::McpServerState::new(&c, dom, 1)? }; st.live_endpoint = std::env::var("KILN2_ENDPOINT").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()); st.live_uds_socket = std::env::var("KILN2_UDS_SOCKET").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).or_else(|| st.live_endpoint.as_deref().filter(|ep| ep.contains(":8096")).map(|_| "/run/kiln2/kiln2.sock".into())); let handled = mcp::run_mcp_stdio_loop(io::stdin().lock(), &mut io::stdout().lock(), &mut st)?; if st.live_endpoint.is_some() { Ok(cmd::mk! { DispatchOutput { stdout: String::new(), exit_code: ExitCode::SUCCESS } }) } else { out(&serde_json::json!({ "handled": handled }), true) } },
-            Command::FleetServe(cfg) => out(&server::serve_fleet_http(&cfg, &l, &c)?, true), Command::VaultVerify(a) => out(&vault::run_vault_verify(&a)?, true), Command::PqcVerify(a) => out(&vault::run_pqc_verify(&a)?, true), Command::CapMint(a) => out(&vault::run_cap_mint(&a, &c)?, true), Command::UdsReq(a) => out(&vault::run_uds_req(&a)?, true),
+            Command::FleetServe(cfg) => out(&server::serve_fleet_http(&cfg, &l, &c)?, true), Command::VaultVerify(a) => out(&vault::run_vault_verify(&a)?, true), Command::PqcVerify(a) => out(&vault::run_pqc_verify(&a)?, true), Command::CapMint(a) => out(&vault::run_cap_mint(&a, &c)?, true), Command::DeployCapMint(a) => out(&cmd::run_deploy_cap_mint(&a)?, true), Command::UdsReq(a) => out(&vault::run_uds_req(&a)?, true),
             Command::IrohRpc(a) => { let (v, ok) = iroh_transport::run_iroh_rpc_cli(&a)?; out(&v, ok) },
             Command::EventBus(a) => { let (v, ok) = hotpath_cli::run_event_bus(&a)?; out(&v, ok) }, Command::ProllyGc(a) => { let (v, ok) = hotpath_cli::run_prolly_gc(&a)?; out(&v, ok) }, Command::SiliconRoute(a) => { let (v, ok) = hotpath_cli::run_silicon_route(&a)?; out(&v, ok) }, Command::AutonomousFsm(a) => { let (v, ok) = hotpath_cli::run_autonomous_fsm(&a); out(&v, ok) },
             Command::TrainDispatch { input } => { let (c, b) = server::eval_train_dispatch_json(&server::read_json_arg(&input)?); Ok(cmd::mk! { DispatchOutput { stdout: b, exit_code: if c == 200 { ExitCode::SUCCESS } else { ExitCode::FAILURE } } }) },
@@ -926,6 +926,95 @@ mod tests {
         let b5_deny_doc: serde_json::Value = serde_json::from_str(&b5_deny.stdout)?;
         assert_eq!(b5_deny_doc["ok"], false);
         assert_eq!(b5_deny_doc["error"], "production growth requires new tests");
+        Ok(())
+    }
+
+    #[test]
+    fn cli_deploy_cap_mint_produces_verifiable_promote_and_flip_tokens() -> TestResult {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let dir = std::env::temp_dir().join(format!("kiln2-deploy-cap-mint-{nanos}"));
+        fs::create_dir_all(&dir)?;
+        let key_path = dir.join("deploy.key");
+        fs::write(&key_path, [0x7bu8; 32])?;
+        let key_str = key_path.to_str().ok_or("non-utf8 key path")?;
+        let target_b3 = Blake3Hex64::hash_bytes(b"kiln2-w58-release-bin").to_hex();
+        let store_dir = "/var/lib/kiln2/releases/w58-kiln2";
+
+        let promote_out = dispatch(Cli::try_parse_from([
+            "kiln2",
+            "deploy-cap-mint",
+            "--signing-key-file",
+            key_str,
+            "--action",
+            "promote-store",
+            "--store-dir",
+            store_dir,
+            "--target-blake3",
+            &target_b3,
+        ])?)?;
+        assert_eq!(promote_out.exit_code, ExitCode::SUCCESS);
+        let p_tok: iroh_transport::DeployCapabilityToken =
+            serde_json::from_str(&promote_out.stdout)?;
+        assert_eq!(p_tok.version, iroh_transport::DEPLOY_CAP_VERSION);
+        assert_eq!(p_tok.action, "promote-store");
+        assert_eq!(p_tok.store_dir, store_dir);
+        assert_eq!(p_tok.target_blake3.as_deref(), Some(target_b3.as_str()));
+        let now_ms = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+        assert!(
+            iroh_transport::verify_deploy_capability(
+                &p_tok,
+                "promote-store",
+                store_dir,
+                Some(&target_b3),
+                now_ms,
+                std::slice::from_ref(&p_tok.issuer_pubkey_hex),
+            )
+            .is_ok()
+        );
+
+        let flip_out = dispatch(Cli::try_parse_from([
+            "kiln2",
+            "deploy-cap-mint",
+            "--signing-key-file",
+            key_str,
+            "--action",
+            "flip-gen",
+            "--store-dir",
+            store_dir,
+        ])?)?;
+        assert_eq!(flip_out.exit_code, ExitCode::SUCCESS);
+        let f_tok: iroh_transport::DeployCapabilityToken = serde_json::from_str(&flip_out.stdout)?;
+        assert_eq!(f_tok.action, "flip-gen");
+        assert!(f_tok.target_blake3.is_none());
+        assert!(
+            iroh_transport::verify_deploy_capability(
+                &f_tok,
+                "flip-gen",
+                store_dir,
+                None,
+                now_ms,
+                std::slice::from_ref(&f_tok.issuer_pubkey_hex),
+            )
+            .is_ok()
+        );
+
+        // Negative: promote-store without --target-blake3 fails closed.
+        let missing_b3 = dispatch(Cli::try_parse_from([
+            "kiln2",
+            "deploy-cap-mint",
+            "--signing-key-file",
+            key_str,
+            "--action",
+            "promote-store",
+            "--store-dir",
+            store_dir,
+        ])?);
+        assert!(missing_b3.is_err());
+
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

@@ -19,6 +19,7 @@ serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+durable-file-publication = { workspace = true }
 ed25519-dalek = { workspace = true }
 fips204 = { workspace = true }
 

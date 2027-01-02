@@ -8,8 +8,11 @@ pub use artifact_auth_core::{
     SignatureEvidence, TrustedKeyObservation, evaluate_authentication, required_non_claims,
 };
 use artifact_binding_core::{
-    ArtifactId, BindingKey, BindingRevision, ContractId, PinnedRequest, ResolutionLimits,
-    ResolutionRequest, SnapshotId, resolve,
+    ArtifactId, BindingKey, BindingRecord, BindingRevision, CompatibilityObservation, ContractId,
+    ExpectedBinding, GraphEdge, GraphRoot, ObservationId, PinnedRequest, ProposedBinding,
+    ReachabilityError, ReachabilityLimits, ReachabilitySnapshot, ReachabilityTrace,
+    ResolutionLimits, ResolutionRequest, SnapshotId, TargetReachabilityObservation,
+    TransitionError, TransitionPlan, TransitionPolicy, TransitionRequest, resolve,
 };
 use host_control_core::{
     HostResourceKind, HostSelector, HostTopologySnapshot, HostTopologySnapshotDraft,
@@ -180,6 +183,35 @@ def_fns! {
         if let Some(d) = auth { h_put! { h, b"\0auth:", d.decision_blake3.as_bytes() }; }
         for v in violations { h_put! { h, b"\x1f", v.code.as_code().as_bytes() }; if let Some(sid) = &v.stage_id { h_put! { h, b":", sid.as_bytes() }; } h_put! { h, b":", v.detail.as_bytes() }; }
         crate::b3_done(&h)
+    }
+    pub fn plan_evidence_binding_transition(prior: &ValenceEvidenceEnvelope, successor: &ValenceEvidenceEnvelope, obs_id: &str, compatible: bool, reachable: bool) -> Result<TransitionPlan, TransitionError> {
+        let (bad_id, ok_id) = (TransitionError::StaleTarget, |s: &str| ArtifactId::try_new(s, 256).map_err(|_| TransitionError::StaleTarget));
+        let (key, succ_key) = (BindingKey::try_new(&prior.binding_key, 256).map_err(|_| TransitionError::StaleBindingKey)?, BindingKey::try_new(&successor.binding_key, 256).map_err(|_| TransitionError::SuccessorKeyMismatch)?);
+        let contract = ContractId::try_new(RISING_TIDE_MANDATE_SCHEMA, 256).map_err(|_| bad_id.clone())?;
+        let (prior_snap, obs) = (SnapshotId::try_new(&prior.snapshot_id, 256).map_err(|_| TransitionError::SnapshotMismatch)?, ObservationId::try_new(obs_id, 256).map_err(|_| TransitionError::StaleTarget)?);
+        let (prior_tgt, succ_tgt) = (ok_id(&format!("blake3:{}", prior.content_digest().to_hex()))?, ok_id(&format!("blake3:{}", successor.content_digest().to_hex()))?);
+        let (prior_rev, succ_rev) = (BindingRevision::new(prior.binding_revision), BindingRevision::new(successor.binding_revision));
+        let req = mk! { TransitionRequest {
+            expected: mk! { ExpectedBinding { key: key.clone(), revision: prior_rev, target: prior_tgt.clone(), snapshot: prior_snap.clone() } },
+            observed_current: mk! { BindingRecord { key, revision: prior_rev, target: prior_tgt.clone(), contract: contract.clone(), snapshot: prior_snap.clone(), active: true } },
+            proposed_successor: mk! { ProposedBinding { key: succ_key, revision: succ_rev, target: succ_tgt.clone(), contract: contract.clone(), basis_snapshot: prior_snap.clone() } },
+            compatibility: Some(mk! { CompatibilityObservation { observation_id: obs.clone(), snapshot: prior_snap.clone(), prior_target: prior_tgt, successor_target: succ_tgt.clone(), prior_contract: contract.clone(), successor_contract: contract, compatible } }),
+            successor_reachability: Some(mk! { TargetReachabilityObservation { observation_id: obs, snapshot: prior_snap, target: succ_tgt, reachable } }),
+            rollback_target: None,
+            policy: mk! { TransitionPolicy { compatibility_required: true, successor_reachability_required: true } },
+        } };
+        artifact_binding_core::plan_transition(&req)
+    }
+    pub fn trace_evidence_reachability(snapshot_id: &str, root_id: &str, root_target: &str, edges: &[(&str, &str)]) -> Result<ReachabilityTrace, ReachabilityError> {
+        let mk_id = |s: &str| artifact_binding_core::ArtifactId::try_new(s, 256).map_err(|_| ReachabilityError::InvalidLimits);
+        let snap_id = artifact_binding_core::SnapshotId::try_new(snapshot_id, 256).map_err(|_| ReachabilityError::InvalidLimits)?;
+        let r_class = artifact_binding_core::RootClassId::try_new("rising-tide-mandate", 256).map_err(|_| ReachabilityError::InvalidLimits)?;
+        let r_id = artifact_binding_core::RootId::try_new(root_id, 256).map_err(|_| ReachabilityError::InvalidLimits)?;
+        let root = mk! { GraphRoot { class: r_class, id: r_id, target: mk_id(root_target)?, generation_scope: None } };
+        let mut graph_edges = Vec::with_capacity(edges.len());
+        for &(from, to) in edges { graph_edges.push(mk! { GraphEdge { from: mk_id(from)?, to: mk_id(to)? } }); }
+        let snap = mk! { ReachabilitySnapshot { id: snap_id, roots: vec![root], edges: graph_edges } };
+        artifact_binding_core::trace_reachability(&snap, mk! { ReachabilityLimits { max_roots: 16, max_edges: 256, max_nodes: 256, max_path_nodes: 32, max_diagnostics: 32 } })
     }
 }
 
@@ -648,6 +680,43 @@ mod tests {
             err_schema,
             Err(ref denial) if denial.has_violation(MandateViolationCode::InvalidSchema)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn artifact_binding_core_transition_and_reachability_enforce_revision_and_cycles() -> TestResult
+    {
+        let prior = valid_multi_host_envelope()?;
+        let mut succ = prior.clone();
+        succ.binding_revision = prior.binding_revision.saturating_add(1);
+        succ.candidate_id = "cand-w58-next".to_owned();
+
+        let plan = plan_evidence_binding_transition(&prior, &succ, "obs-w58-1", true, true)
+            .map_err(|e| format!("expected valid transition: {e:?}"))?;
+        assert_eq!(plan.successor.revision.value(), prior.binding_revision + 1);
+        assert!(!plan.rollback_as_successor);
+
+        // Non-successor revision or incompatible observation fails closed.
+        let mut bad_rev = succ.clone();
+        bad_rev.binding_revision = prior.binding_revision + 5;
+        assert!(matches!(
+            plan_evidence_binding_transition(&prior, &bad_rev, "obs-w58-2", true, true),
+            Err(TransitionError::NonSuccessorRevision { .. })
+        ));
+        assert!(plan_evidence_binding_transition(&prior, &succ, "obs-w58-3", false, true).is_err());
+
+        // Bounded cycle-safe reachability trace from mandate root to evidence targets.
+        let r_art = format!("blake3:{}", prior.content_digest().to_hex());
+        let s_art = format!("blake3:{}", succ.content_digest().to_hex());
+        let trace = trace_evidence_reachability(
+            &prior.snapshot_id,
+            "root-mandate-w58",
+            &r_art,
+            &[(&r_art, &s_art), (&s_art, &r_art)],
+        )
+        .map_err(|e| format!("expected valid reachability trace: {e:?}"))?;
+        assert_eq!(trace.reachable.len(), 2);
+        assert!(!trace.diagnostics.is_empty());
         Ok(())
     }
 }

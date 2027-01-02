@@ -167,13 +167,16 @@ def_fns! {
     #[derive(Clone, Default)] struct ReadCacheSnapshot { epoch: u64, entries: BTreeMap<String, (u16, &'static str, Arc<Vec<u8>>)> }
     struct LatencyRing { count: AtomicUsize, slots: [AtomicU64; 64] } impl Default for LatencyRing { fn default() -> Self { mk! { Self { count: AtomicUsize::new(0), slots: std::array::from_fn(|_| AtomicU64::new(0)) } } } }
     impl LatencyRing { fn record(&self, us: u64) { let i = self.count.fetch_add(1, Ordering::Relaxed) & 63; if let Some(s) = self.slots.get(i) { s.store(us.max(1), Ordering::Relaxed); } } fn summary(&self) -> (u64, u64, u64, u64, usize) { let n = self.count.load(Ordering::Relaxed).min(64); if n == 0 { return (0, 0, 0, 0, 0); } let mut v: Vec<u64> = self.slots.iter().take(n).map(|s| s.load(Ordering::Relaxed)).filter(|&x| x > 0).collect(); if v.is_empty() { return (0, 0, 0, 0, 0); } v.sort_unstable(); let pct = |p: usize| v.get((v.len().saturating_sub(1).saturating_mul(p)) / 100).copied().unwrap_or(0); (pct(50), pct(95), pct(99), v.last().copied().unwrap_or(0), v.len()) } }
-    #[derive(Default)] struct ServeMetrics { http_reqs: AtomicU64, cache_hits: AtomicU64, cache_misses: AtomicU64, part_hits: [AtomicU64; 5], part_misses: [AtomicU64; 5], write_commits: AtomicU64, write_batches: AtomicU64, write_batch_max: AtomicU64, repl_ok: AtomicU64, repl_err: AtomicU64, last_write_us: AtomicU64, last_repl_us: AtomicU64, projects_elided: AtomicU64, projects_bytes_saved: AtomicU64, log_pruned: AtomicU64, redb_compactions: AtomicU64, active_sse: AtomicU64, keepalive_reused: AtomicU64, write_lat: LatencyRing, repl_lat: LatencyRing }
+    struct FederatedAssertionBus(watch::Sender<Arc<asp::FederatedAssertionRing>>);
+    impl Default for FederatedAssertionBus { fn default() -> Self { Self(watch::channel(Arc::new(asp::FederatedAssertionRing::new("kiln2-local"))).0) } }
+    impl FederatedAssertionBus { fn emit<F: FnOnce(&mut asp::FederatedAssertionRing)>(&self, f: F) { self.0.send_modify(|arc| f(Arc::make_mut(arc))); } fn snapshot(&self) -> Arc<asp::FederatedAssertionRing> { Arc::clone(&self.0.borrow()) } fn set_origin(&self, node: &str) { let _ = self.0.send_replace(Arc::new(asp::FederatedAssertionRing::new(node))); } }
+    #[derive(Default)] struct ServeMetrics { http_reqs: AtomicU64, cache_hits: AtomicU64, cache_misses: AtomicU64, part_hits: [AtomicU64; 5], part_misses: [AtomicU64; 5], write_commits: AtomicU64, write_batches: AtomicU64, write_batch_max: AtomicU64, repl_ok: AtomicU64, repl_err: AtomicU64, last_write_us: AtomicU64, last_repl_us: AtomicU64, projects_elided: AtomicU64, projects_bytes_saved: AtomicU64, log_pruned: AtomicU64, redb_compactions: AtomicU64, active_sse: AtomicU64, keepalive_reused: AtomicU64, write_lat: LatencyRing, repl_lat: LatencyRing, federated: FederatedAssertionBus }
     struct QueuedClaimWrite { path: String, body: Vec<u8>, started: Instant, reply: oneshot::Sender<(u16, String)> } enum WriteActorCmd { Claim(QueuedClaimWrite), Exclusive(oneshot::Sender<oneshot::Sender<()>>) }
     struct ServeState { env: Env, actor: asp::SdlcDataspaceActor, multiraft: MultiRaftNodeHost, multiraft_ops: u64, mraft_outbox: Vec<ScopedWireFrame>, prolly_root: String, prolly_block_hashes: Vec<String>, compute_state: cap_core::CapacityState, persisted_reservations: Vec<serde_json::Value>, actor_wasm_audit: Option<serde_json::Value>, stream: Stream, last_now_ms: u64, db: Option<Arc<Database>>, replicated_peers_ok: usize, seen_deliveries: BTreeSet<String>, role: NodeRole, leader_hint: Option<String>, trace_turns: Vec<TraceTurnRecord>, cas_mem: BTreeMap<String, Vec<u8>>, last_leader_contact: Instant, snap_dirty: bool, cached_projects_root: String, cached_forge_root: String, cached_projects_bytes: u64, ext_digest_tail: Vec<u8>, cached_projects_digest: Blake3Hex64, pruned_since_compact: u64 }
     type ImmutableCasMap = BTreeMap<String, Arc<Vec<u8>>>; type PartitionCaches = ([AtomicU64; 5], [watch::Sender<Arc<ReadCacheSnapshot>>; 5], [watch::Receiver<Arc<ReadCacheSnapshot>>; 5], watch::Sender<Arc<ImmutableCasMap>>, watch::Receiver<Arc<ImmutableCasMap>>);
     fn new_partition_caches() -> PartitionCaches { let mut txs = Vec::with_capacity(5); let mut rxs = Vec::with_capacity(5); for _ in 0..5 { let (tx, rx) = watch::channel(Arc::new(mk! { ReadCacheSnapshot { epoch: 1, entries: BTreeMap::new() } })); txs.push(tx); rxs.push(rx); } let (cas_tx, cas_rx) = watch::channel(Arc::new(BTreeMap::new())); let [t0, t1, t2, t3, t4]: [_; 5] = txs.try_into().unwrap_or_else(|_| std::array::from_fn(|_| watch::channel(Arc::new(ReadCacheSnapshot::default())).0)); let [r0, r1, r2, r3, r4]: [_; 5] = rxs.try_into().unwrap_or_else(|_| std::array::from_fn(|_| watch::channel(Arc::new(ReadCacheSnapshot::default())).1)); (std::array::from_fn(|_| AtomicU64::new(1)), [t0, t1, t2, t3, t4], [r0, r1, r2, r3, r4], cas_tx, cas_rx) }
     struct ServeCtx { cfg: Cfg, cl: String, cap_pubkeys: Vec<[u8; 32]>, iroh: Option<Arc<IrohRuntimeHandle>>, state: AsyncRwLock<ServeState>, write_tx: tokio_mpsc::Sender<WriteActorCmd>, mraft_pump_tx: tokio_mpsc::Sender<Vec<ScopedWireFrame>>, sse_tx: broadcast::Sender<String>, sse_sem: Arc<Semaphore>, cache_epochs: [AtomicU64; 5], read_cache_txs: [watch::Sender<Arc<ReadCacheSnapshot>>; 5], read_cache_rxs: [watch::Receiver<Arc<ReadCacheSnapshot>>; 5], cas_cache_tx: watch::Sender<Arc<ImmutableCasMap>>, cas_cache_rx: watch::Receiver<Arc<ImmutableCasMap>>, metrics: ServeMetrics, telemetry: crate::telemetry::TelemetryRegistry, served: AtomicUsize, in_flight: AtomicUsize, drained: Notify, limit: usize, shutdown_tx: watch::Sender<bool> }
-    impl ServeCtx { fn record_cache_hit(&self, part: CachePartition) { self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed); if let Some(c) = self.metrics.part_hits.get(part.index()) { c.fetch_add(1, Ordering::Relaxed); } } fn record_cache_miss(&self, part: CachePartition) { self.metrics.cache_misses.fetch_add(1, Ordering::Relaxed); if let Some(c) = self.metrics.part_misses.get(part.index()) { c.fetch_add(1, Ordering::Relaxed); } } fn bump_cache_partition(&self, part: CachePartition) { if part == CachePartition::ImmutableCas { return; } let idx = part.index(); if let (Some(ep), Some(tx)) = (self.cache_epochs.get(idx), self.read_cache_txs.get(idx)) { let next = ep.fetch_add(1, Ordering::AcqRel).saturating_add(1); tx.send_if_modified(|cur| if cur.epoch < next { *cur = Arc::new(mk! { ReadCacheSnapshot { epoch: next, entries: BTreeMap::new() } }); true } else { false }); } } fn bump_write_partition(&self, part: CachePartition) { self.bump_cache_partition(part); if part != CachePartition::Global { self.bump_cache_partition(CachePartition::Global); } } fn bump_cache_all(&self) { for p in [CachePartition::Claims, CachePartition::Projects, CachePartition::Changes, CachePartition::Global] { self.bump_cache_partition(p); } } fn insert_cas_cache(&self, hex: &str, bytes: Arc<Vec<u8>>) { if bytes.len() > MAX_IMMUTABLE_CAS_ENTRY_BYTES { return; } self.cas_cache_tx.send_if_modified(|cur| { if cur.contains_key(hex) { return false; } let mut next = (**cur).clone(); while next.len() >= MAX_IMMUTABLE_CAS_ENTRIES { if let Some(k) = next.keys().next().cloned() { next.remove(&k); } else { break; } } next.insert(hex.to_owned(), bytes); *cur = Arc::new(next); true }); } async fn acquire_write_turn(&self) -> Option<oneshot::Sender<()>> { let (tx, rx) = oneshot::channel(); self.write_tx.send(WriteActorCmd::Exclusive(tx)).await.ok()?; rx.await.ok() } }
+    impl ServeCtx { fn record_cache_hit(&self, part: CachePartition) { self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed); if let Some(c) = self.metrics.part_hits.get(part.index()) { c.fetch_add(1, Ordering::Relaxed); } } fn record_cache_miss(&self, part: CachePartition) { self.metrics.cache_misses.fetch_add(1, Ordering::Relaxed); if let Some(c) = self.metrics.part_misses.get(part.index()) { c.fetch_add(1, Ordering::Relaxed); } } fn bump_cache_partition(&self, part: CachePartition) { if part == CachePartition::ImmutableCas { return; } let idx = part.index(); if let (Some(ep), Some(tx)) = (self.cache_epochs.get(idx), self.read_cache_txs.get(idx)) { let next = ep.fetch_add(1, Ordering::AcqRel).saturating_add(1); tx.send_if_modified(|cur| if cur.epoch < next { *cur = Arc::new(mk! { ReadCacheSnapshot { epoch: next, entries: BTreeMap::new() } }); true } else { false }); } } fn bump_write_partition(&self, part: CachePartition) { self.bump_cache_partition(part); if part != CachePartition::Global { self.bump_cache_partition(CachePartition::Global); } } fn bump_cache_all(&self) { for p in [CachePartition::Claims, CachePartition::Projects, CachePartition::Changes, CachePartition::Global] { self.bump_cache_partition(p); } } fn insert_cas_cache(&self, hex: &str, bytes: Arc<Vec<u8>>) { if bytes.len() > MAX_IMMUTABLE_CAS_ENTRY_BYTES { return; } self.cas_cache_tx.send_if_modified(|cur| { if cur.contains_key(hex) { return false; } let mut next = (**cur).clone(); while next.len() >= MAX_IMMUTABLE_CAS_ENTRIES { if let Some(k) = next.keys().next().cloned() { next.remove(&k); } else { break; } } next.insert(hex.to_owned(), bytes); *cur = Arc::new(next); true }); } fn emit_federated<F: FnOnce(&mut asp::FederatedAssertionRing)>(&self, f: F) { self.metrics.federated.emit(f); } async fn acquire_write_turn(&self) -> Option<oneshot::Sender<()>> { let (tx, rx) = oneshot::channel(); self.write_tx.send(WriteActorCmd::Exclusive(tx)).await.ok()?; rx.await.ok() } }
     struct PersistOwnedItem { env: Env, rec: TraceTurnRecord, cas_blocks: Vec<(String, Vec<u8>)> }
     struct PendingCommit { prev_commit: u64, projects_dirty: bool, started: Instant, entries: Vec<Env>, cached_projects_bytes: u64, prolly_us: u64, persist_items: Vec<PersistOwnedItem>, db: Option<Arc<Database>> }
     fn te(m: &str) -> CliError { CliError::Transport(m.into()) } fn td<E: std::fmt::Debug>(e: E) -> CliError { CliError::Transport(format!("bounded-http: {e:?}")) } fn opt<'a>(v: Option<&'a str>, m: &str) -> Res<&'a str> { v.ok_or_else(|| te(m)) } fn check_nc(nc: &[String]) -> Res<()> { guard_all! { te; (!nc.is_empty() && nc.iter().all(|s| !s.trim().is_empty() && !has_secret(s)), "non_claims missing or secret-bearing") }; Ok(()) }
@@ -511,20 +514,51 @@ def_fns! {
         for (k, v) in head.lines().skip(1).filter_map(|l| l.split_once(':')) { let kl = k.trim().to_ascii_lowercase(); if kl == "content-length" { cl = v.trim().parse::<usize>().ok(); } else if kl == "connection" && v.trim().eq_ignore_ascii_case("close") { srv_close = true; } }
         if let Some(need) = cl { if need > max { return None; } while buf.len().saturating_sub(hdr_end) < need { let n = sock.read(&mut chunk).ok()?; if n == 0 { return None; } buf.extend_from_slice(chunk.get(..n).unwrap_or(&[])); } Some((code, buf.get(hdr_end..hdr_end.saturating_add(need))?.to_vec(), !srv_close)) } else { let mut rest = Vec::new(); let _ = sock.take(max_resp).read_to_end(&mut rest); let mut all = buf.get(hdr_end..).unwrap_or(&[]).to_vec(); all.extend_from_slice(&rest); Some((code, all, false)) }
     }
-    fn parse_mantle_cas_host_port(base: &str) -> Option<String> { if base.is_empty() || base.chars().any(|c| c.is_whitespace() || c.is_control()) { return None; } let rest = base.strip_prefix("http://")?; let hp = rest.strip_suffix('/').unwrap_or(rest); if hp.is_empty() || hp.contains(['/', '\\', '?', '#', '@']) || hp.contains("..") { return None; } let port_str = if let Some(v6) = hp.strip_prefix('[') { let (h, p) = v6.split_once("]:")?; h.parse::<std::net::Ipv6Addr>().ok()?; p } else { let (h, p) = hp.split_once(':')?; if h.is_empty() || h.starts_with(['.', '-']) || h.ends_with(['.', '-']) || !h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') { return None; } p }; if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) || port_str.parse::<u16>().ok().is_none_or(|p| p == 0) { return None; } Some(hp.to_owned()) }
-    async fn mantle_cas_http_async(base: &str, method: &str, hex64: &str, body: Option<&[u8]>, max_resp: u64) -> Option<(u16, Vec<u8>)> {
-        if !matches!(method, "GET" | "PUT") || parse_strict_hex64(hex64).is_err() { return None; } let hp = parse_mantle_cas_host_port(base)?;
-        tokio::time::timeout(Duration::from_secs(3), async {
-            let mut sock = AsyncTcpStream::connect(&hp).await.ok()?; let _ = sock.set_nodelay(true); let cl = body.map_or_else(String::new, |b| format!("Content-Type: application/octet-stream\r\nContent-Length: {}\r\n", b.len())); sock.write_all(format!("{method} /v1/cas/objects/{hex64} HTTP/1.1\r\nHost: {hp}\r\n{cl}Connection: close\r\n\r\n").as_bytes()).await.ok()?; if let Some(b) = body { sock.write_all(b).await.ok()?; }
-            let (max, hdr_cap, mut buf, mut chunk) = (usize::try_from(max_resp).unwrap_or(262_144), 16_384usize, Vec::with_capacity(4_096), [0u8; 4_096]); let hdr_end = loop { if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") { break pos + 4; } else if buf.len() >= hdr_cap { return None; } let n = sock.read(&mut chunk).await.ok()?; if n == 0 { return None; } buf.extend_from_slice(chunk.get(..n).unwrap_or(&[])); };
-            let head = std::str::from_utf8(buf.get(..hdr_end).unwrap_or(&[])).ok()?; let code = http_tok(head)?.parse::<u16>().ok()?; let mut resp_cl: Option<usize> = None; for (k, v) in head.lines().skip(1).filter_map(|l| l.split_once(':')) { if k.trim().eq_ignore_ascii_case("content-length") { let p = v.trim().parse::<usize>().ok()?; if resp_cl.is_some_and(|prev| prev != p) { return None; } resp_cl = Some(p); } }
-            if let Some(need) = resp_cl { if need > max { return None; } while buf.len().saturating_sub(hdr_end) < need { let n = sock.read(&mut chunk).await.ok()?; if n == 0 { return None; } buf.extend_from_slice(chunk.get(..n).unwrap_or(&[])); } Some((code, buf.get(hdr_end..hdr_end.saturating_add(need))?.to_vec())) } else { let mut all = buf.get(hdr_end..).unwrap_or(&[]).to_vec(); if all.len() > max { return None; } let rem = u64::try_from(max.saturating_sub(all.len()).saturating_add(1)).unwrap_or(0); sock.take(rem).read_to_end(&mut all).await.ok()?; if all.len() > max { return None; } Some((code, all)) }
-        }).await.ok()?
+    fn local_http_deadlines() -> http::DeadlineProfile { mk! { http::DeadlineProfile { resolve_ms: 1_000, connect_ms: 2_000, tls_ms: 2_000, first_byte_ms: 3_000, idle_ms: 3_000, body_ms: 5_000, total_ms: 5_000 } } }
+    fn parse_local_http_authority(raw: &str, require_http_prefix: bool) -> Option<String> {
+        if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) { return None; }
+        let rest = if require_http_prefix { raw.strip_prefix("http://")? } else { raw.strip_prefix("http://").unwrap_or(raw) };
+        let hp = rest.strip_suffix('/').unwrap_or(rest);
+        if hp.contains('/') || hp.contains('?') { return None; }
+        let (_, port_s) = hp.rsplit_once(':')?;
+        if port_s.is_empty() || !port_s.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        let url = bounded_http_core::CanonicalUrl::parse_https(&format!("https://{hp}")).ok()?;
+        let h = url.host();
+        if url.target() != "/" || h.starts_with('-') || h.ends_with('-') { return None; }
+        Some(if h.contains(':') { format!("[{h}]:{}", url.port()) } else { format!("{h}:{}", url.port()) })
     }
-    pub(crate) fn peer_http(raw: &str, method: &str, path: &str, peer_id: &str, body: Option<&[u8]>, max_resp: u64) -> Option<(u16, String)> { let (hp, tmo) = (raw.trim().strip_prefix("http://").unwrap_or(raw.trim()).trim_end_matches('/'), Duration::from_secs(5)); let auth = if peer_id.is_empty() && method == "POST" { local_write_auth_header(hp).unwrap_or_default() } else { String::new() }; let cl = body.map_or_else(String::new, |b| format!("Content-Type: application/json\r\nContent-Length: {}\r\n", b.len())); let req_hdr = format!("{method} {path} HTTP/1.1\r\nHost: {hp}\r\nX-Kiln2-Peer-Id: {peer_id}\r\n{auth}{cl}Connection: close\r\n\r\n"); let mut sock = TcpStream::connect_timeout(&hp.to_socket_addrs().ok()?.next()?, tmo).ok()?; let _ = (sock.set_nodelay(true), sock.set_read_timeout(Some(tmo)), sock.set_write_timeout(Some(tmo))); let (code, rbody, _) = http_exchange_once(&mut sock, req_hdr.as_bytes(), body, max_resp)?; Some((code, String::from_utf8(rbody).ok()?)) }
+    fn parse_mantle_cas_host_port(base: &str) -> Option<String> { parse_local_http_authority(base, true) }
+    async fn mantle_cas_http_once(hp: &str, method: &str, hex64: &str, body: Option<&[u8]>, max_resp: u64, dl: http::DeadlineProfile) -> Result<(u16, Vec<u8>), http::AttemptFailure> {
+        let tmo = Duration::from_millis(bounded_http_core::stage_limit(http::DeadlineStage::FirstByte, dl));
+        tokio::time::timeout(tmo, async {
+            let mut sock = AsyncTcpStream::connect(&hp).await.map_err(|_| http::AttemptFailure::Connect)?; let _ = sock.set_nodelay(true); let cl = body.map_or_else(String::new, |b| format!("Content-Type: application/octet-stream\r\nContent-Length: {}\r\n", b.len())); sock.write_all(format!("{method} /v1/cas/objects/{hex64} HTTP/1.1\r\nHost: {hp}\r\n{cl}Connection: close\r\n\r\n").as_bytes()).await.map_err(|_| http::AttemptFailure::Connect)?; if let Some(b) = body { sock.write_all(b).await.map_err(|_| http::AttemptFailure::Connect)?; }
+            let (max, hdr_cap, mut buf, mut chunk) = (usize::try_from(max_resp).unwrap_or(262_144), 16_384usize, Vec::with_capacity(4_096), [0u8; 4_096]); let hdr_end = loop { if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") { break pos + 4; } else if buf.len() >= hdr_cap { return Err(http::AttemptFailure::ResourceLimit); } let n = sock.read(&mut chunk).await.map_err(|_| http::AttemptFailure::Timeout)?; if n == 0 { return Err(http::AttemptFailure::MalformedResponse); } buf.extend_from_slice(chunk.get(..n).unwrap_or(&[])); };
+            let head = std::str::from_utf8(buf.get(..hdr_end).unwrap_or(&[])).map_err(|_| http::AttemptFailure::MalformedResponse)?; let code = http_tok(head).and_then(|c| c.parse::<u16>().ok()).ok_or(http::AttemptFailure::MalformedResponse)?; let mut resp_cl: Option<usize> = None; for (k, v) in head.lines().skip(1).filter_map(|l| l.split_once(':')) { if k.trim().eq_ignore_ascii_case("content-length") { let p = v.trim().parse::<usize>().map_err(|_| http::AttemptFailure::MalformedResponse)?; if resp_cl.is_some_and(|prev| prev != p) { return Err(http::AttemptFailure::MalformedResponse); } resp_cl = Some(p); } }
+            if let Some(need) = resp_cl { if need > max { return Err(http::AttemptFailure::ResourceLimit); } while buf.len().saturating_sub(hdr_end) < need { let n = sock.read(&mut chunk).await.map_err(|_| http::AttemptFailure::Timeout)?; if n == 0 { return Err(http::AttemptFailure::MalformedResponse); } buf.extend_from_slice(chunk.get(..n).unwrap_or(&[])); } Ok((code, buf.get(hdr_end..hdr_end.saturating_add(need)).ok_or(http::AttemptFailure::MalformedResponse)?.to_vec())) } else { let mut all = buf.get(hdr_end..).unwrap_or(&[]).to_vec(); if all.len() > max { return Err(http::AttemptFailure::ResourceLimit); } let rem = u64::try_from(max.saturating_sub(all.len()).saturating_add(1)).unwrap_or(0); sock.take(rem).read_to_end(&mut all).await.map_err(|_| http::AttemptFailure::Timeout)?; if all.len() > max { return Err(http::AttemptFailure::ResourceLimit); } Ok((code, all)) }
+        }).await.unwrap_or(Err(http::AttemptFailure::Timeout))
+    }
+    async fn mantle_cas_http_async(base: &str, method: &str, hex64: &str, body: Option<&[u8]>, max_resp: u64) -> Option<(u16, Vec<u8>)> {
+        let http_method = match method { "GET" => http::HttpMethod::Get, "PUT" => http::HttpMethod::Put, _ => return None };
+        if parse_strict_hex64(hex64).is_err() { return None; }
+        let (hp, dl, retry, started, mut attempt) = (parse_mantle_cas_host_port(base)?, local_http_deadlines(), mk! { http::RetryProfile { max_attempts: 2, delay_ms: 20 } }, Instant::now(), 1u32);
+        loop {
+            match mantle_cas_http_once(&hp, method, hex64, body, max_resp, dl).await {
+                Ok((code, data)) if !(500..600).contains(&code) => return Some((code, data)),
+                Ok((code, data)) => match bounded_http_core::plan_retry(mk! { http::RetryInput { method: http_method, idempotency: None, progress: http::TransmissionProgress::BodyComplete, failure: http::AttemptFailure::Status(code), attempt, elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX), retry, deadlines: dl } }) {
+                    http::RetryDecision::Retry { delay_ms, next_attempt } => { tokio::time::sleep(Duration::from_millis(delay_ms)).await; attempt = next_attempt; }
+                    http::RetryDecision::Stop | http::RetryDecision::Uncertain => return Some((code, data)),
+                },
+                Err(failure) => match bounded_http_core::plan_retry(mk! { http::RetryInput { method: http_method, idempotency: None, progress: http::TransmissionProgress::None, failure, attempt, elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX), retry, deadlines: dl } }) {
+                    http::RetryDecision::Retry { delay_ms, next_attempt } => { tokio::time::sleep(Duration::from_millis(delay_ms)).await; attempt = next_attempt; }
+                    http::RetryDecision::Stop | http::RetryDecision::Uncertain => return None,
+                },
+            }
+        }
+    }
+    pub(crate) fn peer_http(raw: &str, method: &str, path: &str, peer_id: &str, body: Option<&[u8]>, max_resp: u64) -> Option<(u16, String)> { let (hp, tmo) = (parse_local_http_authority(raw.trim(), false)?, Duration::from_millis(http::stage_limit(http::DeadlineStage::Total, local_http_deadlines()))); let auth = if peer_id.is_empty() && method == "POST" { local_write_auth_header(&hp).unwrap_or_default() } else { String::new() }; let cl = body.map_or_else(String::new, |b| format!("Content-Type: application/json\r\nContent-Length: {}\r\n", b.len())); let req_hdr = format!("{method} {path} HTTP/1.1\r\nHost: {hp}\r\nX-Kiln2-Peer-Id: {peer_id}\r\n{auth}{cl}Connection: close\r\n\r\n"); let mut sock = TcpStream::connect_timeout(&hp.to_socket_addrs().ok()?.next()?, tmo).ok()?; let _ = (sock.set_nodelay(true), sock.set_read_timeout(Some(tmo)), sock.set_write_timeout(Some(tmo))); let (code, rbody, _) = http_exchange_once(&mut sock, req_hdr.as_bytes(), body, max_resp)?; Some((code, String::from_utf8(rbody).ok()?)) }
     async fn peer_http_async(raw: &str, method: &str, path: &str, peer_id: &str, body: Option<&[u8]>, max_resp: u64) -> Option<(u16, String)> {
-        let hp = raw.trim().strip_prefix("http://").unwrap_or(raw.trim()).trim_end_matches('/').to_owned();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        let (hp, tmo) = (parse_local_http_authority(raw.trim(), false)?, Duration::from_millis(http::stage_limit(http::DeadlineStage::Total, local_http_deadlines())));
+        tokio::time::timeout(tmo, async {
             let mut sock = AsyncTcpStream::connect(&hp).await.ok()?;
             let _ = sock.set_nodelay(true);
             let cl = body.map_or_else(String::new, |b| format!("Content-Type: application/json\r\nContent-Length: {}\r\n", b.len()));
@@ -806,7 +840,7 @@ def_fns! {
     }
     fn handle_changes_list(st: &ServeState) -> (u16, String) { let (snap, cs) = (effective_snap_state(st), &st.env.change_requests); let cnt = |s| cs.iter().filter(|c| c.status == s).count(); (200, serde_json::json!({ "schema": "kiln2.change-requests.v1", "count": cs.len(), "open_count": cnt(ChangeRequestStatus::Open), "approved_count": cnt(ChangeRequestStatus::ApprovedBan5), "landed_count": cnt(ChangeRequestStatus::Landed), "rejected_count": cnt(ChangeRequestStatus::Rejected), "changes": cs, "sequence": snap.sequence, "state_digest": snap.state_digest }).to_string()) }
     fn handle_changes_post(cfg: &Cfg, iroh: Option<&IrohRuntimeHandle>, req: &ParsedReq, st: &mut ServeState) -> Result<(serde_json::Value, PendingCommit), (u16, String)> { check_leader_post(cfg, req, st, "change requests")?; let mut cr: ChangeRequestRecord = serde_json::from_slice(&req.body).map_err(|e| http_err(400, &format!("invalid change request: {e}")))?; cr.change_id = check_clean(&cr.change_id, "invalid change_id")?; cr.repo = validate_repo_slug(&cr.repo)?; cr.base_branch = check_clean(&cr.base_branch, "invalid base_branch")?; cr.head_sha = check_clean(&cr.head_sha, "invalid head_sha")?; if cr.head_digest.is_repeated_byte_placeholder() { return Err(http_err(400, "placeholder head_digest forbidden")); } cr.gate_digest = check_clean(&cr.gate_digest, "invalid gate_digest")?; cr.cas_bundle_hash = check_clean(&cr.cas_bundle_hash, "invalid cas_bundle_hash")?; if cr.changed_files.len() > 256 { return Err(http_err(400, "too many changed_files")); } for f in &mut cr.changed_files { *f = check_clean(f, "invalid changed_file")?; } if let Some(existing) = st.env.change_requests.iter().find(|x| x.change_id == cr.change_id && x.repo != cr.repo) { return Err(http_err(409, &format!("change_id '{}' already belongs to repo '{}'", cr.change_id, existing.repo))); } let (pre_digest, ts) = (effective_snap_state(st).state_digest, wall_now_ms(&mut st.last_now_ms, None)); (cr.status, cr.decided_by, cr.decision_note, cr.updated_at_ms) = (ChangeRequestStatus::Open, None, None, ts); let payload_val = serde_json::to_value(&cr).map_err(|e| http_err(500, &e.to_string()))?; upsert_change(&mut st.env.change_requests, cr.clone()); st.env.ext_sequence = st.env.ext_sequence.saturating_add(1); let (snap, job) = commit_local_with_trace(st, TraceTurnKind::ChangeSubmit, pre_digest, ts, payload_val, false)?; Ok((serde_json::json!({ "ok": true, "change": cr, "count": st.env.change_requests.len(), "sequence": snap.sequence, "commit_index": st.env.hard_state.commit_index, "state_digest": snap.state_digest, "redb_durable": st.db.is_some(), "replicated_peers_ok": 0, "replication_peer_count": total_replication_peers(cfg, iroh) }), job)) }
-    fn handle_changes_decide(cfg: &Cfg, iroh: Option<&IrohRuntimeHandle>, req: &ParsedReq, st: &mut ServeState) -> Result<(serde_json::Value, PendingCommit), (u16, String)> { check_leader_post(cfg, req, st, "change decisions")?; let dr: ChangeDecideRequest = serde_json::from_slice(&req.body).map_err(|e| http_err(400, &format!("invalid change decision: {e}")))?; let (pre_digest, ts, payload_val) = (effective_snap_state(st).state_digest, wall_now_ms(&mut st.last_now_ms, None), serde_json::to_value(&dr).map_err(|e| http_err(500, &e.to_string()))?); let updated = apply_change_decide(&mut st.env.change_requests, &dr, ts)?; st.env.ext_sequence = st.env.ext_sequence.saturating_add(1); let (snap, job) = commit_local_with_trace(st, TraceTurnKind::ChangeDecide, pre_digest, ts, payload_val, false)?; Ok((serde_json::json!({ "ok": true, "change": updated, "sequence": snap.sequence, "commit_index": st.env.hard_state.commit_index, "state_digest": snap.state_digest, "redb_durable": st.db.is_some(), "replicated_peers_ok": 0, "replication_peer_count": total_replication_peers(cfg, iroh) }), job)) }
+    fn handle_changes_decide(cfg: &Cfg, iroh: Option<&IrohRuntimeHandle>, req: &ParsedReq, st: &mut ServeState, fed: &FederatedAssertionBus) -> Result<(serde_json::Value, PendingCommit), (u16, String)> { check_leader_post(cfg, req, st, "change decisions")?; let dr: ChangeDecideRequest = serde_json::from_slice(&req.body).map_err(|e| http_err(400, &format!("invalid change decision: {e}")))?; let (pre_digest, ts, payload_val) = (effective_snap_state(st).state_digest, wall_now_ms(&mut st.last_now_ms, None), serde_json::to_value(&dr).map_err(|e| http_err(500, &e.to_string()))?); let updated = apply_change_decide(&mut st.env.change_requests, &dr, ts)?; if updated.status == ChangeRequestStatus::ApprovedBan5 { let (cid, repo, op, hd) = (updated.change_id.clone(), updated.repo.clone(), updated.decided_by.clone().unwrap_or_else(|| "operator".into()), updated.head_digest); fed.emit(|r| { let _ = r.emit_ban5_approval(&cid, &repo, &op, &hd, ts); }); } st.env.ext_sequence = st.env.ext_sequence.saturating_add(1); let (snap, job) = commit_local_with_trace(st, TraceTurnKind::ChangeDecide, pre_digest, ts, payload_val, false)?; Ok((serde_json::json!({ "ok": true, "change": updated, "sequence": snap.sequence, "commit_index": st.env.hard_state.commit_index, "state_digest": snap.state_digest, "redb_durable": st.db.is_some(), "replicated_peers_ok": 0, "replication_peer_count": total_replication_peers(cfg, iroh) }), job)) }
     fn build_cockpit_sse(st: &ServeState) -> Result<String, (u16, String)> { let snap = effective_snap_state(st); let ef = proj::project_epistemic_cockpit_frame(None, proj::StreamResumeMode::FullResync, &snap, &st.env.compiled_workflows, &[], &[], &proj::default_factory_epistemic_input(&snap)).map_err(|e| http_err(400, &e.to_string()))?; proj::verify_epistemic_cockpit_frame(&ef, None).map_err(|e| http_err(400, &e.to_string()))?; let (ef_json, pa_json) = (serde_json::to_string(&ef).map_err(|e| http_err(500, &e.to_string()))?, serde_json::json!({ "schema": PRESERVES_ASSERTION_EVENT_SCHEMA, "cluster": snap.cluster_id, "sequence": snap.sequence, "current_fence": snap.current_fence, "dataspace_snapshot_ref": snap.dataspace_snapshot_ref, "state_digest": snap.state_digest, "redb_durable": st.db.is_some(), "replicated_peers_ok": st.replicated_peers_ok }).to_string()); let sse = format!("event: epistemic_cockpit_frame\nid: {}\ndata: {ef_json}\n\nevent: preserves_assertion\nid: {}\ndata: {pa_json}\n\n", snap.sequence, snap.sequence); if u64::try_from(sse.len()).unwrap_or(u64::MAX) > MAX_FLEET_HTTP_BYTES { return Err(http_err(500, "cockpit SSE frame exceeds MAX_FLEET_HTTP_BYTES")); } Ok(sse) }
     async fn read_http_request_async<S: AsyncRead + AsyncWrite + Unpin>(sock: &mut S, buf: &mut Vec<u8>, timeout: Duration, uds_peer_uid: Option<u32>) -> Option<(HttpReq, u64)> {
         let mut parse_t0: Option<Instant> = (!buf.is_empty()).then(Instant::now);
@@ -830,7 +864,7 @@ def_fns! {
     }
     fn is_live_sse(req: &ParsedReq) -> bool { req.method == "GET" && (req.path == "/v1/events/stream" || (req.path == "/v1/cockpit/events" && req.query.split('&').any(|p| matches!(p, "live=1" | "stream=1")))) }
     fn cacheable_get_partition(req: &ParsedReq) -> Option<CachePartition> { if req.method != "GET" || !req.query.is_empty() { return None; } match req.path.as_str() { "/v1/claims" => Some(CachePartition::Claims), "/v1/projects" | "/v1/cockpit/contract" => Some(CachePartition::Projects), "/v1/changes" | "/v1/workflows" | "/v1/merge-verdicts" => Some(CachePartition::Changes), "/v1/health" | "/v1/status" | "/v1/cockpit/factory" | "/v1/cas/roots" | "/v1/multiraft/status" | "/v1/fabric/descriptor" | "/v1/lineage/verify" | "/v1/cockpit/events" => Some(CachePartition::Global), _ => None } }
-    fn is_read_only_req(req: &ParsedReq) -> bool { let p = req.path.as_str(); matches!(p, "/v1/health" | "/v1/metrics" | "/v1/otel/spans" | "/v1/status" | "/v1/claims" | "/v1/projects" | "/v1/iroh/status" | "/v1/iroh/offers" | "/v1/compute/offers" | "/v1/cas/roots" | "/v1/lineage/verify" | "/v1/state/preserves" | "/v1/prolly/diff" | "/v1/multiraft/status" | "/v1/fabric/descriptor" | "/v1/fabric/assertions" | "/v1/vault/status" | "/v1/trace/export" | "/v1/trace/replay" | "/v1/raft/log" | "/v1/cockpit/contract" | "/v1/cockpit/factory" | "/v1/cockpit/events" | "/v1/cockpit/steer" | "/v1/snapshot") || (req.method == "GET" && matches!(p, "/v1/workflows" | "/v1/merge-verdicts" | "/v1/changes")) || p.starts_with("/v1/cas/block") || p.starts_with("/v1/trace/turn") || !p.starts_with("/v1/") }
+    fn is_read_only_req(req: &ParsedReq) -> bool { let p = req.path.as_str(); matches!(p, "/v1/health" | "/v1/metrics" | "/v1/otel/spans" | "/v1/dataspace/assertions" | "/v1/status" | "/v1/claims" | "/v1/projects" | "/v1/iroh/status" | "/v1/iroh/offers" | "/v1/compute/offers" | "/v1/cas/roots" | "/v1/lineage/verify" | "/v1/state/preserves" | "/v1/prolly/diff" | "/v1/multiraft/status" | "/v1/fabric/descriptor" | "/v1/fabric/assertions" | "/v1/vault/status" | "/v1/trace/export" | "/v1/trace/replay" | "/v1/raft/log" | "/v1/cockpit/contract" | "/v1/cockpit/factory" | "/v1/cockpit/events" | "/v1/cockpit/steer" | "/v1/snapshot") || (req.method == "GET" && matches!(p, "/v1/workflows" | "/v1/merge-verdicts" | "/v1/changes")) || p.starts_with("/v1/cas/block") || p.starts_with("/v1/trace/turn") || !p.starts_with("/v1/") }
     fn build_metrics_response(ctx: &ServeCtx, req: &ParsedReq) -> (u16, &'static str, Option<String>, Arc<Vec<u8>>) {
         if req.method != "GET" { return (405, "application/json", None, Arc::new(http_err(405, "GET required for metrics").1.into_bytes())); }
         let m = &ctx.metrics;
@@ -951,6 +985,8 @@ def_fns! {
         let (tid, sid, pid, tp_out) = ctx.telemetry.parse_or_new_traceparent(tp_hdr.as_deref());
         let start_ns = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()).unwrap_or(u64::MAX);
         ctx.telemetry.record_span(crate::telemetry::OtelSpan { trace_id: tid, span_id: sid, parent_span_id: pid, name: path_log.clone(), stage: crate::telemetry::ComponentStage::TotalRequest, start_unix_ns: start_ns, duration_us: dur_us, status_code: if code < 400 { "OK".into() } else { format!("ERR_{code}") }, attributes: serde_json::json!({"http.route": path_log, "http.status_code": code}) });
+        let timing_cls = bounded_http_core::classify_stage_timing(mk! { http::StageTiming { stage: http::DeadlineStage::Total, started_ms: 0, finished_ms: dur_us / 1_000 } }, local_http_deadlines());
+        if code >= 500 || matches!(timing_cls, http::TimeoutClass::Expired(_)) { let kind = if code >= 500 { "http_error_span" } else { "http_stage_deadline_expired" }; ctx.emit_federated(|r| { let _ = r.emit_otel_anomaly(&path_log, code, dur_us, kind, start_ns / 1_000_000); }); }
         let merged_extra = Some(match extra { Some(ex) => format!("{ex}traceparent: {tp_out}\r\n"), None => format!("traceparent: {tp_out}\r\n") });
         (code, ct, merged_extra, body)
     }
@@ -964,6 +1000,7 @@ def_fns! {
         match req.path.as_str() {
             "/v1/metrics" => return build_metrics_response(ctx, &req),
             "/v1/otel/spans" => return if req.method == "GET" { jr((200, ctx.telemetry.otel_spans_json().to_string())) } else { jr(http_err(405, "GET required for otel spans")) },
+            "/v1/dataspace/assertions" => return if req.method == "GET" { let ring = ctx.metrics.federated.snapshot(); jr((200, serde_json::json!({ "schema": asp::FEDERATED_ASSERTIONS_SCHEMA, "count": ring.envelopes().len(), "capacity": asp::MAX_FEDERATED_ASSERTION_RING, "live_federated_assertions": ring.live_assertion_count(), "anti_entropy_digest": ring.anti_entropy_digest_ref(), "assertions": ring.envelopes() }).to_string())) } else { jr(http_err(405, "GET required for dataspace assertions")) },
             "/v1/trace/replay" => return jr(handle_trace_replay(&req)),
             "/v1/train/dispatch-plan" => return jr(if req.method == "POST" { eval_train_dispatch_json(&req.body) } else { http_err(405, "POST required for train dispatch-plan") }),
             "/v1/compute/place" => return jr(if req.method == "POST" { eval_compute_place_json(&req.body) } else { http_err(405, "POST required for compute place") }),
@@ -1009,7 +1046,7 @@ def_fns! {
                 "/v1/workflows" => handle_workflows_post(&ctx.cfg, ctx.iroh.as_deref(), &req, st).map(|(v, j)| (v, Some(j))),
                 "/v1/compute/reserve" => handle_compute_reserve_in_process(&ctx.cfg, &req, st).map(|(v, j)| (v, Some(j))),
                 "/v1/changes" => handle_changes_post(&ctx.cfg, ctx.iroh.as_deref(), &req, st).map(|(v, j)| (v, Some(j))),
-                "/v1/changes/decide" => handle_changes_decide(&ctx.cfg, ctx.iroh.as_deref(), &req, st).map(|(v, j)| (v, Some(j))),
+                "/v1/changes/decide" => handle_changes_decide(&ctx.cfg, ctx.iroh.as_deref(), &req, st, &ctx.metrics.federated).map(|(v, j)| (v, Some(j))),
                 _ => { let snap = effective_snap_state(st); let rt = st.actor.partitions(); return jr(asp::encode_partition_transport_frame(rt, asp::SdlcPartition::Claims, snap.state_digest.as_bytes()).map_err(CliError::from).and_then(|f| run_fleet_serve_request(&req.path, rt, &f, ctx.cfg.generation, &snap, &st.env.compiled_workflows, &mut st.stream)).unwrap_or_else(|e| http_err(400, &e.to_string()))); }
             }
         };
@@ -1087,8 +1124,10 @@ def_fns! {
         for (_, blk) in init_blks { let _ = cas_put_state(init_state.db.as_deref(), &mut init_state.cas_mem, cfg.cas_dir.as_deref(), &blk)?; }
         let (boot_pruned, boot_slimmed) = if cfg.max_requests == 0 && let Some(d) = init_state.db.as_deref() { redb_slim_and_prune_on_boot(d, &init_state.env).unwrap_or((0, 0)) } else { (0, 0) };
         let boot_compacted = if boot_pruned > 0 || boot_slimmed > 0 { compact_redb_if_needed(&mut init_state, true) } else { false };
+        let origin_node = cfg.local_node_id.clone().unwrap_or_else(|| init_state.env.leader_node_id.clone());
         let ((sse_tx, _), (shutdown_tx, mut shutdown_rx), (cache_epochs, rc_senders, rc_readers, cas_cache_tx, cas_cache_rx), (write_tx, write_rx), (mraft_pump_tx, mraft_pump_rx), limit) = (broadcast::channel(SSE_BROADCAST_CAP), watch::channel(false), new_partition_caches(), tokio_mpsc::channel(512), tokio_mpsc::channel(MRAFT_PUMP_CAP), map_match! { cfg.max_requests => { 0 => usize::MAX, n => n } });
         let ctx = Arc::new(mk! { ServeCtx { cfg: cfg.clone(), cl: cl.to_owned(), cap_pubkeys, iroh: iroh_handle, state: AsyncRwLock::new(init_state), write_tx, mraft_pump_tx, sse_tx, sse_sem: Arc::new(Semaphore::new(MAX_LIVE_SSE_CONNS)), cache_epochs, read_cache_txs: rc_senders, read_cache_rxs: rc_readers, cas_cache_tx, cas_cache_rx, metrics: ServeMetrics::default(), telemetry: crate::telemetry::TelemetryRegistry::default(), served: AtomicUsize::new(0), in_flight: AtomicUsize::new(0), drained: Notify::new(), limit, shutdown_tx } });
+        ctx.metrics.federated.set_origin(&origin_node);
         if boot_pruned > 0 { ctx.metrics.log_pruned.fetch_add(boot_pruned, Ordering::Relaxed); }
         if boot_compacted { ctx.metrics.redb_compactions.fetch_add(1, Ordering::Relaxed); }
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().thread_name("kiln2-http").build().map_err(|e| te(&format!("tokio runtime init failed: {e}")))?;
@@ -7721,6 +7760,27 @@ mod tests {
             let (fc, _, _, _) = dispatch_fleet_http_async(&fail_ctx, Ok(fail_req)).await;
             assert_eq!(fc, 500, "failed local persist must fail closed with 500");
 
+            // Wave 58: 500 error span emitted a federated OTel anomaly assertion queryable via /v1/dataspace/assertions.
+            let fed_req = mk! { ParsedReq {
+                method: "GET".into(),
+                path: "/v1/dataspace/assertions".into(),
+                query: String::new(),
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+                iroh_verified: false,
+                uds_peer_uid: None
+            } };
+            let (dc, _, _, db_bytes) = dispatch_fleet_http_async(&fail_ctx, Ok(fed_req)).await;
+            assert_eq!(dc, 200);
+            let fed_doc: serde_json::Value = serde_json::from_slice(&db_bytes)?;
+            assert_eq!(fed_doc["schema"], asp::FEDERATED_ASSERTIONS_SCHEMA);
+            assert!(
+                fed_doc["assertions"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|x| x["kind"] == "otel_anomaly")),
+                "expected otel_anomaly federated assertion in {fed_doc}"
+            );
+
             actor_h.abort();
             pump_h.abort();
             mem_actor_h.abort();
@@ -7734,5 +7794,154 @@ mod tests {
         drop(db);
         let _ = fs::remove_dir_all(&base);
         res
+    }
+
+    #[test]
+    fn wave58_federated_ban5_assertion_and_bounded_http_retry_and_timing() -> TestResult {
+        // 1. bounded-http-core local URL authority + retry + stage timing classification.
+        assert_eq!(
+            parse_local_http_authority("http://127.0.0.1:8096/", false).as_deref(),
+            Some("127.0.0.1:8096")
+        );
+        assert_eq!(
+            parse_local_http_authority("127.0.0.1:8096", false).as_deref(),
+            Some("127.0.0.1:8096")
+        );
+        assert_eq!(
+            parse_local_http_authority("http://[::1]:8096", true).as_deref(),
+            Some("[::1]:8096")
+        );
+        assert!(parse_local_http_authority("http://user@127.0.0.1:8096", true).is_none());
+        assert!(parse_local_http_authority("http://127.0.0.1:0", true).is_none());
+
+        let dl = local_http_deadlines();
+        assert_eq!(
+            http::classify_stage_timing(
+                http::StageTiming {
+                    stage: http::DeadlineStage::Total,
+                    started_ms: 0,
+                    finished_ms: 100,
+                },
+                dl
+            ),
+            http::TimeoutClass::WithinLimit
+        );
+        assert_eq!(
+            http::classify_stage_timing(
+                http::StageTiming {
+                    stage: http::DeadlineStage::Total,
+                    started_ms: 0,
+                    finished_ms: dl.total_ms + 1,
+                },
+                dl
+            ),
+            http::TimeoutClass::Expired(http::DeadlineStage::Total)
+        );
+        let retry_dec = http::plan_retry(http::RetryInput {
+            method: http::HttpMethod::Get,
+            idempotency: None,
+            progress: http::TransmissionProgress::BodyComplete,
+            failure: http::AttemptFailure::Status(503),
+            attempt: 1,
+            elapsed_ms: 10,
+            retry: http::RetryProfile {
+                max_attempts: 2,
+                delay_ms: 20,
+            },
+            deadlines: dl,
+        });
+        assert_eq!(
+            retry_dec,
+            http::RetryDecision::Retry {
+                delay_ms: 20,
+                next_attempt: 2,
+            }
+        );
+
+        // 2. approve_ban5 emits a typed molten-dataspace-core federated assertion envelope.
+        let bus = FederatedAssertionBus::default();
+        bus.set_origin("britton-desktop");
+        let head = Blake3Hex64::hash_bytes(b"w58-ban5-head");
+        let cr = ChangeRequestRecord {
+            change_id: "cr-w58-fed".into(),
+            repo: "OnixResearch/kiln2".into(),
+            tier: ChangeTier::CoreInfra,
+            base_branch: "main".into(),
+            head_sha: "abc1234".into(),
+            head_digest: head,
+            route_kind: ChangeRouteKind::HumanBan5ApprovalRequired,
+            gate_digest: Blake3Hex64::hash_bytes(b"w58-gate").to_wire(),
+            cas_bundle_hash: Blake3Hex64::hash_bytes(b"w58-cas").to_wire(),
+            changed_files: vec!["crates/kiln-cli/src/server.rs".into()],
+            status: ChangeRequestStatus::Open,
+            decided_by: None,
+            decision_note: None,
+            updated_at_ms: 1_700_000_000_000,
+        };
+        let actor = asp::SdlcDataspaceActor::new("w58-fed", "leader-1", 1)?;
+        let snap = actor.snapshot();
+        let env = mk! { Env {
+            schema: MOLTEN_RAFT_RUNTIME_SCHEMA.into(),
+            cluster_id: "w58-fed".into(),
+            generation: 1,
+            leader_node_id: "leader-1".into(),
+            hard_state: mk! { RedbHardState {
+                term: 1, current_term: 1, voted_for: Some("leader-1".into()),
+                leader_id: Some("leader-1".into()), commit_index: 1, applied_index: 1,
+                leader_lease_until_ms: 0,
+                storage_backend: RaftStorageBackend::Redb, prevote_enabled: true,
+                transfer_leadership_supported: true, quorum: QuorumStatus::Healthy,
+            } },
+            log_digest: Blake3Hex64::hash_bytes(b"w58-log"),
+            snapshot_blake3: compute_redb_snapshot_blake3(&snap)?,
+            snapshot: snap,
+            projects: BTreeMap::new(),
+            forge_events: Vec::new(),
+            compiled_workflows: Vec::new(),
+            ext_sequence: 0,
+            max_claim_id_issued: 0,
+            last_trace_turn: None,
+            state_roots: BTreeMap::new(),
+            change_requests: vec![cr],
+            compute_reservations: Vec::new(),
+            non_claims: vec![RUNTIME_NC.into()],
+        } };
+        let mut st = mk! { ServeState {
+            env, actor, multiraft: init_multiraft_host(&Cfg::default(), "leader-1")?,
+            multiraft_ops: 0, mraft_outbox: Vec::new(), prolly_root: String::new(),
+            prolly_block_hashes: Vec::new(), compute_state: cap_core::CapacityState::default(),
+            persisted_reservations: Vec::new(), actor_wasm_audit: None, stream: Stream::new(),
+            last_now_ms: 1_700_000_000_000, db: None, replicated_peers_ok: 0,
+            seen_deliveries: BTreeSet::new(), role: NodeRole::Leader, leader_hint: None,
+            trace_turns: Vec::new(), cas_mem: BTreeMap::new(), last_leader_contact: Instant::now(),
+            snap_dirty: false, cached_projects_root: String::new(), cached_forge_root: String::new(),
+            cached_projects_bytes: 0, ext_digest_tail: Vec::new(),
+            cached_projects_digest: Blake3Hex64::hash_bytes(&[]), pruned_since_compact: 0,
+        } };
+        let req = mk! { ParsedReq {
+            method: "POST".into(),
+            path: "/v1/changes/decide".into(),
+            query: String::new(),
+            headers: BTreeMap::new(),
+            body: serde_json::to_vec(&serde_json::json!({
+                "change_id": "cr-w58-fed",
+                "decision": "approve_ban5",
+                "operator_id": "brittonr",
+                "expected_head_digest": head.to_wire(),
+                "note": "w58 federated assertion check"
+            }))?,
+            iroh_verified: false,
+            uds_peer_uid: Some(1000),
+        } };
+        let res = handle_changes_decide(&Cfg::default(), None, &req, &mut st, &bus);
+        assert!(res.is_ok(), "approve_ban5 decide failed");
+        let snap_ring = bus.snapshot();
+        assert_eq!(snap_ring.envelopes().len(), 1);
+        assert_eq!(snap_ring.live_assertion_count(), 1);
+        assert_eq!(snap_ring.envelopes()[0].kind, "approve_ban5");
+        assert_eq!(snap_ring.envelopes()[0].facet_id, "ban5:cr-w58-fed");
+        assert_eq!(snap_ring.envelopes()[0].origin_node, "britton-desktop");
+        assert!(snap_ring.anti_entropy_digest_ref().starts_with("blake3:"));
+        Ok(())
     }
 }

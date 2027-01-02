@@ -11,10 +11,18 @@ use aspen_sdk::{
 };
 use kiln_domain as kd;
 use molten_core::prolly_map::{SemanticEntry, build_map, standard_prolly_profile};
+use molten_evidence_proof_core::{
+    attestation::{
+        PASS_EVIDENCE_PURPOSE, SignReceiptInput, SignedReceipt, VerifySignedReceiptPolicy,
+    },
+    denial::EvidenceError,
+    prooftrace::{ReceiptBinding, Run, Step, StepReceiptVerifier, Validation},
+    refs::is_content_ref,
+};
 
 use crate::actor::{
-    ActorError, SdlcCommand, SdlcDataspaceActor, SdlcDataspaceSnapshot, encode_claim_assertion,
-    encode_drain_assertion, encode_merge_verdict_assertion,
+    ActorError, SdlcCommand, SdlcDataspaceActor, SdlcDataspaceSnapshot, SdlcTransitionReceipt,
+    encode_claim_assertion, encode_drain_assertion, encode_merge_verdict_assertion,
 };
 
 pub const PROLLY_PRESERVES_ENCODING: &str = "preserves-packed-canonical-v1";
@@ -78,8 +86,28 @@ def_fns! {
         Ok(mk! { ProllyPreservesSnapshot { root_ref: r.root_ref.as_str().to_string(), top_node_ref: r.top_node_ref.as_str().to_string(), height: r.height, entry_count: r.entry_count, blocks: blks, canonical_preserves: encode_canonical_bytes(&doc) } })
     }
     pub fn encode_flight_recorder_preserves_evidence(cluster: &str, final_digest: &str, turn_count: u64, turn_hashes: &[&str]) -> (String, Vec<u8>) {
-        let bytes = encode_canonical_bytes(&rec![ASPEN_EVIDENCE_SCHEMA; pb::string(PROLLY_PRESERVES_ENCODING), pb::string(cluster), pb::u64_value(turn_count), pb::string(final_digest), pb::sequence(turn_hashes.iter().map(|h| pb::string(*h)).collect())]);
-        let dig = kd::Blake3Hex64::hash_bytes(&bytes); debug_assert!(molten_evidence_proof_core::refs::is_content_ref(&format!("blake3:{}", dig.to_hex()))); (dig.to_wire(), bytes)
+        let packed = rec![ASPEN_EVIDENCE_SCHEMA; pb::string(PROLLY_PRESERVES_ENCODING), pb::string(cluster), pb::u64_value(turn_count), pb::string(final_digest), pb::sequence(turn_hashes.iter().map(|h| pb::string(*h)).collect())];
+        let bytes = encode_canonical_bytes(&packed);
+        let dig = kd::Blake3Hex64::hash_bytes(&bytes); debug_assert!(is_content_ref(&format!("blake3:{}", dig.to_hex()))); (dig.to_wire(), bytes)
+    }
+    pub fn attest_flight_recorder_evidence(cluster: &str, final_digest: &str, turn_count: u64, turn_hashes: &[&str], signer: &str, trust_root: &str, key: &str) -> Result<(String, Vec<u8>, SignedReceipt), EvidenceError> {
+        let packed = rec![ASPEN_EVIDENCE_SCHEMA; pb::string(PROLLY_PRESERVES_ENCODING), pb::string(cluster), pb::u64_value(turn_count), pb::string(final_digest), pb::sequence(turn_hashes.iter().map(|h| pb::string(*h)).collect())];
+        let bytes = encode_canonical_bytes(&packed);
+        let dig = kd::Blake3Hex64::hash_bytes(&bytes);
+        let signed_val = molten_evidence_proof_core::attestation::sign_receipt(&mk! { SignReceiptInput { receipt: &packed, signer, purpose: PASS_EVIDENCE_PURPOSE, trust_root, key, parents: &[] } })?;
+        let verified = molten_evidence_proof_core::attestation::verify_signed_receipt_with_policy(&signed_val, &mk! { VerifySignedReceiptPolicy { required_purpose: PASS_EVIDENCE_PURPOSE, trust_root, key, expected_signer: Some(signer), expected_subject_ref: None } })?;
+        Ok((dig.to_wire(), bytes, verified))
+    }
+    #[derive(Clone, Copy, Debug, Default)] pub struct SdlcStepReceiptVerifier;
+    impl StepReceiptVerifier<SdlcTransitionReceipt> for SdlcStepReceiptVerifier {
+        type Error = &'static str;
+        fn verify(&self, receipt: &SdlcTransitionReceipt, receipt_ref: &str) -> Result<ReceiptBinding, Self::Error> {
+            if !molten_evidence_proof_core::refs::is_content_ref(receipt_ref) || receipt.assertion_ref != receipt_ref { return Err("sdlc transition receipt ref mismatch"); }
+            Ok(mk! { ReceiptBinding { transition_ref: receipt.value_ref.clone(), decision: "pass".to_string(), diagnostics: Vec::new() } })
+        }
+    }
+    pub fn verify_sdlc_transition_proof_trace(initial_state_ref: &str, final_state_ref: &str, steps: &[Step<SdlcTransitionReceipt>]) -> Validation {
+        molten_evidence_proof_core::prooftrace::validate(&mk! { Run { initial_state_ref, final_state_ref, steps } }, &SdlcStepReceiptVerifier)
     }
     pub fn build_dataspace_assertions_preserves(snap: &SdlcDataspaceSnapshot) -> Vec<u8> {
         let mut all: Vec<PackedValue> = snap.active_claims.iter().map(encode_claim_assertion).collect();
@@ -260,5 +288,175 @@ mod tests {
             "prolly snapshot build failed: KeyLimitExceeded"
         );
         Ok(())
+    }
+
+    #[test]
+    fn evidence_proof_core_attestation_and_prooftrace_verify_and_fail_closed()
+    -> Result<(), ActorError> {
+        let mut actor = SdlcDataspaceActor::new("kiln-prod", "sdlc-proof-actor", 7)?;
+        let before_ref = actor.snapshot().dataspace_snapshot_ref;
+        let mut scopes = BTreeSet::new();
+        scopes.insert(kd::ClaimScope {
+            target: "OnixResearch/kiln2".to_string(),
+            unit: "crates/kiln-aspen-actors".to_string(),
+        });
+        let rcpt = actor.apply(SdlcCommand::AcquireClaim(kd::ClaimRequest {
+            holder: kd::HolderId {
+                session_id: "sess-proof".to_string(),
+                host: "aspen1".to_string(),
+            },
+            scopes,
+            purpose: "prooftrace test".to_string(),
+            lease_ms: 60_000,
+            now_ms: 1_000,
+            force_whole: false,
+            whole_reason: None,
+        }))?;
+        let after_ref = actor.snapshot().dataspace_snapshot_ref;
+
+        let step = Step {
+            before_state_ref: before_ref.clone(),
+            transition_ref: rcpt.value_ref.clone(),
+            after_state_ref: after_ref.clone(),
+            check_names: vec!["claim-exclusivity".to_string()],
+            decision: "pass".to_string(),
+            diagnostics: Vec::new(),
+            receipt_ref: rcpt.assertion_ref.clone(),
+            receipt: rcpt.clone(),
+        };
+        let ok = verify_sdlc_transition_proof_trace(&before_ref, &after_ref, &[step.clone()]);
+        assert_eq!(ok.decision, "pass");
+        assert_eq!(ok.accepted_steps, 1);
+
+        // Tampered receipt_ref fails closed.
+        let mut bad_step = step;
+        bad_step.receipt_ref = format!("blake3:{}", kd::Blake3Hex64::hash_bytes(b"wrong").to_hex());
+        let bad = verify_sdlc_transition_proof_trace(&before_ref, &after_ref, &[bad_step]);
+        assert_eq!(bad.decision, "deny");
+
+        // Signed flight recorder attestation passes and wrong trust root fails closed.
+        let attested = attest_flight_recorder_evidence(
+            "kiln-prod",
+            &after_ref,
+            1,
+            &[rcpt.assertion_ref.as_str()],
+            "kiln2-leader",
+            "aspen-prod-root",
+            "local-fixture-key-v1",
+        );
+        assert!(attested.is_ok());
+        if let Ok((wire, bytes, signed)) = attested {
+            assert!(wire.starts_with("b3:"));
+            assert!(!bytes.is_empty());
+            assert_eq!(signed.signer, "kiln2-leader");
+            assert_eq!(signed.purpose, PASS_EVIDENCE_PURPOSE);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn federated_assertion_ring_and_auto_containment_enforce_invariants() {
+        use crate::actor::{FEDERATED_ASSERTIONS_SCHEMA, FederatedAssertionRing};
+        use crate::authority::{
+            admit_host_containment_policy, default_pinned_rescue_digests,
+            evaluate_host_containment, verify_protected_rescue_exemption,
+        };
+        use molten_service_fsm_core::auto_containment::{
+            AutoContainmentPolicyUpdate, ContainmentAuthorityGrant, ContainmentDecision,
+            ContainmentPolicyError, EbpfContainmentObservation, EbpfObservationWindowStatus,
+        };
+
+        assert_eq!(
+            FEDERATED_ASSERTIONS_SCHEMA,
+            "kiln2.federated-dataspace-assertions.v1"
+        );
+        let mut ring = FederatedAssertionRing::new("aspen1");
+        let head = kd::Blake3Hex64::hash_bytes(b"change-head-w58");
+        let ban5 = ring.emit_ban5_approval(
+            "chg-w58",
+            "OnixResearch/kiln2",
+            "brittonr",
+            &head,
+            1_700_000_000_000,
+        );
+        assert!(ban5.is_ok());
+        let otel = ring.emit_otel_anomaly(
+            "/v1/changes/decide",
+            503,
+            12_500,
+            "http_5xx",
+            1_700_000_001_000,
+        );
+        assert!(otel.is_ok());
+        assert_eq!(ring.envelopes().len(), 2);
+        assert_eq!(ring.live_assertion_count(), 2);
+        assert!(ring.anti_entropy_digest_ref().starts_with("blake3:"));
+        assert!(ring.revoke_peer_facet("ban5:chg-w58", "superseded").is_ok());
+        assert_eq!(ring.live_assertion_count(), 1);
+
+        let digests = default_pinned_rescue_digests("kiln2-w58");
+        let pol_ref = format!(
+            "blake3:{}",
+            kd::Blake3Hex64::hash_bytes(b"pol-w58").to_hex()
+        );
+        let auth_ref = format!(
+            "blake3:{}",
+            kd::Blake3Hex64::hash_bytes(b"auth-w58").to_hex()
+        );
+        let bad_override = AutoContainmentPolicyUpdate {
+            policy_ref: pol_ref.clone(),
+            policy_authority_ref: auth_ref.clone(),
+            is_enabled: true,
+            is_override_builtin_rescue_requested: true,
+            requested_allowlist_removals: Vec::new(),
+            pinned_rescue_digests: digests.clone(),
+            allow_mantle_store_prefix: true,
+            revocation_slo_ms: 50,
+        };
+        assert_eq!(
+            admit_host_containment_policy(&bad_override),
+            Err(ContainmentPolicyError::ProtectedRescueInvariantViolation)
+        );
+        let ok_update = AutoContainmentPolicyUpdate {
+            is_override_builtin_rescue_requested: false,
+            ..bad_override
+        };
+        let admitted = admit_host_containment_policy(&ok_update);
+        assert!(admitted.is_ok());
+        if let Ok(pol) = admitted {
+            let win_ref = format!(
+                "blake3:{}",
+                kd::Blake3Hex64::hash_bytes(b"win-w58").to_hex()
+            );
+            let obs = EbpfContainmentObservation {
+                window_ref: win_ref,
+                window_status: EbpfObservationWindowStatus::Complete,
+                observed_at_tick: 10,
+                unit_name: "rogue-worker.service".to_string(),
+                cgroup_path: "system.slice/rogue-worker.service".to_string(),
+                spoofable_comm: "onixos-rescue-iroh".to_string(),
+                executable_path: "/tmp/rogue-bin".to_string(),
+                expected_binary_digest_ref: None,
+                observed_binary_digest_ref: None,
+                is_anomaly_flagged: true,
+                active_lease_refs: Vec::new(),
+                active_session_refs: Vec::new(),
+                active_stream_refs: Vec::new(),
+                active_assertion_refs: Vec::new(),
+            };
+            assert!(verify_protected_rescue_exemption(&pol, &obs).is_none());
+            let grant = ContainmentAuthorityGrant {
+                authority_ref: auth_ref,
+                is_explicit_containment_authority: true,
+                forbids_bpf_loader_mutation: true,
+                granted_at_tick: 1,
+                expires_at_tick: 100,
+            };
+            let dec = evaluate_host_containment(&pol, Some(&grant), &obs, 10);
+            assert!(matches!(
+                dec,
+                Ok(ContainmentDecision::QuarantineAndRevoke(_))
+            ));
+        }
     }
 }

@@ -11,6 +11,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, ValueEnum};
+use durable_file_publication::{core as dfp_core, shell as dfp_shell};
+// pqc-interop-quarantine: trusted-source-gate-pubkeys.json Ed25519 deploy capability verification
+use ed25519_dalek as dalek;
 use iroh_base::{EndpointId, PublicKey, SecretKey, Signature};
 use kiln_domain::{
     ArgvSafe, Blake3Hex64, CRYPTO_AGILITY_POSTURE_SCHEMA, CryptoAgilityDescriptor, SafeAbsPath,
@@ -47,30 +50,25 @@ consts! {
     DEFAULT_GEN_LINK: &str = "/var/lib/kiln2/current-gen", DEFAULT_PREV_GEN_LINK: &str = "/var/lib/kiln2/prev-gen", TRUSTED_PUBKEYS_PATH: &str = "/etc/molten/trusted-source-gate-pubkeys.json",
     pub DEFAULT_COMPUTE_OFFER_PATH: &str = "/run/molten/compute-offer.v1.json", pub MAX_IROH_FRAME_BYTES: usize = 2 * 1024 * 1024, pub RAFT_RPC_TIMEOUT: Duration = Duration::from_secs(3),
     pub RAFT_WIRE_V2_MAGIC: &[u8; 4] = b"K2R2", OFFER_CACHE_TTL: Duration = Duration::from_secs(2), QUIC_KEEP_ALIVE: Duration = Duration::from_secs(10), QUIC_IDLE_TIMEOUT: Duration = Duration::from_mins(1), DEFAULT_MAX_PAYLOAD_BYTES: u64 = 67_108_864,
-    CORE_DRIFT_SERVICES: [&str; 5] = ["molten.service", "molten-fabric.service", "aspen-vault.service", "kiln2.service", "aspen-compute-agent.service"],
+    CORE_DRIFT_SERVICES: [&str; 5] = ["molten.service", "molten-fabric.service", "aspen-vault.service", "kiln2.service", "aspen-compute-agent.service"], pub DEPLOY_CAP_VERSION: u32 = 1,
 }
 dto! {
     pub IrohRaftRequest { pub method: String, pub path: String, #[serde(default)] pub query: String, #[serde(default)] pub body: Vec<u8> }
     pub IrohRaftResponse { pub status: u16, pub body: String }
+    pub DeployCapabilityToken { pub version: u32, pub action: String, pub store_dir: String, #[serde(default)] pub target_blake3: Option<String>, pub expires_at_ms: u64, pub issuer_pubkey_hex: String, pub signature_hex: String }
 }
 
 def_fns! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)] pub enum IrohAlpn { Raft, Ctrl }
     #[derive(Clone, Debug, Eq, PartialEq)] pub struct IrohPeerSpec { pub endpoint_id: EndpointId, pub endpoint_id_hex: String, pub addr: SocketAddr }
     #[derive(Clone, Debug, Deserialize)] #[serde(deny_unknown_fields)] pub struct PullCasRequest { #[serde(default)] pub action: Option<String>, pub source_addr: String, pub source_endpoint_id: String, pub target_blake3: String, #[serde(default)] pub basis_path: Option<String>, pub dest_path: String, #[serde(default)] pub executable: bool, #[serde(default)] pub min_savings_bps: u64, #[serde(default)] pub max_payload_bytes: Option<u64> }
-    #[derive(Clone, Debug, Deserialize)] #[serde(deny_unknown_fields)] pub struct PromoteStoreRequest { #[serde(default)] pub action: Option<String>, pub staged_path: String, pub store_dir: String, pub trusted_pubkey: String, pub target_blake3: String }
-    #[derive(Clone, Debug, Deserialize)] #[serde(deny_unknown_fields)] pub struct FlipGenRequest { #[serde(default)] pub action: Option<String>, pub store_dir: String, pub trusted_pubkey: String, #[serde(default)] pub restart_service: bool, #[serde(default)] pub link_path: Option<String>, #[serde(default)] pub prev_link_path: Option<String> }
+    #[derive(Clone, Debug, Deserialize)] #[serde(deny_unknown_fields)] pub struct PromoteStoreRequest { #[serde(default)] pub action: Option<String>, pub staged_path: String, pub store_dir: String, pub trusted_pubkey: String, pub target_blake3: String, #[serde(default)] pub deploy_cap: Option<DeployCapabilityToken> }
+    #[derive(Clone, Debug, Deserialize)] #[serde(deny_unknown_fields)] pub struct FlipGenRequest { #[serde(default)] pub action: Option<String>, pub store_dir: String, pub trusted_pubkey: String, #[serde(default)] pub restart_service: bool, #[serde(default)] pub link_path: Option<String>, #[serde(default)] pub prev_link_path: Option<String>, #[serde(default)] pub deploy_cap: Option<DeployCapabilityToken> }
     #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)] pub enum IrohRpcAction { Health, CasRoots, ComputeOffer, DriftSnapshot, PullCas, PromoteStore, FlipGen }
     impl IrohRpcAction { pub const fn as_str(self) -> &'static str { match self { Self::Health => "health", Self::CasRoots => "cas-roots", Self::ComputeOffer => "compute-offer", Self::DriftSnapshot => "drift-snapshot", Self::PullCas => "pull-cas", Self::PromoteStore => "promote-store", Self::FlipGen => "flip-gen" } } }
-    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum, Deserialize)] #[serde(rename_all = "snake_case")]
-    pub enum IrohTlsKexPolicyArg {
-        #[default] #[value(name = "hybrid-pq-preferred", alias = "hybrid-x25519-mlkem768-preferred")] HybridPqPreferred,
-        #[value(name = "strict-pq-only", alias = "strict-hybrid-pq-only")] StrictPqOnly,
-        #[value(name = "cnsa20-mlkem1024-only", alias = "strict-cnsa20-mlkem1024-only")] Cnsa20MlKem1024Only,
-        #[value(name = "classical-x25519-only")] ClassicalX25519Only,
-    }
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum, Deserialize)] #[serde(rename_all = "snake_case")] pub enum IrohTlsKexPolicyArg { #[default] #[value(name = "hybrid-pq-preferred", alias = "hybrid-x25519-mlkem768-preferred")] HybridPqPreferred, #[value(name = "strict-pq-only", alias = "strict-hybrid-pq-only")] StrictPqOnly, #[value(name = "cnsa20-mlkem1024-only", alias = "strict-cnsa20-mlkem1024-only")] Cnsa20MlKem1024Only, #[value(name = "classical-x25519-only")] ClassicalX25519Only }
     impl IrohTlsKexPolicyArg { pub const fn into_domain(self) -> TlsKexPolicy { match self { Self::HybridPqPreferred => TlsKexPolicy::HybridX25519MlKem768Preferred, Self::StrictPqOnly => TlsKexPolicy::StrictHybridPqOnly, Self::Cnsa20MlKem1024Only => TlsKexPolicy::StrictCnsa20MlKem1024Only, Self::ClassicalX25519Only => TlsKexPolicy::ClassicalX25519Only } } }
-    #[derive(Clone, Debug, Args)] pub struct IrohRpcArgs { #[arg(long)] pub peer: String, #[arg(long, value_enum)] pub action: IrohRpcAction, #[arg(long)] pub secret_key_file: Option<String>, #[arg(long)] pub payload_json: Option<String>, #[arg(long, default_value_t = 5_000)] pub timeout_ms: u64, #[arg(long, value_enum, default_value_t = IrohTlsKexPolicyArg::HybridPqPreferred)] pub tls_kex_policy: IrohTlsKexPolicyArg }
+    #[derive(Clone, Debug, Args)] pub struct IrohRpcArgs { #[arg(long)] pub peer: String, #[arg(long, value_enum)] pub action: IrohRpcAction, #[arg(long)] pub secret_key_file: Option<String>, #[arg(long)] pub payload_json: Option<String>, #[arg(long, default_value_t = 5_000)] pub timeout_ms: u64, #[arg(long, value_enum, default_value_t = IrohTlsKexPolicyArg::HybridPqPreferred)] pub tls_kex_policy: IrohTlsKexPolicyArg, #[arg(long)] pub deploy_cap_signing_key_file: Option<String>, #[arg(long, default_value_t = 300)] pub deploy_cap_ttl_secs: u64 }
     pub struct InboundIrohCall { pub alpn: IrohAlpn, pub remote_endpoint_id: String, pub payload: Vec<u8>, pub reply: oneshot::Sender<Vec<u8>> }
     #[derive(Clone, Debug, Default, Serialize)] pub struct IrohPoolStatsSnapshot { pub pool_hits: u64, pub pool_connects: u64, pub pool_reconnects: u64, pub wire_bytes_saved: u64 }
     #[derive(Default)] struct IrohPoolCounters { pool_hits: AtomicU64, pool_connects: AtomicU64, pool_reconnects: AtomicU64, wire_bytes_saved: AtomicU64 }
@@ -111,27 +109,11 @@ def_fns! {
     fn decode_server_name(name: &str) -> Option<EndpointId> { let mut p = name.split('.'); let (hi, lo, dom, tld, extra) = (p.next()?, p.next()?, p.next()?, p.next()?, p.next()); if extra.is_some() || dom != "iroh" || tld != "invalid" || hi.len() != 32 || lo.len() != 32 { return None; } EndpointId::from_bytes(Blake3Hex64::parse(&format!("{hi}{lo}")).ok()?.as_bytes()).ok() }
     fn extract_spki_endpoint_id(cert: &CertificateDer<'_>) -> Option<EndpointId> { let raw = cert.as_ref(); let kb: [u8; 32] = raw.get(raw.len().checked_sub(32)?..)?.try_into().ok()?; (rustls::sign::public_key_to_spki(&alg_id::ED25519, kb).as_ref() == raw).then(|| EndpointId::from_bytes(&kb).ok()).flatten() }
     #[derive(Debug)] struct RpkServerVerifier;
-    impl ServerCertVerifier for RpkServerVerifier {
-        fn verify_server_cert(&self, ee: &CertificateDer<'_>, ints: &[CertificateDer<'_>], sn: &ServerName<'_>, _: &[u8], _: UnixTime) -> Result<ServerCertVerified, TlsError> { let ServerName::DnsName(dns) = sn else { return Err(TlsError::UnsupportedNameType); }; let Some(exp) = decode_server_name(dns.as_ref()) else { return Err(TlsError::InvalidCertificate(CertificateError::NotValidForName)); }; if !ints.is_empty() || rustls::sign::public_key_to_spki(&alg_id::ED25519, exp.as_bytes()).as_ref() != ee.as_ref() { return Err(TlsError::InvalidCertificate(CertificateError::UnknownIssuer)); } Ok(ServerCertVerified::assertion()) }
-        fn verify_tls12_signature(&self, _: &[u8], _: &CertificateDer<'_>, _: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> { Err(TlsError::PeerIncompatible(PeerIncompatible::Tls12NotOffered)) }
-        fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> { verify_tls13_signature_with_raw_key(m, &SubjectPublicKeyInfoDer::from(c.as_ref()), d, &ED25519_SIG_ALGS) }
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> { ED25519_SIG_ALGS.supported_schemes() }
-        fn requires_raw_public_keys(&self) -> bool { true }
-    }
+    impl ServerCertVerifier for RpkServerVerifier { fn verify_server_cert(&self, ee: &CertificateDer<'_>, ints: &[CertificateDer<'_>], sn: &ServerName<'_>, _: &[u8], _: UnixTime) -> Result<ServerCertVerified, TlsError> { let ServerName::DnsName(dns) = sn else { return Err(TlsError::UnsupportedNameType); }; let Some(exp) = decode_server_name(dns.as_ref()) else { return Err(TlsError::InvalidCertificate(CertificateError::NotValidForName)); }; if !ints.is_empty() || rustls::sign::public_key_to_spki(&alg_id::ED25519, exp.as_bytes()).as_ref() != ee.as_ref() { return Err(TlsError::InvalidCertificate(CertificateError::UnknownIssuer)); } Ok(ServerCertVerified::assertion()) } fn verify_tls12_signature(&self, _: &[u8], _: &CertificateDer<'_>, _: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> { Err(TlsError::PeerIncompatible(PeerIncompatible::Tls12NotOffered)) } fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> { verify_tls13_signature_with_raw_key(m, &SubjectPublicKeyInfoDer::from(c.as_ref()), d, &ED25519_SIG_ALGS) } fn supported_verify_schemes(&self) -> Vec<SignatureScheme> { ED25519_SIG_ALGS.supported_schemes() } fn requires_raw_public_keys(&self) -> bool { true } }
     #[derive(Debug)] struct RpkClientVerifier { allowed: Arc<BTreeSet<EndpointId>> }
-    impl ClientCertVerifier for RpkClientVerifier {
-        fn root_hint_subjects(&self) -> &[DistinguishedName] { &[] }
-        fn verify_client_cert(&self, ee: &CertificateDer<'_>, ints: &[CertificateDer<'_>], _: UnixTime) -> Result<ClientCertVerified, TlsError> { if !ints.is_empty() { return Err(TlsError::InvalidCertificate(CertificateError::UnknownIssuer)); } let Some(rid) = extract_spki_endpoint_id(ee) else { return Err(TlsError::InvalidCertificate(CertificateError::BadEncoding)); }; if !self.allowed.contains(&rid) { return Err(TlsError::InvalidCertificate(CertificateError::UnknownIssuer)); } Ok(ClientCertVerified::assertion()) }
-        fn verify_tls12_signature(&self, _: &[u8], _: &CertificateDer<'_>, _: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> { Err(TlsError::PeerIncompatible(PeerIncompatible::Tls12NotOffered)) }
-        fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> { verify_tls13_signature_with_raw_key(m, &SubjectPublicKeyInfoDer::from(c.as_ref()), d, &ED25519_SIG_ALGS) }
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> { ED25519_SIG_ALGS.supported_schemes() }
-        fn requires_raw_public_keys(&self) -> bool { true }
-    }
+    impl ClientCertVerifier for RpkClientVerifier { fn root_hint_subjects(&self) -> &[DistinguishedName] { &[] } fn verify_client_cert(&self, ee: &CertificateDer<'_>, ints: &[CertificateDer<'_>], _: UnixTime) -> Result<ClientCertVerified, TlsError> { if !ints.is_empty() { return Err(TlsError::InvalidCertificate(CertificateError::UnknownIssuer)); } let Some(rid) = extract_spki_endpoint_id(ee) else { return Err(TlsError::InvalidCertificate(CertificateError::BadEncoding)); }; if !self.allowed.contains(&rid) { return Err(TlsError::InvalidCertificate(CertificateError::UnknownIssuer)); } Ok(ClientCertVerified::assertion()) } fn verify_tls12_signature(&self, _: &[u8], _: &CertificateDer<'_>, _: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> { Err(TlsError::PeerIncompatible(PeerIncompatible::Tls12NotOffered)) } fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> { verify_tls13_signature_with_raw_key(m, &SubjectPublicKeyInfoDer::from(c.as_ref()), d, &ED25519_SIG_ALGS) } fn supported_verify_schemes(&self) -> Vec<SignatureScheme> { ED25519_SIG_ALGS.supported_schemes() } fn requires_raw_public_keys(&self) -> bool { true } }
     fn kx_groups_for_policy(policy: TlsKexPolicy) -> Vec<&'static dyn rustls::crypto::SupportedKxGroup> { use rustls::crypto::aws_lc_rs::kx_group as k; [(k::X25519MLKEM768 as &'static dyn rustls::crypto::SupportedKxGroup, TlsKexGroup::X25519MlKem768), (k::MLKEM1024, TlsKexGroup::MlKem1024), (k::X25519, TlsKexGroup::X25519)].into_iter().filter(|(_, g)| verify_negotiated_kex_group(policy, *g).is_ok()).map(|(x, _)| x).collect() }
-    pub fn crypto_agility_non_claims(policy: TlsKexPolicy) -> Vec<String> {
-        let t = match policy { TlsKexPolicy::ClassicalX25519Only => "classical-x25519-only TLS KEX transport is classical and not post-quantum", TlsKexPolicy::HybridX25519MlKem768Preferred => "hybrid-x25519-mlkem768-preferred TLS KEX permits classical X25519 fallback for rolling upgrades against older peers", TlsKexPolicy::StrictHybridPqOnly => "strict-pq-only TLS KEX enforces X25519MLKEM768/MLKEM1024 key exchange and does not upgrade Ed25519 RPK endpoint signatures", TlsKexPolicy::StrictCnsa20MlKem1024Only => "strict-cnsa20-mlkem1024-only TLS KEX enforces FIPS 203 ML-KEM-1024 key exchange and does not upgrade Ed25519 RPK endpoint signatures" };
-        vec!["Iroh RFC 7250 RPK endpoint authentication uses classical Ed25519 signatures (not post-quantum); CNSA 2.0 ML-DSA-87 identity migration is tracked separately".to_owned(), t.to_owned()]
-    }
+    pub fn crypto_agility_non_claims(policy: TlsKexPolicy) -> Vec<String> { let t = match policy { TlsKexPolicy::ClassicalX25519Only => "classical-x25519-only TLS KEX transport is classical and not post-quantum", TlsKexPolicy::HybridX25519MlKem768Preferred => "hybrid-x25519-mlkem768-preferred TLS KEX permits classical X25519 fallback for rolling upgrades against older peers", TlsKexPolicy::StrictHybridPqOnly => "strict-pq-only TLS KEX enforces X25519MLKEM768/MLKEM1024 key exchange and does not upgrade Ed25519 RPK endpoint signatures", TlsKexPolicy::StrictCnsa20MlKem1024Only => "strict-cnsa20-mlkem1024-only TLS KEX enforces FIPS 203 ML-KEM-1024 key exchange and does not upgrade Ed25519 RPK endpoint signatures" }; vec!["Iroh RFC 7250 RPK endpoint authentication uses classical Ed25519 signatures (not post-quantum); CNSA 2.0 ML-DSA-87 identity migration is tracked separately".to_owned(), t.to_owned()] }
     pub fn crypto_agility_posture_for_policy(policy: TlsKexPolicy) -> CryptoAgilityDescriptor { mk! { CryptoAgilityDescriptor { schema: CRYPTO_AGILITY_POSTURE_SCHEMA.to_owned(), signature_algorithm: DomainSignatureAlgorithm::Ed25519, tls_kex_policy: policy, tls_provider: IROH_TLS_PROVIDER.to_owned(), non_claims: crypto_agility_non_claims(policy) } } }
     fn tls_crypto_provider(policy: TlsKexPolicy) -> Arc<rustls::crypto::CryptoProvider> { let b = rustls::crypto::aws_lc_rs::default_provider(); Arc::new(rustls::crypto::CryptoProvider { cipher_suites: b.cipher_suites, kx_groups: kx_groups_for_policy(policy), signature_verification_algorithms: ED25519_SIG_ALGS, secure_random: b.secure_random, key_provider: b.key_provider }) }
     fn build_transport_config() -> Arc<noq::TransportConfig> { let mut tc = noq::TransportConfig::default(); tc.keep_alive_interval(Some(QUIC_KEEP_ALIVE)); if let Ok(idle) = noq::IdleTimeout::try_from(QUIC_IDLE_TIMEOUT) { tc.max_idle_timeout(Some(idle)); } Arc::new(tc) }
@@ -200,10 +182,7 @@ def_fns! {
             let _ = self.offers_cache.send(Arc::new(Some((Instant::now(), out.clone())))); out
         }
     }
-    pub fn disabled_iroh_status_json() -> Value {
-        let posture = crypto_agility_posture_for_policy(TlsKexPolicy::HybridX25519MlKem768Preferred);
-        json!({ "schema": IROH_STATUS_SCHEMA, "enabled": false, "endpoint_id": Value::Null, "bound_addrs": [], "alpns": [], "peers": [], "transport": IROH_TRANSPORT_TAG, "tls_provider": posture.tls_provider, "tls_kex_policy": posture.tls_kex_policy.as_str(), "offered_kx_groups": posture.tls_kex_policy.offered_named_groups(), "pq_kex_enabled": posture.tls_kex_policy.offers_post_quantum_kex(), "strict_pq_kex": posture.tls_kex_policy.is_strict_pq(), "identity_signature_algorithm": posture.signature_algorithm.wire_id(), "non_claims": posture.non_claims })
-    }
+    pub fn disabled_iroh_status_json() -> Value { let posture = crypto_agility_posture_for_policy(TlsKexPolicy::HybridX25519MlKem768Preferred); json!({ "schema": IROH_STATUS_SCHEMA, "enabled": false, "endpoint_id": Value::Null, "bound_addrs": [], "alpns": [], "peers": [], "transport": IROH_TRANSPORT_TAG, "tls_provider": posture.tls_provider, "tls_kex_policy": posture.tls_kex_policy.as_str(), "offered_kx_groups": posture.tls_kex_policy.offered_named_groups(), "pq_kex_enabled": posture.tls_kex_policy.offers_post_quantum_kex(), "strict_pq_kex": posture.tls_kex_policy.is_strict_pq(), "identity_signature_algorithm": posture.signature_algorithm.wire_id(), "non_claims": posture.non_claims }) }
     pub fn read_local_compute_offer_cached(path: &str, force_fresh: bool) -> Value { static LOCAL_OFFER_CACHE: OnceLock<watch::Sender<Option<(Instant, String, Value)>>> = OnceLock::new(); let cache = LOCAL_OFFER_CACHE.get_or_init(|| watch::channel(None).0); if !force_fresh { let snap = cache.borrow().clone(); if let Some((ts, p, v)) = snap && p == path && ts.elapsed() < OFFER_CACHE_TTL { return v; } } let val = read_local_compute_offer(path); let _ = cache.send_replace(Some((Instant::now(), path.to_owned(), val.clone()))); val }
     pub fn read_local_compute_offer(path: &str) -> Value { let bytes = match fs::read(path) { Ok(b) => b, Err(e) => return json!({ "schema": IROH_COMPUTE_OFFER_SCHEMA, "ok": false, "path": path, "blake3": Value::Null, "age_secs": Value::Null, "offer": Value::Null, "error": format!("read failed: {e}") }) }; let digest = Blake3Hex64::hash_bytes(&bytes).to_wire(); let offer: Value = match serde_json::from_slice(&bytes) { Ok(v) => v, Err(e) => return json!({ "schema": IROH_COMPUTE_OFFER_SCHEMA, "ok": false, "path": path, "blake3": digest, "age_secs": Value::Null, "offer": Value::Null, "error": format!("invalid offer JSON: {e}") }) }; let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()); let mtime_age = fs::metadata(path).ok().and_then(|m| m.modified().ok()).and_then(|mt| SystemTime::now().duration_since(mt).ok()).map(|d| d.as_secs()); let age_secs = offer.get("observed_at_secs").and_then(Value::as_u64).map(|obs| now_secs.saturating_sub(obs)).or_else(|| offer.get("observed_at_ms").and_then(Value::as_u64).map(|ms| now_secs.saturating_sub(ms / 1_000))).or(mtime_age); let cgroup_v2_delegated = fs::read_to_string("/sys/fs/cgroup/cgroup.controllers").is_ok_and(|s| !s.trim().is_empty()); json!({ "schema": IROH_COMPUTE_OFFER_SCHEMA, "ok": true, "path": path, "blake3": digest, "age_secs": age_secs, "offer": offer, "probe_offer": query_local_molten_compute_offer(), "free_storage_mib": query_local_free_storage_mib(), "cgroup_v2_delegated": cgroup_v2_delegated, "error": Value::Null }) }
     fn query_local_molten_compute_offer() -> Value { let env_bin = std::env::var("MOLTEN_BIN").ok().filter(|s| !s.trim().is_empty()); for exe in env_bin.as_deref().into_iter().chain(["molten", "/run/current-system/sw/bin/molten"]) { if let Ok(out) = run_checked_command(exe, &["compute", "offers", "--json"]) && out.status.success() && let Ok(val) = serde_json::from_slice::<Value>(&out.stdout) { return val; } } Value::Null }
@@ -220,29 +199,29 @@ def_fns! {
     fn verify_digest(bytes: &[u8], target_hex: &str) -> Result<String, String> { let got = Blake3Hex64::hash_bytes(bytes).to_hex(); if got == target_hex { Ok(got) } else { Err(format!("BLAKE3 mismatch: expected {target_hex}, got {got}")) } }
     fn mantle_bin() -> &'static str { if Path::new("/run/current-system/sw/bin/mantle").is_file() { "/run/current-system/sw/bin/mantle" } else { "mantle" } }
     fn run_ok(exe: &str, args: &[&str]) -> Result<String, String> { let sw = format!("/run/current-system/sw/bin/{exe}"); let bin = if !exe.starts_with('/') && Path::new(&sw).is_file() { sw.as_str() } else { exe }; let o = run_checked_command_timeout(bin, args, Duration::from_secs(30)).map_err(|e| format!("{exe} spawn failed: {e}"))?; let txt = format!("{} {}", String::from_utf8_lossy(&o.stdout).trim(), String::from_utf8_lossy(&o.stderr).trim()).trim().to_owned(); if o.status.success() { Ok(txt) } else { Err(format!("{exe} failed: {txt}")) } }
-    fn verify_trusted_pubkey_in_file(pk: &str, path: &str) -> Result<String, String> { #[derive(Deserialize)] struct TrustedPubkeysFile { ed25519_public_keys: Vec<String> } let norm = pk.trim().to_ascii_lowercase(); if norm.len() != 64 { return Err("invalid or placeholder 64-hex trusted_pubkey".to_owned()); } let want = parse_hex64(&norm, "trusted_pubkey")?; let raw = fs::read(path).map_err(|e| format!("read trusted pubkeys `{path}` failed: {e}"))?; let cfg: TrustedPubkeysFile = serde_json::from_slice(&raw).map_err(|e| format!("parse trusted pubkeys `{path}` failed: {e}"))?; if cfg.ed25519_public_keys.iter().any(|k| { let s = k.trim().to_ascii_lowercase(); s.len() == 64 && parse_hex64(&s, "trusted_pubkey").is_ok_and(|n| n == want) }) { Ok(want) } else { Err(format!("trusted_pubkey {want} not allowlisted in {path}")) } }
+    const fn hex_nibble(b: u8) -> Option<u8> { match b { b'0'..=b'9' => Some(b - b'0'), b'a'..=b'f' => Some(b - b'a' + 10), b'A'..=b'F' => Some(b - b'A' + 10), _ => None } }
+    fn decode_hex_arr<const N: usize>(raw: &str) -> Option<[u8; N]> { let b = raw.trim().as_bytes(); if b.len() != N * 2 { return None; } let mut out = [0u8; N]; for (dst, pair) in out.iter_mut().zip(b.chunks_exact(2)) { *dst = (hex_nibble(*pair.first()?)? << 4) | hex_nibble(*pair.get(1)?)?; } Some(out) }
+    fn encode_hex_lower(bytes: &[u8]) -> String { const HEX: &[u8; 16] = b"0123456789abcdef"; let mut s = String::with_capacity(bytes.len() * 2); for &b in bytes { s.push(char::from(*HEX.get(usize::from(b >> 4)).unwrap_or(&b'0'))); s.push(char::from(*HEX.get(usize::from(b & 0x0f)).unwrap_or(&b'0'))); } s }
+    fn deploy_cap_signing_bytes(version: u32, action: &str, store_dir: &str, target_blake3: Option<&str>, expires_at_ms: u64, issuer_pubkey_hex: &str) -> Vec<u8> { format!("kiln2.deploy-cap.v1\0{version}\0{action}\0{store_dir}\0{}\0{expires_at_ms}\0{issuer_pubkey_hex}", target_blake3.unwrap_or("")).into_bytes() }
+    pub fn mint_deploy_capability(signing_key_bytes: &[u8; 32], action: &str, store_dir: &str, target_blake3: Option<&str>, expires_at_ms: u64) -> Result<DeployCapabilityToken, String> { if action != "promote-store" && action != "flip-gen" { return Err(format!("unsupported deploy_cap action `{action}`")); } let store = store_entry_dir(store_dir)?; let target = match target_blake3.map(str::trim).filter(|s| !s.is_empty()) { Some(t) => Some(parse_hex64(t, "target_blake3")?), None if action == "promote-store" => return Err("promote-store deploy_cap requires target_blake3".to_owned()), None => None }; let sk = dalek::SigningKey::from_bytes(signing_key_bytes); let issuer_pubkey_hex = encode_hex_lower(sk.verifying_key().as_bytes()); let msg = deploy_cap_signing_bytes(DEPLOY_CAP_VERSION, action, &store, target.as_deref(), expires_at_ms, &issuer_pubkey_hex); let sig = dalek::Signer::sign(&sk, &msg); Ok(mk! { DeployCapabilityToken { version: DEPLOY_CAP_VERSION, action: action.to_owned(), store_dir: store, target_blake3: target, expires_at_ms, issuer_pubkey_hex, signature_hex: encode_hex_lower(&sig.to_bytes()) } }) }
+    pub fn verify_deploy_capability(cap: &DeployCapabilityToken, expected_action: &str, expected_store_dir: &str, expected_target_blake3: Option<&str>, now_ms: u64, allowed_pubkeys: &[String]) -> Result<String, String> { if cap.version != DEPLOY_CAP_VERSION { return Err(format!("unsupported deploy_cap version {}", cap.version)); } else if (expected_action != "promote-store" && expected_action != "flip-gen") || cap.action != expected_action { return Err(format!("deploy_cap action mismatch: expected {expected_action}, got {}", cap.action)); } else if cap.store_dir != expected_store_dir || has_forbidden_control_byte(cap.store_dir.as_bytes()) { return Err("deploy_cap store_dir mismatch".to_owned()); } else if cap.expires_at_ms == 0 || now_ms > cap.expires_at_ms { return Err("deploy_cap expired".to_owned()); } let cap_target = match cap.target_blake3.as_deref().map(str::trim).filter(|s| !s.is_empty()) { Some(t) => Some(parse_hex64(t, "deploy_cap.target_blake3")?), None => None }; if let Some(want) = expected_target_blake3 { let norm_want = parse_hex64(want, "expected_target_blake3")?; if cap_target.as_deref() != Some(norm_want.as_str()) { return Err("deploy_cap target_blake3 mismatch".to_owned()); } } let issuer = parse_hex64(&cap.issuer_pubkey_hex, "deploy_cap.issuer_pubkey_hex")?; if !allowed_pubkeys.iter().any(|k| parse_hex64(k, "allowed_pubkey").is_ok_and(|n| n == issuer)) { return Err(format!("deploy_cap issuer_pubkey_hex {issuer} not allowlisted")); } let pk_bytes: [u8; 32] = decode_hex_arr(&issuer).ok_or_else(|| "invalid deploy_cap issuer pubkey hex".to_owned())?; let sig_bytes: [u8; 64] = decode_hex_arr(&cap.signature_hex).ok_or_else(|| "invalid 128-hex deploy_cap signature_hex".to_owned())?; let vk = dalek::VerifyingKey::from_bytes(&pk_bytes).map_err(|_| "malformed deploy_cap Ed25519 issuer pubkey".to_owned())?; let msg = deploy_cap_signing_bytes(cap.version, &cap.action, &cap.store_dir, cap_target.as_deref(), cap.expires_at_ms, &issuer); dalek::Verifier::verify(&vk, &msg, &dalek::Signature::from_bytes(&sig_bytes)).map_err(|_| "deploy_cap Ed25519 signature verification failed".to_owned())?; Ok(issuer) }
+    fn read_trusted_pubkeys_file(path: &str) -> Result<Vec<String>, String> { #[derive(Deserialize)] struct TrustedPubkeysFile { ed25519_public_keys: Vec<String> } let raw = fs::read(path).map_err(|e| format!("read trusted pubkeys `{path}` failed: {e}"))?; serde_json::from_slice::<TrustedPubkeysFile>(&raw).map(|c| c.ed25519_public_keys).map_err(|e| format!("parse trusted pubkeys `{path}` failed: {e}")) }
+    fn verify_trusted_pubkey_in_file(pk: &str, path: &str) -> Result<String, String> { let norm = pk.trim().to_ascii_lowercase(); if norm.len() != 64 { return Err("invalid or placeholder 64-hex trusted_pubkey".to_owned()); } let want = parse_hex64(&norm, "trusted_pubkey")?; if read_trusted_pubkeys_file(path)?.iter().any(|k| { let s = k.trim().to_ascii_lowercase(); s.len() == 64 && parse_hex64(&s, "trusted_pubkey").is_ok_and(|n| n == want) }) { Ok(want) } else { Err(format!("trusted_pubkey {want} not allowlisted in {path}")) } }
+    fn enforce_deploy_cap(cap: Option<&DeployCapabilityToken>, action: &str, store_dir: &str, target_blake3: Option<&str>, pubkeys_path: &str, require_cap: bool) -> Result<bool, String> { let Some(c) = cap else { return if require_cap { Err(format!("deploy_cap required for {action} when KILN2_REQUIRE_DEPLOY_CAP=1")) } else { Ok(false) }; }; let now_ms = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis())).unwrap_or(u64::MAX); let allowed = read_trusted_pubkeys_file(pubkeys_path)?; verify_deploy_capability(c, action, store_dir, target_blake3, now_ms, &allowed)?; Ok(true) }
     fn verify_provenance(bin: &str, pk_hex: &str) -> Result<(), String> { let pk = verify_trusted_pubkey_in_file(pk_hex, TRUSTED_PUBKEYS_PATH)?; let o = run_checked_command_timeout(mantle_bin(), &["elf", "verify-provenance", bin, "--trusted-pubkey", &pk, "--json"], Duration::from_secs(30)).map_err(|e| format!("mantle spawn failed: {e}"))?; let verified = serde_json::from_slice::<Value>(&o.stdout).ok().and_then(|v| v.get("verified").and_then(Value::as_bool)) == Some(true); if o.status.success() && verified { Ok(()) } else { Err(format!("mantle elf verify-provenance did not verify {bin}: {} {}", String::from_utf8_lossy(&o.stderr).trim(), String::from_utf8_lossy(&o.stdout).trim())) } }
-    fn swap_symlink(target: &str, link: &str) -> Result<(), String> { let tmp = format!("{link}.flip-tmp"); let _ = fs::remove_file(&tmp); run_ok("ln", &["-s", "--", target, &tmp])?; run_ok("mv", &["-Tf", "--", &tmp, link]).map(drop) }
+    struct FlipStageNames { leaf: String, seq: usize }
+    impl dfp_shell::StageNameSource for FlipStageNames { fn next_stage_leaf(&mut self) -> String { let s = self.seq; self.seq = s.saturating_add(1); format!(".{}.flip-{}-{s}", self.leaf, std::process::id()) } }
+    fn swap_symlink(target: &str, link: &str) -> Result<(), String> { let p = Path::new(link); let (Some(parent), Some(leaf)) = (p.parent(), p.file_name().and_then(std::ffi::OsStr::to_str)) else { return Err(format!("invalid symlink path `{link}`")); }; fs::create_dir_all(parent).map_err(|e| format!("create symlink parent failed: {e}"))?; let dir_file = fs::File::open(parent).map_err(|e| format!("open symlink parent failed: {e}"))?; let mut dir = dfp_shell::UnixDirectory::from_open_directory(dir_file).map_err(|e| format!("invalid symlink parent dir: {e}"))?; let mut names = FlipStageNames { leaf: leaf.to_owned(), seq: 0 }; let req = dfp_shell::SymlinkPublicationRequest { destination_leaf: leaf.to_owned(), target: target.to_owned(), collision_attempt_limit: 8, replacement: dfp_core::ReplacementMode::Replace, durability: dfp_core::DurabilityMode::DurabilityRequired }; match dfp_shell::publish_symlink(&mut dir, &mut names, &req) { Ok(c) if matches!(c.disposition, dfp_core::PublicationDisposition::CommittedAndParentSynchronized | dfp_core::PublicationDisposition::CommittedVisibilityOnly) => Ok(()), Ok(c) => Err(format!("atomic symlink swap failed: {:?}", c.disposition)), Err(e) => Err(format!("invalid symlink swap request: {e:?}")) } }
     fn check_action(got: Option<&str>, want: &str) -> Result<(), String> { if got.is_some_and(|a| a != want) { Err(format!("invalid {want} action")) } else { Ok(()) } }
-    pub fn execute_local_promote_store(r: &PromoteStoreRequest) -> Result<Value, String> {
-        check_action(r.action.as_deref(), "promote-store")?; let (staged, store, target, _pk) = (safe_path_under(&r.staged_path, "staged_path", &["/var/lib/kiln2/cas/"])?, store_entry_dir(&r.store_dir)?, parse_hex64(&r.target_blake3, "target_blake3")?, parse_hex64(&r.trusted_pubkey, "trusted_pubkey")?);
-        let bytes = fs::read(&staged).map_err(|e| format!("read staged_path failed: {e}"))?; let verified = verify_digest(&bytes, &target)?; let pk = verify_trusted_pubkey_in_file(&r.trusted_pubkey, TRUSTED_PUBKEYS_PATH)?; let (tmp, dst) = (format!("{store}/bin/.kiln2.promote-{verified}"), format!("{store}/bin/kiln2"));
-        let installed = fs::create_dir_all(format!("{store}/bin")).and_then(|()| fs::write(&tmp, &bytes)).map_err(|e| format!("stage {tmp} failed: {e}")).and_then(|()| run_ok("chmod", &["0755", &tmp])).and_then(|_| verify_provenance(&tmp, &pk)).and_then(|()| fs::rename(&tmp, &dst).map_err(|e| format!("atomic rename failed: {e}")));
-        if let Err(e) = installed { let _ = fs::remove_file(&tmp); return Err(e); } let (pin_ok, pin_output) = if store.starts_with("/mantle/store/") { match run_ok(mantle_bin(), &["store", "pin", &store, "--owner", "kiln2", "--reason", "kiln2-iroh-promote"]) { Ok(o) => (true, o), Err(e) => (false, e) } } else { (true, "writable_release_dir_under_var_lib_kiln2".to_owned()) };
-        Ok(json!({ "schema": IROH_PROMOTE_STORE_SCHEMA, "ok": true, "transport": IROH_TRANSPORT_TAG, "ssh_invocations": 0, "store_dir": store, "binary_path": dst, "verified_blake3": verified, "provenance_verified": true, "pin_ok": pin_ok, "pin_output": pin_output, "error": Value::Null }))
-    }
-    pub fn execute_local_flip_gen(r: &FlipGenRequest) -> Result<Value, String> {
-        check_action(r.action.as_deref(), "flip-gen")?; let (store, link, prev, _pk) = (store_entry_dir(&r.store_dir)?, safe_path_under(r.link_path.as_deref().unwrap_or(DEFAULT_GEN_LINK), "link_path", &["/var/lib/kiln2/"])?, safe_path_under(r.prev_link_path.as_deref().unwrap_or(DEFAULT_PREV_GEN_LINK), "prev_link_path", &["/var/lib/kiln2/"])?, parse_hex64(&r.trusted_pubkey, "trusted_pubkey")?);
-        let bin = format!("{store}/bin/kiln2"); if link == prev { return Err("link_path and prev_link_path must differ".to_owned()); } else if !Path::new(&bin).is_file() { return Err(format!("{bin} does not exist")); } verify_provenance(&bin, &r.trusted_pubkey)?;
-        let prior = fs::read_link(&link).ok().map(|p| p.to_string_lossy().into_owned()); if let Some(p) = prior.as_deref() { swap_symlink(p, &prev)?; } swap_symlink(&store, &link)?; let (restart_scheduled, restart_method) = if !r.restart_service { (false, "none") } else if run_ok("systemctl", &["restart", "--no-block", "kiln2.service"]).is_ok() { (true, "systemctl") } else { std::thread::spawn(|| { std::thread::sleep(Duration::from_millis(150)); std::process::exit(75); }); (true, "systemd_on_failure_exit75") };
-        Ok(json!({ "schema": IROH_FLIP_GEN_SCHEMA, "ok": true, "transport": IROH_TRANSPORT_TAG, "ssh_invocations": 0, "unit_mutations": 0, "store_dir": store, "prior_store_dir": prior, "link_path": link, "prev_link_path": prev, "restart_scheduled": restart_scheduled, "restart_method": restart_method, "error": Value::Null }))
-    }
+    pub fn execute_local_promote_store(r: &PromoteStoreRequest) -> Result<Value, String> { check_action(r.action.as_deref(), "promote-store")?; let (staged, store, target, _pk) = (safe_path_under(&r.staged_path, "staged_path", &["/var/lib/kiln2/cas/"])?, store_entry_dir(&r.store_dir)?, parse_hex64(&r.target_blake3, "target_blake3")?, parse_hex64(&r.trusted_pubkey, "trusted_pubkey")?); let cap_ok = enforce_deploy_cap(r.deploy_cap.as_ref(), "promote-store", &store, Some(&target), TRUSTED_PUBKEYS_PATH, std::env::var("KILN2_REQUIRE_DEPLOY_CAP").as_deref() == Ok("1"))?; let bytes = fs::read(&staged).map_err(|e| format!("read staged_path failed: {e}"))?; let verified = verify_digest(&bytes, &target)?; let pk = verify_trusted_pubkey_in_file(&r.trusted_pubkey, TRUSTED_PUBKEYS_PATH)?; let (tmp, dst) = (format!("{store}/bin/.kiln2.promote-{verified}"), format!("{store}/bin/kiln2")); let installed = fs::create_dir_all(format!("{store}/bin")).and_then(|()| fs::write(&tmp, &bytes)).map_err(|e| format!("stage {tmp} failed: {e}")).and_then(|()| run_ok("chmod", &["0755", &tmp])).and_then(|_| verify_provenance(&tmp, &pk)).and_then(|()| fs::rename(&tmp, &dst).map_err(|e| format!("atomic rename failed: {e}"))); if let Err(e) = installed { let _ = fs::remove_file(&tmp); return Err(e); } else if let Ok(d) = fs::File::open(format!("{store}/bin")) { let _ = d.sync_all(); } let (pin_ok, pin_output) = if store.starts_with("/mantle/store/") { match run_ok(mantle_bin(), &["store", "pin", &store, "--owner", "kiln2", "--reason", "kiln2-iroh-promote"]) { Ok(o) => (true, o), Err(e) => (false, e) } } else { (true, "writable_release_dir_under_var_lib_kiln2".to_owned()) }; Ok(json!({ "schema": IROH_PROMOTE_STORE_SCHEMA, "ok": true, "transport": IROH_TRANSPORT_TAG, "ssh_invocations": 0, "store_dir": store, "binary_path": dst, "verified_blake3": verified, "provenance_verified": true, "deploy_cap_verified": cap_ok, "pin_ok": pin_ok, "pin_output": pin_output, "error": Value::Null })) }
+    pub fn execute_local_flip_gen(r: &FlipGenRequest) -> Result<Value, String> { check_action(r.action.as_deref(), "flip-gen")?; let (store, link, prev, _pk) = (store_entry_dir(&r.store_dir)?, safe_path_under(r.link_path.as_deref().unwrap_or(DEFAULT_GEN_LINK), "link_path", &["/var/lib/kiln2/"])?, safe_path_under(r.prev_link_path.as_deref().unwrap_or(DEFAULT_PREV_GEN_LINK), "prev_link_path", &["/var/lib/kiln2/"])?, parse_hex64(&r.trusted_pubkey, "trusted_pubkey")?); let cap_ok = enforce_deploy_cap(r.deploy_cap.as_ref(), "flip-gen", &store, None, TRUSTED_PUBKEYS_PATH, std::env::var("KILN2_REQUIRE_DEPLOY_CAP").as_deref() == Ok("1"))?; let bin = format!("{store}/bin/kiln2"); if link == prev { return Err("link_path and prev_link_path must differ".to_owned()); } else if !Path::new(&bin).is_file() { return Err(format!("{bin} does not exist")); } else if let Some(pin) = r.deploy_cap.as_ref().and_then(|c| c.target_blake3.as_deref()).map(str::trim).filter(|s| !s.is_empty()) { let bin_bytes = fs::read(&bin).map_err(|e| format!("read {bin} failed: {e}"))?; verify_digest(&bin_bytes, &parse_hex64(pin, "deploy_cap.target_blake3")?)?; } verify_provenance(&bin, &r.trusted_pubkey)?; let prior = fs::read_link(&link).ok().map(|p| p.to_string_lossy().into_owned()); if let Some(p) = prior.as_deref() { swap_symlink(p, &prev)?; } swap_symlink(&store, &link)?; let (restart_scheduled, restart_method) = if !r.restart_service { (false, "none") } else if run_ok("systemctl", &["restart", "--no-block", "kiln2.service"]).is_ok() { (true, "systemctl") } else { std::thread::spawn(|| { std::thread::sleep(Duration::from_millis(150)); std::process::exit(75); }); (true, "systemd_on_failure_exit75") }; Ok(json!({ "schema": IROH_FLIP_GEN_SCHEMA, "ok": true, "transport": IROH_TRANSPORT_TAG, "ssh_invocations": 0, "unit_mutations": 0, "store_dir": store, "prior_store_dir": prior, "link_path": link, "prev_link_path": prev, "deploy_cap_verified": cap_ok, "restart_scheduled": restart_scheduled, "restart_method": restart_method, "error": Value::Null })) }
     fn pull_cas_err(dest: &str, target: &str, exec: bool, err: impl Into<String>) -> Value { json!({ "schema": IROH_PULL_CAS_SCHEMA, "ok": false, "transport": IROH_TRANSPORT_TAG, "ssh_invocations": 0, "dest_path": dest, "target_blake3": target, "verified_blake3": Value::Null, "bytes": 0, "executable": exec, "mantle_output": Value::Null, "error": err.into() }) }
     struct ValidatedPullCas { dest: String, target_hex: String, ep_hex: String, source_addr: SocketAddr, basis: Option<String> }
     fn validate_pull_cas(req: &PullCasRequest) -> Result<ValidatedPullCas, String> { if req.action.as_deref().is_some_and(|a| a != "pull-cas") { return Err("invalid pull-cas action".to_owned()); } let (dest, target_hex, ep_hex, source_addr) = (validate_cas_allowed_path(&req.dest_path, "dest_path")?, Blake3Hex64::parse(req.target_blake3.trim()).map(|h| h.to_hex()).map_err(|_| "invalid or placeholder 64-hex target_blake3".to_owned())?, Blake3Hex64::parse(req.source_endpoint_id.trim()).map(|h| h.to_hex()).map_err(|_| "invalid or placeholder 64-hex source_endpoint_id".to_owned())?, req.source_addr.trim().parse().map_err(|e| format!("invalid source_addr: {e}"))?); let basis = match req.basis_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) { Some(bp) => { let valid = validate_cas_allowed_path(bp, "basis_path")?; if !Path::new(&valid).is_file() { return Err("basis_path does not exist".to_owned()); } Some(valid) } None => None }; Ok(mk! { ValidatedPullCas { dest, target_hex, ep_hex, source_addr, basis } }) }
     fn invoke_mantle_pull(v: &ValidatedPullCas, req: &PullCasRequest) -> Result<Value, String> { if let Some(parent) = Path::new(&v.dest).parent() { fs::create_dir_all(parent).map_err(|e| format!("mkdir parent failed: {e}"))?; } let mantle_bin = mantle_bin(); let (from_str, min_bps_str, max_bytes_str) = (v.source_addr.to_string(), req.min_savings_bps.to_string(), req.max_payload_bytes.unwrap_or(DEFAULT_MAX_PAYLOAD_BYTES).to_string()); if ArgvSafe::parse(&from_str).is_err() || ArgvSafe::parse(&v.ep_hex).is_err() || ArgvSafe::parse(&v.target_hex).is_err() { return Err("unsafe pull-cas argv".to_owned()); } let mut argv = vec!["store", "delta", "pull", "--transport", "quic", "--from", &from_str, "--endpoint-id", &v.ep_hex, "--target-digest", &v.target_hex, "--output", &v.dest, "--min-savings-bps", &min_bps_str, "--max-payload-bytes", &max_bytes_str, "--json"]; if let Some(bp) = v.basis.as_deref() { argv.push("--base"); argv.push(bp); } let output = run_checked_command_timeout(mantle_bin, &argv, Duration::from_secs(30)).map_err(|e| format!("mantle spawn failed: {e}"))?; if !output.status.success() { return Err(format!("mantle pull failed: {} {}", String::from_utf8_lossy(&output.stderr).trim(), String::from_utf8_lossy(&output.stdout).trim())); } let s = String::from_utf8_lossy(&output.stdout); Ok(serde_json::from_str::<Value>(s.trim()).unwrap_or_else(|_| Value::String(s.trim().to_owned()))) }
     pub fn execute_local_pull_cas(req: &PullCasRequest) -> Value { let v = match validate_pull_cas(req) { Ok(v) => v, Err(e) => return pull_cas_err(&req.dest_path, &req.target_blake3, req.executable, e) }; let mantle_output = match invoke_mantle_pull(&v, req) { Ok(out) => out, Err(e) => return pull_cas_err(&v.dest, &v.target_hex, req.executable, e) }; let bytes = match fs::read(&v.dest) { Ok(b) => b, Err(e) => return pull_cas_err(&v.dest, &v.target_hex, req.executable, format!("read pulled artifact failed: {e}")) }; let verified = Blake3Hex64::hash_bytes(&bytes).to_hex(); if verified != v.target_hex { let _ = fs::remove_file(&v.dest); return pull_cas_err(&v.dest, &v.target_hex, req.executable, format!("BLAKE3 mismatch: expected {}, got {verified}", v.target_hex)); } else if req.executable { let _ = run_checked_command("chmod", &["0755", &v.dest]); } else if let Ok(meta) = fs::metadata(&v.dest) { let mut perms = meta.permissions(); perms.set_readonly(true); let _ = fs::set_permissions(&v.dest, perms); } json!({ "schema": IROH_PULL_CAS_SCHEMA, "ok": true, "transport": IROH_TRANSPORT_TAG, "ssh_invocations": 0, "dest_path": v.dest, "target_blake3": v.target_hex, "verified_blake3": verified, "bytes": bytes.len(), "executable": req.executable, "mantle_output": mantle_output, "error": Value::Null }) }
-    pub fn run_iroh_rpc_cli(args: &IrohRpcArgs) -> Result<(Value, bool), CliError> { let (peer, secret) = (parse_iroh_peer(&args.peer)?, match args.secret_key_file.as_deref() { Some(path) => load_secret_key_file(path)?, None => SecretKey::generate() }); let mut req_obj = match args.payload_json.as_deref() { Some(raw) => { if has_secret(raw) { return Err(te("secret-bearing --payload-json rejected")); } match serde_json::from_str::<Value>(raw)? { Value::Object(map) => map, _ => return Err(te("--payload-json must be a JSON object")) } } None => serde_json::Map::new() }; req_obj.insert("action".to_owned(), Value::String(args.action.as_str().to_owned())); let (payload, client_cfg, bind_addr, timeout) = (serde_json::to_vec(&Value::Object(req_obj))?, build_client_config(&secret, IROH_CTRL_ALPN, args.tls_kex_policy.into_domain())?, match peer.addr.ip() { IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0), IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0) }, Duration::from_millis(args.timeout_ms.max(100))); let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().map_err(|e| te(format!("tokio runtime init failed: {e}")))?; let resp_res = rt.block_on(async { let ep = noq::Endpoint::client(bind_addr).map_err(|e| format!("create client QUIC endpoint: {e}"))?; let out = exchange_bi_frame(&ep, client_cfg, &peer, &payload, timeout).await; ep.close(0u32.into(), b"done"); out }); rt.shutdown_background(); let val: Value = serde_json::from_slice(&resp_res.map_err(te)?)?; let ok = val.get("ok").and_then(Value::as_bool).unwrap_or_else(|| val.get("status").and_then(Value::as_str) == Some("ok") || val.get("error").is_none()); Ok((val, ok)) }
+    pub(crate) fn load_signing_key_bytes(path: &str) -> Result<[u8; 32], CliError> { let t = path.trim(); if t.is_empty() || has_forbidden_control_byte(t.as_bytes()) { return Err(te("invalid --deploy-cap-signing-key-file path")); } let raw = fs::read(t).map_err(|e| te(format!("read signing key `{t}` failed: {e}")))?; if let Ok(arr) = <[u8; 32]>::try_from(raw.as_slice()) { return Ok(arr); } std::str::from_utf8(&raw).ok().and_then(decode_hex_arr::<32>).ok_or_else(|| te("signing key must be 32 raw bytes or 64 hex chars")) }
+    pub fn run_iroh_rpc_cli(args: &IrohRpcArgs) -> Result<(Value, bool), CliError> { let (peer, secret) = (parse_iroh_peer(&args.peer)?, match args.secret_key_file.as_deref() { Some(path) => load_secret_key_file(path)?, None => SecretKey::generate() }); let mut req_obj = match args.payload_json.as_deref() { Some(raw) => { if has_secret(raw) { return Err(te("secret-bearing --payload-json rejected")); } match serde_json::from_str::<Value>(raw)? { Value::Object(map) => map, _ => return Err(te("--payload-json must be a JSON object")) } } None => serde_json::Map::new() }; req_obj.insert("action".to_owned(), Value::String(args.action.as_str().to_owned())); if let Some(kp) = args.deploy_cap_signing_key_file.as_deref() { let sk = load_signing_key_bytes(kp)?; let store = req_obj.get("store_dir").and_then(Value::as_str).ok_or_else(|| te("--deploy-cap-signing-key-file requires store_dir in --payload-json"))?.to_owned(); let target = req_obj.get("target_blake3").and_then(Value::as_str).map(str::to_owned); let now_ms = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis())).unwrap_or(u64::MAX); let exp_ms = now_ms.saturating_add(args.deploy_cap_ttl_secs.clamp(1, 3_600).saturating_mul(1_000)); let cap = mint_deploy_capability(&sk, args.action.as_str(), &store, target.as_deref(), exp_ms).map_err(te)?; req_obj.insert("deploy_cap".to_owned(), serde_json::to_value(&cap)?); } let (payload, client_cfg, bind_addr, timeout) = (serde_json::to_vec(&Value::Object(req_obj))?, build_client_config(&secret, IROH_CTRL_ALPN, args.tls_kex_policy.into_domain())?, match peer.addr.ip() { IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0), IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0) }, Duration::from_millis(args.timeout_ms.max(100))); let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().map_err(|e| te(format!("tokio runtime init failed: {e}")))?; let resp_res = rt.block_on(async { let ep = noq::Endpoint::client(bind_addr).map_err(|e| format!("create client QUIC endpoint: {e}"))?; let out = exchange_bi_frame(&ep, client_cfg, &peer, &payload, timeout).await; ep.close(0u32.into(), b"done"); out }); rt.shutdown_background(); let val: Value = serde_json::from_slice(&resp_res.map_err(te)?)?; let ok = val.get("ok").and_then(Value::as_bool).unwrap_or_else(|| val.get("status").and_then(Value::as_str) == Some("ok") || val.get("error").is_none()); Ok((val, ok)) }
 }
 
 #[cfg(test)]
@@ -439,6 +418,7 @@ mod tests {
             store_dir: store.to_owned(),
             trusted_pubkey: pk.to_owned(),
             target_blake3: target.to_owned(),
+            deploy_cap: None,
         }
     }
 
@@ -450,6 +430,7 @@ mod tests {
             restart_service: false,
             link_path: link.map(str::to_owned),
             prev_link_path: prev.map(str::to_owned),
+            deploy_cap: None,
         }
     }
 
@@ -708,5 +689,287 @@ mod tests {
                 "store_entry_dir accepted forbidden path {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn wave58_swap_symlink_is_zero_subprocess_atomic_fresh_and_replace()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "kiln2-w58-swap-symlink-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir)?;
+        let link = dir.join("current-gen");
+        let link_str = link.display().to_string();
+
+        // 1. Fresh symlink creation.
+        swap_symlink("/mantle/store/gen-1-kiln2", &link_str)?;
+        assert_eq!(
+            fs::read_link(&link)?,
+            Path::new("/mantle/store/gen-1-kiln2")
+        );
+
+        // 2. Atomic replacement of existing symlink.
+        swap_symlink("/mantle/store/gen-2-kiln2", &link_str)?;
+        assert_eq!(
+            fs::read_link(&link)?,
+            Path::new("/mantle/store/gen-2-kiln2")
+        );
+
+        // 3. Collision against an existing directory fails closed and cleans up stage.
+        let dir_dst = dir.join("dir-target");
+        fs::create_dir(&dir_dst)?;
+        assert!(swap_symlink("/mantle/store/gen-3-kiln2", &dir_dst.display().to_string()).is_err());
+
+        // Zero leftover temporary flip stages remain in parent dir.
+        for entry in fs::read_dir(&dir)? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            assert!(!name.contains(".flip-"), "leftover stage entry: {name}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn wave58_deploy_capability_mint_verify_and_fail_closed_denies()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let seed = [0x37u8; 32];
+        let other_seed = [0x59u8; 32];
+        let store = "/var/lib/kiln2/releases/abc123-kiln2";
+        let target = Blake3Hex64::hash_bytes(b"kiln2-w58-binary").to_hex();
+        let wrong_target = Blake3Hex64::hash_bytes(b"kiln2-w58-other-binary").to_hex();
+        let now_ms = 1_770_000_000_000u64;
+        let exp_ms = now_ms + 300_000;
+
+        let promote_cap =
+            mint_deploy_capability(&seed, "promote-store", store, Some(&target), exp_ms)?;
+        let flip_cap = mint_deploy_capability(&seed, "flip-gen", store, None, exp_ms)?;
+        let other_cap =
+            mint_deploy_capability(&other_seed, "promote-store", store, Some(&target), exp_ms)?;
+        let allowed = vec![promote_cap.issuer_pubkey_hex.clone()];
+
+        // Valid verifications pass.
+        assert_eq!(
+            verify_deploy_capability(
+                &promote_cap,
+                "promote-store",
+                store,
+                Some(&target),
+                now_ms,
+                &allowed
+            )?,
+            promote_cap.issuer_pubkey_hex
+        );
+        assert_eq!(
+            verify_deploy_capability(&flip_cap, "flip-gen", store, None, now_ms, &allowed)?,
+            flip_cap.issuer_pubkey_hex
+        );
+        // Minting promote-store without target_blake3 is denied.
+        assert!(mint_deploy_capability(&seed, "promote-store", store, None, exp_ms).is_err());
+
+        // Expired token fails closed.
+        assert!(
+            verify_deploy_capability(
+                &promote_cap,
+                "promote-store",
+                store,
+                Some(&target),
+                exp_ms + 1,
+                &allowed
+            )
+            .is_err_and(|e| e.contains("expired"))
+        );
+        // Wrong action fails closed.
+        assert!(
+            verify_deploy_capability(&promote_cap, "flip-gen", store, None, now_ms, &allowed)
+                .is_err_and(|e| e.contains("action mismatch"))
+        );
+        assert!(
+            verify_deploy_capability(
+                &flip_cap,
+                "promote-store",
+                store,
+                Some(&target),
+                now_ms,
+                &allowed
+            )
+            .is_err_and(|e| e.contains("action mismatch"))
+        );
+        // Wrong store_dir fails closed.
+        assert!(
+            verify_deploy_capability(
+                &promote_cap,
+                "promote-store",
+                "/var/lib/kiln2/releases/other-kiln2",
+                Some(&target),
+                now_ms,
+                &allowed
+            )
+            .is_err_and(|e| e.contains("store_dir mismatch"))
+        );
+        // Wrong target_blake3 fails closed.
+        assert!(
+            verify_deploy_capability(
+                &promote_cap,
+                "promote-store",
+                store,
+                Some(&wrong_target),
+                now_ms,
+                &allowed
+            )
+            .is_err_and(|e| e.contains("target_blake3 mismatch"))
+        );
+        // Unlisted issuer pubkey fails closed.
+        assert!(
+            verify_deploy_capability(
+                &other_cap,
+                "promote-store",
+                store,
+                Some(&target),
+                now_ms,
+                &allowed
+            )
+            .is_err_and(|e| e.contains("not allowlisted"))
+        );
+        // Tampered signature fails closed.
+        let mut tampered_sig = promote_cap.clone();
+        let mut sig_bytes = tampered_sig.signature_hex.into_bytes();
+        if let Some(first) = sig_bytes.first_mut() {
+            *first = if *first == b'0' { b'1' } else { b'0' };
+        }
+        tampered_sig.signature_hex = String::from_utf8(sig_bytes)?;
+        assert!(
+            verify_deploy_capability(
+                &tampered_sig,
+                "promote-store",
+                store,
+                Some(&target),
+                now_ms,
+                &allowed
+            )
+            .is_err_and(|e| e.contains("signature verification failed"))
+        );
+        // Unsupported version fails closed.
+        let mut bad_ver = promote_cap.clone();
+        bad_ver.version = 2;
+        assert!(
+            verify_deploy_capability(
+                &bad_ver,
+                "promote-store",
+                store,
+                Some(&target),
+                now_ms,
+                &allowed
+            )
+            .is_err_and(|e| e.contains("version"))
+        );
+
+        // Wire compatibility: PromoteStoreRequest & FlipGenRequest accept with and without deploy_cap.
+        let p_with: PromoteStoreRequest = serde_json::from_value(json!({
+            "action": "promote-store",
+            "staged_path": "/var/lib/kiln2/cas/stage",
+            "store_dir": store,
+            "trusted_pubkey": promote_cap.issuer_pubkey_hex,
+            "target_blake3": target,
+            "deploy_cap": promote_cap,
+        }))?;
+        assert!(p_with.deploy_cap.is_some());
+        let f_with: FlipGenRequest = serde_json::from_value(json!({
+            "action": "flip-gen",
+            "store_dir": store,
+            "trusted_pubkey": flip_cap.issuer_pubkey_hex,
+            "deploy_cap": flip_cap,
+        }))?;
+        assert!(f_with.deploy_cap.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn wave58_enforce_deploy_cap_honors_present_token_and_require_flag()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "kiln2-w58-cap-enforce-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir)?;
+        let trust_file = dir.join("trusted-source-gate-pubkeys.json");
+
+        let seed = [0x61u8; 32];
+        let store = "/var/lib/kiln2/releases/w58-cap-kiln2";
+        let target = Blake3Hex64::hash_bytes(b"kiln2-w58-enforce-bin").to_hex();
+        let now_ms = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())
+            .unwrap_or(u64::MAX);
+        let valid_cap = mint_deploy_capability(
+            &seed,
+            "promote-store",
+            store,
+            Some(&target),
+            now_ms + 120_000,
+        )?;
+        let expired_cap = mint_deploy_capability(
+            &seed,
+            "promote-store",
+            store,
+            Some(&target),
+            now_ms.saturating_sub(1_000),
+        )?;
+        fs::write(
+            &trust_file,
+            json!({
+                "schema": "molten-trusted-source-gate-pubkeys-v1",
+                "ed25519_public_keys": [valid_cap.issuer_pubkey_hex],
+            })
+            .to_string(),
+        )?;
+        let trust_path = trust_file.display().to_string();
+
+        assert_eq!(
+            enforce_deploy_cap(
+                None,
+                "promote-store",
+                store,
+                Some(&target),
+                &trust_path,
+                false
+            ),
+            Ok(false)
+        );
+        assert!(
+            enforce_deploy_cap(
+                None,
+                "promote-store",
+                store,
+                Some(&target),
+                &trust_path,
+                true
+            )
+            .is_err_and(|e| e.contains("deploy_cap required"))
+        );
+        assert_eq!(
+            enforce_deploy_cap(
+                Some(&valid_cap),
+                "promote-store",
+                store,
+                Some(&target),
+                &trust_path,
+                false
+            ),
+            Ok(true)
+        );
+        assert!(
+            enforce_deploy_cap(
+                Some(&expired_cap),
+                "promote-store",
+                store,
+                Some(&target),
+                &trust_path,
+                false
+            )
+            .is_err_and(|e| e.contains("expired"))
+        );
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

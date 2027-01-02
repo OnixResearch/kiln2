@@ -1,18 +1,11 @@
 #!/usr/bin/env nu
 # Pure-Nushell Autonomous Cairn Intake Scanner for OnixResearch/kiln2.
-# Replaces legacy `kiln-fleet-cairn-intake` SQLite daemon with a strictly
-# read-only, deterministic BLAKE3-digested Cairn change inventory scanner.
-#
-# Reads enrolled repositories from `GET <endpoint>/v1/projects` (with
-# `deploy/projects.ncl` via `mantle eval` fallback), scans each repo's
-# `.cairn/changes/` read-only (excluding `archive/`), computes metadata and
-# readiness counts, and writes `~/.local/state/kiln2/cairn-intake-latest.json`.
-#
-# Zero `.py`/`.sh`, zero SQLite, zero `nix` invocations, zero repo mutations,
-# zero hardcoded host home paths, and mandatory non-empty `non_claims`.
+# Read-only, deterministic BLAKE3-digested Cairn change inventory scanner & bounded UDS workflow admitter.
+# Zero `.py`/`.sh`, zero SQLite, zero `nix` invocations, zero repo mutations, mandatory `non_claims`.
 #
 # Usage:
 #   nu scripts/kiln2_cairn_intake.nu scan [--endpoint http://127.0.0.1:8096] [--manifest deploy/projects.ncl] [--json]
+#   nu scripts/kiln2_cairn_intake.nu status [--json]
 
 const DEFAULT_ENDPOINT = "http://127.0.0.1:8096"
 const DEFAULT_MANIFEST = "deploy/projects.ncl"
@@ -29,319 +22,180 @@ const CAIRN_INTAKE_NON_CLAIMS = [
     "repositories without a local checkout or without .cairn/changes are reported explicitly with zero open Cairns rather than synthesized"
 ]
 
-def trim-slash [url: string]: nothing -> string {
-    $url | str trim | str trim --right --char '/'
-}
+def trim-slash [url: string]: nothing -> string { $url | str trim | str trim --right --char '/' }
 
-def state-receipt-path []: nothing -> string {
-    $env.HOME | path join ".local" "state" "kiln2" "cairn-intake-latest.json"
-}
+def state-receipt-path []: nothing -> string { $env.HOME | path join ".local" "state" "kiln2" "cairn-intake-latest.json" }
 
-def has-placeholder-hex-run [hex_str: string]: nothing -> bool {
-    let lower = ($hex_str | str lowercase)
-    let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
-    $digits | any {|d|
-        let r4 = $"($d)($d)($d)($d)"
-        let r16 = $"($r4)($r4)($r4)($r4)"
-        $lower | str contains $r16
-    }
+def sum-col [rows: list<record>, col: string]: nothing -> int {
+    if ($rows | is-empty) { 0 } else { $rows | get $col | math sum }
 }
 
 def blake3-text [text: string]: nothing -> string {
     let out = ($text | ^b3sum --no-names | complete)
-    if $out.exit_code != 0 {
-        error make { msg: $"b3sum failed: ($out.stderr | str trim)" }
-    }
-    let hex = ($out.stdout | str trim)
-    if (not ($hex =~ '^[0-9a-f]{64}$')) or (has-placeholder-hex-run $hex) {
+    if $out.exit_code != 0 { error make { msg: $"b3sum failed: ($out.stderr | str trim)" } }
+    let hex = ($out.stdout | str trim | str lowercase)
+    let is_placeholder = (["0" "1" "2" "3" "4" "5" "6" "7" "8" "9" "a" "b" "c" "d" "e" "f"] | any {|d| $hex | str contains ($d | fill -c $d -w 16) })
+    if (not ($hex =~ '^[0-9a-f]{64}$')) or $is_placeholder {
         error make { msg: $"invalid or placeholder BLAKE3 digest: ($hex)" }
     }
     $"b3:($hex)"
 }
 
 def resolve-repo-file [rel_path: string]: nothing -> string {
-    if ($rel_path | path exists) {
-        $rel_path
-    } else {
-        let script_dir = ($env.FILE_PWD? | default (pwd))
-        let repo_root = ($script_dir | path dirname)
-        let candidate = ($repo_root | path join $rel_path)
-        if ($candidate | path exists) {
-            $candidate
-        } else {
-            error make { msg: $"required file not found: ($rel_path)" }
-        }
-    }
+    if ($rel_path | path exists) { return $rel_path }
+    let candidate = (($env.FILE_PWD? | default (pwd)) | path dirname | path join $rel_path)
+    if ($candidate | path exists) { $candidate } else { error make { msg: $"required file not found: ($rel_path)" } }
+}
+
+def resolve-repo-dir [repo: string]: nothing -> string {
+    let parts = ($repo | split row "/")
+    let primary = ($env.HOME | path join "git" ($parts | get 0) ($parts | get 1))
+    let flat = ($env.HOME | path join "git" ($parts | get 1))
+    if ($primary | path exists) { $primary } else if ($flat | path exists) { $flat } else { $primary }
+}
+
+def resolve-kiln2-bin []: nothing -> string {
+    let candidates = [
+        ($env.KILN2_BIN? | default "" | str trim)
+        ($env.HOME | path join ".local" "bin" "kiln2")
+        (which kiln2 | get -o 0.path | default "")
+        (try { glob /mantle/store/*-kiln2/bin/kiln2 | sort | last } catch { "" })
+    ]
+    ($candidates | where {|p| ($p | is-not-empty) and ($p | path exists) } | get -o 0 | default "")
 }
 
 def http-get-json [url: string]: nothing -> record {
     try {
         let resp = (http get --full --allow-errors --max-time 15sec --redirect-mode error $url)
-        let body_type = ($resp.body | describe)
-        let parsed = if ($body_type | str starts-with "record") or ($body_type | str starts-with "table") or ($body_type | str starts-with "list") {
+        let bt = ($resp.body | describe)
+        let parsed = if ($bt | str starts-with "record") or ($bt | str starts-with "table") or ($bt | str starts-with "list") {
             $resp.body
         } else {
             let txt = ($resp.body | into string | str trim)
             try { $txt | from json } catch { { raw: $txt } }
         }
-        {
-            transport_ok: true
-            http_status: $resp.status
-            parsed: $parsed
-            error: ""
-        }
+        { transport_ok: true, http_status: $resp.status, parsed: $parsed, error: "" }
     } catch {|e|
-        {
-            transport_ok: false
-            http_status: 0
-            parsed: {}
-            error: ($e.msg? | default "http get transport failure")
-        }
+        { transport_ok: false, http_status: 0, parsed: {}, error: ($e.msg? | default "http get transport failure") }
     }
 }
 
+def normalize-projects [raw: list<record>]: nothing -> list<record> {
+    $raw
+    | each {|p| { repo: ($p.repo? | default ""), tier: ($p.tier? | default "unknown"), cairn_enabled: ($p.cairn_enabled? | default true) } }
+    | where {|p| $p.repo | is-not-empty }
+    | sort-by repo
+}
+
 def load-enrolled-repos [base_endpoint: string, manifest: string]: nothing -> record {
-    let live_resp = (http-get-json $"($base_endpoint)/v1/projects")
-    if $live_resp.transport_ok and ($live_resp.http_status == 200) {
-        let live_projects = ($live_resp.parsed.projects? | default [])
+    let live = (http-get-json $"($base_endpoint)/v1/projects")
+    if $live.transport_ok and ($live.http_status == 200) {
+        let live_projects = ($live.parsed.projects? | default [])
         if ($live_projects | is-not-empty) {
-            let normalized = (
-                $live_projects
-                | each {|p|
-                    {
-                        repo: ($p.repo? | default "")
-                        tier: ($p.tier? | default "unknown")
-                        cairn_enabled: ($p.cairn_enabled? | default true)
-                    }
-                }
-                | where {|p| ($p.repo | is-not-empty) }
-                | sort-by repo
-            )
             return {
                 source: "kiln2_v1_projects"
-                projects_digest: ($live_resp.parsed.projects_digest? | default "")
-                projects: $normalized
+                projects_digest: ($live.parsed.projects_digest? | default "")
+                projects: (normalize-projects $live_projects)
             }
         }
     }
-
-    let resolved = (resolve-repo-file $manifest)
-    let res = (^mantle eval $resolved | complete)
-    if $res.exit_code != 0 {
-        error make { msg: $"fallback mantle eval failed for ($manifest): ($res.stderr | str trim)" }
-    }
+    let res = (^mantle eval (resolve-repo-file $manifest) | complete)
+    if $res.exit_code != 0 { error make { msg: $"fallback mantle eval failed for ($manifest): ($res.stderr | str trim)" } }
     let raw_json = ($res.stdout | str trim)
     let doc = ($raw_json | from json)
     let sv = ($doc.schema_version? | default "")
     if $sv != $EXPECTED_PROJECTS_SCHEMA {
         error make { msg: $"unexpected manifest schema_version '($sv)'; expected '($EXPECTED_PROJECTS_SCHEMA)'" }
     }
-    let projects = (
-        ($doc.projects? | default [])
-        | each {|p|
-            {
-                repo: ($p.repo? | default "")
-                tier: ($p.tier? | default "unknown")
-                cairn_enabled: ($p.cairn_enabled? | default true)
-            }
-        }
-        | where {|p| ($p.repo | is-not-empty) }
-        | sort-by repo
-    )
     {
         source: $"manifest_fallback:($manifest)"
         projects_digest: (blake3-text $raw_json)
-        projects: $projects
+        projects: (normalize-projects ($doc.projects? | default []))
     }
 }
 
 def count-markdown-tasks [tasks_path: string]: nothing -> record {
-    if not ($tasks_path | path exists) {
-        return { total: 0, completed: 0, remaining: 0 }
-    }
-    let raw = (try { open --raw $tasks_path } catch { "" })
-    let lines_list = ($raw | lines)
-    let completed = ($lines_list | where {|l| $l =~ '^\s*[-*]\s+\[[xX]\]' } | length)
-    let remaining = ($lines_list | where {|l| $l =~ '^\s*[-*]\s+\[ \]' } | length)
-    {
-        total: ($completed + $remaining)
-        completed: $completed
-        remaining: $remaining
-    }
+    if not ($tasks_path | path exists) { return { total: 0, completed: 0, remaining: 0 } }
+    let ls_lines = (try { open --raw $tasks_path } catch { "" } | lines)
+    let completed = ($ls_lines | where {|l| $l =~ '^\s*[-*]\s+\[[xX]\]' } | length)
+    let remaining = ($ls_lines | where {|l| $l =~ '^\s*[-*]\s+\[ \]' } | length)
+    { total: ($completed + $remaining), completed: $completed, remaining: $remaining }
 }
 
 def inspect-cairn-change [change_dir: string]: nothing -> record {
-    let slug = ($change_dir | path basename)
     let has_proposal = (($change_dir | path join "proposal.md") | path exists)
-    let has_design = (($change_dir | path join "design.md") | path exists)
     let tasks_path = ($change_dir | path join "tasks.md")
     let has_tasks = ($tasks_path | path exists)
-    let has_specs = (($change_dir | path join "specs") | path exists)
     let meta_path = ($change_dir | path join "metadata.json")
     let has_metadata = ($meta_path | path exists)
-
-    let meta = if $has_metadata {
-        try { open $meta_path } catch { {} }
-    } else {
-        {}
-    }
-
+    let meta = if $has_metadata { try { open $meta_path } catch { {} } } else { {} }
     let meta_status = ($meta.status? | default "open" | into string | str lowercase)
     let depends_on = ($meta.depends_on? | default [])
-    let groups = ($meta.groups? | default [])
-    let workflow_profile = ($meta.workflow_profile?.id? | default "")
-    let task_counts = (count-markdown-tasks $tasks_path)
-
-    let is_blocked = (($meta_status == "blocked") or ($depends_on | is-not-empty))
-    let readiness = if $is_blocked {
+    let tc = (count-markdown-tasks $tasks_path)
+    let readiness = if ($meta_status == "blocked") or ($depends_on | is-not-empty) {
         "blocked"
     } else if (not $has_proposal) or (not $has_tasks) {
         "incomplete_spec"
-    } else if ($task_counts.total > 0) and ($task_counts.remaining == 0) {
+    } else if ($tc.total > 0) and ($tc.remaining == 0) {
         "complete_pending_archive"
     } else {
         "ready"
     }
-
     {
-        slug: $slug
+        slug: ($change_dir | path basename)
         readiness: $readiness
         metadata_status: $meta_status
-        workflow_profile: $workflow_profile
-        groups: $groups
+        workflow_profile: ($meta.workflow_profile?.id? | default "")
+        groups: ($meta.groups? | default [])
         depends_on: $depends_on
         has_proposal: $has_proposal
-        has_design: $has_design
+        has_design: (($change_dir | path join "design.md") | path exists)
         has_tasks: $has_tasks
-        has_specs: $has_specs
+        has_specs: (($change_dir | path join "specs") | path exists)
         has_metadata: $has_metadata
-        tasks_total: $task_counts.total
-        tasks_completed: $task_counts.completed
-        tasks_remaining: $task_counts.remaining
+        tasks_total: $tc.total
+        tasks_completed: $tc.completed
+        tasks_remaining: $tc.remaining
     }
 }
 
 def scan-single-repo [project: record]: nothing -> record {
-    let parts = ($project.repo | split row "/")
-    let org = ($parts | get 0)
-    let name = ($parts | get 1)
-    let primary_dir = ($env.HOME | path join "git" $org $name)
-    let flat_dir = ($env.HOME | path join "git" $name)
-    let repo_dir = if ($primary_dir | path exists) {
-        $primary_dir
-    } else if ($flat_dir | path exists) {
-        $flat_dir
-    } else {
-        $primary_dir
-    }
+    let repo_dir = (resolve-repo-dir $project.repo)
     let checkout_exists = ($repo_dir | path exists)
-    let cairn_dir = ($repo_dir | path join ".cairn")
-    let has_cairn_dir = ($cairn_dir | path exists)
-    let changes_dir = ($cairn_dir | path join "changes")
+    let has_cairn_dir = (($repo_dir | path join ".cairn") | path exists)
+    let changes_dir = ($repo_dir | path join ".cairn" "changes")
     let has_changes_dir = ($changes_dir | path exists)
-
-    if (not $checkout_exists) or (not $has_changes_dir) {
-        return {
-            repo: $project.repo
-            tier: $project.tier
-            cairn_enabled: $project.cairn_enabled
-            checkout_exists: $checkout_exists
-            cairn_dir_exists: $has_cairn_dir
-            changes_dir_exists: $has_changes_dir
-            open_cairns_count: 0
-            ready_count: 0
-            blocked_count: 0
-            complete_pending_archive_count: 0
-            incomplete_spec_count: 0
-            tasks_total: 0
-            tasks_completed: 0
-            tasks_remaining: 0
-            open_cairns: []
-        }
-    }
-
-    let entries = (
-        try {
+    let changes = if $checkout_exists and $has_changes_dir {
+        let slugs = (try {
             ls --short-names $changes_dir
             | where type == "dir"
             | get name
             | where {|n| ($n != "archive") and (not ($n | str starts-with ".")) }
             | sort
-        } catch {
-            []
-        }
-    )
-
-    let changes = ($entries | each {|slug| inspect-cairn-change ($changes_dir | path join $slug) })
-    let ready_cnt = ($changes | where readiness == "ready" | length)
-    let blocked_cnt = ($changes | where readiness == "blocked" | length)
-    let complete_cnt = ($changes | where readiness == "complete_pending_archive" | length)
-    let incomplete_cnt = ($changes | where readiness == "incomplete_spec" | length)
-    let tasks_total = if ($changes | is-empty) { 0 } else { $changes | get tasks_total | math sum }
-    let tasks_completed = if ($changes | is-empty) { 0 } else { $changes | get tasks_completed | math sum }
-    let tasks_remaining = if ($changes | is-empty) { 0 } else { $changes | get tasks_remaining | math sum }
-
+        } catch { [] })
+        $slugs | each {|slug| inspect-cairn-change ($changes_dir | path join $slug) }
+    } else { [] }
     {
         repo: $project.repo
         tier: $project.tier
         cairn_enabled: $project.cairn_enabled
-        checkout_exists: true
-        cairn_dir_exists: true
-        changes_dir_exists: true
+        checkout_exists: $checkout_exists
+        cairn_dir_exists: $has_cairn_dir
+        changes_dir_exists: $has_changes_dir
         open_cairns_count: ($changes | length)
-        ready_count: $ready_cnt
-        blocked_count: $blocked_cnt
-        complete_pending_archive_count: $complete_cnt
-        incomplete_spec_count: $incomplete_cnt
-        tasks_total: $tasks_total
-        tasks_completed: $tasks_completed
-        tasks_remaining: $tasks_remaining
+        ready_count: ($changes | where readiness == "ready" | length)
+        blocked_count: ($changes | where readiness == "blocked" | length)
+        complete_pending_archive_count: ($changes | where readiness == "complete_pending_archive" | length)
+        incomplete_spec_count: ($changes | where readiness == "incomplete_spec" | length)
+        tasks_total: (sum-col $changes "tasks_total")
+        tasks_completed: (sum-col $changes "tasks_completed")
+        tasks_remaining: (sum-col $changes "tasks_remaining")
         open_cairns: $changes
     }
 }
 
-def resolve-kiln2-bin []: nothing -> string {
-    let from_env = ($env.KILN2_BIN? | default "" | str trim)
-    if ($from_env | is-not-empty) and ($from_env | path exists) {
-        return $from_env
-    }
-    let home_bin = ($env.HOME | path join ".local" "bin" "kiln2")
-    if ($home_bin | path exists) {
-        return $home_bin
-    }
-    let from_path = (which kiln2 | get -o 0.path | default "")
-    if ($from_path | is-not-empty) {
-        return $from_path
-    }
-    let mantle = (try { glob /mantle/store/*-kiln2/bin/kiln2 | sort | last } catch { "" })
-    if ($mantle | is-not-empty) {
-        return $mantle
-    }
-    ""
-}
-
-def resolve-repo-dir [repo: string]: nothing -> string {
-    let parts = ($repo | split row "/")
-    let org = ($parts | get 0)
-    let name = ($parts | get 1)
-    let primary_dir = ($env.HOME | path join "git" $org $name)
-    let flat_dir = ($env.HOME | path join "git" $name)
-    if ($primary_dir | path exists) {
-        $primary_dir
-    } else if ($flat_dir | path exists) {
-        $flat_dir
-    } else {
-        $primary_dir
-    }
-}
-
 def tier-priority [tier: string]: nothing -> int {
-    match ($tier | str lowercase) {
-        "core-infra" => 0
-        "factory" => 1
-        "lab-app" => 2
-        _ => 3
-    }
+    match ($tier | str lowercase) { "core-infra" => 0, "factory" => 1, "lab-app" => 2, _ => 3 }
 }
 
 def repo-head-source [repo_dir: string]: nothing -> record {
@@ -349,43 +203,38 @@ def repo-head-source [repo_dir: string]: nothing -> record {
     let rev = if (($repo_dir | path join ".git") | path exists) {
         let out = (try { ^git -C $repo_dir rev-parse --short=12 HEAD | complete } catch { { exit_code: 1, stdout: "", stderr: "" } })
         if $out.exit_code == 0 { $out.stdout | str trim } else { "" }
-    } else {
-        ""
-    }
-    {
-        source_provider: $source_provider
-        revision: $rev
-    }
+    } else { "" }
+    { source_provider: $source_provider, revision: $rev }
 }
 
 def fetch-existing-workflow-keys [base_endpoint: string]: nothing -> record {
     let resp = (http-get-json $"($base_endpoint)/v1/workflows")
     if (not $resp.transport_ok) or ($resp.http_status != 200) {
-        return {
-            ok: false
-            count: 0
-            exact_keys: []
-            error: $"GET /v1/workflows failed status=($resp.http_status) ($resp.error)"
-        }
+        return { ok: false, count: 0, exact_keys: [], error: $"GET /v1/workflows failed status=($resp.http_status) ($resp.error)" }
     }
     let wfs = ($resp.parsed.workflows? | default [])
-    let keys = (
-        $wfs
-        | each {|w|
-            let req = ($w.request? | default {})
-            let src = ($req.source? | default {})
-            let r_repo = ($src.repository? | default "")
-            let r_rev = ($src.revision? | default "")
-            let c_ref = ($req.consumer_ref? | default "")
-            $"($r_repo)|($c_ref)|($r_rev)"
-        }
-        | uniq
-    )
+    let keys = ($wfs | each {|w|
+        let req = ($w.request? | default {})
+        let src = ($req.source? | default {})
+        $"($src.repository? | default '')|($req.consumer_ref? | default '')|($src.revision? | default '')"
+    } | uniq)
+    { ok: true, count: ($resp.parsed.compiled_workflow_count? | default ($wfs | length) | into int), exact_keys: $keys, error: "" }
+}
+
+def empty-admission-result [enabled: bool, socket_path: string, max_admit: int, errors: list<string> = []]: nothing -> record {
     {
-        ok: true
-        count: ($resp.parsed.compiled_workflow_count? | default ($wfs | length) | into int)
-        exact_keys: $keys
-        error: ""
+        enabled: $enabled
+        transport: "uds_so_peercred"
+        socket: $socket_path
+        max_admit: $max_admit
+        existing_workflows_before: 0
+        candidates_selected: 0
+        admitted_count: 0
+        deduplicated_count: 0
+        failed_count: 0
+        admitted: []
+        deduplicated: []
+        errors: $errors
     }
 }
 
@@ -396,97 +245,21 @@ def admit-ready-cairn-workflows [
     max_admit: int
     admit_enabled: bool
 ]: nothing -> record {
-    if (not $admit_enabled) or ($max_admit <= 0) {
-        return {
-            enabled: false
-            transport: "uds_so_peercred"
-            socket: $socket_path
-            max_admit: $max_admit
-            existing_workflows_before: 0
-            candidates_selected: 0
-            admitted_count: 0
-            deduplicated_count: 0
-            failed_count: 0
-            admitted: []
-            deduplicated: []
-            errors: []
-        }
-    }
-
-    if not ($socket_path | path exists) {
-        return {
-            enabled: true
-            transport: "uds_so_peercred"
-            socket: $socket_path
-            max_admit: $max_admit
-            existing_workflows_before: 0
-            candidates_selected: 0
-            admitted_count: 0
-            deduplicated_count: 0
-            failed_count: 0
-            admitted: []
-            deduplicated: []
-            errors: [$"uds socket unavailable: ($socket_path)"]
-        }
-    }
-
+    if (not $admit_enabled) or ($max_admit <= 0) { return (empty-admission-result false $socket_path $max_admit) }
+    if not ($socket_path | path exists) { return (empty-admission-result true $socket_path $max_admit [$"uds socket unavailable: ($socket_path)"]) }
     let kiln2_bin = (resolve-kiln2-bin)
-    if ($kiln2_bin | is-empty) {
-        return {
-            enabled: true
-            transport: "uds_so_peercred"
-            socket: $socket_path
-            max_admit: $max_admit
-            existing_workflows_before: 0
-            candidates_selected: 0
-            admitted_count: 0
-            deduplicated_count: 0
-            failed_count: 0
-            admitted: []
-            deduplicated: []
-            errors: ["kiln2 binary not found for UDS workflow admission"]
-        }
-    }
-
+    if ($kiln2_bin | is-empty) { return (empty-admission-result true $socket_path $max_admit ["kiln2 binary not found for UDS workflow admission"]) }
     let existing = (fetch-existing-workflow-keys $base_endpoint)
-    if not $existing.ok {
-        return {
-            enabled: true
-            transport: "uds_so_peercred"
-            socket: $socket_path
-            max_admit: $max_admit
-            existing_workflows_before: 0
-            candidates_selected: 0
-            admitted_count: 0
-            deduplicated_count: 0
-            failed_count: 0
-            admitted: []
-            deduplicated: []
-            errors: [$existing.error]
-        }
-    }
+    if not $existing.ok { return (empty-admission-result true $socket_path $max_admit [$existing.error]) }
 
     mut all_ready = []
-    for r in $repo_reports {
-        if $r.checkout_exists and ($r.ready_count > 0) {
-            let prio = (tier-priority $r.tier)
-            for c in ($r.open_cairns | where readiness == "ready") {
-                $all_ready = ($all_ready | append {
-                    priority: $prio
-                    tier: $r.tier
-                    repo: $r.repo
-                    slug: $c.slug
-                })
-            }
+    for r in ($repo_reports | where {|x| $x.checkout_exists and ($x.ready_count > 0) }) {
+        let prio = (tier-priority $r.tier)
+        for c in ($r.open_cairns | where readiness == "ready") {
+            $all_ready = ($all_ready | append { priority: $prio, tier: $r.tier, repo: $r.repo, slug: $c.slug })
         }
     }
-
-    let selected = (
-        $all_ready
-        | sort-by priority repo slug
-        | first $max_admit
-    )
-
+    let selected = ($all_ready | sort-by priority repo slug | first $max_admit)
     mut seen_keys = $existing.exact_keys
     mut admitted = []
     mut deduplicated = []
@@ -502,21 +275,11 @@ def admit-ready-cairn-workflows [
         }
         let dedup_key = $"($cand.repo)|cairn:($cand.slug)|($src.revision)"
         if ($dedup_key in $seen_keys) {
-            $deduplicated = ($deduplicated | append {
-                repo: $cand.repo
-                change_id: $cand.slug
-                revision: $src.revision
-                source_provider: $src.source_provider
-            })
+            $deduplicated = ($deduplicated | append { repo: $cand.repo, change_id: $cand.slug, revision: $src.revision, source_provider: $src.source_provider })
             continue
         }
-
         let proposal_txt = (try { open --raw ($change_dir | path join "proposal.md") } catch { "" })
         let tasks_txt = (try { open --raw ($change_dir | path join "tasks.md") } catch { "" })
-        let policy_digest = (blake3-text $"kiln2.cairn-policy.v1\n($cand.repo)\n($cand.slug)\n($proposal_txt)\n($tasks_txt)")
-        let pipeline_digest = (blake3-text $"kiln2.cairn-pipeline.v1\n($cand.repo)\n($cand.slug)\n($src.revision)")
-        let has_lean = (($repo_dir | path join "verification") | path exists)
-
         let payload = {
             cairn: {
                 change_id: $cand.slug
@@ -524,20 +287,19 @@ def admit-ready-cairn-workflows [
                 revision: $src.revision
                 source_provider: $src.source_provider
                 platform: $DEFAULT_WORKFLOW_PLATFORM
-                policy_digest: $policy_digest
-                pipeline_revision_digest: $pipeline_digest
+                policy_digest: (blake3-text $"kiln2.cairn-policy.v1\n($cand.repo)\n($cand.slug)\n($proposal_txt)\n($tasks_txt)")
+                pipeline_revision_digest: (blake3-text $"kiln2.cairn-pipeline.v1\n($cand.repo)\n($cand.slug)\n($src.revision)")
                 attempt: 1
                 run_octet_seams: true
-                run_lean_proof_check: $has_lean
+                run_lean_proof_check: (($repo_dir | path join "verification") | path exists)
                 extra_checks: []
             }
             non_claims: [
                 "cairn verification workflow admission records a compiled Lattice DAG in kiln2 via UDS SO_PEERCRED and does not prove build, test, or merge readiness"
             ]
         }
-        let body_json = ($payload | to json --raw)
         let res = (try {
-            ^$kiln2_bin uds-req --socket $socket_path --method POST --path "/v1/workflows" --body $body_json | complete
+            ^$kiln2_bin uds-req --socket $socket_path --method POST --path "/v1/workflows" --body ($payload | to json --raw) | complete
         } catch {|e|
             { exit_code: 1, stdout: "", stderr: ($e.msg? | default "kiln2 uds-req failed") }
         })
@@ -582,11 +344,23 @@ def admit-ready-cairn-workflows [
 }
 
 def write-receipt-atomic [path: string, report: record]: nothing -> nothing {
-    let dir = ($path | path dirname)
-    mkdir $dir
+    mkdir ($path | path dirname)
     let tmp_path = $"($path).tmp"
     ($report | to json --indent 2) | save --force $tmp_path
     mv --force $tmp_path $path
+}
+
+# Report the latest Cairn intake receipt without mutating state or scanning repositories.
+def "main status" [
+    --json                                   # Emit structured JSON output
+] {
+    let p = (state-receipt-path)
+    let out = if ($p | path exists) {
+        open $p
+    } else {
+        { schema: "kiln2.cairn-intake.v1", present: false, receipt_path: $p, message: "no cairn intake receipt recorded yet", non_claims: $CAIRN_INTAKE_NON_CLAIMS }
+    }
+    if $json { print ($out | to json --indent 2) } else { print $out }
 }
 
 # Scan enrolled repositories' .cairn/changes/ read-only, admit bounded deduplicated ready Cairn
@@ -601,30 +375,13 @@ def "main scan" [
 ] {
     let base = (trim-slash $endpoint)
     let receipt_path = (state-receipt-path)
-    let observed_at = (date now | format date "%s" | into int)
-
     let catalog = (load-enrolled-repos $base $manifest)
     let repo_reports = ($catalog.projects | each {|p| scan-single-repo $p })
-
     let repos_scanned = ($repo_reports | length)
-    let repos_with_checkout = ($repo_reports | where checkout_exists == true | length)
-    let repos_with_cairn_dir = ($repo_reports | where cairn_dir_exists == true | length)
-    let repos_with_open_cairns = ($repo_reports | where open_cairns_count > 0 | length)
-    let total_open = if ($repo_reports | is-empty) { 0 } else { $repo_reports | get open_cairns_count | math sum }
-    let total_ready = if ($repo_reports | is-empty) { 0 } else { $repo_reports | get ready_count | math sum }
-    let total_blocked = if ($repo_reports | is-empty) { 0 } else { $repo_reports | get blocked_count | math sum }
-    let total_complete = if ($repo_reports | is-empty) { 0 } else { $repo_reports | get complete_pending_archive_count | math sum }
-    let total_incomplete = if ($repo_reports | is-empty) { 0 } else { $repo_reports | get incomplete_spec_count | math sum }
-    let total_tasks = if ($repo_reports | is-empty) { 0 } else { $repo_reports | get tasks_total | math sum }
-    let completed_tasks = if ($repo_reports | is-empty) { 0 } else { $repo_reports | get tasks_completed | math sum }
-    let remaining_tasks = if ($repo_reports | is-empty) { 0 } else { $repo_reports | get tasks_remaining | math sum }
-
+    let total_open = (sum-col $repo_reports "open_cairns_count")
+    let total_ready = (sum-col $repo_reports "ready_count")
     let workflow_admission = (admit-ready-cairn-workflows $base $socket $repo_reports $max_admit (not $no_admit))
-
-    mut violations = []
-    if $repos_scanned == 0 {
-        $violations = ($violations | append "NO_ENROLLED_REPOS_SCANNED")
-    }
+    let violations = if $repos_scanned == 0 { ["NO_ENROLLED_REPOS_SCANNED"] } else { [] }
 
     let canonical_inventory = ($repo_reports | each {|r|
         {
@@ -636,14 +393,7 @@ def "main scan" [
             complete_pending_archive_count: $r.complete_pending_archive_count
             incomplete_spec_count: $r.incomplete_spec_count
             open_cairns: ($r.open_cairns | each {|c|
-                {
-                    slug: $c.slug
-                    readiness: $c.readiness
-                    metadata_status: $c.metadata_status
-                    tasks_total: $c.tasks_total
-                    tasks_completed: $c.tasks_completed
-                    tasks_remaining: $c.tasks_remaining
-                }
+                { slug: $c.slug, readiness: $c.readiness, metadata_status: $c.metadata_status, tasks_total: $c.tasks_total, tasks_completed: $c.tasks_completed, tasks_remaining: $c.tasks_remaining }
             })
         }
     } | to json --raw)
@@ -651,7 +401,7 @@ def "main scan" [
 
     let report = {
         schema: "kiln2.cairn-intake.v1"
-        observed_at_secs: $observed_at
+        observed_at_secs: (date now | format date "%s" | into int)
         nix_invocations: $NIX_INVOCATIONS
         sqlite_used: false
         mutation_executed: false
@@ -664,17 +414,17 @@ def "main scan" [
         workflow_admission: $workflow_admission
         summary: {
             repos_scanned: $repos_scanned
-            repos_with_checkout: $repos_with_checkout
-            repos_with_cairn_dir: $repos_with_cairn_dir
-            repos_with_open_cairns: $repos_with_open_cairns
+            repos_with_checkout: ($repo_reports | where checkout_exists == true | length)
+            repos_with_cairn_dir: ($repo_reports | where cairn_dir_exists == true | length)
+            repos_with_open_cairns: ($repo_reports | where open_cairns_count > 0 | length)
             total_open_cairns: $total_open
             ready_cairns: $total_ready
-            blocked_cairns: $total_blocked
-            complete_pending_archive_cairns: $total_complete
-            incomplete_spec_cairns: $total_incomplete
-            total_tasks: $total_tasks
-            completed_tasks: $completed_tasks
-            remaining_tasks: $remaining_tasks
+            blocked_cairns: (sum-col $repo_reports "blocked_count")
+            complete_pending_archive_cairns: (sum-col $repo_reports "complete_pending_archive_count")
+            incomplete_spec_cairns: (sum-col $repo_reports "incomplete_spec_count")
+            total_tasks: (sum-col $repo_reports "tasks_total")
+            completed_tasks: (sum-col $repo_reports "tasks_completed")
+            remaining_tasks: (sum-col $repo_reports "tasks_remaining")
             workflows_admitted: $workflow_admission.admitted_count
             workflows_deduplicated: $workflow_admission.deduplicated_count
         }
@@ -684,20 +434,16 @@ def "main scan" [
     }
 
     write-receipt-atomic $receipt_path $report
-
     if $json {
         print ($report | to json --indent 2)
     } else {
         print $"kiln2 Cairn Intake: ok=($report.ok) repos=($repos_scanned) open_cairns=($total_open) ready=($total_ready) workflows_admitted=($workflow_admission.admitted_count) deduplicated=($workflow_admission.deduplicated_count) digest=($intake_digest)"
         print $"Receipt: ($receipt_path)"
     }
-
-    if not $report.ok {
-        exit 1
-    }
+    if not $report.ok { exit 1 }
 }
 
 # Autonomous Cairn Intake Scanner CLI for kiln2.
 def main [] {
-    print "Usage: nu scripts/kiln2_cairn_intake.nu scan [--endpoint http://127.0.0.1:8096] [--manifest deploy/projects.ncl] [--socket /run/kiln2/kiln2.sock] [--max-admit 3] [--no-admit] [--json]"
+    print "Usage: nu scripts/kiln2_cairn_intake.nu <scan|status> [--endpoint http://127.0.0.1:8096] [--manifest deploy/projects.ncl] [--socket /run/kiln2/kiln2.sock] [--max-admit 3] [--no-admit] [--json]"
 }

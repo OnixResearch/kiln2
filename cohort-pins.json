@@ -90,6 +90,13 @@
         "revocation-view-core"
       ]
     },
+    "durable-file-publication": {
+      "path": "../durable-file-publication",
+      "head": "cb244a53bb1ace94f04377c04ffdd7af8e44a0ef",
+      "crates": [
+        "durable-file-publication"
+      ]
+    },
     "host-control": {
       "path": "../host-control",
       "head": "8f3cccc6f146b23717422436243164e634dca5f9",

@@ -75,23 +75,27 @@ pub mod fabric;
 pub mod partitions;
 
 pub use actor::{
-    ActorError, SdlcCommand, SdlcDataspaceActor, SdlcDataspaceSnapshot, SdlcTransitionOutcome,
-    SdlcTransitionReceipt, encode_claim_assertion, encode_claim_released_assertion,
-    encode_drain_assertion, encode_merge_verdict_assertion,
+    ActorError, FEDERATED_ASSERTIONS_SCHEMA, FederatedAssertionEnvelope, FederatedAssertionRing,
+    MAX_FEDERATED_ASSERTION_RING, SdlcCommand, SdlcDataspaceActor, SdlcDataspaceSnapshot,
+    SdlcTransitionOutcome, SdlcTransitionReceipt, encode_claim_assertion,
+    encode_claim_released_assertion, encode_drain_assertion, encode_merge_verdict_assertion,
 };
 pub use authority::{
     AuthorityBridgeError, CAIRN_PACK_ADMISSION_DOMAIN, CairnPackAdmissionReceipt,
     DRAIN_FSM_DEFAULT_MAX_RESTARTS, DRAIN_FSM_NON_CLAIMS, DrainDecision, DrainFsmState,
     DrainStagesStatus, DrainSupervisionFault, HostDrainServiceFsm, SdlcDevAuthority,
     SdlcProductionAuthority, ServiceFsmDrainReceipt, admit_cairn_operation_pack,
-    admit_cairn_profile_export, aspen_ref_to_blake3, blake3_to_aspen_ref, issue_cluster_join_token,
-    reviewed_cairn_component_profile, reviewed_cairn_effects_profile,
+    admit_cairn_profile_export, admit_host_containment_policy, aspen_ref_to_blake3,
+    blake3_to_aspen_ref, default_pinned_rescue_digests, evaluate_host_containment,
+    issue_cluster_join_token, reviewed_cairn_component_profile, reviewed_cairn_effects_profile,
+    verify_protected_rescue_exemption,
 };
 pub use fabric::{
     ASPEN_EVIDENCE_SCHEMA, KILN_FABRIC_COMPONENT_NAME, KilnFabricComponent, KilnFabricReply,
-    KilnFabricRequest, PROLLY_PRESERVES_ENCODING, ProllyPreservesSnapshot, WasmFabricAudit,
-    admit_aspen_capability_claim, build_dataspace_assertions_preserves,
-    build_prolly_preserves_snapshot, encode_flight_recorder_preserves_evidence,
+    KilnFabricRequest, PROLLY_PRESERVES_ENCODING, ProllyPreservesSnapshot, SdlcStepReceiptVerifier,
+    WasmFabricAudit, admit_aspen_capability_claim, attest_flight_recorder_evidence,
+    build_dataspace_assertions_preserves, build_prolly_preserves_snapshot,
+    encode_flight_recorder_preserves_evidence, verify_sdlc_transition_proof_trace,
     verify_wasm_actor_component, verify_wasm_zero_wasi,
 };
 pub use partitions::{

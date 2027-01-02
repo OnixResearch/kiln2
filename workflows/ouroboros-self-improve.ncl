@@ -13,6 +13,7 @@
 #   lattice lint workflows/ouroboros-self-improve.ncl --strict
 #   lattice plan workflows/ouroboros-self-improve.ncl
 #   lattice sim workflows/ouroboros-self-improve.ncl --all-branches
+#   nu scripts/kiln2_ouroboros_train.nu run-lattice-dag --json
 let prelude = import "./pre-commit-prelude.ncl" in
 let contracts = import "../contracts/ouroboros-contracts.ncl" in
 

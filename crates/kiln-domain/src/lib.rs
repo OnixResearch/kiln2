@@ -30,10 +30,12 @@ pub use authority::{
 
 pub use bao_cas::{
     BAO_ATTESTATION_SCHEMA, BAO_CAS_PLAN_SCHEMA, BAO_CHUNK_BYTES, BaoAttestationEnvelope,
-    BaoCasError, BaoCasObjectSpec, BaoCasPlan, BaoLeasePin, BaoRangeRequest,
-    DEFAULT_ASPEN_LEASE_TTL_SECS, MAX_ASPEN_LEASE_TTL_SECS, MAX_BAO_ARTIFACT_BYTES,
-    MAX_BAO_PLAN_CHUNKS, canonical_bao_attestation_signing_bytes, plan_bao_cas_object,
-    validate_bao_range_pull, verify_bao_attestation,
+    BaoCasError, BaoCasObjectSpec, BaoCasPlan, BaoLeasePin, BaoRangeRequest, BaoRetentionRequest,
+    BaoRetentionVerdict, DEFAULT_ASPEN_LEASE_TTL_SECS, FastCdcTransferPlan,
+    MAX_ASPEN_LEASE_TTL_SECS, MAX_BAO_ARTIFACT_BYTES, MAX_BAO_PLAN_CHUNKS,
+    canonical_bao_attestation_signing_bytes, evaluate_bao_retention_eligibility,
+    plan_bao_cas_object, validate_bao_range_pull, validate_fastcdc_delta_geometry,
+    verify_bao_attestation,
 };
 pub use capabilities::{
     ArgvSafe, Blake3Hex64, CapabilityError, DirectLanIrohUri, PinnedTrustRoot, SafeAbsPath,
@@ -109,9 +111,10 @@ pub use preserves::{DomainIdentity, encode_claim_preserves, encode_merge_verdict
 pub use revocation_view_core::RevocationSnapshot;
 pub use rsi::{
     AntiGoodhartRsiInput, MIN_PAIRED_SEEDS, PairedTrialSample, ParetoVerdict,
-    REQUIRED_MUTANT_KILL_BPS, RSI_PROMOTION_SCHEMA, RsiError, RsiMetricsVector,
-    RsiPromotionVerdict, RsiVerificationEvidence, evaluate_anti_goodhart_rsi_gate,
-    evaluate_pareto_dominance, verify_ouroboros_rsi_evidence_chain,
+    REQUIRED_MUTANT_KILL_BPS, RSI_PROMOTION_SCHEMA, RsiError, RsiFrontierCandidate,
+    RsiFrontierPlan, RsiMetricsVector, RsiPromotionVerdict, RsiVerificationEvidence,
+    evaluate_anti_goodhart_rsi_gate, evaluate_pareto_dominance, plan_rsi_campaign_frontier,
+    validate_rsi_frontier_discipline, verify_ouroboros_rsi_evidence_chain,
 };
 pub use silicon_placement::{
     ActiveAllocation, HostSiliconSnapshot, MIN_VRAM_HEADROOM_BYTES, PlacementDecision,

@@ -26,11 +26,20 @@ pub use execution_graph_core::{
 use kiln_domain::{Blake3Hex64, HostDrainPlan};
 pub use molten_job_dag_core::{
     denial::JobDagError,
+    fencing::{
+        FencedJobClaim, FencedJobOwnershipRegistry, JOB_FENCED_CLAIM_SCHEMA, JobClaimRequest,
+        JobFenceError, JobFenceToken, JobOwnershipPhase,
+    },
     graph::{
         AmbientTokenOrder, DagValueInput, EdgeValueInput, JobDag, JobEdge, JobNode, LegacyOnly,
         NodeValueInput, builtin_stage_operation_value, job_dag_value, job_edge_value,
         job_node_value, parse_job_dag_value, validate_node_id, validate_stage_operation,
     },
+    intake::{
+        JobOutputRequest, OutputRequestValueInput, job_output_request_value,
+        parse_job_output_request_value, validate_request_materialization,
+    },
+    limits::{MAX_JOB_EDGES, MAX_JOB_NODES, ensure_count_at_most},
     ordering::{
         DependencyOracle, ExecutionPlan as MoltenExecutionPlan, dependencies_ready, execution_plan,
     },
@@ -152,6 +161,8 @@ def_fns! {
     pub fn admit_sdlc_dag(workflow_kind: WorkflowKind, subject_id: &str, topology: &ExecutionGraphTopology) -> Result<SdlcExecutionDag, DagError> {
         let subj = subject_id.trim();
         bail_if! { subj.is_empty(), DagError::EmptySubjectId }; bail_if! { topology.nodes.is_empty(), DagError::EmptyGraph };
+        molten_job_dag_core::limits::ensure_count_at_most(topology.nodes.len(), MAX_JOB_NODES, "sdlc-dag-nodes")?;
+        molten_job_dag_core::limits::ensure_count_at_most(topology.edges.len(), MAX_JOB_EDGES, "sdlc-dag-edges")?;
         let plan = admit_graph(topology).map_err(|diagnostics| mk! { DagError::AdmissionFailed { diagnostics } })?;
         let (molten_dag, molten_plan) = schedule_via_molten(topology, &SdlcAmbientTokenOrder)?;
         let mut h = blake3::Hasher::new();
@@ -209,6 +220,23 @@ def_fns! {
         let nodes = g.nodes.iter().map(|n| ExecutionGraphNode::new(n.id.as_str())).collect();
         let edges = g.edges.iter().map(|e| ExecutionGraphEdge::new(e.source.as_str(), e.target.as_str())).collect();
         admit_sdlc_dag(kind, subject_id, &ExecutionGraphTopology::new(nodes, edges))
+    }
+    pub fn admit_cairn_job_output_request(dag: &AdmittedSdlcDag, materialization: &str, policy_refs: &[String]) -> Result<JobOutputRequest, DagError> {
+        molten_job_dag_core::intake::validate_request_materialization(materialization)?;
+        let dag_ref = format!("blake3:{}", dag.summary.dag_digest.to_hex());
+        let raw = molten_job_dag_core::intake::job_output_request_value(mk! { OutputRequestValueInput { dag_ref: &dag_ref, roots: &dag.summary.topological_order, materialization, policy_refs, handler_profile_ref: None, seed_config_ref: None } })?;
+        Ok(molten_job_dag_core::intake::parse_job_output_request_value(&raw, &dag_ref)?)
+    }
+    #[derive(Clone, Debug, Default, Eq, PartialEq)] pub struct SdlcFencedJobCoordinator { registry: molten_job_dag_core::fencing::FencedJobOwnershipRegistry }
+    impl SdlcFencedJobCoordinator {
+        pub fn new() -> Self { Self { registry: FencedJobOwnershipRegistry::new() } }
+        pub fn register_dag(&mut self, dag: &AdmittedSdlcDag) -> Result<String, JobFenceError> { let job_ref = format!("blake3:{}", dag.summary.dag_digest.to_hex()); self.registry.register_job(&job_ref)?; Ok(job_ref) }
+        pub fn claim_dag(&mut self, req: JobClaimRequest<'_>) -> Result<&FencedJobClaim, JobFenceError> { self.registry.claim_job(req) }
+        pub fn start_dag(&mut self, job_ref: &str, owner: &str, fence: JobFenceToken, now_tick: u64) -> Result<&FencedJobClaim, JobFenceError> { self.registry.start_job(job_ref, owner, fence, now_tick) }
+        pub fn complete_dag(&mut self, job_ref: &str, owner: &str, fence: JobFenceToken, receipt_ref: &str, now_tick: u64) -> Result<&FencedJobClaim, JobFenceError> { self.registry.complete_job(job_ref, owner, fence, receipt_ref, now_tick) }
+        pub fn fail_dag(&mut self, job_ref: &str, owner: &str, fence: JobFenceToken, diag: &str, now_tick: u64) -> Result<&FencedJobClaim, JobFenceError> { self.registry.fail_job(job_ref, owner, fence, diag, now_tick) }
+        pub fn reclaim_expired(&mut self, now_tick: u64) -> Result<Vec<String>, JobFenceError> { self.registry.reclaim_expired(now_tick) }
+        pub fn job(&self, job_ref: &str) -> Option<&FencedJobClaim> { self.registry.job(job_ref) }
     }
 }
 
@@ -731,6 +759,70 @@ mod tests {
         let bad_cfg = builtin_stage_operation_value("identity")?;
         assert!(matches!(
             admit_molten_node("bad/node/id", "map", bad_cfg, &SdlcAmbientTokenOrder),
+            Err(DagError::JobDag(JobDagError::Rejected(_)))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn molten_job_dag_intake_fencing_and_limits_enforce_monotonic_ownership() -> TestResult {
+        let topo = ExecutionGraphTopology::new(
+            vec![
+                ExecutionGraphNode::new("lint"),
+                ExecutionGraphNode::new("test"),
+            ],
+            vec![ExecutionGraphEdge::new("lint", "test")],
+        );
+        let dag = admit_sdlc_dag(WorkflowKind::CairnVerification, "chg-w58-fence", &topo)?;
+        let pol = format!("blake3:{}", digest(b"cairn-pol").to_hex());
+        let out_req = admit_cairn_job_output_request(&dag, "typed-storage", &[pol])?;
+        assert_eq!(out_req.roots.len(), 2);
+        assert!(out_req.request_ref.starts_with("blake3:"));
+        assert!(admit_cairn_job_output_request(&dag, "invalid-mode", &[]).is_err());
+
+        let mut coord = SdlcFencedJobCoordinator::new();
+        let job_ref = coord.register_dag(&dag)?;
+        let f1 = JobFenceToken {
+            term: 1,
+            log_index: 10,
+            sequence: 1,
+        };
+        let claimed = coord.claim_dag(JobClaimRequest {
+            job_ref: &job_ref,
+            owner_node: "aspen1",
+            worker_session: "sess-1",
+            fence: f1,
+            lease_ticks: 100,
+            now_tick: 10,
+        })?;
+        assert_eq!(claimed.phase, JobOwnershipPhase::Claimed);
+        let running = coord.start_dag(&job_ref, "aspen1", f1, 15)?;
+        assert_eq!(running.phase, JobOwnershipPhase::Running);
+
+        // Stale fence completion MUST fail closed.
+        let stale = JobFenceToken {
+            term: 1,
+            log_index: 9,
+            sequence: 1,
+        };
+        assert!(
+            coord
+                .complete_dag(&job_ref, "aspen1", stale, "blake3:rcpt", 20)
+                .is_err()
+        );
+
+        let rcpt_ref = format!("blake3:{}", digest(b"done-rcpt").to_hex());
+        let done = coord.complete_dag(&job_ref, "aspen1", f1, &rcpt_ref, 25)?;
+        assert_eq!(done.phase, JobOwnershipPhase::Completed);
+        assert_eq!(done.last_receipt_ref.as_deref(), Some(rcpt_ref.as_str()));
+
+        // Oversized node count fails closed via molten_job_dag_core::limits.
+        let too_many_nodes: Vec<ExecutionGraphNode> = (0..=usize::try_from(MAX_JOB_NODES)?)
+            .map(|i| ExecutionGraphNode::new(format!("n-{i}")))
+            .collect();
+        let huge = ExecutionGraphTopology::new(too_many_nodes, Vec::new());
+        assert!(matches!(
+            admit_sdlc_dag(WorkflowKind::CairnVerification, "chg-huge", &huge),
             Err(DagError::JobDag(JobDagError::Rejected(_)))
         ));
         Ok(())

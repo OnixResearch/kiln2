@@ -19,6 +19,12 @@ use molten_preserves_core::{
     writer::encode_canonical,
 };
 use molten_service_fsm_core::{
+    auto_containment::{
+        AdmittedAutoContainmentPolicy, AutoContainmentPolicyUpdate, ContainmentAuthorityGrant,
+        ContainmentDecision, ContainmentPolicyError, EbpfContainmentObservation,
+        PROTECTED_RESCUE_ALLOWLIST, PinnedRescueBinaryDigest, evaluate_ebpf_containment,
+        match_verified_protected_rescue, validate_auto_containment_policy_update,
+    },
     denial::ServiceFsmError,
     fsm,
     phases::{self, Action as Pa, EntityKind as Ek, State as Ps, TransitionReceipt as PTr},
@@ -446,53 +452,24 @@ impl HostDrainServiceFsm {
     }
 }
 
-fn bootstrap_draining_fsm(
-    host: &str,
-    pid: &str,
-    auth: &str,
-    pol: &str,
-    res: &str,
-) -> SRes<(fsm::State, String)> {
-    let [start_r, lock_r, shut_r] = ["startup", "lock", "shutdown"].map(|k| fsm_ref(k, host, pid));
-    let mut st = mk! { fsm::State { state_name: DrainFsmState::Uninitialized.as_str().to_string(), state_ref: fsm_ref("init-state", host, pid), startup_ref: None, service_lock_ref: None, supervisor_policy_ref: None, heartbeat_count: 0, restart_count: 0 } };
-    let steps = [
-        raw_event("init", None, None),
-        raw_event("startup", Some(start_r.clone()), None),
-        raw_event(
-            "acquire-service-lock",
-            Some(start_r.clone()),
-            Some(lock_r.clone()),
-        ),
-        mk! { fsm::Event { authority_refs: vec![auth.to_string()], policy_refs: vec![pol.to_string()], resource_refs: vec![res.to_string()], ..raw_event("serve", Some(start_r.clone()), Some(lock_r.clone())) } },
-        mk! { fsm::Event { shutdown_ref: Some(shut_r), ..raw_event("shutdown-requested", Some(start_r), Some(lock_r)) } },
-    ];
-    let mut last_ref = String::new();
-    for ev in &steps {
-        let tr = fsm::evaluate_transition(&st, ev)?;
-        (st, last_ref) = (tr.next_state, tr.transition_ref);
+def_fns! {
+    fn bootstrap_draining_fsm(host: &str, pid: &str, auth: &str, pol: &str, res: &str) -> SRes<(fsm::State, String)> {
+        let [start_r, lock_r, shut_r] = ["startup", "lock", "shutdown"].map(|k| fsm_ref(k, host, pid));
+        let mut st = mk! { fsm::State { state_name: DrainFsmState::Uninitialized.as_str().to_string(), state_ref: fsm_ref("init-state", host, pid), startup_ref: None, service_lock_ref: None, supervisor_policy_ref: None, heartbeat_count: 0, restart_count: 0 } };
+        let steps = [raw_event("init", None, None), raw_event("startup", Some(start_r.clone()), None), raw_event("acquire-service-lock", Some(start_r.clone()), Some(lock_r.clone())), mk! { fsm::Event { authority_refs: vec![auth.to_string()], policy_refs: vec![pol.to_string()], resource_refs: vec![res.to_string()], ..raw_event("serve", Some(start_r.clone()), Some(lock_r.clone())) } }, mk! { fsm::Event { shutdown_ref: Some(shut_r), ..raw_event("shutdown-requested", Some(start_r), Some(lock_r)) } }];
+        let mut last_ref = String::new();
+        for ev in &steps { let tr = fsm::evaluate_transition(&st, ev)?; (st, last_ref) = (tr.next_state, tr.transition_ref); }
+        Ok((st, last_ref))
     }
-    Ok((st, last_ref))
-}
-
-fn base_event(n: &str, st: &fsm::State) -> fsm::Event {
-    raw_event(n, st.startup_ref.clone(), st.service_lock_ref.clone())
-}
-fn raw_event(n: &str, s: Option<String>, l: Option<String>) -> fsm::Event {
-    mk! { fsm::Event { event_name: n.to_string(), startup_ref: s, service_lock_ref: l, supervisor_policy_ref: None, heartbeat_tick: 0, max_heartbeat_gap: 1, pending_inbox: 0, drain_bound: 0, max_restarts: DRAIN_FSM_DEFAULT_MAX_RESTARTS, stale_lock_observed: false, duplicate_runner_observed: false, shutdown_ref: None, authority_refs: Vec::new(), policy_refs: Vec::new(), resource_refs: Vec::new() } }
-}
-fn empty_receipt(h: &str) -> Dsr {
-    mk! { ServiceFsmDrainReceipt { host: h.to_string(), fsm_state: DrainFsmState::Uninitialized, fsm_transition_ref: String::new(), phase_receipt_ref: String::new(), lifecycle_receipt_ref: String::new(), supervision_report_ref: None, decision: DrainDecision::Pending, diagnostics: Vec::new(), receipt_digest: Blake3Hex64::hash_bytes(&[]), non_claims: DRAIN_FSM_NON_CLAIMS.iter().map(|s| (*s).to_string()).collect() } }
-}
-fn fsm_ref(k: &str, h: &str, t: &str) -> String {
-    pb::canonical_hash(&rec!["kiln2-drain-fsm-ref"; pb::string(k), pb::string(h), pb::string(t)])
-}
-fn fault_label(fault: &Fault) -> String {
-    map_match!(fault => {
-        Fault::RaftQuorumLost { healthy_voters, required_quorum } => format!("raft-quorum-lost:{healthy_voters}<{required_quorum}"),
-        Fault::WatchdogSupervisionFailed { detail } => format!("watchdog-supervision-failed:{detail}"),
-        Fault::RestartBudgetExhausted { attempts, max_attempts } => format!("restart-budget-exhausted:{attempts}/{max_attempts}"),
-        Fault::OutOfOrderPhaseTransition { from, to } => format!("out-of-order-phase-transition:{from}->{to}"),
-    })
+    fn base_event(n: &str, st: &fsm::State) -> fsm::Event { raw_event(n, st.startup_ref.clone(), st.service_lock_ref.clone()) }
+    fn raw_event(n: &str, s: Option<String>, l: Option<String>) -> fsm::Event { mk! { fsm::Event { event_name: n.to_string(), startup_ref: s, service_lock_ref: l, supervisor_policy_ref: None, heartbeat_tick: 0, max_heartbeat_gap: 1, pending_inbox: 0, drain_bound: 0, max_restarts: DRAIN_FSM_DEFAULT_MAX_RESTARTS, stale_lock_observed: false, duplicate_runner_observed: false, shutdown_ref: None, authority_refs: Vec::new(), policy_refs: Vec::new(), resource_refs: Vec::new() } } }
+    fn empty_receipt(h: &str) -> Dsr { mk! { ServiceFsmDrainReceipt { host: h.to_string(), fsm_state: DrainFsmState::Uninitialized, fsm_transition_ref: String::new(), phase_receipt_ref: String::new(), lifecycle_receipt_ref: String::new(), supervision_report_ref: None, decision: DrainDecision::Pending, diagnostics: Vec::new(), receipt_digest: Blake3Hex64::hash_bytes(&[]), non_claims: DRAIN_FSM_NON_CLAIMS.iter().map(|s| (*s).to_string()).collect() } } }
+    fn fsm_ref(k: &str, h: &str, t: &str) -> String { pb::canonical_hash(&rec!["kiln2-drain-fsm-ref"; pb::string(k), pb::string(h), pb::string(t)]) }
+    fn fault_label(fault: &Fault) -> String { map_match!(fault => { Fault::RaftQuorumLost { healthy_voters, required_quorum } => format!("raft-quorum-lost:{healthy_voters}<{required_quorum}"), Fault::WatchdogSupervisionFailed { detail } => format!("watchdog-supervision-failed:{detail}"), Fault::RestartBudgetExhausted { attempts, max_attempts } => format!("restart-budget-exhausted:{attempts}/{max_attempts}"), Fault::OutOfOrderPhaseTransition { from, to } => format!("out-of-order-phase-transition:{from}->{to}") }) }
+    pub fn admit_host_containment_policy(update: &AutoContainmentPolicyUpdate) -> Result<AdmittedAutoContainmentPolicy, ContainmentPolicyError> { validate_auto_containment_policy_update(update) }
+    pub fn evaluate_host_containment(policy: &AdmittedAutoContainmentPolicy, grant: Option<&ContainmentAuthorityGrant>, obs: &EbpfContainmentObservation, now_tick: u64) -> Result<ContainmentDecision, ContainmentPolicyError> { evaluate_ebpf_containment(policy, grant, obs, now_tick) }
+    pub fn verify_protected_rescue_exemption(policy: &AdmittedAutoContainmentPolicy, obs: &EbpfContainmentObservation) -> Option<&'static str> { match_verified_protected_rescue(policy, obs).map(|e| e.rescue_id) }
+    pub fn default_pinned_rescue_digests(seed_domain: &str) -> Vec<PinnedRescueBinaryDigest> { PROTECTED_RESCUE_ALLOWLIST.iter().map(|e| mk! { PinnedRescueBinaryDigest { rescue_id: e.rescue_id.to_string(), immutable_store_path: format!("{}0123456789abcdfghijklmnpqrsvwxyz-{}{}", e.required_store_prefix, e.rescue_id, e.required_store_binary_suffix), binary_digest_ref: format!("blake3:{}", Blake3Hex64::hash_bytes(format!("{seed_domain}:{}", e.rescue_id).as_bytes()).to_hex()) } }).collect() }
 }
 
 #[cfg(test)]

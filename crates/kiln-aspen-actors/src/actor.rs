@@ -13,6 +13,7 @@ use molten_dataspace_core::{
     dataspace::RuntimeState,
     datum::RuntimeValue,
     denial::DataspaceError,
+    federated::{FederatedDataspaceError, FederatedDataspaceState},
     journal::{RuntimeAssertion, RuntimeStep, RuntimeTurnCause},
 };
 use molten_preserves_core::{build as pb, model::PackedValue, writer::encode_canonical};
@@ -79,7 +80,10 @@ plain_struct! {
 
 dto! {
     pub SdlcDataspaceSnapshot { pub cluster_id: String, pub actor_id: String, pub sequence: u64, pub current_fence: u64, pub active_claims: Vec<kd::ClaimLease>, pub host_drains: BTreeMap<String, kd::HostDrainState>, pub merge_verdicts: BTreeMap<String, kd::MergeGateVerdict>, pub dataspace_snapshot_ref: String, pub state_digest: kd::Blake3Hex64, pub assertion_count: usize }
+    pub FederatedAssertionEnvelope { pub kind: String, pub origin_node: String, pub facet_id: String, pub lease_epoch: u64, pub lease_expires_tick: u64, pub value_ref: String, pub anti_entropy_digest: String, pub summary: String, pub emitted_at_ms: u64 }
 }
+pub const FEDERATED_ASSERTIONS_SCHEMA: &str = "kiln2.federated-dataspace-assertions.v1";
+pub const MAX_FEDERATED_ASSERTION_RING: usize = 64;
 
 err_enum! { pub ActorError {
     EmptyActorId => "actor_id must not be empty", DrainNotFound(String) => "host drain not found for host `{0}`",
@@ -285,5 +289,39 @@ def_fns! {
             let a = mk! { RuntimeAssertion { actor: self.actor_id.clone(), value: emitted.clone(), facet: None } };
             mk! { SdlcTransitionReceipt { partition, sequence: self.sequence, emitted_assertion: emitted.as_packed().clone(), assertion_ref: a.assertion_ref(), value_ref: emitted.value_ref().to_string(), assertion_digest: kd::Blake3Hex64::hash_bytes(emitted.canonical_bytes()), state_digest: kd::Blake3Hex64::hash_bytes(&self.dataspace.snapshot().canonical_bytes()), live_assertion_count: self.dataspace.live_assertions().len(), outcome } }
         }
+    }
+    #[derive(Clone, Debug, Default, Eq, PartialEq)]
+    pub struct FederatedAssertionRing { origin_node: String, epoch: u64, state: FederatedDataspaceState, ring: Vec<FederatedAssertionEnvelope> }
+    impl FederatedAssertionRing {
+        pub fn new(origin_node: &str) -> Self { let n = origin_node.trim(); mk! { Self { origin_node: if n.is_empty() { "kiln2-local".to_string() } else { n.to_string() }, epoch: 0, state: FederatedDataspaceState::new(), ring: Vec::new() } } }
+        fn push_federated(&mut self, kind: &str, facet_id: String, capability_id: Option<String>, packed: PackedValue, summary: String, emitted_at_ms: u64) -> Result<FederatedAssertionEnvelope, FederatedDataspaceError> {
+            self.epoch = self.epoch.saturating_add(1);
+            let (lease_epoch, lease_expires_tick, value) = (self.epoch, self.state.logical_tick().saturating_add(self.epoch).saturating_add(1_000), RuntimeValue::new(packed));
+            let value_ref = value.value_ref().to_string();
+            let assertion = mk! { molten_dataspace_core::federated::FederatedAssertion { origin_node: self.origin_node.clone(), facet_id: facet_id.clone(), lease_epoch, lease_expires_tick, capability_id, value } };
+            let _ = self.state.apply(molten_dataspace_core::federated::FederatedOperation::Assert(assertion))?;
+            let anti_entropy_digest = self.state.anti_entropy_digest(&self.origin_node).digest_ref();
+            let env = mk! { FederatedAssertionEnvelope { kind: kind.to_string(), origin_node: self.origin_node.clone(), facet_id, lease_epoch, lease_expires_tick, value_ref, anti_entropy_digest, summary, emitted_at_ms } };
+            if self.ring.len() >= MAX_FEDERATED_ASSERTION_RING { self.ring.remove(0); }
+            self.ring.push(env.clone());
+            Ok(env)
+        }
+        pub fn emit_ban5_approval(&mut self, change_id: &str, repo: &str, operator_id: &str, head_digest: &kd::Blake3Hex64, now_ms: u64) -> Result<FederatedAssertionEnvelope, FederatedDataspaceError> {
+            let packed = rec!["kiln2.federated.ban5-approval.v1"; pb::string(change_id), pb::string(repo), pb::string(operator_id), pb::string(head_digest.to_wire()), pb::u64_value(now_ms)];
+            self.push_federated("approve_ban5", format!("ban5:{change_id}"), Some(format!("operator:{operator_id}")), packed, format!("ban5 approved {change_id} on {repo} by {operator_id}"), now_ms)
+        }
+        pub fn emit_otel_anomaly(&mut self, route: &str, status_code: u16, duration_us: u64, anomaly_kind: &str, now_ms: u64) -> Result<FederatedAssertionEnvelope, FederatedDataspaceError> {
+            let packed = rec!["kiln2.federated.otel-anomaly.v1"; pb::string(anomaly_kind), pb::string(route), pb::u64_value(u64::from(status_code)), pb::u64_value(duration_us), pb::u64_value(now_ms)];
+            self.push_federated("otel_anomaly", format!("otel:{anomaly_kind}"), None, packed, format!("{anomaly_kind} on {route} (status={status_code}, {duration_us}us)"), now_ms)
+        }
+        pub fn revoke_peer_facet(&mut self, facet_id: &str, reason: &str) -> Result<usize, FederatedDataspaceError> {
+            let rev_epoch = self.epoch.saturating_add(1);
+            let tomb = mk! { molten_dataspace_core::federated::RevocationTombstone { subject: molten_dataspace_core::federated::RevocationSubject::PeerFacet { origin_node: self.origin_node.clone(), facet_id: facet_id.to_string() }, revocation_epoch: rev_epoch, revoked_by_node: self.origin_node.clone(), revoked_at_tick: self.state.logical_tick(), reason: reason.to_string() } };
+            let notes = self.state.apply(molten_dataspace_core::federated::FederatedOperation::Revoke(tomb))?;
+            Ok(notes.len())
+        }
+        pub fn envelopes(&self) -> &[FederatedAssertionEnvelope] { &self.ring }
+        pub fn live_assertion_count(&self) -> usize { self.state.assertions().len() }
+        pub fn anti_entropy_digest_ref(&self) -> String { self.state.anti_entropy_digest(&self.origin_node).digest_ref() }
     }
 }

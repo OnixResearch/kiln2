@@ -734,7 +734,230 @@ def derive-proof-card [bundle: record]: nothing -> record {
     }
 }
 
-def build-proof-card [base: string, c: record]: nothing -> record {
+def resolve-tool-bin [name: string]: nothing -> string {
+    let home = ($env.HOME? | default "" | str trim)
+    let home_bin = if ($home | is-not-empty) { $home | path join ".local" "bin" $name } else { "" }
+    if ($home_bin | is-not-empty) and ($home_bin | path exists) {
+        return $home_bin
+    }
+    try { which $name | get -o 0.path | default "" } catch { "" }
+}
+
+def probe-triad-env []: nothing -> record {
+    let octet_bin = (resolve-tool-bin "cargo-octet")
+    let vein_bin = (resolve-tool-bin "vein")
+    let valence_bin = (resolve-tool-bin "valence")
+    let mneme_bin = (resolve-tool-bin "mneme")
+    let home = ($env.HOME? | default "" | str trim)
+    mut mneme_ws = ""
+    if ($home | is-not-empty) {
+        let share_root = ($home | path join ".local" "share" "mneme")
+        if ($share_root | path exists) {
+            let host = (try { sys host | get hostname | str trim } catch { "" })
+            let host_ws = if ($host | is-not-empty) { $share_root | path join $host } else { "" }
+            if ($host_ws | is-not-empty) and ($host_ws | path exists) {
+                $mneme_ws = $host_ws
+            } else {
+                $mneme_ws = (try { ls $share_root | where type == "dir" | get -o 0.name | default "" } catch { "" })
+            }
+        }
+    }
+    let mneme_status = if ($mneme_bin | is-empty) {
+        "unavailable"
+    } else if ($mneme_ws | is-not-empty) {
+        "ready"
+    } else {
+        "available_no_workspace"
+    }
+    {
+        octet_bin: $octet_bin
+        vein_bin: $vein_bin
+        valence_bin: $valence_bin
+        mneme_bin: $mneme_bin
+        mneme_workspace: $mneme_ws
+        mneme_status: $mneme_status
+    }
+}
+
+def is-test-path-card [path: string]: nothing -> bool {
+    let segs = ($path | split row "/")
+    let name = ($segs | last)
+    (
+        ($segs | any {|s| $s in ["tests" "benches" "testdata" "fixtures"] })
+        or ($name | str ends-with "_test.rs")
+        or ($name | str ends-with "_tests.rs")
+        or ($name == "tests.rs")
+    )
+}
+
+def classify-blast-radius [changed_files: list<string>]: nothing -> string {
+    if ($changed_files | is-empty) {
+        return "none"
+    }
+    let ranked = ($changed_files | each {|raw|
+        let p = ($raw | into string | str trim)
+        if ($p | str starts-with "crates/kiln-domain/") or ($p =~ '^crates/[^/]+-(domain|core)/') {
+            { blast_class: "high_authority_core", rank: 4 }
+        } else if ($p | str starts-with "crates/kiln-cli/") or ($p | str starts-with "crates/kiln-forge-") {
+            { blast_class: "control_plane_shell", rank: 3 }
+        } else if ($p | str starts-with "crates/kiln-aspen-actors/") or ($p | str starts-with "crates/kiln-lattice-compiler/") or ($p | str starts-with "crates/kiln-projections/") {
+            { blast_class: "pure_core_engine", rank: 3 }
+        } else if ($p | str starts-with "workflows/") {
+            { blast_class: "lattice_dag", rank: 2 }
+        } else if ($p | str starts-with "scripts/") {
+            { blast_class: "operator_adapter", rank: 2 }
+        } else if ($p | str starts-with ".cairn/") or ($p | str starts-with "contracts/") or ($p | str starts-with "deploy/") or ($p in ["Cargo.toml" "Cargo.lock" "dylint.toml" "deny.toml" "aspen.ncl" "mantle.ncl" "mantle.devshell.ncl"]) {
+            { blast_class: "governance_config", rank: 2 }
+        } else if ($p | str starts-with "crates/kiln-conformance/") or ($p | str starts-with "tests/") or ($p | str starts-with "verification/") or ($p | str starts-with "checks/") {
+            { blast_class: "conformance_verification", rank: 1 }
+        } else if ($p | str starts-with "crates/") {
+            { blast_class: "workspace_crate", rank: 2 }
+        } else if ($p | str starts-with "docs/") or ($p | str starts-with "evidence/") or ($p | str ends-with ".md") {
+            { blast_class: "docs_evidence", rank: 0 }
+        } else {
+            { blast_class: "other", rank: 1 }
+        }
+    })
+    $ranked | sort-by rank --reverse | first | get blast_class
+}
+
+def summarize-triad-receipt [triad: record, source: string, receipt_hash: string, changed_files: list<string>]: nothing -> record {
+    let oc = ($triad.octet? | default {})
+    let vn = ($triad.vein? | default {})
+    let vl = ($triad.valence? | default {})
+    let mn = ($triad.mneme? | default {})
+    let mn_avail = ($mn.mneme_available? | default false)
+    let mn_ws = ($mn.workspace_present? | default false)
+    let mn_ok = ($mn.ok? | default false)
+    let mn_status = if ($triad.triad_verdict? | default "" | into string) == "skipped" {
+        "skipped"
+    } else if (not $mn_avail) {
+        "unavailable"
+    } else if (not $mn_ok) {
+        "degraded"
+    } else if $mn_ws {
+        "ready"
+    } else {
+        "available_no_workspace"
+    }
+    let blast = ($vl.highest_blast_radius? | default (classify-blast-radius $changed_files) | into string)
+    {
+        source: $source
+        critic_cas_hash: $receipt_hash
+        octet_findings: ($oc.finding_count? | default 0 | into int)
+        octet_rules: ($oc.rules? | default [])
+        vein_seams: ($vn.seams_count? | default 0 | into int)
+        valence_blast_radius: $blast
+        mneme_status: $mn_status
+        triad_verdict: ($triad.triad_verdict? | default "fail" | into string | str lowercase)
+    }
+}
+
+def resolve-semantic-triad [
+    base: string
+    bundle: record
+    critic: any
+    repo: string
+    commit_sha: string
+    changed_files: list<string>
+    env_probe: record
+    run_vein_fallback: bool
+]: nothing -> record {
+    let bundle_triad = ($bundle.semantic_triad? | default null)
+    if $bundle_triad != null {
+        return (summarize-triad-receipt $bundle_triad "bundle" "" $changed_files)
+    }
+    if $critic != null {
+        let embedded = ($critic.semantic_triad? | default null)
+        if $embedded != null {
+            return (summarize-triad-receipt $embedded "bundle_critic_verdict" ($critic.critic_cas_hash? | default "" | into string) $changed_files)
+        }
+        let chash = ($critic.critic_cas_hash? | default "" | into string | str trim)
+        if ($chash | is-not-empty) {
+            let fetched_critic = (fetch-verified-bundle $base $chash)
+            if $fetched_critic.verified and (($fetched_critic.bundle.semantic_triad? | default null) != null) {
+                return (summarize-triad-receipt $fetched_critic.bundle.semantic_triad "critic_cas_receipt" $fetched_critic.hash $changed_files)
+            }
+        }
+    }
+
+    let blast = (classify-blast-radius $changed_files)
+    let home = ($env.HOME? | default "" | str trim)
+    let local_repo = if ($home | is-not-empty) and ($repo | is-not-empty) { $home | path join "git" $repo } else { "" }
+    let repo_exists = ($local_repo | is-not-empty) and ($local_repo | path exists)
+    let commit_present = if $repo_exists and ($commit_sha | is-not-empty) {
+        let chk = (try { ^git -C $local_repo cat-file -e $"($commit_sha)^{commit}" | complete } catch { { exit_code: 1 } })
+        $chk.exit_code == 0
+    } else {
+        false
+    }
+
+    mut octet_findings: any = null
+    mut octet_rules = []
+    mut octet_scanned = false
+    if ($env_probe.octet_bin | is-not-empty) and $commit_present {
+        let eligible = ($changed_files | each {|f| $f | into string } | where {|f|
+            (not (is-test-path-card $f)) and (($f | str ends-with ".rs") or ($f | str ends-with ".ncl") or ($f | str ends-with ".nssa"))
+        })
+        mut count = 0
+        mut scan_ok = true
+        for f in $eligible {
+            let shown = (try { ^git -C $local_repo show $"($commit_sha):($f)" | complete } catch { { exit_code: 1, stdout: "" } })
+            if $shown.exit_code != 0 { continue }
+            let res = (try {
+                do { cd $local_repo; $shown.stdout | ^$env_probe.octet_bin guard --stdin $f --output-format json | complete }
+            } catch {
+                { exit_code: 127, stdout: "" }
+            })
+            let doc = (try { $res.stdout | str trim | from json } catch { null })
+            if $doc == null {
+                $scan_ok = false
+                break
+            }
+            $count = ($count + ($doc.finding_count? | default 0 | into int))
+            for item in ($doc.findings? | default []) {
+                let rid = ($item.rule_id? | default "unknown" | into string)
+                if not ($rid in $octet_rules) {
+                    $octet_rules = ($octet_rules | append $rid)
+                }
+            }
+        }
+        if $scan_ok {
+            $octet_findings = $count
+            $octet_scanned = true
+        }
+    }
+
+    mut vein_seams: any = null
+    if $run_vein_fallback and ($env_probe.vein_bin | is-not-empty) and $repo_exists {
+        let vres = (try { ^$env_probe.vein_bin --json --max-matches 100 $local_repo | complete } catch { { exit_code: 127, stdout: "" } })
+        let vdoc = (try { $vres.stdout | str trim | from json } catch { null })
+        if $vres.exit_code == 0 and $vdoc != null {
+            $vein_seams = ($vdoc.matches? | default [] | length)
+        }
+    }
+
+    let verdict = if $octet_scanned and (($octet_findings | default 0) > 0) {
+        "fail"
+    } else if $octet_scanned {
+        "pass"
+    } else {
+        "unverified"
+    }
+
+    {
+        source: "fast_local_summary"
+        critic_cas_hash: ""
+        octet_findings: $octet_findings
+        octet_rules: $octet_rules
+        vein_seams: $vein_seams
+        valence_blast_radius: $blast
+        mneme_status: $env_probe.mneme_status
+        triad_verdict: $verdict
+    }
+}
+
+def build-proof-card [base: string, c: record, env_probe: record, run_vein_fallback: bool]: nothing -> record {
     let fetched = (fetch-verified-bundle $base ($c.cas_bundle_hash? | default "" | into string))
     let bundle = if $fetched.verified { $fetched.bundle } else { {} }
     let status = ($c.status? | default "" | into string | str lowercase)
@@ -742,11 +965,18 @@ def build-proof-card [base: string, c: record]: nothing -> record {
     let bundle_commit_digest = ($bundle.commit_digest? | default "" | into string)
     let bundle_commit_sha = ($bundle.commit_sha? | default "" | into string)
     let record_sha = ($c.head_sha? | default "" | into string)
+    let effective_sha = if ($bundle_commit_sha | is-not-empty) { $bundle_commit_sha } else { $record_sha }
+    let repo = ($c.repo? | default ($bundle.repo? | default "") | into string)
+    let changed_files = ($bundle.changed_files? | default ($c.changed_files? | default []))
     let head_bound = ($fetched.verified and ($head_digest | is-not-empty) and ($head_digest == $bundle_commit_digest) and (($record_sha | is-empty) or ($record_sha == $bundle_commit_sha)))
     let gate_digest = ($c.gate_digest? | default ($bundle.merge_verdict_gate_digest? | default "") | into string)
     let critic = ($bundle.critic_verdict? | default null)
-    let critic_blocks = ($critic != null) and (($critic.verdict? | default "pass" | into string) == "reject")
-    let approvable = ($status == "open") and $head_bound and (not $critic_blocks)
+    let critic_verdict_str = if $critic != null { ($critic.verdict? | default "pass" | into string | str lowercase) } else { "" }
+    let critic_blocks = ($critic != null) and ($critic_verdict_str in ["reject" "fail"])
+    let semantic_triad = (resolve-semantic-triad $base $bundle $critic $repo $effective_sha $changed_files $env_probe $run_vein_fallback)
+    let triad_verdict = ($semantic_triad.triad_verdict? | default "unverified" | into string | str lowercase)
+    let triad_blocks = ($triad_verdict == "fail") or (($semantic_triad.octet_findings? | default 0) > 0)
+    let approvable = ($status == "open") and $head_bound and (not $critic_blocks) and (not $triad_blocks)
     let change_id = ($c.change_id? | default "" | into string)
     let approve_command = if $approvable {
         $"nu scripts/kiln2_cockpit_changes.nu approve --change-id ($change_id) --expected-head-digest ($head_digest) --operator <OPERATOR> --note \"<why>\""
@@ -761,18 +991,21 @@ def build-proof-card [base: string, c: record]: nothing -> record {
         $"CAS bundle not verified: ($fetched.error)"
     } else if not $head_bound {
         "change head_digest/head_sha does not match the verified bundle commit_digest/commit_sha"
-    } else {
+    } else if $critic_blocks {
         "attached critic verdict is reject"
+    } else {
+        let of = ($semantic_triad.octet_findings? | default 0)
+        $"semantic triad verdict is ($triad_verdict) [octet_findings=($of)]"
     }
     {
         schema: $PROOF_CARD_SCHEMA
         ok: $fetched.verified
         change_id: $change_id
-        repo: ($c.repo? | default ($bundle.repo? | default "") | into string)
+        repo: $repo
         tier: ($c.tier? | default "" | into string)
         status: $status
         route_kind: ($c.route_kind? | default "" | into string)
-        commit_sha: (if ($bundle_commit_sha | is-not-empty) { $bundle_commit_sha } else { $record_sha })
+        commit_sha: $effective_sha
         commit_digest: $bundle_commit_digest
         expected_head_digest: $head_digest
         head_digest_bound_to_bundle: $head_bound
@@ -782,10 +1015,11 @@ def build-proof-card [base: string, c: record]: nothing -> record {
         cas_error: $fetched.error
         bundle_bytes: $fetched.bytes
         delivery_status: ($bundle.delivery_status? | default "" | into string)
-        changed_files: ($bundle.changed_files? | default ($c.changed_files? | default []))
+        changed_files: $changed_files
         proof_card: ($bundle.proof_card? | default (if $fetched.verified { derive-proof-card $bundle } else { null }))
         proof_card_source: (if ($bundle.proof_card? | default null) != null { "bundle" } else if $fetched.verified { "derived_from_test_summary" } else { "none" })
         critic_verdict: $critic
+        semantic_triad: $semantic_triad
         approvable: $approvable
         blocked_reason: $blocked_reason
         approve_command: $approve_command
@@ -796,6 +1030,7 @@ def build-proof-card [base: string, c: record]: nothing -> record {
 
 def render-proof-card [card: record] {
     let pc = ($card.proof_card? | default null)
+    let st = ($card.semantic_triad? | default null)
     print $"=== Ban-5 Sign-Off Card: ($card.change_id) ==="
     print $"  Repo / Tier   : ($card.repo) | ($card.tier) | status=($card.status) | route=($card.route_kind)"
     print $"  Commit        : ($card.commit_sha) | ($card.commit_digest)"
@@ -816,6 +1051,9 @@ def render-proof-card [card: record] {
         print $"  Critic        : verdict=($cv.verdict? | default '-') | digest=($cv.receipt_digest? | default '-') | findings=(($cv.findings? | default []) | length)"
     } else {
         print "  Critic        : none attached to bundle (run scripts/kiln2_critic.nu review --cas-hash <bundle>)"
+    }
+    if $st != null {
+        print $"  Semantic Triad: [($st.source? | default '-')] verdict=($st.triad_verdict? | default '-') | octet_findings=($st.octet_findings? | default '-') | vein_seams=($st.vein_seams? | default '-') | valence=($st.valence_blast_radius? | default '-') | mneme=($st.mneme_status? | default '-')"
     }
     print $"  Changed Files : ($card.changed_files | length)"
     for f in $card.changed_files {
@@ -854,7 +1092,9 @@ def "main proof-card" [
         if $json { print ({ schema: $PROOF_CARD_SCHEMA, ok: false, error: $msg } | to json --indent 2) } else { print -e $"ERROR: ($msg)" }
         exit 1
     }
-    let cards = ($selected | each {|c| build-proof-card $base $c })
+    let env_probe = (probe-triad-env)
+    let run_vein_fallback = ($wanted | is-not-empty)
+    let cards = ($selected | each {|c| build-proof-card $base $c $env_probe $run_vein_fallback })
     if $json {
         print ($cards | to json --indent 2)
     } else if ($cards | is-empty) {
